@@ -1,5 +1,5 @@
 /**
- * Channel announcements (#proj-chat:#29, channel_announcement_v0): setting,
+ * Channel announcements (#proj-chat:#29): setting,
  * replacing or removing a channel's announcement is a change to the channel,
  * like a rename, and posts one event line in its timeline (tygg, 2026-11-10;
  * raft-design channel.md "What posts in the channel"). A new version of the

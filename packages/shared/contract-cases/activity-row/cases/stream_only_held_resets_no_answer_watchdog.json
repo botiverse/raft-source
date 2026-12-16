@@ -1,0 +1,119 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_held_resets_no_answer_watchdog",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a held answer counts as an answer for the 30 s no-answer watchdog; only no answer at all for longer than 30 s bootstraps",
+  "why": "Contract §6.2c (d) (Tenny daef4b18): a held answer means the server is reachable and keeps its own 30 s bound, after which it sends inboxReset itself. So the watchdog of §6.0 restarts at the held answer: 50 s after the last ok answer but 25 s after the held one, a failed pull is still only retried (step 5). 35 s after the held answer it bootstraps (step 7).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ],
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "wait",
+      "ms": 25000
+    },
+    {
+      "act": "pullFailed"
+    },
+    {
+      "act": "pull",
+      "cursor": "c1",
+      "inboxRows": {
+        "version": 2,
+        "state": "held",
+        "streamOnly": true
+      },
+      "changes": [],
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "wait",
+      "ms": 25000
+    },
+    {
+      "act": "pullFailed"
+    },
+    {
+      "act": "wait",
+      "ms": 10000
+    },
+    {
+      "act": "pullFailed"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "session": {
+        "next": {
+          "request": "pull"
+        }
+      }
+    },
+    {
+      "afterStep": 3,
+      "session": {
+        "next": {
+          "request": "pull",
+          "afterMs": 2000
+        }
+      }
+    },
+    {
+      "afterStep": 5,
+      "session": {
+        "cursor": "c1",
+        "next": {
+          "request": "pull"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "position": "100"
+        }
+      ],
+      "next": {
+        "request": "snapshot",
+        "afterMs": 0,
+        "since": "c1"
+      }
+    }
+  }
+}

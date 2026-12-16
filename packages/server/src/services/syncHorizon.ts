@@ -41,6 +41,12 @@
 // invalid list (not an array of UUIDs, or over the cap) is ignored as a whole;
 // held ids without since_horizon mean nothing and are ignored.
 //
+// Refresh ids (socket `sync:resume` only, #triage:#853;
+// ./syncResumeRefresh): with since_horizon, the ids of messages the client
+// holds; the response's `updated` brings those whose change_log `message` row
+// has since_horizon <= xid < H, rebuilt for the viewer, or
+// `refreshUnavailable` when since_horizon predates the log's retention.
+//
 // Bounded catch-up (socket `sync:resume` only, #proj-o11y:#61; gate in
 // ./syncResumeCatchUp): a resume far behind on a server with many channels,
 // from a client that sent `catchUp: "refresh"` or a valid since_horizon, runs

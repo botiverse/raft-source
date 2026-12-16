@@ -42,7 +42,10 @@ frontier and latest message Done covered, so the longer cap only keeps out a
 server still serving what Done covered. While the write is in flight
 (between `markDone` and `writeCommits`) the hold stands too, bounded by the
 same 90000 from the press so a write that never settles does not hide the row
-for good (web since #triage:#767, slock#18637).
+for good (web since #triage:#767, slock#18637). A client that queues Done
+writes runs that bound from the write's send, and holds a row whose write is
+still queued with no deadline (web since #triage:#823: at most 3 Done writes
+in flight per server). With no queue the send is the press.
 The 90 s cap only masks read-model lag (Tenny, #triage:#767; the lag itself
 is tracked separately): the hold still ends early when the served row changes
 (another frontier or latest message) or a live message would bring the row

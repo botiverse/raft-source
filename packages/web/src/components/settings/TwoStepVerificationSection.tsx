@@ -390,6 +390,7 @@ export function StepDialog({
   testId,
   children,
   footer,
+  layer = 0,
 }: {
   title: string;
   narrow: DialogNarrow;
@@ -400,6 +401,8 @@ export function StepDialog({
   testId: string;
   children: ReactNode;
   footer: ReactNode;
+  /** 1 (z-dialog-layer) for a dialog that opens over another open dialog, such as a step-up over its confirm. */
+  layer?: 0 | 1;
 }) {
   const { formatMessage } = useIntl();
   const closeLabel = formatMessage({ id: "common.close" });
@@ -416,6 +419,7 @@ export function StepDialog({
       <NarrowDialogContent
         narrow={narrow}
         size={size}
+        layer={layer}
         data-testid={testId}
         aria-busy={busy}
         title={title}

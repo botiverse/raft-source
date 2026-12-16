@@ -29,6 +29,7 @@ const RUNTIME_AUTH_ACTION_REQUIRED_PATTERNS: RegExp[] = [
   /not logged in/i,
   /not signed in/i,
   /login required/i,
+  /sign in again/i,
   /log in first/i,
   /please log in/i,
   /authentication failed/i,
@@ -241,6 +242,13 @@ export function formatRuntimePlanAccessMessage(runtimeId: string, model?: string
   return `${runtimeLabel} reported that the provider plan for this agent does not include access to the configured model${modelLabel}. Raft stopped retrying because retries cannot succeed until the model or the plan changes. Switch this agent to a model the plan includes, or upgrade the plan, then retry starting this agent.`;
 }
 
+/** Exact marker written by the Pi driver when an optimistic synthetic Built-in preset model is rejected upstream (#proj-runtime:#165). */
+export const BUILTIN_OPTIMISTIC_MODEL_UNSUPPORTED_PATTERN = /^Model "[^"\n]+" is not supported or was not found by provider "[^"\n]+":/;
+
+export function isBuiltInOptimisticModelUnsupportedText(text: string): boolean {
+  return BUILTIN_OPTIMISTIC_MODEL_UNSUPPORTED_PATTERN.test(text);
+}
+
 /**
  * #proj-raft-computer:#46 (reconciler step 4a): what an agent shows while its
  * deliveries are held for an invalid credential it did not see rejected
@@ -263,7 +271,7 @@ export function formatCredentialInvalidHeldNotice(
     ? formatRuntimeBillingExhaustedMessage(runtimeId)
     : reason === "user_model_access"
       ? formatRuntimePlanAccessMessage(runtimeId, model)
-      : formatRuntimeLoginRequiredMessage(runtimeId);
+      : formatRuntimeLoginRequiredMessage(runtimeId, model);
   return sharedSignIn ? `${copy} (Reported by another agent on the same sign-in.)` : copy;
 }
 
@@ -589,9 +597,15 @@ export function formatRuntimeImmediateStartFailureMessage(
   return `${runtimeLabel} failed immediately after starting without returning a reason. ${nextStep}`;
 }
 
-export function formatRuntimeLoginRequiredMessage(runtimeId: string): string {
+export function formatRuntimeLoginRequiredMessage(runtimeId: string, model?: string | null): string {
   if (runtimeId === "builtin") {
     return "Built-in provider authentication failed. Check this agent's provider API key and region/provider selection, then retry starting this agent.";
+  }
+  // #proj-runtime:#163: external Pi Google AI Ultra is OAuth-only (no API key);
+  // OAR maps explicit re-login errors to `auth` / `credential: "rejected"` without
+  // distinguishing expiry, revocation, or local credential corruption.
+  if ((runtimeId === "pi" || runtimeId === "pi-sdk") && typeof model === "string" && model.trim().toLowerCase().startsWith("google-ai-ultra/")) {
+    return "Google AI Ultra sign-in required on this Computer: sign in again in Computer settings → Pi, then retry starting this agent.";
   }
   // Pi talks to model providers with API keys (environment or Pi's auth file);
   // a rejected request is almost always a bad or missing key, not a Pi login.

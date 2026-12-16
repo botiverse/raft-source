@@ -326,3 +326,25 @@ export class OarOnlyStartError extends Error {
     if (input.startErrorText) this.startErrorText = input.startErrorText;
   }
 }
+
+/**
+ * `RAFT_DAEMON_ALLOWED_RUNTIMES` (allowedRuntimes.ts) leaves the runtime out
+ * on this Computer: the start is refused before either host runs it, with the
+ * sentence naming the variable. Non-retryable (`runtime_config_invalid`): the
+ * server stops automatic relaunches until the agent's runtime or the
+ * Computer's setting changes. An OarOnlyStartError so the start-failure path
+ * reports its own sentence.
+ */
+export class RuntimeNotAllowedStartError extends OarOnlyStartError {
+  constructor(input: { runtimeId: string; reason: string }) {
+    super({
+      runtimeId: input.runtimeId,
+      hostReason: "runtime_not_allowed",
+      userMessage: input.reason,
+      spawnFailureCode: "runtime_config_invalid",
+      startErrorText: input.reason,
+    });
+    this.name = "RuntimeNotAllowedStartError";
+    this.message = input.reason;
+  }
+}

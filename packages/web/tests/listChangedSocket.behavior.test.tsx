@@ -2,27 +2,30 @@
 // for permission-updates:changed, joint-invites:changed and
 // seat-join-blocks:changed make each list's hook read again, once for a
 // burst, only for its server, and only where the hook would read at all; a
-// reconnect's rooms:joined (not the first) reads each list once; a
+// reconnect's rooms:joined (not the first) reads each list once, in the
+// reconnect's jittered batch (#proj-deploy:#102; 0 here); a
 // server:features-changed naming a list's gating flag reads that list.
 import assert from "node:assert/strict";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, PRO_SEAT_ADD_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { PRO_SEAT_ADD_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import api from "../src/api/client";
 import { useAppPermissionUpdates } from "../src/components/layout/useAppPermissionUpdates";
 import { usePendingJointInvites } from "../src/components/layout/usePendingJointInvites";
 import { useSeatJoinBlocks } from "../src/components/layout/useSeatJoinBlocks";
 import { __cancelListChangedReadsForTests, LIST_CHANGED_COALESCE_MS } from "../src/store/listChangedSocket";
-import { buildMainLayoutSocketBindings } from "../src/store/socketBridge";
+import { __setReconnectReloadJitterMsForTests, buildMainLayoutSocketBindings } from "../src/store/socketBridge";
 import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 
 const SERVER = "server-1";
 const originalGet = api.get;
 let reads: string[] = [];
+let restoreReloadJitter: () => void = () => undefined;
 
 beforeEach(() => {
   reads = [];
+  restoreReloadJitter = __setReconnectReloadJitterMsForTests(0);
   api.get = (async (url: string) => {
     reads.push(url);
     if (url === "/channels/joint-invites") return { data: { invites: [] } };
@@ -34,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  restoreReloadJitter();
   cleanup();
   api.get = originalGet;
   __cancelListChangedReadsForTests();
@@ -146,7 +150,7 @@ test("a reconnect's rooms:joined reads each list once; the first rooms:joined re
   }
 });
 
-test("server:features-changed naming pro_seat_add or app_prompt_text_consent reads the list it gates, once; other keys or servers read nothing", async () => {
+test("server:features-changed naming pro_seat_add reads the list it gates, once; other keys (app_prompt_text_consent, retired) or servers read nothing", async () => {
   asRole("owner");
   setServerFeatureFlagForTests(SERVER, PRO_SEAT_ADD_FEATURE_FLAG_KEY, true);
   renderHook(() => {
@@ -167,10 +171,10 @@ test("server:features-changed naming pro_seat_add or app_prompt_text_consent rea
   assert.deepEqual(counts(), [1, 1, 1], "another flag, or another server: nothing");
   act(() => {
     featuresChanged.handler({ serverId: SERVER, keys: [PRO_SEAT_ADD_FEATURE_FLAG_KEY] });
-    featuresChanged.handler({ serverId: SERVER, keys: [PRO_SEAT_ADD_FEATURE_FLAG_KEY, APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY] });
+    featuresChanged.handler({ serverId: SERVER, keys: [PRO_SEAT_ADD_FEATURE_FLAG_KEY, "app_prompt_text_consent"] });
   });
   await settle();
-  assert.deepEqual(counts(), [2, 1, 2], "each gated list once");
+  assert.deepEqual(counts(), [1, 1, 2], "the gated list once; the Apps review is not flag-gated");
 });
 
 test("hidden: reconnects and pings read no list; showing reads each list exactly once", async () => {
@@ -198,6 +202,10 @@ test("hidden: reconnects and pings read no list; showing reads each list exactly
     act(() => roomsJoined.handler(undefined));
     await settle();
 
+    // A real reconnect delay (#proj-deploy:#102): hidden, the reads skip it
+    // (owed to the show, not batched); visible, they wait for it.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const restoreJitter = __setReconnectReloadJitterMsForTests(20_000);
     act(() => setVisibility("hidden"));
     // The OS keeps dropping the background socket: three reconnects, and pings between them.
     for (let round = 0; round < 3; round += 1) {
@@ -215,12 +223,62 @@ test("hidden: reconnects and pings read no list; showing reads each list exactly
     act(() => setVisibility("visible"));
     act(() => { window.dispatchEvent(new window.Event("focus")); });
     await settle();
-    assert.deepEqual(counts(), [2, 2, 2], "one catch-up read each on show");
+    assert.deepEqual(counts(), [2, 2, 2], "one catch-up read each on show, without waiting for the reconnect delay");
+
+    act(() => roomsJoined.handler(undefined));
+    await settle();
+    assert.deepEqual(counts(), [2, 2, 2], "a visible reconnect waits for the delay");
+    restoreJitter();
+    random.mockRestore();
 
     act(() => roomsJoined.handler(undefined));
     await settle();
     assert.deepEqual(counts(), [3, 3, 3], "a visible reconnect reads each list once, as before");
   } finally {
+    globalThis.Event = NodeEvent;
+    delete (document as { visibilityState?: unknown }).visibilityState;
+  }
+});
+
+test("hidden: a reconnect's list reads are owed to the show, not put in the reconnect delay (#proj-deploy:#102)", async () => {
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  const setVisibility = (next: DocumentVisibilityState) => {
+    visibility = next;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  const NodeEvent = globalThis.Event;
+  globalThis.Event = window.Event;
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const restoreJitter = __setReconnectReloadJitterMsForTests(20_000);
+  try {
+    asRole("owner");
+    setServerFeatureFlagForTests(SERVER, PRO_SEAT_ADD_FEATURE_FLAG_KEY, true);
+    renderHook(() => {
+      useAppPermissionUpdates(SERVER, "u1", true);
+      usePendingJointInvites();
+      useSeatJoinBlocks();
+    });
+    await settle();
+    const lists = ["/integrations/permission-updates", "/channels/joint-invites", `/servers/${SERVER}/seat-join-blocks`];
+    const counts = () => lists.map(count);
+    const roomsJoined = binding("rooms:joined");
+    act(() => roomsJoined.handler(undefined));
+    await settle();
+    assert.deepEqual(counts(), [1, 1, 1]);
+
+    // No ping while hidden: only the reconnect owes the reads.
+    act(() => setVisibility("hidden"));
+    act(() => roomsJoined.handler(undefined));
+    await settle();
+    assert.deepEqual(counts(), [1, 1, 1], "nothing read while hidden");
+    // Shown well inside the 10 s delay (and inside the show cooldown): the owed reads go now.
+    act(() => setVisibility("visible"));
+    await settle();
+    assert.deepEqual(counts(), [2, 2, 2], "one read each on show");
+  } finally {
+    restoreJitter();
+    random.mockRestore();
     globalThis.Event = NodeEvent;
     delete (document as { visibilityState?: unknown }).visibilityState;
   }

@@ -1,6 +1,6 @@
 import { currentTimeMs, GENERIC_RUNTIME_ERROR_MESSAGE, getRuntimeDisplayName, NON_RETRYABLE_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
 import { staticModelLabel } from "./agentModelName";
-import type { AgentActivity, AgentActivityDetailKind, AgentRuntimeErrorState, Readiness, RuntimeErrorCode, CredentialHoldActivityDiagnostic, CredentialHoldReason, DeliveryHoldActivityDiagnostic, ProviderLimitWindow, SpawnFailureActivityDiagnostic, SpawnFailureReason } from "@botiverse/raft-shared";
+import type { AgentActivity, AgentActivityDetailKind, AgentRuntimeErrorState, Readiness, RuntimeErrorCode, CredentialHoldActivityDiagnostic, CredentialHoldReason, DeliveryHoldActivityDiagnostic, RaftCredentialHoldActivityDiagnostic, ProviderLimitWindow, SpawnFailureActivityDiagnostic, SpawnFailureReason } from "@botiverse/raft-shared";
 import { createIntl, createIntlCache } from "react-intl";
 import type { Presence } from "@botiverse/raft-ui";
 import type { IntlShape } from "react-intl";
@@ -525,6 +525,22 @@ export function credentialInvalidReasonOf(input: {
 }
 
 /**
+ * #proj-o11y:#47: the server refuses the agent's Raft credential and its
+ * Computer could not get it a new one, so the agent cannot reach Raft until
+ * it is restarted: from the typed idle carrier only (never the daemon's
+ * text). An older daemon sends none: Online, as before.
+ */
+export function raftCredentialRefusedOf(input: {
+  activity: AgentActivity;
+  activityDetailKind: AgentActivityDetailKind;
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
+}): boolean {
+  return input.activity === "online"
+    && input.activityDetailKind === "idle"
+    && input.raftCredentialHold?.reason === "raft_credential_refused";
+}
+
+/**
  * Whether the server says the daemon holds the agent's deliveries, so it
  * can't respond whatever its activity (online, working, ...): exactly the
  * `deliveryHold` the server sent, from its hold record (it alone decides
@@ -682,6 +698,8 @@ export function agentNeedsManualRestart(input: {
   activity: AgentActivity;
   activityDetailKind: AgentActivityDetailKind;
   credentialReason?: CredentialHoldReason | null;
+  /** #proj-o11y:#47: its Raft credential is refused and could not be renewed (`raftCredentialRefusedOf`): a new launch gets a new one. */
+  raftCredentialRefused?: boolean;
   /** Active delivery hold reported by the daemon (#proj-runtime:#125). */
   deliveryHold?: Pick<DeliveryHoldActivityDiagnostic, "reason" | "detail"> | null;
   spawnFailureReason?: SpawnFailureReason;
@@ -694,7 +712,7 @@ export function agentNeedsManualRestart(input: {
   likelyOnline?: true;
 }): boolean {
   if (input.isExternal || input.blocked || input.likelyOnline) return false;
-  if (input.credentialReason) return true;
+  if (input.credentialReason || input.raftCredentialRefused) return true;
   // #proj-runtime:#125: a quota hold can wait hours or days until the original
   // reset time (e.g. before a person claims a banked reset or upgrades their
   // plan). Offer Retry (same reset(mode:"restart") -> explicit_stop path) so an

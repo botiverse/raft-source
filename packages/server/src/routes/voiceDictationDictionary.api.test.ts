@@ -1,10 +1,8 @@
 // Personal voice dictation dictionary HTTP & privacy tests (#wg-live:#47):
 // - User-scoped endpoints mounted without requireServer (`GET`, `POST`,
 //   `PATCH /settings`, `DELETE /:entryId`, `DELETE /`)
-// - Feature flag `voice_dictation_dictionary_v0` (default OFF; off-flag keeps
-//   GET view/export and DELETE single/clear-all open while refusing POST/PATCH)
-// - Optional `X-Server-Id` anti-spoofing (only active members' serverId is used)
-// - Bound guests are NOT separately blocked beyond auth + feature flag
+// - No feature flag: every route is open to any authenticated, verified user
+// - Bound guests are NOT separately blocked beyond auth
 // - All 6 closed-set `400 invalid_term` `details.reason` values
 // - Upsert casing + source promotion + concurrency-safe 200-entry cap
 // - Zero-term-in-logs, error responses, and trace attributes
@@ -15,12 +13,10 @@ import {
   ContentSafetyTraceSink,
   MemoryTraceSink,
   traceEventRowsForSpan,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_DICTIONARY_INVALID_TERM_REASONS,
   VOICE_DICTATION_DICTIONARY_LIMITS,
   voiceDictationDictionaryAutoLearnDisabledErrorSchema,
   voiceDictationDictionaryClearResponseSchema,
-  voiceDictationDictionaryDisabledErrorSchema,
   voiceDictationDictionaryEntryNotFoundErrorSchema,
   voiceDictationDictionaryInvalidTermErrorSchema,
   voiceDictationDictionaryLimitReachedErrorSchema,
@@ -33,8 +29,6 @@ import {
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
-  featureFlagRules,
-  featureFlags,
   userVoiceDictationSettings,
   userVoiceDictationTerms,
   users,
@@ -67,49 +61,6 @@ async function seedVerifiedUser(label: string) {
   return user!;
 }
 
-async function enableDictionaryFlagForUsers(userIds: string[]) {
-  await getDb().insert(featureFlags)
-    .values({
-      key: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-      randomizationUnit: "user",
-      salt: "test-dict",
-      defaultEnabled: false,
-    })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-    stage: "user",
-    priority: 0,
-    decision: "allow",
-    values: userIds,
-  });
-}
-
-async function enableDictionaryFlagForServers(serverIds: string[]) {
-  await getDb().insert(featureFlags)
-    .values({
-      key: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-      randomizationUnit: "server",
-      salt: "test-dict-server",
-      defaultEnabled: false,
-    })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: serverIds,
-  });
-}
-
-async function disableDictionaryFlag() {
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, VOICE_DICTATION_DICTIONARY_FLAG_KEY));
-  await getDb().delete(featureFlags).where(eq(featureFlags.key, VOICE_DICTATION_DICTIONARY_FLAG_KEY));
-}
-
 function authHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
     Authorization: `Bearer ${token}`,
@@ -118,16 +69,16 @@ function authHeaders(token: string, extra: Record<string, string> = {}): Record<
   };
 }
 
-test("flag OFF keeps GET and DELETE working without X-Server-Id while refusing POST and PATCH", async ({ app }) => {
+test("GET, POST, PATCH and DELETE all work for any signed-in user without X-Server-Id", async ({ app }) => {
   const { baseUrl } = app;
-  const user = await seedVerifiedUser("dict-off");
+  const user = await seedVerifiedUser("dict-open");
   const token = await tokenForHuman(user.email);
 
   // Unauthenticated caller gets 401.
   const unauth = await fetch(`${baseUrl}/api/voice/dictation/dictionary`);
   assert.equal(unauth.status, 401);
 
-  // Flag is unseeded (default OFF): GET succeeds without X-Server-Id and returns defaults + stable limits.
+  // GET succeeds without X-Server-Id and returns defaults + stable limits.
   const initialGet = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -140,35 +91,14 @@ test("flag OFF keeps GET and DELETE working without X-Server-Id while refusing P
     limits: { ...VOICE_DICTATION_DICTIONARY_LIMITS },
   });
 
-  // POST and PATCH are refused cleanly with 404 voice_dictation_dictionary_disabled.
-  const refusedPost = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "POST",
-    headers: authHeaders(token),
-    body: JSON.stringify({ term: "ScopeDB" }),
-  });
-  assert.equal(refusedPost.status, 404);
-  assert.equal(refusedPost.headers.get("cache-control"), "no-store");
-  const refusedPostBody = voiceDictationDictionaryDisabledErrorSchema.parse(await refusedPost.json());
-  assert.equal(refusedPostBody.code, "voice_dictation_dictionary_disabled");
-
-  const refusedPatch = await fetch(`${baseUrl}/api/voice/dictation/dictionary/settings`, {
-    method: "PATCH",
-    headers: authHeaders(token),
-    body: JSON.stringify({ autoLearnEnabled: true }),
-  });
-  assert.equal(refusedPatch.status, 404);
-  assert.equal(refusedPatch.headers.get("cache-control"), "no-store");
-  const refusedPatchBody = voiceDictationDictionaryDisabledErrorSchema.parse(await refusedPatch.json());
-  assert.equal(refusedPatchBody.code, "voice_dictation_dictionary_disabled");
-
-  // Seed existing data while flag is ON, then turn flag OFF again: user keeps GET + DELETE rights.
-  await enableDictionaryFlagForUsers([user.id]);
+  // POST and PATCH succeed with no flag row and no X-Server-Id.
   const addA = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
     method: "POST",
     headers: authHeaders(token),
     body: JSON.stringify({ term: "ScopeDB" }),
   });
   assert.equal(addA.status, 201);
+  assert.equal(addA.headers.get("cache-control"), "no-store");
   const entryA = voiceDictationDictionaryUpsertResponseSchema.parse(await addA.json()).entry;
 
   const addB = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
@@ -178,95 +108,47 @@ test("flag OFF keeps GET and DELETE working without X-Server-Id while refusing P
   });
   assert.equal(addB.status, 201);
 
-  await disableDictionaryFlag();
-
-  // Off-flag GET still returns existing entries for viewing/export.
-  const offGet = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(offGet.status, 200);
-  const offBody = voiceDictationDictionaryResponseSchema.parse(await offGet.json());
-  assert.equal(offBody.entries.length, 2);
-
-  // Off-flag single DELETE works.
-  const offDeleteOne = await fetch(`${baseUrl}/api/voice/dictation/dictionary/${entryA.id}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(offDeleteOne.status, 204);
-  assert.equal(offDeleteOne.headers.get("cache-control"), "no-store");
-
-  // Off-flag clear-all DELETE works.
-  const offClear = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(offClear.status, 200);
-  assert.equal(offClear.headers.get("cache-control"), "no-store");
-  const clearBody = voiceDictationDictionaryClearResponseSchema.parse(await offClear.json());
-  assert.equal(clearBody.deletedCount, 1);
-
-  // Off-flag POST/PATCH remain refused.
-  const postAfterOff = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "POST",
+  const patch = await fetch(`${baseUrl}/api/voice/dictation/dictionary/settings`, {
+    method: "PATCH",
     headers: authHeaders(token),
-    body: JSON.stringify({ term: "Deepgram" }),
+    body: JSON.stringify({ autoLearnEnabled: true }),
   });
-  assert.equal(postAfterOff.status, 404);
+  assert.equal(patch.status, 200);
+  assert.equal(patch.headers.get("cache-control"), "no-store");
+
+  const listed = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(listed.status, 200);
+  assert.equal(voiceDictationDictionaryResponseSchema.parse(await listed.json()).entries.length, 2);
+
+  // Single DELETE works.
+  const deleteOne = await fetch(`${baseUrl}/api/voice/dictation/dictionary/${entryA.id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(deleteOne.status, 204);
+  assert.equal(deleteOne.headers.get("cache-control"), "no-store");
+
+  // Clear-all DELETE works.
+  const clear = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(clear.status, 200);
+  assert.equal(clear.headers.get("cache-control"), "no-store");
+  const clearBody = voiceDictationDictionaryClearResponseSchema.parse(await clear.json());
+  assert.equal(clearBody.deletedCount, 1);
 });
 
-test("supports full CRUD, case-insensitive upsert, source promotion, user isolation, and optional X-Server-Id anti-spoofing", async ({ app, seed }) => {
+test("supports full CRUD, case-insensitive upsert, source promotion, and user isolation", async ({ app, seed }) => {
   const { baseUrl } = app;
   const owner = await seed.human({ name: "dict-owner" });
   const outsider = await seed.human({ name: "dict-outsider" });
   const server = await seed.server({ owner });
 
-  // Enable only for `server`: owner sending X-Server-Id works; non-member spoofing X-Server-Id is refused.
-  await enableDictionaryFlagForServers([server.id]);
   const ownerToken = await tokenForHuman(owner.email);
   const outsiderToken = await tokenForHuman(outsider.email);
-
-  const spoofed = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "POST",
-    headers: authHeaders(outsiderToken, { "X-Server-Id": server.id }),
-    body: JSON.stringify({ term: "SpoofedTerm" }),
-  });
-  assert.equal(spoofed.status, 404);
-
-  // Uppercase X-Server-Id (e.g. Swift UUID().uuidString) is canonicalized to lowercase
-  // so valid members match server allow rules and cannot bypass server deny rules.
-  const uppercaseAllow = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "POST",
-    headers: authHeaders(ownerToken, { "X-Server-Id": server.id.toUpperCase() }),
-    body: JSON.stringify({ term: "SwiftUuidTerm" }),
-  });
-  assert.equal(uppercaseAllow.status, 201);
-  const swiftEntry = voiceDictationDictionaryUpsertResponseSchema.parse(await uppercaseAllow.json()).entry;
-  assert.equal(
-    (await fetch(`${baseUrl}/api/voice/dictation/dictionary/${swiftEntry.id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${ownerToken}` },
-    })).status,
-    204,
-  );
-
-  // Add a higher-priority deny rule for `server`: uppercase X-Server-Id must NOT bypass it.
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-    stage: "server",
-    priority: -1,
-    decision: "deny",
-    values: [server.id],
-  });
-  const deniedUppercase = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
-    method: "POST",
-    headers: authHeaders(ownerToken, { "X-Server-Id": server.id.toUpperCase() }),
-    body: JSON.stringify({ term: "BypassAttempt" }),
-  });
-  assert.equal(deniedUppercase.status, 404);
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, VOICE_DICTATION_DICTIONARY_FLAG_KEY));
-  await enableDictionaryFlagForServers([server.id]);
 
   // Unmatched subpath/method under /api/voice/dictation/dictionary returns 404
   // without falling through to /api/voice's requireServer middleware.
@@ -277,7 +159,7 @@ test("supports full CRUD, case-insensitive upsert, source promotion, user isolat
   assert.equal(unmatched.status, 404);
   assert.equal(unmatched.headers.get("cache-control"), "no-store");
 
-  // Valid member with X-Server-Id creates learned entry, then promotes to manual on casing upsert.
+  // A request still sending X-Server-Id (older clients) works the same: creates learned entry, then promotes to manual on casing upsert.
   const createdRes = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
     method: "POST",
     headers: authHeaders(ownerToken, { "X-Server-Id": server.id }),
@@ -375,7 +257,6 @@ test("supports full CRUD, case-insensitive upsert, source promotion, user isolat
 test("defaults autoLearnEnabled to true and refuses source='learned' writes with 409 auto_learn_disabled while off (#wg-live:#53)", async ({ app }) => {
   const { baseUrl } = app;
   const user = await seedVerifiedUser("dict-auto-learn-guard");
-  await enableDictionaryFlagForUsers([user.id]);
   const token = await tokenForHuman(user.email);
 
   // 1. Fresh user GET returns { enabled: true, autoLearnEnabled: true } before any DB row exists.
@@ -490,14 +371,13 @@ test("defaults autoLearnEnabled to true and refuses source='learned' writes with
   assert.equal(learnedAgainBody.entry.source, "learned");
 });
 
-test("allows bound guest accounts when voice_dictation_dictionary_v0 is enabled (no guest-specific restriction)", async ({ app, seed }) => {
+test("allows bound guest accounts (no guest-specific restriction)", async ({ app, seed }) => {
   const { baseUrl } = app;
   const owner = await seed.human({ name: "guest-host" });
   const server = await seed.server({ owner });
   const channel = await seed.channel({ server, members: [owner], name: "guest-room" });
   const guest = await seed.human({ name: "dict-guest" });
   await seedBoundGuest({ serverId: server.id, userId: guest.id, channelId: channel.id });
-  await enableDictionaryFlagForUsers([guest.id]);
 
   const token = await tokenForHuman(guest.email);
   const postRes = await fetch(`${baseUrl}/api/voice/dictation/dictionary`, {
@@ -523,7 +403,6 @@ test("allows bound guest accounts when voice_dictation_dictionary_v0 is enabled 
 test("returns closed-set details.reason on 400 invalid_term for every validation failure without echoing term text", async ({ app }) => {
   const { baseUrl } = app;
   const user = await seedVerifiedUser("dict-validation");
-  await enableDictionaryFlagForUsers([user.id]);
   const token = await tokenForHuman(user.email);
 
   const cases: Array<{ term: string; expectedReason: (typeof VOICE_DICTATION_DICTIONARY_INVALID_TERM_REASONS)[number]; canary?: string }> = [
@@ -576,7 +455,6 @@ test("returns closed-set details.reason on 400 invalid_term for every validation
 test("enforces 200-entry cap under concurrent POSTs via per-user settings row lock and still allows updating existing entries at cap", async ({ app }) => {
   const { baseUrl } = app;
   const user = await seedVerifiedUser("dict-cap");
-  await enableDictionaryFlagForUsers([user.id]);
   const token = await tokenForHuman(user.email);
 
   // Seed 199 entries directly so the test stays fast.
@@ -651,7 +529,6 @@ test("enforces 200-entry cap under concurrent POSTs via per-user settings row lo
 test("never emits dictionary term or normalized_term into server logs, traces, or error responses", async ({ app }) => {
   const { baseUrl } = app;
   const user = await seedVerifiedUser("dict-zero-leak");
-  await enableDictionaryFlagForUsers([user.id]);
   const token = await tokenForHuman(user.email);
 
   const canaries = [

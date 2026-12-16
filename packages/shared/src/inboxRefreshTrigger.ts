@@ -98,6 +98,12 @@ export const INBOX_REFRESH_TRIGGERS = [
    */
   "followed_not_listed",
   /**
+   * Not an Activity read: before that reload, the summaries of the threads a
+   * reply came into (`GET /channels/:id/threads?parentMessageIds=`) are read
+   * to see whether this person follows them (#proj-deploy:#102).
+   */
+  "followed_not_listed_ask",
+  /**
    * `task:updated`: a task with a listed Activity row now waits on the reader
    * and the row doesn't say so, or says an older hand-over (it went to
    * someone else and back). Its `waiting` (shared taskWaitingOnYou.ts) is read
@@ -149,7 +155,7 @@ export const INBOX_REFRESH_REFUSALS = [
   "patch_incomplete",
   /** The incoming message has no safe seq (fail-closed). */
   "no_seq",
-  /** The message is not newer than the row (late or out of order). */
+  /** The message is not newer than the row (late or out of order); a joint row: by createdAt, not after the row's latest message's or a time missing (#67). */
   "not_newer",
   /** The row already shows this message, and its first patch did not skip the re-read; it reads nothing (#triage:#618). */
   "repeat",

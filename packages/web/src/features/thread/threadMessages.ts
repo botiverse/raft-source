@@ -59,7 +59,8 @@ export function sameMessageList(a: Message[], b: Message[]): boolean {
       left.deletedAt !== right.deletedAt ||
       left.actionMetadata !== right.actionMetadata ||
       left.commentRef !== right.commentRef ||
-      left.taskCurrentProjection !== right.taskCurrentProjection
+      left.taskCurrentProjection !== right.taskCurrentProjection ||
+      left.sendFailure !== right.sendFailure
     ) {
       return false;
     }
@@ -80,7 +81,7 @@ export function mergeThreadMessages(existing: Message[], incoming: Message[]): M
   const byId = new Map(existing.map((msg) => [msg.id, msg]));
   for (const msg of incoming) {
     const known = byId.get(msg.id);
-    byId.set(msg.id, known ? keepViewerResolvedQuotes(msg, known) : msg);
+    byId.set(msg.id, known ? keepPanelPlace(keepViewerResolvedQuotes(msg, known), known) : msg);
   }
 
   const merged = [...byId.values()];
@@ -116,6 +117,16 @@ function keepViewerResolvedQuotes(next: Message, known: Message): Message {
 }
 
 /**
+ * The store's copy of a row being sent carries the store's display seq, which
+ * can be below the replies this panel read itself: the place the panel gave it
+ * (placeSendingRowsLast) stays, so a row marked "Not sent" does not jump up.
+ */
+function keepPanelPlace(next: Message, known: Message): Message {
+  if (typeof next.seq === "number" || (known.optimisticDisplaySeq ?? 0) <= (next.optimisticDisplaySeq ?? 0)) return next;
+  return { ...next, optimisticDisplaySeq: known.optimisticDisplaySeq };
+}
+
+/**
  * A row being sent sorts by the display seq the store gave it: one past the
  * highest seq the store has seen (`addOptimisticMessage`). The replies this
  * panel shows are read by the panel itself (its first page, catch-up, live
@@ -125,6 +136,8 @@ function keepViewerResolvedQuotes(next: Message, known: Message): Message {
  * panel has seen (one that arrives before the echo was numbered first), so
  * on every merge it goes past the highest seq shown. Rows being sent keep
  * their send order (equal display seqs fall to createdAt, then the id).
+ * A row marked "Not sent" is no longer on its way: it keeps its place, and
+ * replies that come after it show below it.
  */
 function placeSendingRowsLast(rows: Message[]): Message[] {
   let maxShownSeq = 0;
@@ -132,7 +145,7 @@ function placeSendingRowsLast(rows: Message[]): Message[] {
     if (typeof row.seq === "number" && row.seq > maxShownSeq) maxShownSeq = row.seq;
   }
   return rows.map((row) => {
-    if (typeof row.seq === "number" || !row.id.startsWith("optimistic-")) return row;
+    if (typeof row.seq === "number" || !row.id.startsWith("optimistic-") || row.sendFailure) return row;
     if ((row.optimisticDisplaySeq ?? 0) > maxShownSeq) return row;
     return { ...row, optimisticDisplaySeq: maxShownSeq + 1 };
   });
@@ -163,6 +176,17 @@ export function mergeThreadMessageUpdates(
   });
 
   return changed ? sortThreadMessages(merged) : existing;
+}
+
+/**
+ * Optimistic rows reach the panel only from the store bucket. One the bucket
+ * no longer has was either replaced by its server row (which the same merge
+ * brings) or removed there (a failed send deleted): drop it from the panel.
+ */
+export function dropOptimisticRowsGoneFromBucket(existing: Message[], bucket: readonly Message[]): Message[] {
+  const inBucket = new Set(bucket.map((message) => message.id));
+  const next = existing.filter((message) => !message.id.startsWith("optimistic-") || inBucket.has(message.id));
+  return next.length === existing.length ? existing : next;
 }
 
 /**

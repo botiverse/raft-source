@@ -119,6 +119,7 @@ export function projectRuntimeModelLabelPresentation(
 
   if (
     !hasStaticRuntimeModelSource(runtime)
+    && runtime !== "builtin"
     && catalog.source.kind === "loading"
   ) {
     return { kind: "pending" };

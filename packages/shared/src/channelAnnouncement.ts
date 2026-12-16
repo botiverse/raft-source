@@ -1,5 +1,5 @@
 /**
- * Channel announcements (#proj-chat:#29, flag `channel_announcement_v0`).
+ * Channel announcements (#proj-chat:#29; wherever Artifacts are on).
  *
  * A channel's announcement is one Artifact homed in that channel, set by the
  * channel's owner (its channel admin) or a Server owner or admin: nothing is

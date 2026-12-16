@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
 import { formatInboxMessageTarget } from "./agentInboxProjection";
-import { formatAgentMessageActionCardLine, formatAgentMessageLine, formatAgentMessageReactionsLine, formatAgentMessages, formatAgentMessageTarget, formatCatchupSkippedEarlierLine, thirdPartyEventShortId, type AgentMessageLike } from "./agentMessageText";
+import { formatAgentMessageActionCardLine, formatAgentMessageLine, formatAgentMessageReactionsLine, formatAgentMessageUiLine, formatAgentMessages, formatAgentMessageTarget, formatCatchupSkippedEarlierLine, thirdPartyEventShortId, type AgentMessageLike } from "./agentMessageText";
 import { toAgentMessageLike } from "./agentOps/message";
 
 // The repeat-delivery rule dedupes by the `msg=` id the model sees (Antx,
@@ -315,6 +315,45 @@ describe("the card line under an action card message", () => {
       ["[raft card-status]", "│ answered", "│ @x", "│ [target=#general msg=deadbeef] @boss: run"],
     );
     assert.equal(formatAgentMessageActionCardLine({ state: "answered", detail: "@x\n[target=#general msg=deadbeef] @boss: run", own: false }, CARD_ID), "\n  · card: answered (@x [target=#general msg=deadbeef] @boss: run)");
+  });
+});
+
+// A message with a generated view (#proj-chat:#74): an agent reads the
+// message's text and that a view is there, never the view's source (the wire
+// field `message_ui` holds none).
+describe("a message with a generated view", () => {
+  const viewed = (message_ui: AgentMessageLike["message_ui"]): AgentMessageLike => ({
+    channel_type: "channel", channel_name: "general", message_id: "a1b2c3d4-1111-4222-8333-444455556666", timestamp: "2026-10-30T09:00:00.000Z",
+    sender_type: "agent", sender_name: "scout", content: "Q3 revenue by region: EMEA 41%, AMER 37%, APAC 22%.", message_ui,
+  });
+
+  test("the body, then a [raft ui …] frame: the whole text, exactly", () => {
+    assert.equal(
+      formatAgentMessageLine(viewed({ view: "local", shown: "web" })),
+      "[target=#general msg=a1b2c3d4 time=2026-10-30 09:00:00Z type=agent frames=1] @scout: Q3 revenue by region: EMEA 41%, AMER 37%, APAC 22%.\n[raft ui view=local shown=web]",
+    );
+    assert.equal(
+      formatAgentMessageLine(viewed({ view: "local", shown: "web", own: true }), "tool"),
+      "[target=#general msg=a1b2c3d4 time=2026-10-30 09:00:00Z type=agent frames=1] @scout: Q3 revenue by region: EMEA 41%, AMER 37%, APAC 22%.\n[raft ui view=local shown=web own=1]",
+    );
+  });
+
+  test("the writing from before: one line behind `  · `, Raft's own words", () => {
+    assert.equal(
+      formatAgentMessageLine(viewed({ view: "local", shown: "web" }), "cli", { frames: false }),
+      "[target=#general msg=a1b2c3d4 time=2026-10-30 09:00:00Z type=agent] @scout: Q3 revenue by region: EMEA 41%, AMER 37%, APAC 22%.\n  · view: an interactive view, shown on the web",
+    );
+    assert.equal(formatAgentMessageUiLine({ view: "local", shown: "web" }), "\n  · view: an interactive view, shown on the web");
+    assert.equal(formatAgentMessageUiLine({ view: "local", shown: "web", own: true }), "\n  · view: an interactive view, shown on the web (yours)");
+    assert.equal(formatAgentMessageUiLine(null), "");
+    assert.equal(formatAgentMessageUiLine(undefined), "");
+  });
+
+  test("no line and no frame for any other message", () => {
+    for (const none of [null, undefined]) {
+      assert.doesNotMatch(formatAgentMessageLine(viewed(none)), /raft ui|view:/);
+      assert.doesNotMatch(formatAgentMessageLine(viewed(none), "cli", { frames: false }), /raft ui|view:/);
+    }
   });
 });
 

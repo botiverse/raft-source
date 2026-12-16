@@ -18,15 +18,18 @@ import {
 } from "./agentMigrationPrecopyDelta";
 import {
   AGENT_MIGRATION_PRECOPY_RECEIVED_FILE,
+  AGENT_MIGRATION_PRECOPY_RECEIVED_SKIPPED_LINK,
   AGENT_MIGRATION_PRECOPY_STAGED_FILE,
   agentMigrationPrecopyStagingPath,
   readAgentMigrationPrecopyStagedRecord,
   type AgentMigrationPrecopyStagedRecord,
 } from "./agentMigrationPrecopyTarget";
 import {
+  compareCodeUnits,
   extractAgentMigrationBundleInto,
   restoreAgentMigrationDirectoryModes,
   type AgentMigrationControlManifest,
+  type AgentMigrationCreateSymlink,
   type AgentMigrationDirectoryMode,
   type AgentMigrationExtractedEntry,
 } from "./agentMigrationResumableBundle";
@@ -52,6 +55,11 @@ import {
  *    missing or different ones are asked for again (`retransmit`), at most
  *    AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS rounds. Still not exact:
  *    AgentMigrationPrecopyVerifyError, before any commit.
+ *
+ * A symlink a Windows target could not create (EPERM; pass 1, pass 2 or a
+ * retransmit round) is in the view as received, marked skipped: it matches
+ * its final-manifest line, and the result names it (`skippedLinks`). Any
+ * other entry that is missing still mismatches.
  *
  * Only an exact match returns; the caller then commits the staging
  * (commitAgentMigrationStagedWorkspace) and flips.
@@ -114,6 +122,8 @@ export interface AgentMigrationPrecopyMergeInput {
   trace?(outcome: string, attrs?: Record<string, unknown>): void;
   /** Test seam; defaults to AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS. */
   maxRounds?: number;
+  /** Test seam: creates each extracted symlink (fs `symlink` by default). */
+  createSymlink?: AgentMigrationCreateSymlink;
 }
 
 export interface AgentMigrationPrecopyMergeResult {
@@ -123,6 +133,8 @@ export interface AgentMigrationPrecopyMergeResult {
   entries: number;
   bytes: number;
   rounds: number;
+  /** Final-manifest symlinks the merged staging holds only as skipped (Windows refused them): left out, reported. */
+  skippedLinks: string[];
 }
 
 /**
@@ -151,13 +163,14 @@ export async function mergeAgentMigrationPrecopyStaging(input: AgentMigrationPre
   await rename(path.join(stagingPath, AGENT_MIGRATION_PRECOPY_STAGED_FILE), path.join(stagingPath, MERGING_FILE));
 
   const view = await readReceivedView(path.join(stagingPath, AGENT_MIGRATION_PRECOPY_RECEIVED_FILE));
+  const createSymlink = input.createSymlink;
   const deltaRoot = path.join(stagingPath, DELTA_DIRECTORY);
   await rm(deltaRoot, { recursive: true, force: true, maxRetries: 2 });
   await mkdir(deltaRoot, { recursive: true, mode: 0o700 });
   let directories: AgentMigrationDirectoryMode[] | null = null;
   const sent = await extractInto(input.control, input.chunksDirectory, input.bundleOpener, path.join(deltaRoot, "pass2"), (modes) => {
     directories = modes;
-  });
+  }, createSymlink);
   const metadata = await readDeltaMetadata(path.join(deltaRoot, "pass2"), identity);
   if (metadata.pass1ControlSha256 !== staged.controlSha256 || metadata.pass1ControlSha256 !== input.control.precopy?.controlSha256) {
     throw new AgentMigrationPrecopyStagingMissingError();
@@ -204,7 +217,7 @@ export async function mergeAgentMigrationPrecopyStaging(input: AgentMigrationPre
     const bundle = await input.retransmit(rounds, indexes, metadata.final.manifestSha256);
     const roundRoot = path.join(deltaRoot, `retransmit-${rounds}`);
     await rm(roundRoot, { recursive: true, force: true, maxRetries: 2 });
-    const resent = await extractInto(bundle.control, bundle.chunksDirectory, bundle.bundleOpener, roundRoot, () => undefined);
+    const resent = await extractInto(bundle.control, bundle.chunksDirectory, bundle.bundleOpener, roundRoot, () => undefined, createSymlink);
     // The round's chunks hold workspace bytes: they go once extracted (Archer, #17756 4).
     await rm(bundle.chunksDirectory, { recursive: true, force: true, maxRetries: 2 });
     for (const entry of resent) await placeEntry(roundRoot, workspacePath, entry, view);
@@ -225,17 +238,25 @@ export async function mergeAgentMigrationPrecopyStaging(input: AgentMigrationPre
     pending = recompared.mismatched;
   }
   await rm(deltaRoot, { recursive: true, force: true, maxRetries: 2 });
+  // Every view entry now matches the final manifest, so these are final entries.
+  const skippedLinks = [...view].filter(([, held]) => held.skipped).map(([entryPath]) => entryPath).sort(compareCodeUnits);
+  if (skippedLinks.length > 0) input.trace?.("links_skipped", { skipped_link_count: skippedLinks.length });
   return {
     stagingWorkspacePath: workspacePath,
     pass1ControlSha256: staged.controlSha256,
     entries: metadata.final.entryCount,
     bytes: metadata.final.fileBytes,
     rounds,
+    skippedLinks,
   };
 }
 
-/** path → its received/final line, for every entry the staging holds. */
-type StagingView = Map<string, string>;
+/**
+ * path → its received/final line, for every entry the staging holds;
+ * `skipped`: a symlink a Windows target could not create, so it is not on
+ * disk (AgentMigrationExtractedEntry `skipped`).
+ */
+type StagingView = Map<string, { line: string; skipped: boolean }>;
 
 async function readReceivedView(receivedPath: string): Promise<StagingView> {
   const view: StagingView = new Map();
@@ -247,10 +268,27 @@ async function readReceivedView(receivedPath: string): Promise<StagingView> {
       continue;
     }
     if (line.length === 0 || line.startsWith("{")) continue;
-    const entry = parseAgentMigrationPrecopyEntryLine(line, "MIGRATION_PRECOPY_RECEIVED_INVALID");
-    view.set(entry.path, agentMigrationPrecopyEntryLine(entry));
+    const { line: entryLine, skipped } = receivedLinkSkipped(line);
+    const entry = parseAgentMigrationPrecopyEntryLine(entryLine, "MIGRATION_PRECOPY_RECEIVED_INVALID");
+    view.set(entry.path, { line: agentMigrationPrecopyEntryLine(entry), skipped });
   }
   return view;
+}
+
+/** A received line `[path, "l", linkTarget, "skipped"]` (a link left out) read as its plain line, and whether it was marked. */
+function receivedLinkSkipped(line: string): { line: string; skipped: boolean } {
+  // Only a line that ends with the mark is parsed twice.
+  if (!line.endsWith(`,${JSON.stringify(AGENT_MIGRATION_PRECOPY_RECEIVED_SKIPPED_LINK)}]`)) return { line, skipped: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { line, skipped: false };
+  }
+  if (Array.isArray(parsed) && parsed.length === 4 && parsed[1] === "l" && parsed[3] === AGENT_MIGRATION_PRECOPY_RECEIVED_SKIPPED_LINK) {
+    return { line: JSON.stringify(parsed.slice(0, 3)), skipped: true };
+  }
+  return { line, skipped: false };
 }
 
 async function extractInto(
@@ -259,6 +297,7 @@ async function extractInto(
   bundleOpener: AgentMigrationBundleOpener | undefined,
   into: string,
   onDirectoryModes: (directories: AgentMigrationDirectoryMode[] | null) => void,
+  createSymlink: AgentMigrationCreateSymlink | undefined,
 ): Promise<AgentMigrationExtractedEntry[]> {
   await mkdir(into, { recursive: true, mode: 0o700 });
   const entries: AgentMigrationExtractedEntry[] = [];
@@ -267,6 +306,7 @@ async function extractInto(
     chunksDirectory,
     workspacePath: into,
     ...(bundleOpener ? { bundleOpener } : {}),
+    ...(createSymlink ? { createSymlink } : {}),
     onDirectoryModes,
     onEntry: (entry) => {
       if (entry.relativePath === AGENT_MIGRATION_PRECOPY_DELTA_PATH || entry.relativePath === AGENT_MIGRATION_PRECOPY_FINAL_MANIFEST_PATH) return;
@@ -305,10 +345,9 @@ async function ensureRealParents(workspacePath: string, relativePath: string, vi
     current = path.join(current, segments[index]!);
     const existing = await lstat(current).catch(() => null);
     if (existing?.isDirectory()) continue;
-    if (existing) {
-      await rm(current, { force: true });
-      view.delete(segments.slice(0, index + 1).join("/"));
-    }
+    if (existing) await rm(current, { force: true });
+    // Also a link the view holds as skipped: nothing on disk, and it is a directory now.
+    view.delete(segments.slice(0, index + 1).join("/"));
     await mkdir(current, { mode: 0o700 });
   }
 }
@@ -345,8 +384,10 @@ async function placeEntry(fromRoot: string, workspacePath: string, entry: AgentM
     if (existing.isDirectory()) dropViewUnder(view, entry.relativePath);
     await rm(target, { recursive: true, force: true, maxRetries: 2 });
   }
-  await rename(path.join(fromRoot, ...entry.relativePath.split("/")), target);
-  view.set(entry.relativePath, lineOf(entry));
+  const skipped = entry.type === "symlink" && entry.skipped === true;
+  // Skipped: Windows refused it in this extraction too, nothing to move; the link stays left out.
+  if (!skipped) await rename(path.join(fromRoot, ...entry.relativePath.split("/")), target);
+  view.set(entry.relativePath, { line: lineOf(entry), skipped });
 }
 
 /**
@@ -381,7 +422,7 @@ async function compareWithFinal(
     const expected = agentMigrationPrecopyEntryLine(entry);
     if (seen.has(entry.path)) throw new Error("MIGRATION_PRECOPY_DELTA_INVALID");
     seen.add(entry.path);
-    if (view.get(entry.path) !== expected) mismatched.set(index, { path: entry.path, line: expected });
+    if (view.get(entry.path)?.line !== expected) mismatched.set(index, { path: entry.path, line: expected });
   }
   if (footer?.end !== true || footer.entries !== index + 1) throw new Error("MIGRATION_PRECOPY_DELTA_INVALID");
   const extras = [...view.keys()].filter((entryPath) => !seen.has(entryPath));

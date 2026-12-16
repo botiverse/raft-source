@@ -46,7 +46,8 @@ export type ExistingObjectPendingAttachmentProjectionInput = Readonly<{
   filename: string;
   mimeType: string;
   sizeBytes: number;
-  contentHash: string;
+  /** The object's own (null on a direct upload the hash worker has not reached). */
+  contentHash: string | null;
 }>;
 
 function currentChargeMonth(now: Date): string {

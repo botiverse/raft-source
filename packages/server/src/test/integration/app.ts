@@ -4,6 +4,7 @@ import { setObjectWatchRealtimeIO } from "../../services/objectWatchRealtime";
 import { setListChangedRealtimeIO } from "../../services/listChangedRealtime";
 import { setJointHumanReadRealtimeIO } from "../../services/jointHumanReadRealtime";
 import { configureJointHostSideArchiveEffects } from "../../services/jointHostSideArchive";
+import { configureAgentMigrationStarterNoticeEffects } from "../../services/agentMigrationStarterNotice";
 import { onConversationsRead } from "../../services/notifications/retraction";
 import { createServer } from "node:http";
 import type { OpsCpuProfileDeps } from "../../routes/opsCpuProfile";
@@ -279,6 +280,7 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
   setJointHumanReadRealtimeIO(io, (userId, serverId, scopes) => onConversationsRead(io, userId, serverId, scopes));
   app.set("agentOrchestrator", agentOrchestrator);
   configureJointHostSideArchiveEffects({ io, orchestrator: agentOrchestrator as unknown as AgentOrchestrator });
+  configureAgentMigrationStarterNoticeEffects({ io, orchestrator: agentOrchestrator as unknown as AgentOrchestrator });
   // Clock seam: when a test pins a clock, app-level "now" reads (e.g. the
   // joint-channel billing gate via resolveNow) become deterministic instead of
   // depending on the ambient wall-clock vs TRIAL_END_DATE. Default = real clock.
@@ -300,6 +302,7 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
           });
         } finally {
           configureJointHostSideArchiveEffects(null);
+          configureAgentMigrationStarterNoticeEffects(null);
           cancelPendingBadgeSnapshots();
           agentOrchestrator.shutdown();
         }

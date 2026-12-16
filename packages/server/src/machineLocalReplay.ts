@@ -63,6 +63,9 @@ const MACHINE_LOCAL_ROUTE_ALLOWLIST: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/api\/servers\/[^/]+\/machines\/[^/]+\/workspaces$/ },
   { method: "GET", path: /^\/api\/servers\/[^/]+\/machines\/[^/]+\/runtime-models\/[^/]+$/ },
   { method: "GET", path: /^\/api\/servers\/[^/]+\/machines\/[^/]+\/runtime-forms\/v2\/[^/]+\/option-sources\/[^/]+$/ },
+  // #triage:#821: an agent's one live model probe (`raft server runtimes --computer --runtime`),
+  // the same option source as above; the owner replica does not count it again (a verified replay).
+  { method: "GET", path: /^\/internal\/agent-api\/server\/create-choices$/ },
   // task #10: the Built-in v2 definition reads the Computer's model source to
   // decide which preset providers show the limit fields.
   { method: "GET", path: /^\/api\/servers\/[^/]+\/machines\/[^/]+\/runtime-forms\/v2\/[^/]+$/ },

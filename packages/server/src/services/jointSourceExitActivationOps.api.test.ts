@@ -9,8 +9,8 @@ import { removeHuman } from "./channelService";
 import { evaluateFeatureFlag, getFeatureFlagConfigVersion } from "./featureFlagService";
 import { JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY } from "./jointHumanMembershipAccess";
 import { removeMember } from "./serverService";
-import { activationAuditEventId, activationHostsDigest, parseActivationActor, parseActivationHostsFile, parseActivationHostsFileText,
-  runActivationApply, runActivationDryRun } from "../../scripts/activate-joint-source-exit";
+import { activationAuditEventId, activationHostsDigest, defaultOnAuditEventId, parseActivationActor, parseActivationHostsFile,
+  parseActivationHostsFileText, runActivationApply, runActivationDryRun, runDefaultOnApply, runDefaultOnDryRun } from "../../scripts/activate-joint-source-exit";
 
 /** Every table activation reads or writes, by row count and full-row hash. */
 async function touchedTables(db: Database) {
@@ -148,5 +148,103 @@ dbTest("activate-joint-source-exit: a missing flag row is reported, never create
   const before = await touchedTables(db);
   assert.deepEqual(await runActivationApply(db, { hostIds: [x.h.id], hostsDigest: dry.hostsDigest!, expectedConfigVersion: dry.expectedConfigVersion,
     runId: "run-2", approvalRef: "approval-2", actor: { type: "human", id: "operator" } }), { status: "flag_row_missing" });
+  assert.deepEqual(await touchedTables(db), before);
+});
+
+dbTest("activate-joint-source-exit default-on: a host that started hosting after the first rule is checked, refused while it has a member without a live source, then turned on by the default once", async ({ db, seed }) => {
+  await setJointFlags(db, false);
+  const x = await sourceExitJoint({ db, seed }, "default-on-x");
+  // The first-rule activation, as production ran it: x's host only.
+  const first = await runActivationDryRun(db, { allActiveHosts: true });
+  const firstRun = await runActivationApply(db, { hostIds: [x.h.id], hostsDigest: first.hostsDigest!, expectedConfigVersion: first.expectedConfigVersion,
+    runId: "run-first", approvalRef: "approval-first", actor: { type: "agent", id: "warden" } });
+  assert.equal(firstRun.status, "activated");
+  if (firstRun.status !== "activated") throw new Error("expected the first rule");
+  const evaluate = async (serverId: string) => evaluateFeatureFlag({ key: JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY, serverId }, db);
+
+  // A NEW host after activation: the first rule does not cover it, and a leave there leaves a member without a live source.
+  const y = await sourceExitJoint({ db, seed }, "default-on-y");
+  assert.equal((await evaluate(y.h.id)).enabled, false, "the new host runs the old rule");
+  const orphan = await y.viaB();
+  await removeMember(y.b.id, orphan.id, { reason: "left" });
+  const hosts = [x.h.id, y.h.id].sort();
+
+  // ---- dry-run-default-on: per-host counts, hosts outside the rule, digest, expected version; writes nothing.
+  const untouched = await touchedTables(db);
+  const blocked = await runDefaultOnDryRun(db);
+  assert.deepEqual(await touchedTables(db), untouched, "dry-run-default-on writes nothing");
+  assert.deepEqual([blocked.hostIds, blocked.notInServerRule, blocked.hostsDigest], [hosts, [y.h.id], activationHostsDigest(hosts)]);
+  assert.deepEqual(blocked.withoutLiveSource, [{ hostServerId: y.h.id, jointId: y.J, members: 1 }]);
+  assert.deepEqual([blocked.withoutLiveSourceTotal, blocked.wouldEnable, blocked.blockers], [1, false, ["members_without_live_source"]]);
+  assert.deepEqual([blocked.flag.defaultEnabled, blocked.flag.rules.map((rule) => [rule.stage, rule.decision, rule.values])],
+    [false, [["server", "allow", [x.h.id]]]]);
+  assert.equal(blocked.expectedConfigVersion, await getFeatureFlagConfigVersion());
+
+  const base = { hostsDigest: blocked.hostsDigest, expectedConfigVersion: blocked.expectedConfigVersion,
+    runId: "run-d1", approvalRef: "approval-d1", actor: { type: "agent" as const, id: "warden" } };
+  const before = await touchedTables(db);
+  await assert.rejects(runDefaultOnApply(db, { ...base, runId: undefined }), /requires --run-id and --approval-reference/);
+  await assert.rejects(runDefaultOnApply(db, { ...base, hostsDigest: "nope" }), /requires --hosts-digest/);
+  await assert.rejects(runDefaultOnApply(db, { ...base, expectedConfigVersion: -1 }), /expected-config-version/);
+  await assert.rejects(runDefaultOnApply(db, { ...base, checkWindow: () => { throw new Error("window closed"); } }), /Approved write window/);
+  await db.execute(sql`SET default_transaction_read_only = on`);
+  try { await assert.rejects(runDefaultOnApply(db, base), /requires a writable primary/); }
+  finally { await db.execute(sql`SET default_transaction_read_only = off`); }
+  assert.deepEqual(await runDefaultOnApply(db, { ...base, expectedConfigVersion: base.expectedConfigVersion + 1 }),
+    { status: "config_version_conflict", currentVersion: base.expectedConfigVersion });
+  assert.deepEqual(await runDefaultOnApply(db, { ...base, hostsDigest: activationHostsDigest([x.h.id]) }),
+    { status: "hosts_changed", currentHostsDigest: base.hostsDigest }, "a host set that moved since the review is refused");
+  assert.deepEqual(await runDefaultOnApply(db, base), { status: "refused_members_without_live_source",
+    withoutLiveSource: [{ hostServerId: y.h.id, jointId: y.J, members: 1 }], total: 1 });
+  assert.deepEqual(await touchedTables(db), before, "every refusal writes nothing");
+  assert.equal((await evaluate(y.h.id)).enabled, false);
+
+  // ---- Kill switch on or flag disabled: refused (the default would read on but evaluate off), nothing written.
+  for (const [patch, status] of [[{ killSwitch: true }, "kill_switch_on"], [{ enabled: false }, "flag_disabled"]] as const) {
+    await db.update(featureFlags).set(patch).where(eq(featureFlags.key, JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY));
+    const held = await touchedTables(db);
+    assert.equal((await runDefaultOnDryRun(db)).blockers.includes(status), true);
+    assert.deepEqual(await runDefaultOnApply(db, base), { status });
+    assert.deepEqual(await touchedTables(db), held);
+    await db.update(featureFlags).set({ killSwitch: false, enabled: true }).where(eq(featureFlags.key, JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY));
+  }
+
+  // ---- Success: the default turns on, the server rule stays, the new host and a server hosting nothing are on.
+  await removeHuman(y.hLocal, orphan.id, { self: true });
+  const ready = await runDefaultOnDryRun(db);
+  assert.deepEqual([ready.wouldEnable, ready.blockers, ready.hostsDigest], [true, [], base.hostsDigest]);
+  const enabled = await runDefaultOnApply(db, { ...base, expectedConfigVersion: ready.expectedConfigVersion });
+  assert.equal(enabled.status, "enabled_for_all_servers");
+  if (enabled.status !== "enabled_for_all_servers" || "error" in enabled.readBack) throw new Error("expected an enable with a read-back");
+  const auditEventId = defaultOnAuditEventId({ runId: "run-d1", approvalRef: "approval-d1", hostsDigest: base.hostsDigest });
+  assert.notEqual(auditEventId, activationAuditEventId({ runId: "run-d1", approvalRef: "approval-d1", hostsDigest: base.hostsDigest }));
+  assert.deepEqual([enabled.auditEventId, enabled.configVersion, enabled.hostIds, enabled.hostsDigest],
+    [auditEventId, ready.expectedConfigVersion + 1, hosts, base.hostsDigest]);
+  assert.deepEqual([enabled.readBack.defaultEnabled, enabled.readBack.rules], [true, [{ id: firstRun.ruleId, stage: "server", decision: "allow", values: [x.h.id] }]],
+    "the first server rule is kept as it was");
+  assert.deepEqual([enabled.readBack.configVersion, enabled.readBack.configUpdatedBy, enabled.readBack.configLastAuditEventId],
+    [ready.expectedConfigVersion + 1, "operator:agent:warden#run=run-d1", auditEventId]);
+  assert.deepEqual(enabled.readBack.evaluations, hosts.map((hostServerId) => ({ hostServerId, enabled: true,
+    reason: hostServerId === x.h.id ? "server_rule" : "default" })));
+  assert.deepEqual(enabled.readBack.unlistedServer, { enabled: true, reason: "default" });
+  assert.equal((await evaluate(y.b.id)).enabled, true, "a server outside every rule is on through the default");
+
+  // ---- A second run: dry-run shows the default on, apply refuses and writes nothing.
+  const again = await runDefaultOnDryRun(db);
+  assert.deepEqual(again.blockers, ["already_default_on"]);
+  const after = await touchedTables(db);
+  assert.deepEqual(await runDefaultOnApply(db, { ...base, expectedConfigVersion: again.expectedConfigVersion }), { status: "already_default_on" });
+  assert.deepEqual(await touchedTables(db), after);
+});
+
+dbTest("activate-joint-source-exit default-on: a missing flag row is reported, never created, and nothing is written", async ({ db, seed }) => {
+  await setJointFlags(db, false);
+  await sourceExitJoint({ db, seed }, "default-on-missing");
+  await db.delete(featureFlags).where(eq(featureFlags.key, JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY));
+  const dry = await runDefaultOnDryRun(db);
+  assert.deepEqual([dry.flag.exists, dry.wouldEnable, dry.blockers], [false, false, ["flag_row_missing"]]);
+  const before = await touchedTables(db);
+  assert.deepEqual(await runDefaultOnApply(db, { hostsDigest: dry.hostsDigest, expectedConfigVersion: dry.expectedConfigVersion,
+    runId: "run-d2", approvalRef: "approval-d2", actor: { type: "human", id: "operator" } }), { status: "flag_row_missing" });
   assert.deepEqual(await touchedTables(db), before);
 });

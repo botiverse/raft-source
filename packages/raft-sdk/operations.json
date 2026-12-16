@@ -1,6 +1,6 @@
 {
   "schema": "raft-sdk-operations.v1",
-  "version": "78daeae075433086",
+  "version": "8cf1b428cb165192",
   "operations": [
     {
       "name": "identity.whoami",
@@ -2076,6 +2076,27 @@
                 "minLength": 1,
                 "maxLength": 40,
                 "description": "Runtime id to start the Create Agent dialog on (for example \"claude\" or \"codex\"), only when the person named that runtime; the person still picks, and sees it was your suggestion. An id this server does not offer for new agents is refused, and the refusal lists the offered ids. Not with hosting: \"antiproton\". Only for type agent:create."
+              },
+              "suggestedModel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Model id to start the Create Agent dialog on (for example \"claude-opus-5-5\"), only when the person named that model. Used only if the chosen Computer and runtime offer it, else the dialog keeps its default; the person can change it. Not with hosting: \"antiproton\" (use model). Only for type agent:create."
+              },
+              "suggestedEffort": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max",
+                  "ultra",
+                  "persistent"
+                ],
+                "description": "Reasoning effort to start the Create Agent dialog on (off, minimal, low, medium, high, xhigh, max, ultra, persistent), only when the person named it. With suggestedModel it applies only to that model, and not at all when the dialog cannot offer that model; alone, it applies to the model the dialog starts on if that model offers it. The person can change it. Not with hosting: \"antiproton\". Only for type agent:create."
               },
               "suggestedEnvVars": {
                 "type": "object",

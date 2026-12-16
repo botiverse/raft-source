@@ -1,0 +1,104 @@
+{
+  "formatVersion": 1,
+  "id": "joint_thread_takes_answer_with_more_replies",
+  "rule": "joint_live",
+  "title": "A thread under a joint channel keeps a live reply's unread over an answer without it, and takes an answer with more replies than it showed with the reply (the app's anchor), whatever its latest reply's id",
+  "why": "A thread row's answer can carry a later reply than the live one this client got (another reply landed meanwhile): its latest reply id is not the live one, yet it has the live reply. The reply count is the thread's other anchor (the app keys its high-water on it): more replies than the row showed with the live reply means the answer has it, and its count is the server's. Same rule as joint_row_keeps_live_unread_until_answer_carries_message_id otherwise; a reply at the same createdAt as the row's latest activity is not patched (re-read).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityJointRow.ts (jointAnswerKeepsLive replyCount)",
+      "packages/web/src/store/inboxJointLiveKeep.ts (jointAnswerCaughtUp), inboxStore.ts (preserveNewerThreadActivity)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "400",
+      "mentionOnly": false,
+      "messageId": "reply-400",
+      "messageAt": "2026-12-10T08:00:00.000Z",
+      "replyCount": 3
+    }
+  },
+  "steps": [
+    {
+      "act": "liveMessage",
+      "seq": "401",
+      "messageId": "reply-401",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "9400",
+        "mentionOnly": false,
+        "messageId": "reply-400",
+        "messageAt": "2026-12-10T08:00:00.000Z",
+        "replyCount": 3
+      }
+    },
+    {
+      "act": "liveMessage",
+      "seq": "402",
+      "messageId": "reply-401b",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 2,
+        "hasMention": false,
+        "position": "9402",
+        "mentionOnly": false,
+        "messageId": "reply-402",
+        "messageAt": "2026-12-10T08:00:02.000Z",
+        "replyCount": 5
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "reply-401",
+        "replyCount": 4
+      },
+      "reread": false
+    },
+    {
+      "afterStep": 2,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "reply-401",
+        "replyCount": 4,
+        "position": "401"
+      }
+    },
+    {
+      "afterStep": 3,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "reply-401",
+        "replyCount": 4
+      },
+      "reread": true
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 2,
+      "messageId": "reply-402",
+      "replyCount": 5,
+      "position": "9402"
+    }
+  }
+}

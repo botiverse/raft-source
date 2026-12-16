@@ -678,9 +678,12 @@ export interface CardScope {
  * in the conversation may see), the card waiting to be confirmed again
  * (`reconfirm_required`, `changePending`, a new confirmation version): from a
  * confirm's own claim, or (no claim) on a card already waiting to be confirmed again.
+ * The display is the template's now, as the model is: a card stored before a
+ * template dropped a field (agent:create's seats row) would otherwise name a
+ * value the new model no longer has.
  */
 export async function storeChangedModel(scope: CardScope, entry: DelegableCardEntry, action: PreparedRequestAction, model: PreparedRequestModel, claim: PreparedRequestClaim | null): Promise<boolean> {
-  const changed: PreparedRequestAction = { ...action, summaryModel: model, changedAt: new Date().toISOString(), changePending: true };
+  const changed: PreparedRequestAction = { ...action, display: entry.template.display, summaryModel: model, changedAt: new Date().toISOString(), changePending: true };
   const { refusal: _refusal, ...next } = { ...changed, digest: preparedRequestDigest(changed) };
   const names = await entry.template.names(model, { serverId: asServerId(scope.serverId), viewer: { kind: "conversation", channelId: scope.channelId } });
   return storeChangedAction(scope, next, names, claim);

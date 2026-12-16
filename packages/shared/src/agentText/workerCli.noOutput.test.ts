@@ -37,7 +37,7 @@ const notice: WorkerNoOutputNotice = {
 
 test("the notice, word for word (Sage's shape)", () => {
   const item = formatWorkerNoOutputItem(notice);
-  assert.equal(item.head, "w3 (#eng:#7) has not committed, changed a file or posted for 24m, and its turn is still running.");
+  assert.equal(item.head, "w3 (#eng:#7) has made no output for 24m (no commit, file change, post or task status change), and its turn is still running.");
   assert.equal(item.quote, undefined);
   assert.equal(item.tail, [
     "Last output: a file change in slock-wt-obs, 24m ago. Last commit 3f9c2ab, 1h5m ago.",
@@ -76,7 +76,7 @@ test("the notice as the facts require: no output yet, a repo not read, no CPU re
     "This Computer: 1 Worker, 4 cores (its load is not read here).",
     "This notice waited 20m for a long tool call (Bash) that keeps a core busy; it is still running.",
   ]);
-  assert.equal(formatWorkerNoOutputItem({ ...notice, objects: [] }).head, "w3 (no conversation) has not committed, changed a file or posted for 24m, and its turn is still running.");
+  assert.equal(formatWorkerNoOutputItem({ ...notice, objects: [] }).head, "w3 (no conversation) has made no output for 24m (no commit, file change, post or task status change), and its turn is still running.");
   assert.match(formatWorkerNoOutputItem({ ...notice, waited: { tool: "Bash", ended: true, ms: 0 } }).tail!, /\nThis notice waited for a long tool call \(Bash\) that kept a core busy; it has ended\.\n/u);
   // Several repos unread, one whose name fails its type: only how many.
   assert.match(formatWorkerNoOutputItem({ ...notice, lastCommit: null, unread: ["a", "b\nc"] }).tail!, /^Last output: a file change in slock-wt-obs, 24m ago\. 2 repos could not be read\.\n/u);
@@ -100,7 +100,7 @@ test("nothing the Worker could set starts a line: its progress line stands behin
   assert.ok(lines[0]!.startsWith("[target=worker:w3 "));
   for (const line of lines.slice(1)) assert.doesNotMatch(line, /^\s*[[@]/u, line);
   for (const line of lines.filter((each) => each.includes("@boss"))) assert.ok(line.startsWith("  │ "), line);
-  assert.match(item.head, /^w3 \(\?\) has not committed/u);
+  assert.match(item.head, /^w3 \(\?\) has made no output/u);
   assert.match(item.tail!, /^Last output: a file change, 1m ago\. 1 repo could not be read\.$/mu);
 });
 

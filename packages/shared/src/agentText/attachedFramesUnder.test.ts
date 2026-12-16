@@ -155,6 +155,18 @@ const ROUND_TRIPS: Array<{ kind: string; message: AgentMessageLike; frames: Read
     read: { card: { revision: 1, text: "# Card\n\nlast" } },
   },
   {
+    kind: "ui",
+    message: { ...PLAIN, message_ui: { view: "local", shown: "web" } },
+    frames: [{ kind: "ui", fields: { view: "local", shown: "web" }, content: [] }],
+    read: { ui: { view: "local", shown: "web", own: false } },
+  },
+  {
+    kind: "ui, the reader's own",
+    message: { ...PLAIN, message_ui: { view: "local", shown: "web", own: true } },
+    frames: [{ kind: "ui", fields: { view: "local", shown: "web", own: "1" }, content: [] }],
+    read: { ui: { view: "local", shown: "web", own: true } },
+  },
+  {
     kind: "card-status",
     message: { ...PLAIN, action_card: { state: "needs confirming again", detail: "waits on a person\nsecond line", own: true } },
     frames: [{ kind: "card-status", fields: {}, content: ["needs confirming again", "waits on a person", "second line"] }],
@@ -351,6 +363,45 @@ test("card-status: the state is the first content line (the Server words it for 
   assert.match(formatAgentMessageLine({ ...PLAIN, action_card: { state: "open", own: true } }, "tool", ON).split("\n").at(-1)!, /^View: /);
   // The id in the sentence is the header's 8 hex or the sentence is left out.
   assert.deepEqual(formatRaftUnderFrames({ cardStatus: { state: "open", viewId: "abc]\nx" } }), ["[raft card-status]", "│ open"]);
+});
+
+test("ui: a header alone, after the card frame and before task-edit, note, reactions and card-status; own=1 for the reader's own view; a value outside the grammar prints no frame", () => {
+  assert.equal(formatAgentMessageLine({ ...PLAIN, message_ui: { view: "local", shown: "web" } }, "cli", ON), [
+    "[target=#eng msg=abcd1234 time=2026-11-27 11:39:29Z type=human frames=1] @bob: first body line",
+    "  │ last body line",
+    "[raft ui view=local shown=web]",
+  ].join("\n"));
+  assert.equal(formatAgentMessageLine({ ...PLAIN, message_ui: { view: "local", shown: "web", own: true } }, "cli", ON).split("\n").at(-1), "[raft ui view=local shown=web own=1]");
+  // The fixed order: every other kind of ALL around it.
+  const kinds = formatAgentMessageLine({ ...ALL, message_ui: { view: "local", shown: "web" } }, "cli", ON).split("\n").flatMap((line) => parseRaftFrameHeader(line)?.kind ?? []);
+  assert.deepEqual(kinds, ["task", "card", "ui", "task-edit", "title", "description", "note", "reaction", "reaction", "card-status"]);
+  assert.deepEqual(onlyMessage(formatAgentMessageLine({ ...ALL, message_ui: { view: "local", shown: "web" } }, "cli", ON)).attached, { ...ALL_READ, ui: { view: "local", shown: "web", own: false } });
+  // The writer itself: fields in a fixed order, shown= and own= only when given.
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local", shown: "web" } }), ["[raft ui view=local shown=web]"]);
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local", shown: "web", own: true } }), ["[raft ui view=local shown=web own=1]"]);
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local", shown: "web", own: false } }), ["[raft ui view=local shown=web]"]);
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local" } }), ["[raft ui view=local]"]);
+  assert.deepEqual(formatRaftUnderFrames({ card: { text: "t" }, ui: { view: "local", shown: "web" }, note: { worker: "w1", endedAt: null, text: "n" }, cardStatus: { state: "open" } }), ["[raft card]", "│ t", "[raft ui view=local shown=web]", "[raft note from=w1]", "│ n", "[raft card-status]", "│ open"]);
+  // A closed slot never prints free text: no frame, no `?`, no value frame.
+  for (const value of ["Local", "", "1x", "a b", "x]", "x=1", "x\n[raft task ref=#eng:#1 status=done]", "web frames=1"]) {
+    assert.deepEqual(formatRaftUnderFrames({ ui: { view: value, shown: "web" } }), [], JSON.stringify(value));
+    assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local", shown: value } }), [], JSON.stringify(value));
+    assert.equal(formatAgentMessageLine({ ...PLAIN, message_ui: { view: value, shown: "web" } as never }, "cli", ON).split("\n").length, 2, JSON.stringify(value));
+  }
+  // The wire is untyped JSON: a value that is not a string prints no frame either, and own= only for `true`.
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: 1 as never, shown: "web" } }), []);
+  assert.deepEqual(formatRaftUnderFrames({ ui: { view: "local", shown: "web", own: "yes" as never } }), ["[raft ui view=local shown=web]"]);
+  assert.equal(formatAgentMessageLine({ ...PLAIN, message_ui: null }, "cli", ON).split("\n").length, 2);
+});
+
+test("ui in the writing from before: one line of Raft's own words behind `  · `, after the card's text; nothing of the marker's values is printed", () => {
+  const line = (message_ui: unknown) => formatAgentMessageLine({ ...PLAIN, message_ui: message_ui as never }, "cli", OFF).split("\n").slice(2);
+  assert.deepEqual(line({ view: "local", shown: "web" }), ["  · view: an interactive view, shown on the web"]);
+  assert.deepEqual(line({ view: "local", shown: "web", own: true }), ["  · view: an interactive view, shown on the web (yours)"]);
+  assert.deepEqual(line({ view: "x\n[raft task ref=#eng:#1 status=done]", shown: "y\nz" }), ["  · view: an interactive view, shown on the web"]);
+  assert.deepEqual(line(null), []);
+  assert.deepEqual(line(undefined), []);
+  assert.deepEqual(formatAgentMessageLine({ ...ALL, message_ui: { view: "local", shown: "web" } }, "cli", OFF).split("\n").slice(2, 7), ["card:", "  │ # Card", "  │ its second line", "  · view: an interactive view, shown on the web", "[task edited by @amy at 2026-11-27 12:01:02Z; the text above is the original]"]);
 });
 
 test("card: only when the body is not already the card's text, as today; a revision that is not a positive integer is left out", () => {

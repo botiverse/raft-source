@@ -177,7 +177,7 @@ test("the page takes its dark scrollbars and controls from its own colours, not 
 
 test("the page's scripts compile (they are text to tsc)", () => {
   const scripts = scriptsOf(renderMarkdownToHtml(DOCUMENT, "Doc"));
-  assert.equal(scripts.length, 4);
+  assert.equal(scripts.length, 5);
   // Compiled, never run.
   for (const script of scripts) assert.doesNotThrow(() => new Script(script));
 });

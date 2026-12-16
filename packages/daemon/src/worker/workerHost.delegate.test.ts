@@ -68,7 +68,7 @@ test("delegate: a thread to a running Worker routes to it at once, with its Focu
       // Its second conversation: its ending note will be posted in none (#22 part 5's server rule).
       "  │ You have now held more than one conversation, so the note you write when you end (raft worker end) is posted in none of them: only @oar-agent reads it. Before you end, tell the people in each conversation yourself what you did and what is still open there.",
       // It holds two now (#22 part 6b): its conversation file is empty, so a PR names its own.
-      "  │ You now hold more than one conversation, so updates on a PR you open arrive in none of them unless you name one: stamp pr create --conversation \"#general:bbbb0001\" for this one (--conversation \"\" names none).",
+      "  │ You now hold more than one conversation, so updates on a PR you open with Stamp arrive in none of them unless you name one: stamp pr create --conversation \"#general:bbbb0001\" for this one (--conversation \"\" names none).",
       "  │ @oar-agent's note: Answer Richard's question about the release.",
     ].join("\n")), handed(f));
   } finally {

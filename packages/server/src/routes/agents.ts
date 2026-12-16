@@ -45,7 +45,7 @@ import * as agentService from "../services/agentService";
 import { canView } from "../services/visibilityService";
 import { localChannelIdOfMessageChannel } from "../services/messageService";
 import { changedDescriptionLinkWarnings } from "../services/profileDescriptionLinks";
-import { assertActionCardWritable, isActionCardConversionError } from "../services/actionCardConversionService";
+import { ActionCardConfirmationVersionMismatchError, actionCardConversionRefusalBody, assertActionCardWritable, isActionCardConversionError } from "../services/actionCardConversionService";
 import * as agentActivityLogService from "../services/agentActivityLogService";
 import * as agentMigrationService from "../services/agentMigrationService";
 import { OFFICIAL_ONBOARDING_AGENT_IDENTITY } from "../services/officialOnboardingAgentIdentity";
@@ -233,6 +233,7 @@ import {
   type RuntimeFormValuesOptions,
   withCodexAccessVisibility,
   withCodexSpeedVisibility,
+  withPassthroughReasoningEffortCopy,
   withoutUncheckedServiceTier,
 } from "../services/runtimeFormV2Registry";
 import { localizeRuntimeFormV2, runtimeFormCopyLocale, setRuntimeFormCopyHeaders } from "../services/runtimeFormV2Copy";
@@ -392,8 +393,21 @@ import {
 } from "../services/builtinModelCatalogCompatibility";
 import { MachineCatalogStaleError } from "../services/machineCatalogAuthority";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
+import { assertActionCardDialogCardUsable, refuseUnusableActionCard } from "./actionCardDialog";
 import { hideUnfindableAgentsInPath } from "./unfindableAgentGate";
 import { agentProfileDescriptionFor, humanDescriptionViewer, type DescriptionViewer } from "../lib/descriptionVisibility";
+
+/**
+ * A card dialog's write refused 409 CONFIRMATION_VERSION_MISMATCH: the card as
+ * served now on the refusal, when this person may see it, to redraw from
+ * (actionCardsService.withCurrentCardOnVersionMismatch). Anything else is left alone.
+ */
+async function withCurrentCardOnVersionMismatch(req: Request, err: unknown): Promise<void> {
+  if (!(err instanceof ActionCardConfirmationVersionMismatchError)) return;
+  const messageId = typeof req.body?.actionCardMessageId === "string" ? req.body.actionCardMessageId : undefined;
+  const { withCurrentCardOnVersionMismatch: attach } = await import("../services/actionCardsService");
+  await attach(err, { messageId, serverId: req.serverId, userId: req.userId });
+}
 
 export const agentRouter: RouterType = Router();
 
@@ -1723,7 +1737,7 @@ export async function buildAgentListItems(input: {
   const withActivity = await tracePhase(
     async () => (await agentOrchestrator.getActivities(scopedList, { parent: getCurrentTraceContext() })).map((resolved, index) => {
       const a = scopedList[index]!;
-      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier, appliedReasoningEffort } = resolved;
+      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, raftCredentialHold, deliveryHold, serviceTier, appliedReasoningEffort } = resolved;
       return {
         ...withServerRoleProjection(withAgentProjection(a), roleByAgent.get(a.id) ?? null),
         raftbenchService: serviceIds.has(a.id),
@@ -1736,6 +1750,8 @@ export async function buildAgentListItems(input: {
         ...(toolStuck !== undefined ? { toolStuck } : {}),
         // Reconciler step 4b: the held notice's typed reason survives a refresh.
         ...(credentialHold !== undefined ? { credentialHold } : {}),
+        // #proj-o11y:#47: so does the refused Raft credential.
+        ...(raftCredentialHold !== undefined ? { raftCredentialHold } : {}),
         // The daemon's delivery hold, whatever the activity.
         ...(deliveryHold !== undefined ? { deliveryHold } : {}),
         ...(serviceTier !== undefined ? { serviceTier } : {}),
@@ -1912,6 +1928,8 @@ agentRouter.post("/", async (req, res) => {
         refuse(res, 400, { code: "action_card_message_id_invalid", error: "Raft couldn't tell which card this request came from. Reload the page and try again." });
         return;
       }
+      // Theirs to use (visible, inside the history window) before the card's own state and version.
+      await assertActionCardDialogCardUsable(req);
       await assertActionCardWritable(
         req.serverId!,
         actionCardMessageId,
@@ -2423,6 +2441,8 @@ agentRouter.post("/", async (req, res) => {
 
     res.json(result);
   } catch (err: any) {
+    await withCurrentCardOnVersionMismatch(req, err);
+    if (await refuseUnusableActionCard(res, err)) return;
     const msg = err?.message || "";
     if (err instanceof ServerMembershipRevokedError) {
       // Task #93 line G: the creator's removal committed after the request-level check; nothing was created.
@@ -2454,7 +2474,7 @@ agentRouter.post("/", async (req, res) => {
     } else if (isActionCardConversionError(err)) {
       // The source action card is frozen by a channel conversion or needs
       // reconfirmation: an expected 409 the dialog shows, not a server fault.
-      res.status(err.status).json({ error: err.message, code: err.code });
+      res.status(err.status).json(actionCardConversionRefusalBody(err));
     } else if (isPrincipalHandleConflictError(err) || msg.includes("already taken")) {
       refuse(res, 409, serviceMessageRefusal("agent_name_taken", msg, "That agent name is already taken: choose another name."));
     } else if (err instanceof CapacityLimitError) {
@@ -2619,7 +2639,7 @@ agentRouter.get("/:id", async (req, res) => {
     const canManage = agent.serverId === req.serverId
       && userCanActOnAgentResource(callerRole, req.userId!, agent, "editAgents");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const [{ activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier, appliedReasoningEffort }, runningWorkersByAgent] = await Promise.all([
+    const [{ activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, raftCredentialHold, deliveryHold, serviceTier, appliedReasoningEffort }, runningWorkersByAgent] = await Promise.all([
       agentOrchestrator.getActivity(agent.id, { parent: getCurrentTraceContext() }),
       agentOrchestrator.getRunningWorkersCounts([agent]),
     ]);
@@ -2697,6 +2717,7 @@ agentRouter.get("/:id", async (req, res) => {
       ...(wakeCrashLoop !== undefined ? { wakeCrashLoop } : {}),
       ...(toolStuck !== undefined ? { toolStuck } : {}),
       ...(credentialHold !== undefined ? { credentialHold } : {}),
+      ...(raftCredentialHold !== undefined ? { raftCredentialHold } : {}),
       ...(deliveryHold !== undefined ? { deliveryHold } : {}),
       ...(serviceTier !== undefined ? { serviceTier } : {}),
       ...(appliedReasoningEffort !== undefined ? { appliedReasoningEffort } : {}),
@@ -4192,6 +4213,8 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
       });
       if (models === "handled") return;
       body = withCodexSpeedVisibility(body, models);
+      // #oar-raft:#117: the copy for levels Raft has none for, from the same live list.
+      body = withPassthroughReasoningEffortCopy(body, "codex", models);
       // Task #113: the Access field (and its value) only where codex_access_v0 is on for the agent's server.
       body = withCodexAccessVisibility(body, await codexAccessEnabled(existing.serverId, { cached: true }));
     }

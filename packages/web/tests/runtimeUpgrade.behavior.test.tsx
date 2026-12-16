@@ -1,6 +1,6 @@
 // DOM nodes never go to node:assert as values (tests/assertionNullCompareGuard.test.ts).
 // Upgrade on the web (docs/contracts/runtime-auth.md §6d). Offered only where the server's runtime-auth read says so
-// for that runtime (`runtimeUpgrade` and the Computer's `upgradableRuntimes`: runtime_upgrade_button, a viewer who may
+// for that runtime (`runtimeUpgrade` and the Computer's `upgradableRuntimes`: a viewer who may
 // act, a Computer that runs that runtime's updater):
 // - the runtime's card on the Computer page, where the Computer's update check found a newer version (or it reported
 //   no check: an older Computer or server); "1.5.11 · Latest" or "Couldn't check for updates" and no Upgrade otherwise;
@@ -56,7 +56,7 @@ function fakeClient(view: RuntimeAuthView, upgrade: () => Promise<{ result: Runt
 test("offered only with the server's say-so, to a viewer who may act, for a runtime the Computer can upgrade", () => {
   assert.equal(runtimeUpgradeOffered(OFFERED, "claude"), true);
   assert.equal(runtimeUpgradeOffered(OFFERED, "codex"), false, "the Computer did not report codex upgradable");
-  assert.equal(runtimeUpgradeOffered(SIGNED_IN, "claude"), false, "no runtime_upgrade_button, or an older server");
+  assert.equal(runtimeUpgradeOffered(SIGNED_IN, "claude"), false, "not offered by the server (an older Computer or server)");
   assert.equal(runtimeUpgradeOffered({ ...OFFERED, canAct: false }, "claude"), false);
   assert.equal(runtimeUpgradeOffered(null, "claude"), false);
 });
@@ -148,6 +148,16 @@ test("updates managed outside Raft are said so, not as a failed check, and offer
   }
   card({ state: { kind: "idle" }, onUpgrade: () => {} }, { update: { kind: "unavailable", reason: "version_unreadable", checkedAt: CHECKED_AT } });
   assert.equal(screen.getByTestId("runtime-update-check").textContent, "Couldn't check for updates");
+  cleanup();
+
+  // OAR 0.149 read the release source of a copy managed elsewhere: a newer one is named, with how to get it, still without Upgrade.
+  card({ state: { kind: "idle" }, onUpgrade: () => {} }, { runtimeVersion: "2.0.5", update: { kind: "unavailable", reason: "package_manager", installed: "2.0.5", latest: "2.0.7", checkedAt: CHECKED_AT } });
+  assert.equal(screen.getByTestId("runtime-update-check").textContent, "2.0.5 → 2.0.7 available · Update it the way you installed it");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null);
+  cleanup();
+  // Never an update for a latest that is not newer.
+  card({ state: { kind: "idle" }, onUpgrade: () => {} }, { runtimeVersion: "2.0.7", update: { kind: "unavailable", reason: "package_manager", installed: "2.0.7", latest: "2.0.5", checkedAt: CHECKED_AT } });
+  assert.equal(screen.getByTestId("runtime-update-check").textContent, "2.0.7 · Updates are managed outside Raft");
 });
 
 test("with no update check reported (an older Computer), the card offers Upgrade for an upgradable runtime that is signed in, and says what happened", () => {
@@ -159,6 +169,14 @@ test("with no update check reported (an older Computer), the card offers Upgrade
 
   card({ state: { kind: "done", result: { kind: "current", version: "2.0.5" } }, onUpgrade: () => {} });
   assert.equal(screen.getByTestId("runtime-upgrade-outcome").textContent, "Claude Code 2.0.5 is already the latest version.");
+  cleanup();
+
+  card({ state: { kind: "done", result: { kind: "failed", exitCode: null, reason: "timed_out" } }, onUpgrade: () => {} });
+  assert.equal(screen.getByTestId("runtime-upgrade-outcome").textContent, "Claude Code's updater took too long and was stopped. Try again, or update it on the Computer.");
+  cleanup();
+
+  card({ state: { kind: "done", result: { kind: "failed", exitCode: 1, reason: "permission_denied" } }, onUpgrade: () => {} });
+  assert.equal(screen.getByTestId("runtime-upgrade-outcome").textContent, "The Computer's account can't write where Claude Code is installed. Update it on the Computer (it may need admin rights).");
   cleanup();
 
   card(null);
@@ -249,6 +267,9 @@ test("one plain sentence per outcome", () => {
     [{ kind: "done", result: { kind: "current", version: "1.1.0" } }, "machine.runtimeUpgrade.currentVersion", "success"],
     [{ kind: "done", result: { kind: "unchanged", version: "1.0.0" } }, "machine.runtimeUpgrade.unchanged", "warning"],
     [{ kind: "done", result: { kind: "failed", exitCode: 1 } }, "machine.runtimeUpgrade.failed", "warning"],
+    [{ kind: "done", result: { kind: "failed", exitCode: null, reason: "timed_out" } }, "machine.runtimeUpgrade.failed.timedOut", "warning"],
+    [{ kind: "done", result: { kind: "failed", exitCode: 1, reason: "permission_denied" } }, "machine.runtimeUpgrade.failed.permissionDenied", "warning"],
+    [{ kind: "done", result: { kind: "failed", exitCode: 1, reason: "unknown" } }, "machine.runtimeUpgrade.failed", "warning"],
     [{ kind: "done", result: { kind: "broken", exitCode: null } }, "machine.runtimeUpgrade.broken", "warning"],
     [{ kind: "done", result: { kind: "unsupported", reason: "unsupported_installation" } }, "machine.runtimeUpgrade.unsupportedInstallation", "warning"],
     [{ kind: "done", result: { kind: "unsupported", reason: "requires_terminal" } }, "machine.runtimeUpgrade.requiresTerminal", "warning"],
@@ -355,6 +376,7 @@ test("RuntimeSignInNotice suppresses Upgrade + too-old copy during the stale asy
   fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
   const outcome = await screen.findByTestId("runtime-upgrade-outcome");
   assert.equal((bodies[0] as { brokenOutcome?: boolean })?.brokenOutcome, true, "client opts into brokenOutcome");
+  assert.equal((bodies[0] as { failedReason?: boolean })?.failedReason, true, "client opts into failed's reason");
   assert.match(outcome.textContent ?? "", /Reinstall Claude Code/);
   const bannerText = screen.getByTestId("runtime-picker-cli-unavailable").textContent ?? "";
   assert.doesNotMatch(bannerText, /too old to sign in from here/, "stale version_unsupported line must not appear beside broken");

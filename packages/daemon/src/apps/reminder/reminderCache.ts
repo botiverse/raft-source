@@ -289,9 +289,16 @@ export interface ReminderCacheOptions {
    * accepted the fire but the agent could not be woken (#proj-deploy:#39).
    */
   fireRetryEscalationMaxDelayMs?: number;
+  /**
+   * How long a sent fire request waits for the Server's result before it is
+   * sent again. Longer than the Server's own query limit (15 s), so a slow
+   * Server is not sent the same request again while it still works on it
+   * (#proj-o11y:#69).
+   */
+  fireRequestResponseTimeoutMs?: number;
   /** Reconciliation after unknown remote acceptance; does not renew the retry budget. */
   fireReconcileDelayMs?: number;
-  /** Test seam; production jitters the persisted cadence across owners. */
+  /** Test seam; production jitters the persisted reconciliation cadence and fire-request resends across owners. */
   reconciliationRandom?: () => number;
   /** Typed fail-closed signal for observability; receives no reminder payload. */
   onRetryExhausted?: (exhaustion: ReminderRetryExhaustion) => void;
@@ -323,6 +330,10 @@ const DEFAULT_FIRE_RETRY_DEADLINE_MS = 15 * 60 * 1_000;
  */
 const DEFAULT_FIRE_RETRY_ESCALATION_MAX_DELAY_MS = 30 * 60 * 1_000;
 const DEFAULT_FIRE_RECONCILE_DELAY_MS = 5 * 60 * 1_000;
+/** Above the Server's 15 s statement timeout, so an unanswered request has ended there before it is sent again. */
+const DEFAULT_FIRE_REQUEST_RESPONSE_TIMEOUT_MS = 20_000;
+/** Fire-request resends wait up to this fraction longer, so Computers that lost the same reply do not resend in step. */
+const FIRE_REQUEST_RETRY_JITTER = 0.2;
 
 /**
  * Server-authoritative Reminder cache with a scoped pending-receipt outbox.
@@ -344,6 +355,7 @@ export class ReminderCache {
   private readonly fireRetryDeadlineMs: number;
   private readonly fireRetryEscalationMaxDelayMs: number;
   private readonly fireReconcileDelayMs: number;
+  private readonly fireRequestResponseTimeoutMs: number;
   private readonly reconciliationRandom: () => number;
   private readonly onRetryExhausted: ((exhaustion: ReminderRetryExhaustion) => void) | null;
   private readonly onReconciliationAttempt: ReminderCacheOptions["onReconciliationAttempt"];
@@ -370,6 +382,7 @@ export class ReminderCache {
     this.fireRetryDeadlineMs = opts.fireRetryDeadlineMs ?? DEFAULT_FIRE_RETRY_DEADLINE_MS;
     this.fireRetryEscalationMaxDelayMs = opts.fireRetryEscalationMaxDelayMs ?? DEFAULT_FIRE_RETRY_ESCALATION_MAX_DELAY_MS;
     this.fireReconcileDelayMs = opts.fireReconcileDelayMs ?? DEFAULT_FIRE_RECONCILE_DELAY_MS;
+    this.fireRequestResponseTimeoutMs = opts.fireRequestResponseTimeoutMs ?? DEFAULT_FIRE_REQUEST_RESPONSE_TIMEOUT_MS;
     this.reconciliationRandom = opts.reconciliationRandom ?? Math.random;
     this.onRetryExhausted = opts.onRetryExhausted ?? null;
     this.onReconciliationAttempt = opts.onReconciliationAttempt;
@@ -384,6 +397,8 @@ export class ReminderCache {
       || !(this.fireRetryEscalationMaxDelayMs >= this.fireRetryMaxDelayMs)
       || !Number.isFinite(this.fireReconcileDelayMs)
       || this.fireReconcileDelayMs <= 0
+      || !Number.isFinite(this.fireRequestResponseTimeoutMs)
+      || this.fireRequestResponseTimeoutMs < 0
     ) {
       throw new Error("reminder retry policy invalid");
     }
@@ -979,7 +994,11 @@ export class ReminderCache {
       if (result?.phaseTruth !== undefined) pending.phaseTruth = result.phaseTruth;
       if (!wakeEnqueued) {
         this.persist();
-        this.scheduleFireRetry(pending, result?.retryStage ?? this.defaultRetryStage(pending));
+        const stage = result?.retryStage ?? this.defaultRetryStage(pending);
+        // The request went out and the Server has not answered yet: its result
+        // (accepted, premature, obsolete) settles it. Send it again only after
+        // the Server would have given up on it (#proj-o11y:#69).
+        this.scheduleFireRetry(pending, stage, { awaitingResponse: stage === "fire_request" && !pending.serverAcked });
         return;
       }
       pending.phaseTruth = {
@@ -1008,7 +1027,11 @@ export class ReminderCache {
     });
   }
 
-  private scheduleFireRetry(receipt: ReminderFireReceipt, stage: ReminderRetryStage): void {
+  private scheduleFireRetry(
+    receipt: ReminderFireReceipt,
+    stage: ReminderRetryStage,
+    opts: { awaitingResponse?: boolean } = {},
+  ): void {
     if (
       !this.started
       || isRetryObligationTerminal(receipt)
@@ -1024,9 +1047,15 @@ export class ReminderCache {
     }
     const key = receiptKey(identity);
     if (this.fireRetryTimers.has(key)) return;
-    const delay = Math.min(
+    const backoff = Math.min(
       this.fireRetryMaxDelayMs,
       this.fireRetryDelayMs * (2 ** Math.max(0, pending.retryAttempt - 1)),
+    );
+    // A resend reaches the Server, so it never overlaps a request still in
+    // flight there and is spread across Computers. A local wake retry is
+    // neither and keeps the plain backoff.
+    const delay = Math.min(
+      stage === "fire_request" ? this.fireRequestRetryDelayMs(backoff, opts.awaitingResponse === true) : backoff,
       Math.max(0, Date.parse(pending.retryDeadlineAt) - this.clock.now()),
     );
     pending.retryNextAttemptAt = new Date(this.clock.now() + delay).toISOString();
@@ -1245,6 +1274,13 @@ export class ReminderCache {
     this.synchronizedAgents.delete(agentId);
     if (requestIds.length > 0) this.persist();
     return { schedules, receipts: requestIds.length, requestIds };
+  }
+
+  private fireRequestRetryDelayMs(backoff: number, awaitingResponse: boolean): number {
+    const base = awaitingResponse ? Math.max(backoff, this.fireRequestResponseTimeoutMs) : backoff;
+    const sample = this.reconciliationRandom();
+    const bounded = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;
+    return Math.round(base * (1 + bounded * FIRE_REQUEST_RETRY_JITTER));
   }
 
   private reconciliationDelayMs(): number {

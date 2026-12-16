@@ -1,6 +1,6 @@
 {
   "schema": "raft-agent-api-description.v1",
-  "manifestVersion": "c75381a0ac063a12",
+  "manifestVersion": "3059651bb47908de",
   "basePath": "/internal/agent-api",
   "capabilities": [
     "read",
@@ -1628,6 +1628,32 @@
                       }
                     ]
                   },
+                  "message_ui": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "view": {
+                            "type": "string"
+                          },
+                          "shown": {
+                            "type": "string"
+                          },
+                          "own": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "view",
+                          "shown"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "system_parts": {
                     "type": "array",
                     "items": {}
@@ -2618,6 +2644,32 @@
                       }
                     ]
                   },
+                  "message_ui": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "view": {
+                            "type": "string"
+                          },
+                          "shown": {
+                            "type": "string"
+                          },
+                          "own": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "view",
+                          "shown"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "system_parts": {
                     "type": "array",
                     "items": {}
@@ -3070,6 +3122,48 @@
             "query",
             "scope",
             "results"
+          ],
+          "additionalProperties": {}
+        }
+      }
+    },
+    {
+      "key": "uiGuide",
+      "method": "GET",
+      "path": "/ui/guide",
+      "fullPath": "/internal/agent-api/ui/guide",
+      "client": {
+        "resource": "ui",
+        "method": "guide"
+      },
+      "capability": "knowledge",
+      "description": "Read the guide for views in a message, where the Server offers them.",
+      "sideEffect": "read",
+      "idempotency": "natural",
+      "destructive": false,
+      "audience": "both",
+      "retryPolicy": "retry",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "request": {
+        "params": null,
+        "query": null,
+        "body": null
+      },
+      "response": {
+        "kind": "json",
+        "body": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
           ],
           "additionalProperties": {}
         }
@@ -4426,6 +4520,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -5194,6 +5314,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -5478,6 +5624,18 @@
                   },
                   "required": [
                     "revision"
+                  ],
+                  "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
                   ],
                   "additionalProperties": {}
                 },
@@ -6196,6 +6354,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -6972,6 +7156,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -7282,6 +7492,18 @@
                     "revision"
                   ],
                   "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
+                  ],
+                  "additionalProperties": {}
                 }
               },
               "required": [
@@ -7454,6 +7676,9 @@
               "description": "A card's acting buttons (RFC 086): Button element id -> { kind: \"execute\", action_id, confirm: \"prepare\" } or { kind: \"execute\", action_id, undoWindowMs }, each with an optional form { fields } of TextInput and SecretInput fields"
             },
             "for": {
+              "type": "string"
+            },
+            "ui": {
               "type": "string"
             }
           },
@@ -8130,6 +8355,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -8898,6 +9149,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -9182,6 +9459,18 @@
                   },
                   "required": [
                     "revision"
+                  ],
+                  "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
                   ],
                   "additionalProperties": {}
                 },
@@ -9900,6 +10189,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -10676,6 +10991,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -10984,6 +11325,18 @@
                   },
                   "required": [
                     "revision"
+                  ],
+                  "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
                   ],
                   "additionalProperties": {}
                 }
@@ -11881,6 +12234,32 @@
                                       "required": [
                                         "revision",
                                         "updated_at"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "message_ui": {
+                                  "anyOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "view": {
+                                          "type": "string"
+                                        },
+                                        "shown": {
+                                          "type": "string"
+                                        },
+                                        "own": {
+                                          "type": "boolean"
+                                        }
+                                      },
+                                      "required": [
+                                        "view",
+                                        "shown"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -12927,6 +13306,32 @@
                                     }
                                   ]
                                 },
+                                "message_ui": {
+                                  "anyOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "view": {
+                                          "type": "string"
+                                        },
+                                        "shown": {
+                                          "type": "string"
+                                        },
+                                        "own": {
+                                          "type": "boolean"
+                                        }
+                                      },
+                                      "required": [
+                                        "view",
+                                        "shown"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "system_parts": {
                                   "type": "array",
                                   "items": {}
@@ -13687,6 +14092,32 @@
                                       "required": [
                                         "revision",
                                         "updated_at"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "message_ui": {
+                                  "anyOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "view": {
+                                          "type": "string"
+                                        },
+                                        "shown": {
+                                          "type": "string"
+                                        },
+                                        "own": {
+                                          "type": "boolean"
+                                        }
+                                      },
+                                      "required": [
+                                        "view",
+                                        "shown"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -14654,6 +15085,32 @@
                       "required": [
                         "revision",
                         "updated_at"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "message_ui": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "view": {
+                          "type": "string"
+                        },
+                        "shown": {
+                          "type": "string"
+                        },
+                        "own": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "view",
+                        "shown"
                       ],
                       "additionalProperties": false
                     },
@@ -15936,6 +16393,32 @@
                 }
               ]
             },
+            "message_ui": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "view": {
+                      "type": "string"
+                    },
+                    "shown": {
+                      "type": "string"
+                    },
+                    "own": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "view",
+                    "shown"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "system_parts": {
               "type": "array",
               "items": {}
@@ -16756,6 +17239,32 @@
                 }
               ]
             },
+            "message_ui": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "view": {
+                      "type": "string"
+                    },
+                    "shown": {
+                      "type": "string"
+                    },
+                    "own": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "view",
+                    "shown"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "system_parts": {
               "type": "array",
               "items": {}
@@ -16999,6 +17508,68 @@
             "updatedAt",
             "unnotifiedMentionHandles",
             "notice"
+          ],
+          "additionalProperties": {}
+        }
+      }
+    },
+    {
+      "key": "messageUiSource",
+      "method": "GET",
+      "path": "/messages/:messageId/ui-source",
+      "fullPath": "/internal/agent-api/messages/:messageId/ui-source",
+      "client": {
+        "resource": "messages",
+        "method": "uiSource"
+      },
+      "capability": "read",
+      "description": "Read back the source of a view the bound agent sent with a message, where the Server offers views.",
+      "sideEffect": "read",
+      "idempotency": "natural",
+      "destructive": false,
+      "audience": "both",
+      "retryPolicy": "retry",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "request": {
+        "params": {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "messageId"
+          ],
+          "additionalProperties": {}
+        },
+        "query": null,
+        "body": null
+      },
+      "response": {
+        "kind": "json",
+        "body": {
+          "type": "object",
+          "properties": {
+            "messageId": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "sourceHash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "messageId",
+            "source",
+            "sourceHash"
           ],
           "additionalProperties": {}
         }
@@ -17944,7 +18515,7 @@
         "method": "update"
       },
       "capability": "channels",
-      "description": "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it; channel_announcement_v0), when the bound agent's role allows it.",
+      "description": "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it), when the bound agent's role allows it.",
       "sideEffect": "write",
       "idempotency": "natural",
       "destructive": true,
@@ -21165,6 +21736,32 @@
                       }
                     ]
                   },
+                  "message_ui": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "view": {
+                            "type": "string"
+                          },
+                          "shown": {
+                            "type": "string"
+                          },
+                          "own": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "view",
+                          "shown"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "system_parts": {
                     "type": "array",
                     "items": {}
@@ -23026,6 +23623,9 @@
                   "items": {
                     "type": "string"
                   }
+                },
+                "genUi": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -23592,6 +24192,319 @@
       }
     },
     {
+      "key": "serverCreateChoices",
+      "method": "GET",
+      "path": "/server/create-choices",
+      "fullPath": "/internal/agent-api/server/create-choices",
+      "client": {
+        "resource": "server",
+        "method": "createChoices"
+      },
+      "capability": "read",
+      "description": "What the Create Agent dialog would offer, read-only, by the bound agent's own server role (runtime switches evaluated server-wide). Every role that may see Computers: the runtimes this server offers for new agents, each with the model and effort list compiled into Raft when its catalog is static; no Computer at all. A role with editMachines: also each Computer (name, description, online) with its runtimes and the models and efforts the dialog lists there, read from the Server's last answer only; with `computer` and `runtime` both given, that Computer is asked now (rate-limited per agent and per Computer). With createAgents: the hosted models. Never ids, hostnames, versions, paths, owners, accounts or usage. 404 computer_not_found for a Computer the agent may not see, the same as for one that does not exist; 409 computer_name_ambiguous (editMachines only) when the name matches more than one Computer, with nothing asked or listed; 403 create_choices_forbidden for a role that may not see Computers.",
+      "sideEffect": "read",
+      "idempotency": "natural",
+      "destructive": false,
+      "audience": "both",
+      "retryPolicy": "retry",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "request": {
+        "params": null,
+        "query": {
+          "type": "object",
+          "properties": {
+            "computer": {
+              "description": "Only this Computer, by its exact name. With `runtime` too, the Computer is asked for that runtime's models now (owner/admin agents only; rate-limited).",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "runtime": {
+              "description": "Only this runtime id (for example claude or codex).",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            }
+          },
+          "additionalProperties": {}
+        },
+        "body": null
+      },
+      "response": {
+        "kind": "json",
+        "body": {
+          "type": "object",
+          "properties": {
+            "tier": {
+              "type": "string"
+            },
+            "runtimes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "staticModels": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "label": {
+                              "type": "string"
+                            },
+                            "efforts": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "defaultEffort": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "label"
+                          ],
+                          "additionalProperties": {}
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "displayName",
+                  "staticModels"
+                ],
+                "additionalProperties": {}
+              }
+            },
+            "computers": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "description": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "online": {
+                        "type": "boolean"
+                      },
+                      "runtimes": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "selectable": {
+                              "type": "boolean"
+                            },
+                            "reason": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "models": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "state": {
+                                      "type": "string"
+                                    },
+                                    "fetchedAt": {
+                                      "type": "string"
+                                    },
+                                    "reason": {
+                                      "type": "string"
+                                    },
+                                    "groups": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "object",
+                                        "properties": {
+                                          "when": {
+                                            "type": "object",
+                                            "properties": {
+                                              "field": {
+                                                "type": "string"
+                                              },
+                                              "value": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "field",
+                                              "value"
+                                            ],
+                                            "additionalProperties": {}
+                                          },
+                                          "defaultModel": {
+                                            "type": "string"
+                                          },
+                                          "models": {
+                                            "type": "array",
+                                            "items": {
+                                              "type": "object",
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "efforts": {
+                                                  "type": "array",
+                                                  "items": {
+                                                    "type": "string"
+                                                  }
+                                                },
+                                                "defaultEffort": {
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "id",
+                                                "label"
+                                              ],
+                                              "additionalProperties": {}
+                                            }
+                                          }
+                                        },
+                                        "required": [
+                                          "models"
+                                        ],
+                                        "additionalProperties": {}
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "state",
+                                    "groups"
+                                  ],
+                                  "additionalProperties": {}
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "selectable",
+                            "reason",
+                            "models"
+                          ],
+                          "additionalProperties": {}
+                        }
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "description",
+                      "online",
+                      "runtimes"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hosted": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "available": {
+                      "type": "boolean"
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "label"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    },
+                    "defaultModel": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "locked": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "available",
+                    "models",
+                    "defaultModel",
+                    "locked"
+                  ],
+                  "additionalProperties": {}
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "tier",
+            "runtimes",
+            "computers",
+            "hosted"
+          ],
+          "additionalProperties": {}
+        }
+      }
+    },
+    {
       "key": "userChannels",
       "method": "GET",
       "path": "/users/:name/channels",
@@ -23714,6 +24627,12 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "runtime": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -25669,6 +26588,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -26429,6 +27374,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -27988,6 +28959,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -28748,6 +29745,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -29745,6 +30768,32 @@
                               }
                             ]
                           },
+                          "message_ui": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "view": {
+                                    "type": "string"
+                                  },
+                                  "shown": {
+                                    "type": "string"
+                                  },
+                                  "own": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "view",
+                                  "shown"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "system_parts": {
                             "type": "array",
                             "items": {}
@@ -30587,6 +31636,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -31347,6 +32422,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -32471,6 +33572,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -33231,6 +34358,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -34257,6 +35410,32 @@
                               }
                             ]
                           },
+                          "message_ui": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "view": {
+                                    "type": "string"
+                                  },
+                                  "shown": {
+                                    "type": "string"
+                                  },
+                                  "own": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "view",
+                                  "shown"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "system_parts": {
                             "type": "array",
                             "items": {}
@@ -35124,6 +36303,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -35884,6 +37089,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -37394,6 +38625,32 @@
                               }
                             ]
                           },
+                          "message_ui": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "view": {
+                                    "type": "string"
+                                  },
+                                  "shown": {
+                                    "type": "string"
+                                  },
+                                  "own": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "view",
+                                  "shown"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "system_parts": {
                             "type": "array",
                             "items": {}
@@ -38237,6 +39494,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -38997,6 +40280,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -40408,6 +41717,32 @@
                       }
                     ]
                   },
+                  "message_ui": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "view": {
+                            "type": "string"
+                          },
+                          "shown": {
+                            "type": "string"
+                          },
+                          "own": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "view",
+                          "shown"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "system_parts": {
                     "type": "array",
                     "items": {}
@@ -41335,6 +42670,32 @@
                         "required": [
                           "revision",
                           "updated_at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "message_ui": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "view": {
+                            "type": "string"
+                          },
+                          "shown": {
+                            "type": "string"
+                          },
+                          "own": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "view",
+                          "shown"
                         ],
                         "additionalProperties": false
                       },
@@ -42357,6 +43718,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -43125,6 +44512,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -43409,6 +44822,18 @@
                   },
                   "required": [
                     "revision"
+                  ],
+                  "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
                   ],
                   "additionalProperties": {}
                 },
@@ -44127,6 +45552,32 @@
                             "required": [
                               "revision",
                               "updated_at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
                             ],
                             "additionalProperties": false
                           },
@@ -44903,6 +46354,32 @@
                           }
                         ]
                       },
+                      "message_ui": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "view": {
+                                "type": "string"
+                              },
+                              "shown": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "view",
+                              "shown"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "system_parts": {
                         "type": "array",
                         "items": {}
@@ -45211,6 +46688,18 @@
                   },
                   "required": [
                     "revision"
+                  ],
+                  "additionalProperties": {}
+                },
+                "messageUi": {
+                  "type": "object",
+                  "properties": {
+                    "sourceHash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sourceHash"
                   ],
                   "additionalProperties": {}
                 }
@@ -48886,6 +50375,30 @@
                       }
                     ]
                   },
+                  "privateNetworkAccess": {
+                    "type": "object",
+                    "properties": {
+                      "origin": {
+                        "type": "string"
+                      },
+                      "addressRanges": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "required": [
+                      "origin",
+                      "addressRanges"
+                    ],
+                    "additionalProperties": {}
+                  },
+                  "localDemoAllowed": {
+                    "type": "boolean",
+                    "const": true
+                  },
                   "createdAt": {
                     "type": "string"
                   },
@@ -49646,6 +51159,30 @@
                       "type": "null"
                     }
                   ]
+                },
+                "privateNetworkAccess": {
+                  "type": "object",
+                  "properties": {
+                    "origin": {
+                      "type": "string"
+                    },
+                    "addressRanges": {
+                      "minItems": 1,
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "origin",
+                    "addressRanges"
+                  ],
+                  "additionalProperties": {}
+                },
+                "localDemoAllowed": {
+                  "type": "boolean",
+                  "const": true
                 },
                 "createdAt": {
                   "type": "string"
@@ -52232,6 +53769,27 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 40
+                        },
+                        "suggestedModel": {
+                          "description": "Model id to start the Create Agent dialog on (for example \"claude-opus-5-5\"), only when the person named that model. Used only if the chosen Computer and runtime offer it, else the dialog keeps its default; the person can change it. Not with hosting: \"antiproton\" (use model).",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200
+                        },
+                        "suggestedEffort": {
+                          "description": "Reasoning effort to start the Create Agent dialog on (off, minimal, low, medium, high, xhigh, max, ultra, persistent), only when the person named it. With suggestedModel it applies only to that model, and not at all when the dialog cannot offer that model; alone, it applies to the model the dialog starts on if that model offers it. The person can change it. Not with hosting: \"antiproton\".",
+                          "type": "string",
+                          "enum": [
+                            "off",
+                            "minimal",
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                            "ultra",
+                            "persistent"
+                          ]
                         },
                         "suggestedEnvVars": {
                           "description": "Non-secret environment variables to propose for the new agent, as {\"NAME\": \"value\"} (for example {\"CODEX_HOME\": \"/Users/alice/.codex\"}), only when the person asked for them. The person sees, edits and removes them in the Create agent dialog before creating. Refused: secrets (names with KEY, TOKEN, SECRET, PASSWORD, AUTH, ...; credential-looking values; the person enters those privately in the dialog), PATH, HOME, SHELL, LD_*/DYLD_*, NODE_OPTIONS, EDITOR, PAGER and other code-running variables, proxies, endpoints (any name containing ENDPOINT or ending _URL, _URI, _API_BASE, _HOST), TLS trust settings (NODE_TLS_REJECT_UNAUTHORIZED, CA bundles), variables a runtime's settings control, more than 32 variables, values over 2000 characters. A runtime config directory (CODEX_HOME, CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR, XDG_CONFIG_HOME) is shown unticked with a warning and set only if the person ticks it. Not with hosting: \"antiproton\".",

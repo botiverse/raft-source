@@ -1,4 +1,4 @@
-import { agentInboxPreview } from "./agentInboxApp";
+import { firstLinePreview } from "./oneLinePreview";
 
 /**
  * Maximum number of same-conversation `> msg=<id>` quote blocks resolved per
@@ -37,7 +37,9 @@ export function projectInlineQuoteContent(
   excerpts: ReadonlyMap<number, string> = new Map(),
 ): string {
   if (!hasSameConversationQuoteRef(content)) return content;
-  const lines = content.split(/(?<=\n)/);
+  // Each line with its line break (`split(/(?<=\n)/)` without the lookbehind
+  // Safari < 16.4 cannot parse).
+  const lines = content.match(/[^\n]*\n|[^\n]+/g) ?? [""];
   parseMessageQuoteSegments(content, (block, firstLine, count) => {
     const ending = lines[firstLine + count - 1].match(/\r?\n$/)?.[0] ?? "";
     lines[firstLine] = formatPlainBlockquote(excerpts.get(block.blockIndex) ?? "(quoted message unavailable)")
@@ -246,7 +248,7 @@ export function stripLeadingQuoteReplyBlocks(content: string): string {
  */
 export function buildWholeMessageQuoteExcerpt(content: string): { excerpt: string; truncated: boolean } {
   const source = stripLeadingQuoteReplyBlocks(content).trim() || content.trim();
-  const { preview, previewTruncated } = agentInboxPreview(source);
+  const { preview, previewTruncated } = firstLinePreview(source);
   if (!preview) return { excerpt: "", truncated: false };
   return {
     excerpt: previewTruncated ? `${preview.trimEnd()}…` : preview,

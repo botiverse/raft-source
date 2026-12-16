@@ -36,6 +36,26 @@ export function hasInboxItemsCapability(raw: unknown): boolean {
 }
 
 /**
+ * A client's declaration that it has `raft message send --ui` and `raft ui
+ * guide` (#proj-chat:#74). The Server puts the Inline views entry in an
+ * external agent's guide (`GET /context`) only for a client that declares it
+ * (and only while `message_gen_ui_v0` is on for its Server): that agent's CLI
+ * is whatever it installed. Managed agents need no token: the daemon builds
+ * their prompt with the CLI it ships. Versioned like the other tokens.
+ */
+const MESSAGE_UI_CAPABILITY_VERSION = 1;
+export const MESSAGE_UI_CAPABILITY = `message-ui@${MESSAGE_UI_CAPABILITY_VERSION}`;
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares MESSAGE_UI_CAPABILITY, at its version or later. */
+export function hasMessageUiCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^message-ui@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= MESSAGE_UI_CAPABILITY_VERSION;
+  });
+}
+
+/**
  * A client's declaration that it has the agent's own App notification
  * choices (RFC 081 §15.6, D26, D27): `raft thread follow/unfollow --target
  * "app:<app>/<ref>"` and `raft inbox mute/unmute --target "app:<app>"
@@ -209,9 +229,9 @@ export function hasMessageFramesCapability(raw: unknown): boolean {
  * agent's guide says where a `[Raft …]` notice counts
  * (RAFT_NOTICE_LINES_SENTENCE) only to a CLI that declares it: an older CLI
  * prints an App event's later lines at the left in `raft message check` and
- * `raft inbox read`, where the sentence would be false. No client declares
- * it yet: the CLI will, alone, once its own guard has no open row
- * (packages/cli/src/client.ts says when). The Computer does not declare it on its own calls: its standing
+ * `raft inbox read`, where the sentence would be false. The CLI declares it,
+ * alone, while its own guard has no open row (packages/cli/src/client.ts
+ * says when; the SDK does not). The Computer does not declare it on its own calls: its standing
  * prompt says the sentence itself, and it ships the CLI it was built with.
  * Versioned like the other tokens: a later version must still mean
  * everything version 1 means (the reader takes `@2` for `@1`); a narrower or

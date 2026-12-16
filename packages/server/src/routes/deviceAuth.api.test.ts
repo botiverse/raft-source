@@ -26,7 +26,7 @@ import {
 import * as deviceAuthService from "../services/deviceAuthService";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
 import { computeTokenLookupHash } from "../services/agentCredentialService";
-import { vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 import * as sessionService from "../services/sessionService";
 import { openTestApp } from "../test/integration/app";
 import { accessTokenForTest, signInForTest } from "../test/integration/credentials";
@@ -40,6 +40,12 @@ import { ensureFamilyRevokeCapability, revokePushFamilyByCapability } from "../s
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 import { waitForRequestSpans } from "../test/handlerTraceEvents";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+// These tests sign in through the legacy grantless device login, which the
+// rollout switch (device_login_grant_required_v0) can turn back on.
+beforeEach(() => __setGrantlessDeviceLoginRefusedForTests(false));
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 

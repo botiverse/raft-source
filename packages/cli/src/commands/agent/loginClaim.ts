@@ -95,7 +95,9 @@ async function claim(ctx: CommandContext, options: ClaimOptions): Promise<void> 
     });
   }
   if (options.profileSlug !== undefined && !isSafeProfileSlug(options.profileSlug)) {
-    throw cliError("INVALID_ARG", "--profile-slug takes letters, digits, '.', '_' and '-' only (it names a directory).");
+    throw cliError("INVALID_ARG", "--profile-slug starts with a letter or digit and takes letters, digits, '.', '_' and '-', at most 128 characters (it names a directory). Nothing was claimed.", {
+      suggestedNextAction: "Run the claim again with such a slug.",
+    });
   }
 
   const agentContext = ctx.loadAgentContext();
@@ -105,7 +107,9 @@ async function claim(ctx: CommandContext, options: ClaimOptions): Promise<void> 
     ? (ctx.env.SLOCK_SERVER_URL ?? "").trim()
     : agentContext.serverUrl;
   if (!server) {
-    throw cliError(undefined, "This runtime does not say which Raft server it runs on (SLOCK_SERVER_URL), so the new profile could not be written. Nothing was claimed.");
+    throw cliError(undefined, "This runtime does not say which Raft server it runs on (SLOCK_SERVER_URL), so the new profile could not be written. Nothing was claimed.", {
+      suggestedNextAction: ASK_PERSON_TO_SIGN_IN,
+    });
   }
 
   // Known before the claim: a profile named here, or a fixed directory. A
@@ -222,7 +226,7 @@ async function revokeClaimedKey(ctx: CommandContext, server: string, credential:
   const name = typeof credential.agentName === "string" && credential.agentName ? credential.agentName : credential.agentId;
   return outcome === "revoked" || outcome === "already_inactive"
     ? outside`The new key for '${outsideOneLine(name)}' was revoked.`
-    : outside`The new key for '${outsideOneLine(name)}' is still active: ask the person to revoke it in the token list on the agent's External setup card.`;
+    : outside`The new key for '${outsideOneLine(name)}' is still active: ask the user to revoke it in the token list on the agent's External setup card.`;
 }
 
 /** A slug names a directory under the profile store. */

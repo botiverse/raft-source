@@ -82,3 +82,13 @@ test("the runtime can maintain partitions without CREATE and other roles cannot 
   assert.ok(result.some(row => row.action === "created"));
   assert.ok(result.some(row => row.action === "dropped" && row.partition_name === "change_log_p20000101"));
 });
+
+test("the maintenance definer resolves built-ins from pg_catalog before public", async ({ db }) => {
+  // change_log_maintain_search_path: an object in public must not shadow the
+  // built-ins the owner function calls unqualified.
+  const [meta] = (await db.execute(sql`
+    SELECT prosecdef, proconfig FROM pg_proc
+    WHERE oid = 'public.change_log_maintain(integer,integer,boolean)'::regprocedure
+  `)).rows;
+  assert.deepEqual({ ...meta }, { prosecdef: true, proconfig: ["search_path=pg_catalog, public, pg_temp"] });
+});

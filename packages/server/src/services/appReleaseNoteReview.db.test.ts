@@ -38,7 +38,7 @@ import { recordAgentCliInboxItems } from "./agentCliInboxItems";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "./agentInboxItems";
 import { createAgent } from "./agentService";
 import { listAppReleaseNotesForDevelopers, listVisibleAppReleaseNotes } from "./appReleaseNotesService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "./featureFlagService";
+import { createFeatureFlag } from "./featureFlagService";
 import { __resetInboxItemsLaunchWarningsForTests } from "./inboxItemsLaunch";
 import { drainMarketplaceReviewOutboxApp, type MarketplaceReviewSideEffectSinks } from "./marketplaceReviewOutbox";
 import { createOAuthClient } from "./oauthService";
@@ -62,7 +62,6 @@ afterEach(() => {
  */
 async function world(seed: Seed, db: Database, options: { flag?: boolean } = {}) {
   if (options.flag !== false) await createFeatureFlag({ key: APP_RELEASE_NOTES_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const botiverseOwner = await seed.human();
   await db.insert(servers).values({ id: BOTIVERSE_SERVER_ID, name: "Botiverse", slug: `botiverse-${randomUUID().slice(0, 8)}`, ownerId: botiverseOwner.id }).onConflictDoNothing();
   await db.insert(serverMembers).values({ serverId: BOTIVERSE_SERVER_ID, userId: botiverseOwner.id, role: "owner" }).onConflictDoNothing();

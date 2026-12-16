@@ -1,8 +1,9 @@
-// An agent's agent:create_external card (#raft-architecture:#63), the frame's part of it. Its spec's Create agent
-// (`open` create_external_agent, schemaVersion 13) opens the external agent dialog prefilled from the card
+// An agent's agent:create_external card (#raft-architecture:#63), the frame's part of it. Its spec's Create agent is
+// the card's execute (schemaVersion 15: the card as proposed, the generic execute path). Its secondary, Edit or sign
+// in myself (`open` create_external_agent, schemaVersion 13), opens the external agent dialog prefilled from the card
 // (CreateExternalAgentFromCardDialog), which confirms through the card's own route; the answer is the card as the
-// server now has it, applied at once. Everything else the card shows is its spec's: the consent line, the channels,
-// the seat and, once done, the agent, its channels and where its login stands (with why the proposer's claim was
+// server now has it, applied at once. Everything else the card shows is its spec's: the consent line, the channels
+// and, once done, the agent, its channels and where its login stands (with why the proposer's claim was
 // refused, when the server recorded one: the shared builder's `loginRefusal` line).
 //
 // Once done, while the login handed to the proposer waits, the server draws Cancel login in the card's result

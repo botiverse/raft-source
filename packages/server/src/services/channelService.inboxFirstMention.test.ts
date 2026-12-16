@@ -1,3 +1,4 @@
+import { mentionAnchorQuery } from "./risingWaveMentionAnchors";
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { __testRisingWaveInbox, getInboxItems } from "./channelService";
@@ -286,4 +287,23 @@ test("Activity on RW: a failed anchor read is traced as RisingWave too", async (
 
   await assert.rejects(getInboxItems(server.id, owner.id, { filter: "all", humanActivityMuteEnabled: true, traceQuery }));
   assert.equal(failures.get("channels.inbox_mention_only_anchors")?.db_system, "risingwave");
+});
+
+const regular = { targetId: "regular", channelType: "channel", doneThroughSeq: 9007199254740993n };
+const local = { targetId: "local", channelType: "joint", doneThroughSeq: 5n };
+
+test("regular mention pages bind the channel scan keys and skip projection joins", () => {
+  const page = [regular, { ...regular, channelType: "private", targetId: "private" },
+    { ...regular, channelType: "dm", targetId: "dm" }];
+  const { text, values } = mentionAnchorQuery("u", page);
+  assert.doesNotMatch(text, /rw_joint_/);
+  assert.match(text, /m\.channel_id IN \(\$5::varchar, \$6::varchar, \$7::varchar\)/);
+  assert.deepEqual(values.slice(4), ["regular", "private", "dm"]);
+});
+
+test("mixed pages partition the scan keys and keep unknown thread types on the joint path", () => {
+  const { text, values } = mentionAnchorQuery("u", [local, regular, { ...local, channelType: null, targetId: "thread" }]);
+  assert.match(text, /m\.channel_id IN \(\$6::varchar\)/);
+  assert.match(text, /s\.local_channel_id IN \(\$5::varchar, \$7::varchar\)/);
+  assert.deepEqual(values.slice(4), ["local", "regular", "thread"]);
 });

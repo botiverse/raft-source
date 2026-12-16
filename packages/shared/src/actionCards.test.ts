@@ -891,6 +891,28 @@ test("agent:create suggestedRuntime: an optional runtime id, kept as written; no
   assert.equal(ACTION_CARD_ACTION_KEYS.suggestedRuntime, "v2-drops");
 });
 
+test("agent:create suggestedModel / suggestedEffort: shape only, any model id; effort a known id; not with a cloud agent", () => {
+  // A model id no Computer may offer still parses: the dialog decides whether it applies (#triage:#822).
+  const parsed = actionCardActionSchema.parse({ type: "agent:create", name: "scout", suggestedRuntime: "codex", suggestedModel: " gpt-unknown-9 ", suggestedEffort: "xhigh" });
+  assert.equal(parsed.type === "agent:create" && parsed.suggestedModel, "gpt-unknown-9");
+  assert.equal(parsed.type === "agent:create" && parsed.suggestedEffort, "xhigh");
+  assert.equal(actionCardActionCrossFieldIssue(parsed), null);
+  // Effort without a model: applies to whichever model the dialog lands on.
+  const effortOnly = actionCardActionSchema.parse({ type: "agent:create", name: "scout", suggestedEffort: "low" });
+  assert.equal(actionCardActionCrossFieldIssue(effortOnly), null);
+  assert.equal(actionCardActionSchema.safeParse({ type: "agent:create", name: "scout", suggestedModel: "" }).success, false);
+  assert.equal(actionCardActionSchema.safeParse({ type: "agent:create", name: "scout", suggestedModel: "m".repeat(201) }).success, false);
+  assert.equal(actionCardActionSchema.safeParse({ type: "agent:create", name: "scout", suggestedEffort: "turbo" }).success, false);
+  assert.equal(actionCardActionSchema.safeParse({ type: "agent:create", name: "scout", suggestedEffort: "" }).success, false);
+  const hostedModel = actionCardActionSchema.parse({ type: "agent:create", name: "scout", hosting: "antiproton", suggestedModel: "opus" });
+  assert.equal(actionCardActionCrossFieldIssue(hostedModel)?.path, "suggestedModel");
+  assert.match(actionCardActionCrossFieldIssue(hostedModel)?.message ?? "", /leave out suggestedModel, and set `model` only when the person named one/);
+  const hostedEffort = actionCardActionSchema.parse({ type: "agent:create", name: "scout", hosting: "antiproton", suggestedEffort: "high" });
+  assert.equal(actionCardActionCrossFieldIssue(hostedEffort)?.path, "suggestedEffort");
+  assert.equal(ACTION_CARD_ACTION_KEYS.suggestedModel, "v2-drops");
+  assert.equal(ACTION_CARD_ACTION_KEYS.suggestedEffort, "v2-drops");
+});
+
 test("a seat request counts what it's for under the server's pricing: an agent takes a tenth on seat_v1 and nothing on person_v2", () => {
   const agent = { kind: "agent:create", name: "scout" } as const;
   const assistant = { kind: "assistant:create" } as const;

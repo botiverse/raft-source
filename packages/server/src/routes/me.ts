@@ -3,13 +3,14 @@ import type { Server as SocketServer } from "socket.io";
 import { currentDate } from "@botiverse/raft-shared";
 import { accountSettingChanges } from "../services/notifications/accountSettingsEvents";
 import { accountSettingsForClient, isFollowedThreadRepliesSwitchOn } from "../services/notifications/followedThreadRepliesSwitch";
-import { badgeSnapshotBody, loadNotificationBadges } from "../services/notifications/badge";
+import { badgeBreakdownAttrs, badgeSnapshotBody, loadNotificationBadges, type BadgeLoadDetail } from "../services/notifications/badge";
 import * as notificationSettings from "../services/notifications/settings";
 import { listAccountAppLogins, revokeAccountAppLogin } from "../services/oauthAccountLogin";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
+import { addTraceEvent } from "../tracing/semanticTrace";
 
 // The signed-in user's own account-level state. Mounted under /api/me with
 // requireAuth + requireVerified (no server context).
@@ -31,7 +32,21 @@ meRouter.get("/badge", async (req, res) => {
   }
   try {
     const userId = req.userId!;
-    const badge = (await loadNotificationBadges([userId])).get(userId);
+    let detail: BadgeLoadDetail = {};
+    let progress: number | undefined;
+    const badge = (await loadNotificationBadges([userId], undefined, (_userId, _badge, loaded) => { detail = loaded; }, {
+      observeBadgeProgress: (seq) => { progress = seq; },
+    })).get(userId);
+    // Telemetry only: the same breakdown attributes as the alert push
+    // (badge_path=reconcile), so a reconcile that lowers an alert's badge
+    // shows which term moved.
+    addTraceEvent("notification.badge.reconcile", {
+      badge_unavailable: badge === undefined,
+      ...(badge ? { badge_version: badge.computedAt, badge_total: badge.total } : {}),
+      ...(detail.omittedReason !== undefined ? { badge_omitted_reason: detail.omittedReason } : {}),
+      ...badgeBreakdownAttrs("reconcile", detail.breakdown),
+      ...(progress !== undefined ? { rw_progress_lower_bound: progress } : {}),
+    });
     if (badge === undefined) {
       // RisingWave unreadable: no number rather than a wrong one; the client keeps its own.
       res.status(503).json({ code: "badge_unavailable", error: "The badge cannot be read right now." });

@@ -3173,6 +3173,42 @@ test("RFC 082: a Slack body edit writes one message change row in its conversati
   assert.equal((await messageChangeRows(fixture, rootId)).length, 1);
 });
 
+async function inboxRowChangeRows(fixture: Awaited<ReturnType<typeof seedFixture>>) {
+  const result = await fixture.db.execute(sql`
+    SELECT scope_id::text AS scope_id, parent_id::text AS parent_id, entity_id
+    FROM public.change_log WHERE entity = 'inbox_row' AND scope_kind = 'channel' ORDER BY seq`);
+  return result.rows;
+}
+
+test("#triage:#859: a Slack body edit logs the Activity rows that may show it (inbox_row): its conversation's, and the thread opened on an edited root (its parent preview)", async () => {
+  const fixture = await seedFixture("public", "slack");
+  await enqueue(fixture, "root", payload(fixture, "root-id"));
+  await process(fixture, dependencies(fixture));
+  await enqueue(fixture, "reply", payload(fixture, "reply-id", "root-id"));
+  await process(fixture, dependencies(fixture));
+  const links = await fixture.db.select().from(externalMessageLinks);
+  const replyId = links.find((link) => link.providerMessageId === "reply-id")!.raftMessageId;
+  const [reply] = await fixture.db.select().from(messages).where(eq(messages.id, replyId));
+  assert.notEqual(reply.channelId, fixture.channel.id, "control: the reply opened a thread");
+  assert.deepEqual(await inboxRowChangeRows(fixture), [], "control: new messages log none (the message arm reads them)");
+
+  await enqueue(fixture, "edit-root", editPayload(fixture, "root-id", "1785758400.000002", "edited root"));
+  assert.equal((await process(fixture, dependencies(fixture))).kind, "committed");
+  assert.deepEqual(await inboxRowChangeRows(fixture), [
+    { scope_id: fixture.channel.id, parent_id: null, entity_id: fixture.channel.id },
+    { scope_id: reply.channelId, parent_id: fixture.channel.id, entity_id: reply.channelId },
+  ]);
+  await enqueue(fixture, "edit-reply", editPayload(fixture, "reply-id", "1785758400.000003", "edited reply", "root-id"));
+  assert.equal((await process(fixture, dependencies(fixture))).kind, "committed");
+  assert.deepEqual((await inboxRowChangeRows(fixture)).slice(2), [
+    { scope_id: reply.channelId, parent_id: fixture.channel.id, entity_id: reply.channelId },
+  ], "a reply (no thread of its own): its thread's row only");
+  // A metadata-only change (the same body) changes no row.
+  await enqueue(fixture, "edit-root-same", editPayload(fixture, "root-id", "1785758400.000004", "edited root"));
+  assert.equal((await process(fixture, dependencies(fixture))).kind, "duplicate");
+  assert.equal((await inboxRowChangeRows(fixture)).length, 3);
+});
+
 test("RFC 082: a Slack edit leaves a message card alone", async () => {
   const fixture = await seedFixture("public", "slack");
   await enqueue(fixture, "original", payload(fixture, "card-id"));
@@ -3713,6 +3749,9 @@ test("a single unrecognized raw event does not block delivery of the surrounding
     .where(eq(slackVerifiedIngressEvents.providerEventId, "Ev_BAD"));
   assert.equal(held[0]?.state, "held");
   assert.ok(held[0]?.encryptedPayload);
+  assert.deepEqual(held[0]?.outcomeDetail, { schema: "slack-ingress-outcome.v1", rule: "unsupported_event_format",
+    eventType: "message", subtype: "future_format", innerSubtype: null, actorKind: "person" },
+  "the receipt says what was isolated and why, without its body");
 });
 
 test.each(["invalid_json", "invalid_envelope", "key_unavailable"] as const)("normalized event recovery distinguishes %s", async (corruption) => {

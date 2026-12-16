@@ -417,7 +417,7 @@ export type VoiceDictationV2PermitIssued = {
  * - `400` `invalid_request` -> invalid `language` type/length, invalid `channelId`, unsupported `v` or `mode`, `mode: "http"` without `v: 2`, `reusable: true` without `v: 2` / with `mode: "http"` / with per-utterance context (`channelId`, `draftBefore`, `draftAfter`, `contactHints`), or unexpected body fields (strict object); unsupported language strings are silently ignored rather than 400 (#raft-feature-flag:#35)
  * - `404` `voice_dictation_disabled` -> `voice_dictation_v1` flag is off OR caller is a guest
  *   (intentionally unified so guests cannot probe feature availability)
- * - `404` `voice_dictation_http_fallback_disabled` -> `mode: "http"` requested while `dictation_http_fallback_v0` is off, missing, kill-switched, or errored (distinct from `voice_dictation_disabled` so clients only abandon fallback and never hide the dictation button; #wg-live:#42)
+ * - `404` `voice_dictation_http_fallback_disabled` -> no longer sent: `mode: "http"` is always accepted on `v: 2` (subject to the rules above). Kept in the union so clients that still handle it (only abandon fallback, never hide the dictation button; #wg-live:#42) stay valid
  * - `404` `voice_dictation_reusable_disabled` -> `reusable: true` requested while `dictation_reusable_permit_v0` is off, missing, kill-switched, or errored (distinct from `voice_dictation_disabled` so clients smoothly fall back to single-use `v: 2` permits and never hide the dictation button; #wg-live:#62)
  * - `429` `dictation_rate_limited` -> burst guard exceeded (`10 / 60 s`); includes `Retry-After` + `retryAfterSeconds`
  * - `429` `dictation_quota_exceeded` -> daily UTC limit reached:

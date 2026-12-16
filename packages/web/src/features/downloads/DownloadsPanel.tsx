@@ -32,7 +32,7 @@ import { downloadAttachmentById } from "../../components/message/downloadAttachm
 import Tooltip from "../../components/ui/Tooltip";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { getDesktopBridge } from "../../utils/desktopBridge";
-import { desktopDownloads } from "../../utils/desktopDownloads";
+import { desktopDownloads, revealDownload } from "../../utils/desktopDownloads";
 import { attachmentIdOfKey, closeDownloadsPanel, useDownloadsPanel } from "./downloadsPanelStore";
 
 // The Downloads panel (#triage:#786, as Slack's and the browsers' downloads lists): every file Raft Desktop saved or
@@ -73,7 +73,10 @@ function DownloadRow({ entry }: { entry: DesktopDownloadEntry }) {
 
   const cancel = useCallback(() => downloads?.cancel?.(entry.id), [downloads, entry.id]);
   const open = useCallback(() => void downloads?.open(entry.id), [downloads, entry.id]);
-  const show = useCallback(() => downloads?.showInFolder(entry.id), [downloads, entry.id]);
+  // Not silent when the file is gone (#customer-support:#294): revealDownload says so.
+  const show = useCallback(() => {
+    if (downloads) void revealDownload(downloads, entry.id);
+  }, [downloads, entry.id]);
   const clear = useCallback(() => downloads?.clear?.(entry.id), [downloads, entry.id]);
   // The attachment's address is asked of this page's server: one saved from another server's page (the list is the
   // window's) may not be found here, and then downloadAttachmentById's own "Couldn't download" toast says so.

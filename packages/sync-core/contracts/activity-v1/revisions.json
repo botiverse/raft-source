@@ -11,6 +11,11 @@
       "revision": 3,
       "sourceSha256": "1cbe55c751b86871408f84e9c98c7fcbe2dcd7b02214b64d66de574c8f72b263",
       "change": "Retire the unused Activity snapshot/difference HTTP operations with the Web sync-core cutover path. Existing inbox, read-all and Done operations and binding model shapes are unchanged."
+    },
+    {
+      "revision": 4,
+      "sourceSha256": "8bcdb16f6ee23d7c306dd198d5be654fd15fc8305f0459040468de7b9ad555e2",
+      "change": "read-all (inbox and channel) and Done (inbox and thread) may answer 429 read_mutation_busy (V1TooManyRequestsResponse, the refusal envelope with retryAfterSeconds) when the caller already has the server's per-person cap of read writes in flight (#triage:#824). A new response variant: a binding built earlier does not know the status."
     }
   ]
 }

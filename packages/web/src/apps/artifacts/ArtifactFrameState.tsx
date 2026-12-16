@@ -1,14 +1,13 @@
 import type { HelperText } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { ArrowUpRight, Clock, FileX, LogIn, RefreshCw, ShieldOff } from "lucide-react";
+import { Clock, FileX, LogIn, RefreshCw, ShieldOff, WifiOff } from "lucide-react";
 import { Button, helperText } from "@botiverse/raft-ui";
 
 import EmptyState from "../../components/ui/EmptyState";
 import { ArtifactDownloadButton } from "./ArtifactDownloadButton";
 import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
 import type { ViewState } from "./ArtifactFrame";
-import { artifactOpenLabelId } from "./artifactWindow";
 
 /**
  * A state ArtifactFrame shows in place of the page: icon, title, and a helper line only where it names a way
@@ -25,10 +24,9 @@ export function FrameState({ testId, icon, title, description, action }: { testI
 }
 
 /** Fallback / error view rendered by ArtifactFrame when the frame is not locating or ready. */
-export function ArtifactFrameFallback({ state, retry, openInTab, onDownload, onOpenInRaft }: {
+export function ArtifactFrameFallback({ state, retry, onDownload, onOpenInRaft }: {
   state: Exclude<ViewState, { status: "locating" | "ready" }>;
   retry: () => void;
-  openInTab: () => void;
   onDownload?: ArtifactDownloadAction;
   onOpenInRaft?: () => void;
 }) {
@@ -43,12 +41,16 @@ export function ArtifactFrameFallback({ state, retry, openInTab, onDownload, onO
   if (state.status === "fallback") {
     switch (state.kind) {
       case "needs-tab":
+        // Porthole's `framing`: the frame loaded but its page never spoke (a network or a proxy
+        // answered in its place). A new tab doesn't help there, and Raft Desktop would open it in
+        // the app again (#customer-support:#354): a retry asks for a new frame from the start.
         return (
           <FrameState
             testId="artifact-frame-needs-tab"
-            icon={<ArrowUpRight size={36} />}
-            title={formatMessage({ id: "artifacts.frame.needsTabTitle" })}
-            action={action(formatMessage({ id: artifactOpenLabelId("artifacts.frame.openInNewTab") }), <ArrowUpRight />, openInTab, "artifact-frame-open-tab")}
+            icon={<WifiOff size={36} />}
+            title={formatMessage({ id: "artifacts.frame.blockedTitle" })}
+            description={helperText(formatMessage({ id: "artifacts.frame.blockedHelp" }), { why: "recovery", about: "artifact preview" })}
+            action={retryAction}
           />
         );
       case "denied":

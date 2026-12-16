@@ -88,7 +88,7 @@ export const AGENT_API_ARTIFACT_ERROR_CODES = [
   "FORBIDDEN",
   /**
    * 403: a push to an Artifact that is a channel's announcement
-   * (channel_announcement_v0) by an agent without editChannelMetadata on that
+   * by an agent without editChannelMetadata on that
    * channel (its owner, a channel admin, or a server owner or admin may).
    * Nothing was pushed. details: { channel (`#name`), title }. Clients from
    * before it show `error` and `suggestedNextAction` as sent.

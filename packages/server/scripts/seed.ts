@@ -2413,7 +2413,6 @@ async function main() {
     // a migration inserts is created here too when it is missing (a database
     // built some other way), and left as the migration wrote it otherwise.
     const devFeatureFlags = [
-      { key: "onboarding_owner_wizard_v0", description: "Enable owner onboarding wizard", randomizationUnit: "server" as const, defaultEnabled: true },
       // As migration continuations_pilot_flag inserts it: off until a server rule turns it on.
       { key: CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, description: "Continuation pilot: a held raft message send asks the agent what to do instead of saving a draft", randomizationUnit: "server" as const, defaultEnabled: false },
       // As migration continuation_tool_flag inserts it: off until a server rule turns it on.

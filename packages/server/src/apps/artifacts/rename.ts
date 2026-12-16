@@ -16,7 +16,7 @@
 // task #160); each gets it the next time it wakes for something else. No
 // version is made and no read position moves.
 //
-// While the Artifact is a channel's announcement (channel_announcement_v0), a
+// While the Artifact is a channel's announcement, a
 // person's rename also needs the right to set that channel's announcement
 // (editChannelMetadata; Tenny, review of #13968), as an agent's push does
 // (announcement.ts): refused `channel_announcement` otherwise.

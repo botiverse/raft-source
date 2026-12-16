@@ -13,9 +13,18 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // Server, or was kept there because the new one fails a handle rule there
   // (#proj-apps:#160, appBotIdentitySync.ts; reason: reserved,
   // assistant_reserved, agent, alias, person, confusable). Written by the system for
-  // each Server the App's bots live on.
+  // each Server the App's bots live on. Both also carry the display name
+  // (previousDisplayName, displayName, and wantedDisplayName /
+  // displayNameReason when it was kept, as below); their outcome is the
+  // handle's alone.
   "app.bot_handle_changed",
   "app.bot_handle_kept",
+  // The bot's display name followed its App's new name on the event's Server,
+  // or was kept there because the new one looks like a member person's name or
+  // handle there, or another live agent's (#proj-apps:#165; displayNameReason:
+  // person, agent). Written by the system, when the handle row above is not.
+  "app.bot_name_changed",
+  "app.bot_name_kept",
   "app.owner_transferred",
   // App Admin moved the App's home Server (public.app_admin_move_home_server,
   // human Botiverse owner/admin only): one event on each of the two Servers.
@@ -45,6 +54,12 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "app.link_card_actions_withdrawn",
   "app.link_card_actions_on",
   "app.link_card_actions_off",
+  // #proj-apps:#169: a human owner or admin let one of the Server's own Apps
+  // reach private addresses at its exact origin, inside the address ranges
+  // they wrote, for agents on the Server's self-hosted Computers (set or
+  // changed), or removed that (services/appPrivateNetworkGrants.ts).
+  "app.private_network_access_set",
+  "app.private_network_access_removed",
   // RFC 086 §5.2: the public key card SecretInputs are sealed to, set or
   // removed with the App's own credential (appCardEncryptionKeyService.ts);
   // removed by the system only with a registration another App took over.
@@ -467,8 +482,10 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "app.updated": ["changedFields", "clientKey", "appType", "linkPreview", "reason", "takeover", "origin"],
   // RFC 084 §4: clientKey is the new id; previousKeyKept says the old one stayed an alias.
   "app.client_key_changed": ["clientKey", "previousClientKey", "newClientKey", "previousKeyKept"],
-  "app.bot_handle_changed": ["clientKey", "installationId", "previousHandle", "handle"],
-  "app.bot_handle_kept": ["clientKey", "installationId", "previousHandle", "handle", "wantedHandle", "reason"],
+  "app.bot_handle_changed": ["clientKey", "installationId", "previousHandle", "handle", "previousDisplayName", "displayName", "wantedDisplayName", "displayNameReason"],
+  "app.bot_handle_kept": ["clientKey", "installationId", "previousHandle", "handle", "wantedHandle", "reason", "previousDisplayName", "displayName", "wantedDisplayName", "displayNameReason"],
+  "app.bot_name_changed": ["clientKey", "installationId", "previousHandle", "handle", "previousDisplayName", "displayName"],
+  "app.bot_name_kept": ["clientKey", "installationId", "previousHandle", "handle", "previousDisplayName", "displayName", "wantedDisplayName", "displayNameReason"],
   "app.owner_transferred": ["clientKey", "previousOwnerType", "previousOwnerId", "nextOwnerType", "nextOwnerId", "recovery", "ownershipOutcome", "actorAuthority"],
   // The home move (#proj-apps:#90): both Servers, the old home's installation choice, the manager
   // fields before and after, the maintainer rows revoked, the reason and the preview's fingerprint.
@@ -493,6 +510,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "app.link_card_actions_withdrawn": ["clientKey", "actionEndpoint"],
   "app.link_card_actions_on": ["clientKey"],
   "app.link_card_actions_off": ["clientKey"],
+  // origin and addressRanges as set (previous*: what they replaced, absent on the first set).
+  "app.private_network_access_set": ["clientKey", "origin", "addressRanges", "previousOrigin", "previousAddressRanges", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "app.private_network_access_removed": ["clientKey", "origin", "addressRanges", ...SERVER_AUDIT_CONTEXT_KEYS],
   "app.card_encryption_key_set": ["clientKey", "kid", "previousKid"],
   // reason: removed (by the App), registration_deleted (by the App), taken_over (system).
   "app.card_encryption_key_removed": ["clientKey", "kid", "reason"],
@@ -807,6 +827,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "app.client_key_changed": "registration",
   "app.bot_handle_changed": "registration",
   "app.bot_handle_kept": "registration",
+  "app.bot_name_changed": "registration",
+  "app.bot_name_kept": "registration",
   "app.owner_transferred": "registration",
   "app.home_server_moved": "registration",
   "app.release_note_approved": "registration",
@@ -827,6 +849,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "app.link_card_actions_withdrawn": "revocation",
   "app.link_card_actions_on": "registration",
   "app.link_card_actions_off": "revocation",
+  "app.private_network_access_set": "registration",
+  "app.private_network_access_removed": "revocation",
   "app.card_encryption_key_set": "registration",
   "app.card_encryption_key_removed": "revocation",
   "app.server_vouched": "membership",

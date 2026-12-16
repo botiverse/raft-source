@@ -8,7 +8,6 @@ import {
 import {
   agentVoiceCallFeedbackRequestSchema,
   VOICE_FEEDBACK_NOTE_MAX_CHARS,
-  VOICE_FEEDBACK_SAMPLE_TEXT_MAX_CHARS,
   VOICE_STREAM_URL_SOURCES,
   voiceDictationFeedbackRequestSchema,
 } from "./voiceFeedback";
@@ -33,13 +32,14 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
       },
     });
     expect(parsed.success).toBe(true);
+    expect(parsed.success && "sample" in parsed.data ? parsed.data.sample : undefined).toBeUndefined();
     expect(voiceDictationFeedbackRequestSchema.safeParse({
       sessionId: "jti_0123456789abcdef",
       clientMetrics: { usedFallback: "true" },
     }).success).toBe(false);
   });
 
-  it("accepts explicit bad dictation feedback with opt-in sample consent", () => {
+  it("accepts explicit bad dictation feedback and tolerates a legacy sample field of any shape", () => {
     const parsed = voiceDictationFeedbackRequestSchema.safeParse({
       sessionId: "jti_0123456789abcdef",
       rating: "bad",
@@ -53,9 +53,14 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
       },
     });
     expect(parsed.success).toBe(true);
+    expect(voiceDictationFeedbackRequestSchema.safeParse({
+      sessionId: "jti_1",
+      rating: "bad",
+      sample: { consent: false, raw: "x".repeat(5000), refined: "Hello." },
+    }).success).toBe(true);
   });
 
-  it("rejects empty dictation feedback, spoofed server fields, invalid consent, and oversized payloads", () => {
+  it("rejects empty dictation feedback, spoofed server fields, and oversized payloads", () => {
     // Missing both rating and clientMetrics
     expect(voiceDictationFeedbackRequestSchema.safeParse({
       sessionId: "jti_1",
@@ -75,31 +80,12 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
       },
     }).success).toBe(false);
 
-    // Sample consent must be literal true
-    expect(voiceDictationFeedbackRequestSchema.safeParse({
-      sessionId: "jti_1",
-      rating: "bad",
-      sample: {
-        consent: false,
-        raw: "hello",
-        refined: "Hello.",
-      },
-    }).success).toBe(false);
 
-    // Bounded note and sample lengths + closed tag enum
+    // Bounded note length + closed tag enum
     expect(voiceDictationFeedbackRequestSchema.safeParse({
       sessionId: "jti_1",
       rating: "bad",
       note: "x".repeat(VOICE_FEEDBACK_NOTE_MAX_CHARS + 1),
-    }).success).toBe(false);
-    expect(voiceDictationFeedbackRequestSchema.safeParse({
-      sessionId: "jti_1",
-      rating: "bad",
-      sample: {
-        consent: true,
-        raw: "x".repeat(VOICE_FEEDBACK_SAMPLE_TEXT_MAX_CHARS + 1),
-        refined: "ok",
-      },
     }).success).toBe(false);
     expect(voiceDictationFeedbackRequestSchema.safeParse({
       sessionId: "jti_1",

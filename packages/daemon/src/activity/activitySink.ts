@@ -14,6 +14,7 @@ import type {
   AgentActivityDetailKind,
   AgentWaitNoticeDiagnostic,
   CredentialHoldActivityDiagnostic,
+  RaftCredentialHoldActivityDiagnostic,
   AgentActivityKind,
   DeliveryHoldActivityDiagnostic,
   DeliveryConsumptionActivityDiagnostic,
@@ -79,6 +80,8 @@ export interface ActivityFact {
    * credential-invalid held notice; every other frame omits it.
    */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: on every idle frame while the agent's Raft credential is refused and could not be renewed. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
 }
 
 /** The last known activity, re-sent by a heartbeat or a probe reply. */
@@ -93,6 +96,8 @@ export interface ActivitySnapshot {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: a re-sent held notice carries its reason too. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: so does a re-sent idle status of a refused Raft credential. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
   /**
    * #proj-runtime:#66: a probe reply re-stating a provider-limit error carries
    * its typed diagnostic, so the server keeps the error typed.
@@ -186,6 +191,7 @@ export class LegacyActivitySink implements ActivitySink {
       deliveryConsumption: fact.deliveryConsumption,
       toolStuck: fact.toolStuck,
       credentialHold: fact.credentialHold,
+      raftCredentialHold: fact.raftCredentialHold,
     });
     if (!sentDetailKind) return false;
     this.recordProduced(fact.agentId, fact.activityKind, fact.detail, sentDetailKind, fact.entries, producer, fact.launchId, clientSeq, producerFactId, false);
@@ -218,6 +224,7 @@ export class LegacyActivitySink implements ActivitySink {
       isHeartbeat: true,
       toolStuck: snapshot.toolStuck,
       credentialHold: snapshot.credentialHold,
+      raftCredentialHold: snapshot.raftCredentialHold,
     });
     this.recordProduced(snapshot.agentId, snapshot.activityKind, snapshot.detail, snapshot.detailKind, [], producer, snapshot.launchId, clientSeq, producerFactId, true);
   }
@@ -246,6 +253,7 @@ export class LegacyActivitySink implements ActivitySink {
       runtimeError: snapshot.runtimeError,
       toolStuck: snapshot.toolStuck,
       credentialHold: snapshot.credentialHold,
+      raftCredentialHold: snapshot.raftCredentialHold,
     });
     this.recordProduced(snapshot.agentId, snapshot.activityKind, snapshot.detail, snapshot.detailKind, [], producer, snapshot.launchId, clientSeq, producerFactId, false);
   }

@@ -30,7 +30,7 @@
 // process installs the renewer (`installRunnerCredentialRenewer`).
 
 import { createHash } from "node:crypto";
-import type { RefusalCode } from "@botiverse/raft-shared";
+import type { RaftCredentialHoldActivityDiagnostic, RefusalCode } from "@botiverse/raft-shared";
 
 /** 401 code of an expired agent key (server: AGENT_CREDENTIAL_EXPIRED_CODE). */
 export const AGENT_CREDENTIAL_EXPIRED_CODE = "agent_credential_expired";
@@ -189,6 +189,12 @@ export type RunnerCredentialRenewerDeps = {
    * was shown. Asked again with each later refused request until it is.
    */
   showRefusedNotice?: (agentId: string, launchId: string | null, text: string) => boolean;
+  /**
+   * #proj-o11y:#47: a key whose notice was shown is taken again: say the
+   * agent's idle status again without it (AgentLifecycleHost.clearAgentCredentialRefusedNotice),
+   * so the page does not keep showing the refusal until the agent's next turn.
+   */
+  clearRefusedNotice?: (agentId: string, launchId: string | null) => void;
   now?: () => number;
   random?: () => number;
 };
@@ -481,6 +487,39 @@ export function refusedRunnerCredentialResponse(key: string): Response | null {
   });
 }
 
+/**
+ * #proj-o11y:#47: the typed hold an idle status of the launch holding `key`
+ * (its first key: the current one of its lineage is looked up) carries while
+ * that key is refused for good and nothing new could be had: from the first
+ * refusal until a request with it is taken again, or the launch ends (a new
+ * launch holds a new key). Null otherwise. Only the refusal's code: never any
+ * part of the key.
+ */
+export function refusedRunnerCredentialHold(key: string | null | undefined): RaftCredentialHoldActivityDiagnostic | null {
+  if (!key || refusedKeys.size === 0) return null;
+  const refused = refusedKeys.get(keyHash(currentRunnerCredentialKey(key)));
+  if (!refused) return null;
+  const code = refused.code === AGENT_CREDENTIAL_REVOKED_CODE
+    ? "revoked"
+    : refused.code === AGENT_CREDENTIAL_UNKNOWN_CODE
+      ? "unknown"
+      : refused.code === AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE
+        ? "refusals_limited"
+        : null;
+  return { reason: "raft_credential_refused", ...(code ? { code } : {}) };
+}
+
+/** The idle status text of `refusedRunnerCredentialHold`'s hold (agentCredentialRefusedNoticeText of its server code). */
+export function refusedRunnerCredentialHoldText(hold: RaftCredentialHoldActivityDiagnostic): string {
+  return agentCredentialRefusedNoticeText(
+    hold.code === "revoked"
+      ? AGENT_CREDENTIAL_REVOKED_CODE
+      : hold.code === "unknown"
+        ? AGENT_CREDENTIAL_UNKNOWN_CODE
+        : AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE,
+  );
+}
+
 /** Whether `key` is answered locally as refused right now (a sender that would only retry may wait instead). */
 export function isRunnerCredentialRefused(key: string): boolean {
   const refused = refusedKeys.size > 0 ? refusedKeys.get(keyHash(key)) : undefined;
@@ -532,6 +571,13 @@ export function agentCredentialRefusedNoticeText(code: string): string {
   return `Can't reach Raft: this agent's Raft credential ${why}, and this Computer could not get it a new one. Restart the agent.`;
 }
 
+/** Whether `text` is one of agentCredentialRefusedNoticeText's (a host clears only its own notice). */
+export function isAgentCredentialRefusedNoticeText(text: string): boolean {
+  return text === agentCredentialRefusedNoticeText(AGENT_CREDENTIAL_REVOKED_CODE)
+    || text === agentCredentialRefusedNoticeText(AGENT_CREDENTIAL_UNKNOWN_CODE)
+    || text === agentCredentialRefusedNoticeText(AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE);
+}
+
 function showRefusedNotice(entry: RefusedKey): void {
   const deps = renewer;
   if (!deps?.showRefusedNotice || !entry.agentId) return;
@@ -554,7 +600,23 @@ function showRefusedNotice(entry: RefusedKey): void {
 /** A check (or any request) the server took with `key`: it is no longer refused. */
 function noteRunnerCredentialAccepted(key: string, response: Response): void {
   if (refusedKeys.size === 0 || response.status === 401 || response.status === 429) return;
-  refusedKeys.delete(keyHash(key));
+  const hash = keyHash(key);
+  const entry = refusedKeys.get(hash);
+  if (!entry) return;
+  refusedKeys.delete(hash);
+  const deps = renewer;
+  if (!entry.noticeShown || !entry.agentId || !deps?.clearRefusedNotice) return;
+  try {
+    deps.clearRefusedNotice(entry.agentId, entry.launchId);
+  } catch {
+    // The next idle status drops it anyway.
+  }
+  deps.recordEvent("daemon.runner_credential.refused", {
+    agentId: entry.agentId,
+    ...(entry.launchId ? { launchId: entry.launchId } : {}),
+    outcome: "notice_cleared",
+    refusal_code: entry.code,
+  }, "ok");
 }
 
 function launchIdOfKey(key: string): string | undefined {

@@ -31,7 +31,7 @@ test("Activity filter menu places Tasks and Artifacts in a dedicated 3rd object-
     { choice: "all" },
     { choice: "unread" },
     { choice: "mentions" },
-    { choice: "toAnswer", flagged: true },
+    { choice: "toAnswer" },
     { choice: "pinned", separated: true },
     { choice: "saved" },
     { choice: "tasks", separated: true },

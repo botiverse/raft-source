@@ -1,0 +1,688 @@
+{
+  "contract": "task-status.v1",
+  "cases": [
+    {
+      "name": "done by an agent",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      },
+      "english": "✅ Ada moved #7 \"Plan the DB migration\" to Done"
+    },
+    {
+      "name": "todo",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "todo",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "todo",
+        "title": "Plan the DB migration"
+      },
+      "english": "📝 Ada moved #7 \"Plan the DB migration\" to Todo"
+    },
+    {
+      "name": "in progress by a person",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "user",
+          "id": "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e",
+          "fallback": "Bob"
+        },
+        "status": "in_progress",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "user",
+          "id": "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e",
+          "fallback": "Bob"
+        },
+        "status": "in_progress",
+        "title": "Plan the DB migration"
+      },
+      "english": "🔄 Bob moved #7 \"Plan the DB migration\" to In Progress"
+    },
+    {
+      "name": "in review",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "in_review",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "in_review",
+        "title": "Plan the DB migration"
+      },
+      "english": "👀 Ada moved #7 \"Plan the DB migration\" to In Review"
+    },
+    {
+      "name": "closed",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "closed",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "closed",
+        "title": "Plan the DB migration"
+      },
+      "english": "🚫 Ada moved #7 \"Plan the DB migration\" to Closed"
+    },
+    {
+      "name": "backlog without a reason",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration"
+      },
+      "english": "Ada moved #7 to Backlog"
+    },
+    {
+      "name": "backlog with a reason",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration",
+        "backlogReason": "waits for the server-side record"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration",
+        "backlogReason": "waits for the server-side record"
+      },
+      "english": "Ada moved #7 to Backlog: waits for the server-side record"
+    },
+    {
+      "name": "actor with a serverId",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada",
+          "serverId": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada",
+          "serverId": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      },
+      "english": "✅ Ada moved #7 \"Plan the DB migration\" to Done"
+    },
+    {
+      "name": "unknown keys are ignored",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration",
+        "foldKey": "x",
+        "future": {
+          "a": 1
+        }
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      },
+      "english": "✅ Ada moved #7 \"Plan the DB migration\" to Done"
+    },
+    {
+      "name": "names and titles in any script are data",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "user",
+          "id": "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e",
+          "fallback": "小明"
+        },
+        "status": "done",
+        "title": "迁移数据库"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "user",
+          "id": "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e",
+          "fallback": "小明"
+        },
+        "status": "done",
+        "title": "迁移数据库"
+      },
+      "english": "✅ 小明 moved #7 \"迁移数据库\" to Done"
+    },
+    {
+      "name": "title at its bound (500 code points, astral)",
+      "verdict": "accept",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      },
+      "parsed": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      },
+      "english": "✅ Ada moved #7 \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\" to Done"
+    },
+    {
+      "name": "another kind",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-amend",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "another version",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 2,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "no version",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "a status this version does not name",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "cancelled",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "status in another spelling",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "Done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "taskNumber zero",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 0,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "taskNumber not an integer",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7.5,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "taskNumber as a string",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": "7",
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor as a bare name",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": "Ada",
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor of another kind",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "channel",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor id in uppercase",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3F2A1C4E-5B6D-4E7F-8A9B-0C1D2E3F4A5B",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor without a fallback",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor with a blank fallback",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "  "
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "actor fallback past its bound",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        "status": "done",
+        "title": "Plan the DB migration"
+      }
+    },
+    {
+      "name": "title missing",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done"
+      }
+    },
+    {
+      "name": "title blank",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": " "
+      }
+    },
+    {
+      "name": "title past its bound",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    },
+    {
+      "name": "title with a line break",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "one\ntwo"
+      }
+    },
+    {
+      "name": "backlog reason on another status",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "done",
+        "title": "Plan the DB migration",
+        "backlogReason": "later"
+      }
+    },
+    {
+      "name": "backlog reason past its bound",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration",
+        "backlogReason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    },
+    {
+      "name": "backlog reason blank",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration",
+        "backlogReason": ""
+      }
+    },
+    {
+      "name": "backlog reason with a line break",
+      "verdict": "refuse",
+      "metadata": {
+        "kind": "task-status",
+        "version": 1,
+        "taskNumber": 7,
+        "actor": {
+          "kind": "agent",
+          "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "fallback": "Ada"
+        },
+        "status": "backlog",
+        "title": "Plan the DB migration",
+        "backlogReason": "one\ntwo"
+      }
+    },
+    {
+      "name": "not an object",
+      "verdict": "refuse",
+      "metadata": [
+        "task-status"
+      ]
+    }
+  ]
+}

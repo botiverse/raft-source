@@ -19,6 +19,7 @@ import { messageReactionApps } from "../apps/firstPartyApps";
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { enqueueExternalReactionAggregateTransition } from "./externalReactionCommandRuntime";
 import { appNoticeOutbox } from "./firstPartyAppHost";
+import { logMessageChangedById } from "./messageChangeLog";
 import type { SystemAppAgentEventDeliverer } from "./systemAppAgentEvents";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 
@@ -432,6 +433,9 @@ function mutateMessageReactionInTransaction(input: {
       : await readDiscussionVersion(tx, input.messageId, input.emoji);
 
     if (changed) {
+      // RFC 082 §4.4: a client that was away reads the new reaction state
+      // through sync (one `message` change row, in this transaction).
+      await logMessageChangedById(tx, input.messageId);
       const localAggregateCount = input.operation === "add"
         ? aggregateBefore + 1
         : Math.max(0, aggregateBefore - 1);

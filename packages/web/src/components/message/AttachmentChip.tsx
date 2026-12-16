@@ -103,7 +103,7 @@ export function AttachmentChip({
   const primaryClick = primaryIsDownload && downloading && cancel
     ? cancel
     : primaryIsDownload && showSaved
-      ? () => (saved.openable ? void openSavedDownload(key) : showSavedDownloadInFolder(key))
+      ? () => (saved.openable ? void openSavedDownload(key) : void showSavedDownloadInFolder(key))
       : onClick;
   const primaryLabel = primaryIsDownload && downloading && cancel
     ? cancelLabel
@@ -133,13 +133,13 @@ export function AttachmentChip({
     event.preventDefault();
     event.stopPropagation();
     if (downloading && cancel) cancel();
-    else if (saved && !downloading) showSavedDownloadInFolder(key);
+    else if (saved && !downloading) void showSavedDownloadInFolder(key);
     else secondaryDownload?.onClick();
   }, [secondaryDownload, downloading, cancel, saved, key]);
   const handleShowSavedInFolder = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    showSavedDownloadInFolder(key);
+    void showSavedDownloadInFolder(key);
   }, [key]);
   // An openable saved file: the card opens it, and Show in folder is its own button where the Download mark was.
   // Drawn over the card's meta row as a sibling, never inside it (the card is a button), as the menu is; left of the

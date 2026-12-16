@@ -43,7 +43,6 @@ export function MarketplaceListingDetail({
   canManage,
   serverId,
   serverName,
-  promptTextConsent,
   saving,
   errorBanner,
   botHint,
@@ -57,7 +56,6 @@ export function MarketplaceListingDetail({
   canManage: boolean;
   serverId: string | undefined;
   serverName: string;
-  promptTextConsent: boolean;
   /** Its add or removal is running. */
   saving: boolean;
   errorBanner: ReactNode;
@@ -89,7 +87,7 @@ export function MarketplaceListingDetail({
     [canAdd, installWithBot, listing.bot],
   );
   // Exactly what Add sends as expected_text_revision_id: the App's live text, as agents on this Server would get it.
-  const promptText = canAdd && promptTextConsent && listing.promptTextRevisionId ? (
+  const promptText = canAdd && listing.promptTextRevisionId ? (
     <Card render={<section />} data-testid="connected-app-detail-add-text">
       <CardHeader>
         <CardTitle>{formatMessage({ id: "appPromptText.title" })}</CardTitle>

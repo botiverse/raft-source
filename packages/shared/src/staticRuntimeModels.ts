@@ -39,6 +39,15 @@ export function hasStaticRuntimeModelSource(runtimeId: string): boolean {
 /** Effort levels every listed Claude Code model accepts (`claude --effort`); never `ultra`. */
 const CLAUDE_REASONING_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
+/**
+ * The model an agent created with runtime `codex` and no model is stored with
+ * (getDefaultModel: API, CLI and the legacy create route, which know nothing
+ * of the target Computer's Codex version). Not the catalog's first entry
+ * (GPT-6.3 Astra), which only Codex CLI >= 0.177.3 runs: keep this at GPT-6.2
+ * Sol until most Computers run Codex >= 0.177.3 (Tenny, #oar-raft:#112).
+ */
+export const CODEX_NO_MODEL_DEFAULT_MODEL = "gpt-6.2-sol";
+
 export const NON_BUILTIN_RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
   [EXTERNAL_AGENT_RUNTIME_ID]: [
     { id: EXTERNAL_AGENT_RUNTIME_MODEL, label: EXTERNAL_AGENT_RUNTIME_DISPLAY_NAME },
@@ -70,8 +79,23 @@ export const NON_BUILTIN_RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
   ],
   codex: [
     // Order and per-model reasoning metadata follow upstream Codex's bundled
-    // catalog (codex-rs/models-manager/models.json, rust-v0.169.1): picker
+    // catalog (codex-rs/models-manager/models.json, rust-v0.177.3): picker
     // priority, `default_reasoning_level`, `supported_reasoning_levels`.
+    // GPT-6.3 Astra is first, as upstream: only Codex CLI >= 0.177.3 lists it
+    // (the 0.177.0/0.177.1 catalogs lack it), and the suggested Codex version
+    // in @botiverse/oar/suggested-versions is 0.177.3 from OAR 0.149.0, so a
+    // Computer with an older Codex gets the upgrade hint for it. Pickers offer
+    // it first only where the Computer's live list has it; an agent created
+    // with no model gets CODEX_NO_MODEL_DEFAULT_MODEL instead (below). Its
+    // `persistent` level (Codex's long-running mode) is offered as upstream
+    // lists it (xxchan, #oar-raft:#114).
+    {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      defaultReasoningEffort: "low",
+      verified: "launchable",
+    },
     {
       id: "gpt-6.2-sol",
       label: "GPT-6.2 Sol",
@@ -82,6 +106,13 @@ export const NON_BUILTIN_RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
     {
       id: "gpt-6.2-astra",
       label: "GPT-6.2 Astra",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      defaultReasoningEffort: "low",
+      verified: "launchable",
+    },
+    {
+      id: "gpt-6.1-terra",
+      label: "GPT-6.1 Terra",
       supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
       defaultReasoningEffort: "low",
       verified: "launchable",
@@ -265,6 +296,12 @@ export const NON_BUILTIN_RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
   // models and optional effort levels come from the Computer's `devin acp`.
   // "default" passes no model so Devin starts on its own configured default.
   devin: [
+    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
+  ],
+  // MiniMax Code (OAR-only, flag-gated behind agent_runtime_oar_minimax_code):
+  // OAR 0.150 lists no models for it, so this is the whole list; "default"
+  // passes no model so mcode starts on its own configured model.
+  "minimax-code": [
     { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
   ],
 };

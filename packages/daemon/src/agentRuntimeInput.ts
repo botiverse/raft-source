@@ -39,6 +39,7 @@ import {
   parseAgentTaskRef,
   RAFT_HINTS,
   formatAgentMessageCardBlock,
+  formatAgentMessageUiLine,
   formatUtcTimestamp,
   formatProducerFactLineageBracket,
   formatSenderHandleText,
@@ -459,7 +460,7 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
     if (options.shownTaskReplyHints.has(taskReplySuffix)) taskReplySuffix = "";
     else options.shownTaskReplyHints.add(taskReplySuffix);
   }
-  const under = `${formatAgentReplyAffordanceSuffix(message)}${formatAgentMessageCardBlock(message.message_card, message.content)}`;
+  const under = `${formatAgentReplyAffordanceSuffix(message)}${formatAgentMessageCardBlock(message.message_card, message.content)}${formatAgentMessageUiLine(message.message_ui)}`;
   let body: string;
   // The lineage line of the new writing: the very last line under the message (set below).
   let lineageLine = "";
@@ -485,9 +486,9 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
       replyRef: taskReplySuffix ? formatAgentMessageTaskRef(message) : null,
     });
     const sender = formatSenderHandleText(message.sender_name, null, message.sender_timezone ?? null, message.sender_origin, message.external_sender, former);
-    // The card's text and the Worker's note are frames too, through the shared writer (agentMessageUnderFrames).
+    // The card's text, the generated view's marker and the Worker's note are frames too, through the shared writer (agentMessageUnderFrames).
     // The non-member notice comes after every frame: View Context ends a message at a `[Raft …]` line, so no frame may follow it.
-    const underFrames = agentMessageUnderFrames({ card: message.message_card, body: message.content, note: message.worker_note });
+    const underFrames = agentMessageUnderFrames({ card: message.message_card, ui: message.message_ui, body: message.content, note: message.worker_note });
     body = `${header.header} ${sender}: ${system ? formatAgentSystemBody(system) : indentAgentBodyContinuationLines(message.content)}${[...attached, ...underFrames].map((line) => `\n${line}`).join("")}${formatAgentReplyAffordanceSuffix(message)}`;
     if (lineageLegal) lineageLine = formatProducerFactLineageNote(lineageId);
   } else {
@@ -613,8 +614,8 @@ export function reportInboxPreviews(agentId: string, previewMessageIds: Readonly
 }
 
 /**
- * What the agent's config says about the wake-up notice. `inboxItems` is the
- * Server's `agent_inbox_items_v0` flag (AgentConfig, on `agent:start` and
+ * What the agent's config says about the wake-up notice. `inboxItems` is
+ * whether the Server has inbox items on (AgentConfig, on `agent:start` and
  * `server:features`); absent or false keeps today's notice byte for byte.
  */
 export type InboxUpdateRenderOptions = {

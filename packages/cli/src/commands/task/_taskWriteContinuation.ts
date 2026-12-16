@@ -8,10 +8,12 @@
 //   step("write")    the attempt already made (today's request, which came
 //                    back held), journaled as it is; nothing is sent again. A
 //                    held write applied nothing, so it is read-only.
-//   ask("fresh#1")   held: don't do it (a) or do it as it is (c), with a held
-//                    send's question and preview for the conversation the
-//                    write lands in (one renderer: heldSendContinuationAsk).
-//   step("write#2")  "as is": the identical request again. The Server stays
+//   ask("fresh#1")   held: don't do it (a) or do it as given (c). The question
+//                    opens with what was held ("Not assigned yet: …") and
+//                    shows a held send's preview for the conversation the
+//                    write lands in (heldTaskWriteContinuationAsk, over
+//                    heldSendContinuationAsk).
+//   step("write#2")  "as given": the identical request again. The Server stays
 //                    the gate: it lets the write through because its hold
 //                    marked the shown messages seen. Held again: ask again
 //                    (`fresh#2`), and so on.

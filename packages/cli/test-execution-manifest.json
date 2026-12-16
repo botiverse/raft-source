@@ -3,8 +3,8 @@
   "package": "@botiverse/raft",
   "runner": "vitest run",
   "testFileGlob": "src/**/*.test.ts",
-  "fileCount": 196,
-  "total": 2473,
+  "fileCount": 199,
+  "total": 2528,
   "files": [
     {
       "file": "src/agentApiNoBypass.test.ts",
@@ -311,13 +311,16 @@
     },
     {
       "file": "src/auth/managedTransport.test.ts",
-      "count": 13,
+      "count": 14,
       "cases": [
         {
           "name": "managed transport: a host-global CLI resolves the exact current-launch wrapper"
         },
         {
           "name": "managed transport: forwarding executes the wrapper instead of continuing with ambient profile"
+        },
+        {
+          "name": "managed transport: an error before the wrapper started is this CLI's error; one after it started says nothing, and the wrapper's status follows"
         },
         {
           "name": "managed transport: arbitrary or symlink transport directories fail closed"
@@ -557,7 +560,7 @@
     },
     {
       "file": "src/client.test.ts",
-      "count": 35,
+      "count": 36,
       "cases": [
         {
           "name": "ApiClient marks requests as slock CLI traffic"
@@ -588,6 +591,9 @@
         },
         {
           "name": "ApiClient keeps a binary route's JSON refusal body and its step, as the JSON path does"
+        },
+        {
+          "name": "an attachment object download that cannot connect names the storage host and layer in the command's error"
         },
         {
           "name": "ApiClient scrubs a signed object URL from attachment transport traces and errors"
@@ -710,7 +716,7 @@
     },
     {
       "file": "src/columnZeroGuard.test.ts",
-      "count": 178,
+      "count": 186,
       "cases": [
         {
           "name": "app action failure, typed nested error: the App's message: no hostile text starts a line"
@@ -1001,6 +1007,30 @@
           "name": "the card file is not a valid card (cardInvalid): a key the card file holds: no hostile text starts a line"
         },
         {
+          "name": "message send --ui, the view file cannot be read (loadUiFile): the path: no hostile text starts a line"
+        },
+        {
+          "name": "message send --ui, the Server refused the view (messageUiRefusal): the diagnostics of the check, on lines of their own: no hostile text starts a line"
+        },
+        {
+          "name": "message send --ui, the Server refused the view (messageUiRefusal): the Server's next step: no hostile text starts a line"
+        },
+        {
+          "name": "ui source: a line of the view's source: no hostile text starts a line"
+        },
+        {
+          "name": "ui source: the source's first and only line: no hostile text starts a line"
+        },
+        {
+          "name": "ui source: the message id the Server answered: no hostile text starts a line"
+        },
+        {
+          "name": "ui source --out: the message id the Server answered: no hostile text starts a line"
+        },
+        {
+          "name": "ui source --out: the file's path: no hostile text starts a line"
+        },
+        {
           "name": "task convert refused in two parts (the Server's next step): the caller's handle: no hostile text starts a line"
         },
         {
@@ -1196,7 +1226,7 @@
           "name": "a profile that cannot be read (RAFT_PROFILE in the env): the profile's name and path: no hostile text starts a line"
         },
         {
-          "name": "the CLI does not declare column-zero, at any version: declaring it is a change of its own"
+          "name": "the CLI declares column-zero exactly when no row here is open, and the exception it states names every passthrough command"
         },
         {
           "name": "the CLI keeps the Computer's two lines and adds no break: a refusal is printed as it comes, after `Error: `"
@@ -3578,10 +3608,13 @@
     },
     {
       "file": "src/commands/integration/invoke.test.ts",
-      "count": 136,
+      "count": 137,
       "cases": [
         {
           "name": "integration invoke sends feedback-admin id in URL and param content in POST JSON body"
+        },
+        {
+          "name": "integration invoke on an origin with a private-network grant: manifest, login callback and action all go to a checked, pinned address"
         },
         {
           "name": "integration invoke sends feedback-admin id in URL and data-json content in POST body"
@@ -3992,13 +4025,19 @@
     },
     {
       "file": "src/commands/integration/invokeV1.test.ts",
-      "count": 27,
+      "count": 29,
       "cases": [
         {
           "name": "v1 mutation receipt is verified only after an independent readback receipt"
         },
         {
-          "name": "a v1 action sent with the global fetch installs OS trust before connecting"
+          "name": "a v1 action goes through the App-host route: OS trust installed, then sent pinned, never with the global fetch"
+        },
+        {
+          "name": "a v1 action whose base the manifest puts on a private or loopback address is refused before anything is recorded or sent"
+        },
+        {
+          "name": "a v1 action on an origin with a private-network grant is sent pinned to an address in its ranges, or refused before anything is recorded or sent"
         },
         {
           "name": "receipt target uses the durable canonical server binding"
@@ -4136,7 +4175,7 @@
     },
     {
       "file": "src/commands/integration/manifest.test.ts",
-      "count": 36,
+      "count": 43,
       "cases": [
         {
           "name": "manifest fetch accepts v0 and v1 bodies above 64 KiB through the inclusive 1 MiB limit"
@@ -4232,7 +4271,7 @@
           "name": "manifest fetch refuses a special-use address written in the URL without a lookup, unless it is a local demo"
         },
         {
-          "name": "a local demo: localhost or a loopback/private address written in the URL is fetched from that address only"
+          "name": "a local demo: localhost or a loopback address written in the URL, when the listing allows it, is fetched from that address only"
         },
         {
           "name": "manifest fetch pins a public host to an address it checked, preferring IPv4"
@@ -4245,6 +4284,27 @@
         },
         {
           "name": "through a proxy the CLI checks the host written in the URL and never looks the name up itself"
+        },
+        {
+          "name": "a private-network grant: an address in its ranges and private-use is pinned; anything else is refused, naming the address"
+        },
+        {
+          "name": "a grant's ranges are checked again: loopback, link-local or public ranges admit nothing"
+        },
+        {
+          "name": "a grant applies to its exact origin only; elsewhere the private answer is refused, naming the address, with the grant as the next step"
+        },
+        {
+          "name": "a granted origin has no local-demo exception: a literal or localhost origin follows the grant's rule only"
+        },
+        {
+          "name": "without a grant, a refused address no grant could admit gets no grant next step"
+        },
+        {
+          "name": "without a grant, the manifest probe's next step says to ask a server owner or admin to allow the origin"
+        },
+        {
+          "name": "every other request to an App's host: the manifest's rule (with the grant on its origin), pinned, no redirects"
         }
       ]
     },
@@ -5423,7 +5483,7 @@
     },
     {
       "file": "src/commands/message/search.test.ts",
-      "count": 18,
+      "count": 19,
       "cases": [
         {
           "name": "message search command uses injected ApiClient and writes canonical results"
@@ -5463,6 +5523,9 @@
         },
         {
           "name": "message search command says an incomplete recent search is not all the matches and prints the continue command"
+        },
+        {
+          "name": "message search command continues a text-free channel search by cursor, without --query"
         },
         {
           "name": "message search command rejects --cursor outside a recent text search and with --offset"
@@ -6063,6 +6126,54 @@
         },
         {
           "name": "a hold on an unwritable ledger says no draft was kept"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/message/sendUi.test.ts",
+      "count": 14,
+      "cases": [
+        {
+          "name": "a view from a file is sent on v2 next to the text when the context says genUi, and the receipt says where it is seen"
+        },
+        {
+          "name": "--ui with --attachment-id is allowed: the ids go out with the view"
+        },
+        {
+          "name": "an answer without messageUi is still a success: the receipt says the message went out as text only"
+        },
+        {
+          "name": "no text on stdin is refused before any request: the text is required"
+        },
+        {
+          "name": "a view file that is missing, a directory, empty, too large or not text is refused before any request or stdin read"
+        },
+        {
+          "name": "a Server whose context does not say genUi, or whose context cannot be read, is never sent the view"
+        },
+        {
+          "name": "--ui with --card is refused before any request"
+        },
+        {
+          "name": "--ui with --send-draft or --discard-draft is refused: the draft keeps the view it was saved with"
+        },
+        {
+          "name": "the Server's refusal of a view keeps its sentence, and every line of the check's diagnostics stands behind the gutter"
+        },
+        {
+          "name": "the Server's other refusals of a view: its next step when it sends one, else the shared one; the check being down is not reconciled or replayed"
+        },
+        {
+          "name": "a held send with a view keeps the view in its draft, and --send-draft sends it with the view"
+        },
+        {
+          "name": "a text draft saved after a view's draft holds no view"
+        },
+        {
+          "name": "a held view's instructions name the view's file, and its text stays required"
+        },
+        {
+          "name": "--ui is not in `raft message send --help`"
         }
       ]
     },
@@ -6867,6 +6978,30 @@
         },
         {
           "name": "server info command preserves shared proxy diagnostics from the central Agent API seam"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/server/runtimes.test.ts",
+      "count": 6,
+      "cases": [
+        {
+          "name": "raft server runtimes (member agent): the server's runtimes and compiled lists; no Computer; says the card only suggests"
+        },
+        {
+          "name": "raft server runtimes (admin agent): a Computer's name and description stand behind the gutter; a model id that is not one is `?`; labels only in --json"
+        },
+        {
+          "name": "raft server runtimes: a refusal shows the Server's sentence"
+        },
+        {
+          "name": "raft server runtimes: a Server without the route says so as `raft server info --computers` does"
+        },
+        {
+          "name": "raft server runtimes: a model list's reason code up to 64 characters is shown; anything else is `?`"
+        },
+        {
+          "name": "raft server runtimes: values a newer Server adds (tier, model state, runtime reason) print as sent, never fail"
         }
       ]
     },
@@ -7930,14 +8065,56 @@
       ]
     },
     {
+      "file": "src/commands/ui/ui.test.ts",
+      "count": 11,
+      "cases": [
+        {
+          "name": "guide: prints the Server's text unchanged"
+        },
+        {
+          "name": "guide: a Server that takes no views (the catch-all 404, with or without a code, or an older Server's 401 for the path) is said so, with the next step"
+        },
+        {
+          "name": "guide: another failure keeps the Server's sentence"
+        },
+        {
+          "name": "source: Raft's header line, then every line of the source behind the gutter"
+        },
+        {
+          "name": "source: no line of the source stands at the left, whatever breaks its lines; the id and the hash are shown only in their own shape"
+        },
+        {
+          "name": "source: the Server's 404 for a message that is not a view the caller sent is its own sentence"
+        },
+        {
+          "name": "source: a Server that takes no views is said so"
+        },
+        {
+          "name": "source --out: the exact bytes go to a new file, and stdout names it on one line"
+        },
+        {
+          "name": "source --out: an existing file is refused before any request and left as it was"
+        },
+        {
+          "name": "source --out: a failed read writes no file"
+        },
+        {
+          "name": "static help never names the group or its commands"
+        }
+      ]
+    },
+    {
       "file": "src/commands/user/info.test.ts",
-      "count": 7,
+      "count": 8,
       "cases": [
         {
           "name": "user info command shows visible agent facts and channel memberships"
         },
         {
           "name": "user info names the agent's Computer and its description, in full, only when the Server sends one"
+        },
+        {
+          "name": "user info prints the runtime and model ids the Server sends for an agent, and nothing when it sends none"
         },
         {
           "name": "user info command supports bounded channel inspection"
@@ -8333,7 +8510,7 @@
     },
     {
       "file": "src/proxy.test.ts",
-      "count": 3,
+      "count": 5,
       "cases": [
         {
           "name": "canonical fetch reaches a proxy-only target and preserves a direct no-proxy route"
@@ -8343,6 +8520,12 @@
         },
         {
           "name": "fetchWithDispatcher sends a FormData body through a real proxy with the package dispatcher"
+        },
+        {
+          "name": "networkFailureOf names the host and the layer a fetch stopped at, never the path or query"
+        },
+        {
+          "name": "describeNetworkFailure is one clause with the host, the layer and the code"
         }
       ]
     },

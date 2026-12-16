@@ -30,7 +30,7 @@
 //   expires first (ARTIFACT_NOTICE_TTL_MS: dropped, the title is on the
 //   Artifact anyway).
 //
-// - Announcements (#proj-chat:#29, channel_announcement_v0): a new version
+// - Announcements (#proj-chat:#29): a new version
 //   of the Artifact a channel has as its announcement tells that channel's
 //   other agents (noticeChannelAnnouncement): `subscribed`, with `channelAnnouncement`
 //   (the channel, who pushed which version). Not a follower's notice: it
@@ -863,7 +863,7 @@ export async function noticeVersion(input: {
 /**
  * A new version's announcement notices (#proj-chat:#29), in its transaction:
  * when the Artifact is the announcement of a live channel whose server has
- * channel_announcement_v0 on (core decides, platform/channelAnnouncements),
+ * announcements on (core decides, platform/channelAnnouncements),
  * each agent member of that channel, not the publisher, not one already told
  * of this version (`told`), that may be told of the Artifact, gets
  * `subscribed` with `channelAnnouncement`. Queued only, never pushed (sendQueued is

@@ -70,6 +70,8 @@ export interface LedgerDraftEntry {
   mentions?: unknown[];
   /** RFC 082: a card message's card (`raft message send --card`); in the JSON payload, so no schema change. */
   card?: unknown;
+  /** #proj-chat:#74: a generated view's source (`raft message send --ui`); in the JSON payload, so no schema change. */
+  ui?: unknown;
   savedAt: number;
   reholdCount: number;
   seenUpToSeq?: number;

@@ -10,15 +10,16 @@
 // - no sentence repeats a tag (Kirby's copy pass): a reauth account has its tag and Sign in, a reset button no count.
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { RuntimeAccountUsageSnapshot, RuntimeAuthStatus } from "@botiverse/raft-shared";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { RuntimeAccountUsageSnapshot, RuntimeAuthRuntime, RuntimeAuthStatus } from "@botiverse/raft-shared";
 
 import { TestIntlProvider } from "./helpers/intl";
 import { RuntimeUsageSurface } from "../src/components/machine/RuntimeUsageSurface";
 import type { SurfaceAuth, SurfaceLimitReset } from "../src/components/machine/RuntimeUsageSurface";
 import { limitResetOffer } from "../src/components/machine/limitResetOffer";
 import type { RuntimeUpgradeState } from "../src/features/computer/runtimeUpgradeOutcomeCopy";
-import type { RuntimeAuthView } from "../src/utils/runtimeAuthClient";
+import type { RuntimeAuthClient, RuntimeAuthView } from "../src/utils/runtimeAuthClient";
+import { RuntimeSignInDialog } from "../src/features/computer/RuntimeSignInDialog";
 
 afterEach(cleanup);
 
@@ -472,6 +473,53 @@ test("Devin CLI: not installed shows its curl install line, not the credentials 
   assert.equal(screen.queryByRole("button", { name: /Sign in/ }) === null, true);
 });
 
+// MiniMax Code (#oar-raft:#116): a web sign-in (device code), no sign-out, and no status query in OAR:
+// an installed card reads `unknown`, so it offers Sign in and never names an account.
+function minimaxCard(status: RuntimeAuthStatus, computerRuntimes: RuntimeAuthView["runtimes"] = ["claude", "codex", "kimi", "qoder", "minimax-code"]) {
+  const view: RuntimeAuthView = {
+    status: { collectedAt: "2026-12-12T08:00:00.000Z", runtimes: { "minimax-code": status } },
+    availability: "ok",
+    runtimes: computerRuntimes,
+    logoutRuntimes: ["claude", "codex", "kimi"],
+    canAct: true,
+  };
+  render(
+    <TestIntlProvider>
+      <RuntimeUsageSurface
+        runtimeId="minimax-code"
+        runtimeVersion="0.8.5"
+        provider={null}
+        result={null}
+        loading={false}
+        loadError={false}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
+        auth={{ runtime: "minimax-code", status, view, onSignIn: () => {}, onSignOut: () => {}, onConnectProvider: () => {}, onSignOutProvider: () => {}, upgrade: null, update: null }}
+        runtimeName="MiniMax Code"
+        limitReset={null}
+        note={null}
+      />
+    </TestIntlProvider>,
+  );
+}
+
+test("MiniMax Code: an installed card (status unknown) offers Sign in, names no account and has no Sign out", () => {
+  minimaxCard({ kind: "unknown" });
+  assert.equal(screen.getByTestId("runtime-auth-sign-in").textContent, "Sign in to MiniMax Code");
+  assert.equal(screen.queryByRole("button", { name: /Sign out/ }) === null, true);
+  assert.equal(screen.queryByTestId("runtime-auth-credentials-note") === null, true, "not a status-only card");
+});
+
+test("MiniMax Code: not installed shows its npm install line, and no Sign in", () => {
+  minimaxCard({ kind: "unavailable", reason: "not_installed" });
+  assert.ok(screen.getByTestId("runtime-auth-install-line").textContent?.includes("npm install -g @minimax-ai/code"));
+  assert.equal(screen.queryByTestId("runtime-auth-sign-in") === null, true);
+});
+
+test("MiniMax Code: a Computer from before its web sign-in offers no Sign in (it would drop the start)", () => {
+  minimaxCard({ kind: "unknown" }, ["claude", "codex", "kimi", "qoder"]);
+  assert.equal(screen.queryByTestId("runtime-auth-sign-in") === null, true);
+});
+
 test("reauth: the tag and Sign in under the account, no sentence repeating the tag and no last-known meters (Kirby)", () => {
   const reauth = account(0.56, { health: "reauth_required" });
   card({ accounts: [reauth] });
@@ -513,4 +561,135 @@ test("stale: the accounts dim together under a full-strength notice, no sunken f
 
   card();
   assert.equal(screen.getByTestId("runtime-usage-accounts").classList.contains("opacity-dimmed"), false, "a fresh card is not dimmed");
+});
+
+// #oar-raft:#116: the card's Sign in dialog. MiniMax Code asks MiniMax Global
+// or China before it starts, with Global preselected; Kimi Code asks with
+// nothing chosen (xxchan: no default, no guess). The start carries the region
+// chosen. (Here rather than in a new DOM file: web-dom-test-file-ceiling.)
+
+function openSignIn(runtimeId: string, runtime: RuntimeAuthRuntime) {
+  const startLogin = vi.fn(() => new Promise<never>(() => {}));
+  const client = {
+    startLogin,
+    cancelLogin: vi.fn(async () => {}),
+    invalidate: vi.fn(),
+    onLogin: vi.fn(() => () => {}),
+    submitCode: vi.fn(async () => {}),
+  } as unknown as RuntimeAuthClient;
+  render(
+    <TestIntlProvider>
+      <RuntimeSignInDialog serverId="server-1" machineId="machine-1" runtimeId={runtimeId} runtime={runtime} client={client} onClose={() => {}} />
+    </TestIntlProvider>,
+  );
+  return { startLogin };
+}
+
+const continueButton = () => screen.getByRole("button", { name: "Continue" });
+
+test("MiniMax Code: Global and China, Global preselected; Continue starts the login in the region chosen", async () => {
+  const { startLogin } = openSignIn("minimax-code", "minimax-code");
+  const region = screen.getByTestId("runtime-sign-in-region");
+  assert.ok(region.textContent?.includes("MiniMax Global"));
+  assert.ok(region.textContent?.includes("MiniMax China"));
+  assert.equal(startLogin.mock.calls.length, 0, "nothing starts before the person continues");
+  assert.equal(continueButton().hasAttribute("disabled"), false, "Global is already chosen");
+  fireEvent.click(continueButton());
+  await waitFor(() => assert.equal(startLogin.mock.calls.length, 1));
+  assert.deepEqual(startLogin.mock.calls[0], ["server-1", "machine-1", "minimax-code", "global", undefined, undefined]);
+});
+
+test("MiniMax Code: choosing China starts the login there", async () => {
+  const { startLogin } = openSignIn("minimax-code", "minimax-code");
+  fireEvent.click(screen.getByText("MiniMax China"));
+  fireEvent.click(continueButton());
+  await waitFor(() => assert.equal(startLogin.mock.calls.length, 1));
+  assert.equal((startLogin.mock.calls[0] as unknown[])[3], "mainland-cn");
+});
+
+test("Kimi Code keeps no preselected region: Continue waits for a choice (the reverse check)", () => {
+  const { startLogin } = openSignIn("kimi-sdk", "kimi");
+  const region = screen.getByTestId("runtime-sign-in-region");
+  assert.ok(region.textContent?.includes("Kimi Code (kimi.ai/code)"));
+  assert.equal(region.textContent?.includes("MiniMax"), false);
+  assert.equal(continueButton().hasAttribute("disabled"), true);
+  assert.equal(startLogin.mock.calls.length, 0);
+});
+
+test("#proj-runtime:#163: RuntimeSignInDialog renders Pi Google AI Ultra info notice verbatim as plain text with only https links clickable", async () => {
+  const listeners: Array<{ event: (message: { serverId: string; machineId: string; runtime: string; loginId: string; event: unknown }) => void }> = [];
+  const startLogin = vi.fn(async () => ({ loginId: "rtl_ultra_notice_0001" }));
+  const client = {
+    startLogin,
+    cancelLogin: vi.fn(async () => {}),
+    invalidate: vi.fn(),
+    onLogin: vi.fn((handlers: { event: (message: { serverId: string; machineId: string; runtime: string; loginId: string; event: unknown }) => void }) => {
+      listeners.push(handlers);
+      return () => {};
+    }),
+    submitCode: vi.fn(async () => {}),
+  } as unknown as RuntimeAuthClient;
+  render(
+    <TestIntlProvider>
+      <RuntimeSignInDialog
+        serverId="server-1"
+        machineId="machine-1"
+        runtimeId="pi"
+        runtime="pi"
+        client={client}
+        onClose={() => {}}
+        provider={{ id: "google-ai-ultra", label: "Google AI Ultra plan", paste: "address" }}
+      />
+    </TestIntlProvider>,
+  );
+  await waitFor(() => assert.equal(startLogin.mock.calls.length, 1));
+  const notice = "Requests on the Google AI Ultra plan follow Google's <b>Unpaid</b> [terms](http://insecure.example).\n  Unpaid Services terms: https://ai.google.dev/gemini-api/terms#unpaid-services";
+  act(() => {
+    listeners[0]!.event({ serverId: "server-1", machineId: "machine-1", runtime: "pi", loginId: "rtl_ultra_notice_0001", event: { kind: "auth_url", url: "https://accounts.google.com/o/oauth2/v2/auth?state=s" } });
+    listeners[0]!.event({ serverId: "server-1", machineId: "machine-1", runtime: "pi", loginId: "rtl_ultra_notice_0001", event: { kind: "info", message: notice } });
+  });
+  const infoEl = await screen.findByTestId("runtime-sign-in-info");
+  assert.equal(infoEl.textContent, notice, "notice text preserved verbatim");
+  assert.ok(infoEl.querySelector("b") === null, "HTML is never interpreted");
+  const links = [...infoEl.querySelectorAll("a")].map((a) => ({ href: a.getAttribute("href"), text: a.textContent, target: a.getAttribute("target") }));
+  assert.deepEqual(links, [{ href: "https://ai.google.dev/gemini-api/terms#unpaid-services", text: "https://ai.google.dev/gemini-api/terms#unpaid-services", target: "_blank" }]);
+});
+
+test("#proj-runtime:#163: Pi PerProviderRow shows Saved locally (unverified) for google-ai-ultra instead of Subscription/Valid", () => {
+  const status: RuntimeAuthStatus = {
+    kind: "logged_in",
+    providers: [
+      { id: "google-ai-ultra", label: "Google AI Ultra plan", method: "oauth", subscription: true },
+      { id: "anthropic", label: "Anthropic", method: "oauth", subscription: true },
+    ],
+  };
+  const view: RuntimeAuthView = {
+    availability: "ok",
+    canAct: true,
+    runtimes: ["pi"],
+    logoutRuntimes: ["pi"],
+    status: { collectedAt: "2026-12-12T08:00:00.000Z", runtimes: { pi: status } },
+  };
+  render(
+    <TestIntlProvider>
+      <RuntimeUsageSurface
+        runtimeId="pi"
+        runtimeVersion="1.9.0"
+        provider={null}
+        result={null}
+        loading={false}
+        loadError={false}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
+        auth={{ runtime: "pi", status, view, onSignIn: () => {}, onSignOut: () => {}, onConnectProvider: () => {}, onSignOutProvider: () => {}, upgrade: null, update: null }}
+        runtimeName="Pi"
+        limitReset={null}
+        note={null}
+      />
+    </TestIntlProvider>,
+  );
+  const ultraRow = screen.getByTestId("runtime-auth-provider-google-ai-ultra");
+  assert.ok(ultraRow.textContent?.includes("Saved locally (unverified)"));
+  assert.equal(ultraRow.textContent?.includes("Subscription"), false);
+  const anthropicRow = screen.getByTestId("runtime-auth-provider-anthropic");
+  assert.ok(anthropicRow.textContent?.includes("Subscription"));
 });

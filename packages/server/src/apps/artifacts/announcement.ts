@@ -1,4 +1,4 @@
-// Channel announcements (#proj-chat:#29, channel_announcement_v0): an
+// Channel announcements (#proj-chat:#29): an
 // Artifact homed in a channel may be that channel's announcement. Core owns
 // the choice (channels.announcement_artifact_id, services/channelAnnouncements.ts)
 // and who sees it (the home's rule); this is what it reads of the Artifact

@@ -1,0 +1,116 @@
+diff --git a/pg-core/db.cjs b/pg-core/db.cjs
+index 5863ec701657e030ac37794f2b6afa8bc4fcde6d..997d2f66f2c39dd34cb171de8c3eee46a11ffe3e 100644
+--- a/pg-core/db.cjs
++++ b/pg-core/db.cjs
+@@ -46,25 +46,38 @@ class PgDatabase {
+       tableNamesMap: {},
+       session
+     };
+-    this.query = {};
+-    if (this._.schema) {
+-      for (const [tableName, columns] of Object.entries(this._.schema)) {
+-        this.query[tableName] = new import_query.RelationalQueryBuilder(
+-          schema.fullSchema,
+-          this._.schema,
+-          this._.tableNamesMap,
+-          schema.fullSchema[tableName],
+-          columns,
+-          dialect,
+-          session
+-        );
+-      }
+-    }
++    this._queryBuilders = void 0;
+     this.$cache = { invalidate: async (_params) => {
+     } };
+   }
+   static [import_entity.entityKind] = "PgDatabase";
+-  query;
++  // Patched (slock #proj-deploy:#85): build the relational query builders on
++  // first use, not in every constructor. Each db.transaction() constructs a
++  // PgTransaction, and looping the whole schema there cost ~1.9% of server CPU.
++  get query() {
++    let query = this._queryBuilders;
++    if (query === void 0) {
++      query = {};
++      if (this._.schema) {
++        for (const [tableName, columns] of Object.entries(this._.schema)) {
++          query[tableName] = new import_query.RelationalQueryBuilder(
++            this._.fullSchema,
++            this._.schema,
++            this._.tableNamesMap,
++            this._.fullSchema[tableName],
++            columns,
++            this.dialect,
++            this.session
++          );
++        }
++      }
++      this._queryBuilders = query;
++    }
++    return query;
++  }
++  set query(value) {
++    this._queryBuilders = value;
++  }
+   /**
+    * Creates a subquery that defines a temporary named result set as a CTE.
+    *
+diff --git a/pg-core/db.js b/pg-core/db.js
+index a0f53374e423ae94c1e4f3d4c02f6329b2cdf97b..3456633f6b2bf9e15f56d91417d7e98240da571a 100644
+--- a/pg-core/db.js
++++ b/pg-core/db.js
+@@ -28,25 +28,38 @@ class PgDatabase {
+       tableNamesMap: {},
+       session
+     };
+-    this.query = {};
+-    if (this._.schema) {
+-      for (const [tableName, columns] of Object.entries(this._.schema)) {
+-        this.query[tableName] = new RelationalQueryBuilder(
+-          schema.fullSchema,
+-          this._.schema,
+-          this._.tableNamesMap,
+-          schema.fullSchema[tableName],
+-          columns,
+-          dialect,
+-          session
+-        );
+-      }
+-    }
++    this._queryBuilders = void 0;
+     this.$cache = { invalidate: async (_params) => {
+     } };
+   }
+   static [entityKind] = "PgDatabase";
+-  query;
++  // Patched (slock #proj-deploy:#85): build the relational query builders on
++  // first use, not in every constructor. Each db.transaction() constructs a
++  // PgTransaction, and looping the whole schema there cost ~1.9% of server CPU.
++  get query() {
++    let query = this._queryBuilders;
++    if (query === void 0) {
++      query = {};
++      if (this._.schema) {
++        for (const [tableName, columns] of Object.entries(this._.schema)) {
++          query[tableName] = new RelationalQueryBuilder(
++            this._.fullSchema,
++            this._.schema,
++            this._.tableNamesMap,
++            this._.fullSchema[tableName],
++            columns,
++            this.dialect,
++            this.session
++          );
++        }
++      }
++      this._queryBuilders = query;
++    }
++    return query;
++  }
++  set query(value) {
++    this._queryBuilders = value;
++  }
+   /**
+    * Creates a subquery that defines a temporary named result set as a CTE.
+    *

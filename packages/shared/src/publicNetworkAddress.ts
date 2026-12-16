@@ -55,16 +55,15 @@ function nonPublic(): BlockList {
   return (nonPublicAddresses = list);
 }
 
-/** Loopback and private-use ranges only: where a developer runs an App on their own machine or network. */
+/**
+ * Loopback only: where a developer runs an App on the machine the agent runs on. A private-use
+ * range reaches other machines, so it needs an owner's or admin's grant (privateNetworkGrant.ts).
+ */
 function localDemo(): BlockList {
   if (localDemoAddresses) return localDemoAddresses;
   const list = new BlockList();
   list.addSubnet("127.0.0.0", 8, "ipv4");
-  list.addSubnet("10.0.0.0", 8, "ipv4");
-  list.addSubnet("172.16.0.0", 12, "ipv4");
-  list.addSubnet("192.168.0.0", 16, "ipv4");
   list.addSubnet("::1", 128, "ipv6");
-  list.addSubnet("fc00::", 7, "ipv6");
   return (localDemoAddresses = list);
 }
 
@@ -90,9 +89,9 @@ export function isPublicNetworkAddress(address: string): boolean {
 }
 
 /**
- * True for a loopback or private-use IP address (127/8, 10/8, 172.16/12,
- * 192.168/16, ::1, fc00::/7) written as itself. Link-local, shared, mapped and
- * other special-use addresses are not: they are never a local demo.
+ * True for a loopback IP address (127/8, ::1) written as itself. Private-use,
+ * link-local, shared, mapped and other special-use addresses are not: they are
+ * never a local demo (#proj-apps:#170).
  */
 export function isLocalDemoAddress(address: string): boolean {
   const normalized = bareAddress(address);

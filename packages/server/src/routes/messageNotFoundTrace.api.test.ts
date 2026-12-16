@@ -115,6 +115,13 @@ test("message not-found answers record why and which message on the span, not in
   assert.deepEqual(invalid.body, { error: "Invalid message id", code: "message_id_invalid", errorCode: "message_id_invalid" });
   assert.equal(invalid.span.events.find((event) => event.name === "message_context.not_found")?.attrs?.reason, "id_invalid");
 
+  // A short id without a channelId cannot be resolved server-wide: 400, not a uuid-cast 500.
+  const shortNoChannel = await request(`/api/messages/context/${hidden.id.slice(0, 8)}`);
+  assert.equal(shortNoChannel.status, 400);
+  assert.equal(shortNoChannel.body.code, "message_id_invalid");
+  const shortEvent = shortNoChannel.span.events.find((event) => event.name === "message_context.not_found")?.attrs;
+  assert.deepEqual([shortEvent?.reason, shortEvent?.id_kind], ["id_invalid", "short"]);
+
   // A route whose 404 had no code anywhere: still codeless, now with error_code on the span.
   const reactions = await request(`/api/messages/${missingId}/reactions/viewer`);
   assert.equal(reactions.status, 404);

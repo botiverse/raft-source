@@ -73,3 +73,30 @@ test("createConcurrencyLimiter does not let a new caller take a slot that is bei
   await latecomer;
   assert.equal(peak, 1);
 });
+
+test("a call given a wait leaves the line when it passes, never runs, and the next waiter still gets the slot", async () => {
+  const limit = createConcurrencyLimiter(1);
+  let releaseHolder!: () => void;
+  const holder = limit(() => new Promise<string>((resolve) => { releaseHolder = () => resolve("holder"); }));
+  const ran: string[] = [];
+  const impatient = limit(async () => { ran.push("impatient"); }, { timeoutMs: 10, onTimeout: () => new Error("waited too long") });
+  const patient = limit(async () => { ran.push("patient"); return "patient"; });
+  await assert.rejects(impatient, /waited too long/);
+  releaseHolder();
+  assert.equal(await holder, "holder");
+  assert.equal(await patient, "patient");
+  assert.deepEqual(ran, ["patient"]);
+  // Nothing leaked: a fresh call runs at once.
+  assert.equal(await limit(async () => "after", { timeoutMs: 10, onTimeout: () => new Error("leaked") }), "after");
+});
+
+test("a call that gets its turn in time runs; its timer does not fire later", async () => {
+  const limit = createConcurrencyLimiter(1);
+  let releaseHolder!: () => void;
+  const holder = limit(() => new Promise<void>((resolve) => { releaseHolder = resolve; }));
+  const waited = limit(async () => "ran", { timeoutMs: 50, onTimeout: () => new Error("timed out") });
+  releaseHolder();
+  await holder;
+  assert.equal(await waited, "ran");
+  await new Promise((resolve) => setTimeout(resolve, 70));
+});

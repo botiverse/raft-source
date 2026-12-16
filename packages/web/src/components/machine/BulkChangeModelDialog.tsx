@@ -341,7 +341,7 @@ export default function BulkChangeModelDialog({
       { value: REASONING_DEFAULT_VALUE, label: formatMessage({ id: "machine.detail.bulkModel.reasoningDefault" }) },
       ...reasoningEffortOptionsForModel(runtime, model, models).map((option) => ({
         value: option.value,
-        label: formatMessage({ id: option.labelId }),
+        label: option.labelId ? formatMessage({ id: option.labelId }) : option.label,
       })),
     ];
   }, [formatMessage, model, models, runtime, supportsReasoning]);

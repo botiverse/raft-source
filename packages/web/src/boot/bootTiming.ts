@@ -128,6 +128,12 @@
  *   cached_diff        the kept page against the first fresh page of that conversation, by
  *                      (id, seq, bodyRevision/editedAt, deletedAt): same / appended / changed;
  *                      null when no fresh page landed before the report
+ *   cached_start_ms    (Raft Desktop) when the cached read started; then the durations of its steps
+ *   cached_key_ms      finished by the report (shadow.ts CachedReadPhases; null: not reached or failed):
+ *   cached_read_ms     key from main over the bridge, IndexedDB read, AES-GCM decrypt of every row,
+ *   cached_decrypt_ms  the rows' shapes built; cached_rows rows decrypted. A read still running at
+ *   cached_build_ms    the report (shadow_late) sends slock.web.cached_paint_late when it settles
+ *   cached_rows        (emitBootCachedPaintLate): when, how late, and every step's duration
  * releaseSha and the tab id come with every web event.
  *
  * content_ms is the first conversation page that settles, whichever channel it
@@ -151,6 +157,7 @@ import { RUNTIME_API_BASE } from "../runtimeEndpoints";
 import { desktopLaunchKindAttrs, desktopLaunchTelemetryAttrs } from "./desktopLaunchTelemetry";
 
 const BOOT_TIMING: BootTimingTraceEventName = "slock.web.boot_timing";
+const CACHED_PAINT_LATE = "slock.web.cached_paint_late" as const;
 const BOOT_TIMEOUT_MS = 60_000;
 
 export type BootLanding =
@@ -186,7 +193,7 @@ export type BootEntry = "full" | "public" | "full_handoff";
 export type BootTablesRowsBucket = "0" | "1-99" | "100-999" | "1k-9k" | "10k+";
 type BootOutcome = "rendered" | "hidden" | "unloaded" | "timeout";
 
-type Emitter = (name: BootTimingTraceEventName, attrs: Record<string, unknown>, urgent: boolean) => void;
+type Emitter = (name: BootTimingTraceEventName | typeof CACHED_PAINT_LATE, attrs: Record<string, unknown>, urgent: boolean) => void;
 
 const defaultEmitter: Emitter = (name, attrs, urgent) => {
   if (urgent) void emitWebEventAndFlushBeforeUnload(name, attrs);
@@ -206,7 +213,25 @@ export interface BootCachedPaintAttrs {
   cached_paint_ms: number | null;
   cached_age_bucket: string | null;
   cached_diff: string | null;
+  cached_start_ms: number | null;
+  cached_key_ms: number | null;
+  cached_read_ms: number | null;
+  cached_decrypt_ms: number | null;
+  cached_build_ms: number | null;
+  cached_rows: number | null;
 }
+const NO_BOOT_CACHED_PAINT_ATTRS: BootCachedPaintAttrs = {
+  cached_paint: null,
+  cached_paint_ms: null,
+  cached_age_bucket: null,
+  cached_diff: null,
+  cached_start_ms: null,
+  cached_key_ms: null,
+  cached_read_ms: null,
+  cached_decrypt_ms: null,
+  cached_build_ms: null,
+  cached_rows: null,
+};
 type CachedPaintProvider = (windowKind: "latest" | "message" | "remembered" | null) => BootCachedPaintAttrs;
 let cachedPaintProvider: CachedPaintProvider | null = null;
 
@@ -221,7 +246,20 @@ function cachedPaintAttrs(): BootCachedPaintAttrs {
   } catch {
     // Telemetry must never affect the boot.
   }
-  return { cached_paint: null, cached_paint_ms: null, cached_age_bucket: null, cached_diff: null };
+  return NO_BOOT_CACHED_PAINT_ATTRS;
+}
+
+/**
+ * `slock.web.cached_paint_late` (Raft Desktop): the cached first paint's boot read that boot timing reported as
+ * `shadow_late`, once it settled (boot/cachedFirstPaint/shadow.ts CachedPaintLateAttrs). Its own event because
+ * boot timing has already gone; joined to it on tabId. Not urgent: a read settling as the page goes is not sent.
+ */
+export function emitBootCachedPaintLate(attrs: object): void {
+  try {
+    emitter(CACHED_PAINT_LATE, { ...attrs }, false);
+  } catch {
+    // Telemetry must never affect the boot.
+  }
 }
 
 /** Register a read-only startup long-task snapshot provider (wired by webVitals.ts). */

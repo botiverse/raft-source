@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -12,6 +12,9 @@ import { getDb } from "../db/index";
 import { agentKnowledgeEvents, agents } from "../db/schema";
 import { evaluateFeatureFlags } from "./featureFlagService";
 import { listAgentAvailableOAuthClients } from "./oauthService";
+import { errorDiagnosisAttrs } from "../tracing/queryTrace";
+import { recordTraceEvent } from "../tracing/semanticTrace";
+import { agentKnowledgeAuditWriteFailuresTotal } from "../metrics";
 
 export const AGENT_KNOWLEDGE_STATUSES = ["success", "not_found", "denied", "error"] as const;
 export type AgentKnowledgeStatus = (typeof AGENT_KNOWLEDGE_STATUSES)[number];
@@ -290,7 +293,6 @@ const AGENT_KNOWLEDGE_SOURCE_PATHS = [
   "manual/agent-knowledge/raft-cli-overview.md",
   "manual/agent-knowledge/rename-slock-to-raft.md",
   "manual/agent-knowledge/secrets.md",
-  "manual/agent-knowledge/structural-enforcement.md",
   "manual/agent-knowledge/task.md",
   "manual/agent-knowledge/terminology-canon.md",
   "manual/agent-knowledge/thread.md",
@@ -1559,35 +1561,80 @@ function suggestAgentKnowledgeTopicIds(
   return [...suggestions].slice(0, limit);
 }
 
+/**
+ * Write the audit row of a Manual read. The read itself is already finished,
+ * so a row that cannot be written is never thrown: the agent still gets its
+ * answer instead of a 500. Its text is made storable first (auditText), and a
+ * failed insert (the database briefly away, a connection reset) is tried once
+ * more under the same id, so a first insert that committed is not written
+ * twice. A row lost after both is logged and traced as
+ * `server.agent_knowledge.audit_failed` and counted in
+ * slock_agent_knowledge_audit_write_failures_total{outcome="failed"}, which
+ * the alert watches (v1.64.0 audit L8).
+ */
 export async function recordAgentKnowledgeEvent(args: RecordAgentKnowledgeEventArgs): Promise<void> {
-  const db = getDb();
-  await db.insert(agentKnowledgeEvents).values({
+  const row = agentKnowledgeEventRow(args);
+  const attrsOf = (err: unknown) => ({ status: args.status, operation: args.operation ?? "unknown", ...errorDiagnosisAttrs(err) });
+  try {
+    await getDb().insert(agentKnowledgeEvents).values(row);
+    return;
+  } catch (first) {
+    try {
+      // The same id: when the first insert committed but its answer was lost
+      // (a connection dropped after the commit), the retry writes nothing.
+      await getDb().insert(agentKnowledgeEvents).values(row).onConflictDoNothing({ target: agentKnowledgeEvents.id });
+      agentKnowledgeAuditWriteFailuresTotal.inc({ outcome: "retried" });
+      recordTraceEvent("server.agent_knowledge.audit_retried", attrsOf(first));
+    } catch (err) {
+      const attrs = attrsOf(err);
+      // The error text can carry the refused value; only codes leave.
+      console.error("[agent-knowledge] audit insert failed", attrs);
+      recordTraceEvent("server.agent_knowledge.audit_failed", attrs);
+      agentKnowledgeAuditWriteFailuresTotal.inc({ outcome: "failed" });
+    }
+  }
+}
+
+/**
+ * Caller text as Postgres stores it: without NUL (0x00), which a text column
+ * refuses (22021) and which would lose the whole row. The request edge already
+ * refuses a NUL in a query or JSON body (middleware/nulCharacterRefusal.ts);
+ * this keeps the audit row whatever path the text came by.
+ */
+function auditText(value: string | null | undefined): string | null {
+  return value == null ? null : value.replaceAll("\u0000", "");
+}
+
+function agentKnowledgeEventRow(args: RecordAgentKnowledgeEventArgs): typeof agentKnowledgeEvents.$inferInsert {
+  return {
+    // Chosen here, not by the table's default, so the retry names the same row.
+    id: randomUUID(),
     serverId: args.serverId,
     agentId: args.agentId,
     computerId: args.computerId ?? null,
-    docId: args.docId ?? null,
-    topicOrPath: args.topicOrPath,
-    docVersion: args.docVersion ?? null,
+    docId: auditText(args.docId),
+    topicOrPath: auditText(args.topicOrPath) ?? "",
+    docVersion: auditText(args.docVersion),
     docState: args.docState ?? null,
     source: args.source,
     status: args.status,
     requestedAt: args.requestedAt ?? new Date(),
     latencyMs: args.latencyMs ?? null,
     responseBytes: args.responseBytes ?? null,
-    turnId: args.turnId ?? null,
-    traceId: args.traceId ?? null,
-    intent: args.intent ?? null,
-    reason: args.reason ?? null,
-    contextContractVersion: args.contextContractVersion ?? null,
+    turnId: auditText(args.turnId),
+    traceId: auditText(args.traceId),
+    intent: auditText(args.intent),
+    reason: auditText(args.reason),
+    contextContractVersion: auditText(args.contextContractVersion),
     operation: args.operation ?? null,
     resolution: args.resolution ?? null,
-    clientVersion: args.clientVersion ?? null,
-    daemonVersion: args.daemonVersion ?? null,
-    runtime: args.runtime ?? null,
-    contentVersion: args.contentVersion ?? null,
-    servedVariant: args.servedVariant ?? null,
+    clientVersion: auditText(args.clientVersion),
+    daemonVersion: auditText(args.daemonVersion),
+    runtime: auditText(args.runtime),
+    contentVersion: auditText(args.contentVersion),
+    servedVariant: auditText(args.servedVariant),
     servedFrom: args.servedFrom ?? null,
-  });
+  };
 }
 
 export async function agentBelongsToServer(agentId: string, serverId: string): Promise<boolean> {

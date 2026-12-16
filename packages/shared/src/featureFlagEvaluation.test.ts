@@ -75,8 +75,8 @@ function makeRule(overrides: Partial<FeatureFlagRuleRowInput> & Pick<FeatureFlag
 }
 
 describe("computeFeatureFlagBucket golden vectors and cross-runtime SHA-256 parity", () => {
-  it("matches all 83 committed golden vectors generated from the original node:crypto implementation", () => {
-    expect(FEATURE_FLAG_BUCKET_GOLDEN_VECTORS.length).toBe(83);
+  it("matches all 82 committed golden vectors generated from the original node:crypto implementation", () => {
+    expect(FEATURE_FLAG_BUCKET_GOLDEN_VECTORS.length).toBe(82);
     for (const vector of FEATURE_FLAG_BUCKET_GOLDEN_VECTORS) {
       expect(computeFeatureFlagBucket(vector)).toBe(vector.bucket);
       expect(nodeCryptoBucket(vector)).toBe(vector.bucket);

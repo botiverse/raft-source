@@ -30,6 +30,11 @@ export interface ReminderArmWatchdogOptions {
   /** Scheduled rows this close to fireAt must already carry armed(version). */
   horizonMs?: number;
   batchSize?: number;
+  /**
+   * Minimum gap between two re-pushes of one not_armed row, across every
+   * replica. Defaults to REMINDER_ARM_RESYNC_COOLDOWN_MS.
+   */
+  resyncCooldownMs?: number;
   onResync?: (reminderId: string, delivered: boolean) => void;
   /**
    * Process-owned tracer. Each tick runs outside any request, so the tick is
@@ -52,6 +57,7 @@ export function startReminderArmWatchdog(
   const intervalMs = opts.intervalMs ?? 30_000;
   const horizonMs = opts.horizonMs ?? 15_000;
   const batchSize = opts.batchSize ?? 100;
+  const cooldownMs = opts.resyncCooldownMs ?? reminderService.REMINDER_ARM_RESYNC_COOLDOWN_MS;
   let running = false;
 
   const resyncGaps = async () => {
@@ -59,6 +65,7 @@ export function startReminderArmWatchdog(
     const gaps = await reminderService.getReminderArmGaps(horizonAt, {
       limit: batchSize,
       clock,
+      cooldownMs,
     });
     for (const candidate of gaps) {
       await withTraceChildSpan(
@@ -73,10 +80,15 @@ export function startReminderArmWatchdog(
           },
         },
         async () => {
+          // Claim first, push second: the UPDATE is the cross-replica claim
+          // (cooldown-gated), so only the replica that won it pushes. The row
+          // is already `not_armed` before the push, so a failed push never
+          // leaves it looking armed; it is re-claimable after the cooldown.
           const row = await reminderService.markReminderNotArmed(candidate.id, candidate.ownerAgentId, candidate.version, {
             clock,
+            cooldownMs,
           });
-          if (!row) return { outcome: "not_marked" };
+          if (!row) return { outcome: "not_claimed" };
           const delivered = await opts.orchestrator.pushReminderUpsert(row.ownerAgentId, row);
           opts.onResync?.(row.id, delivered);
           return { outcome: delivered ? "pushed" : "push_failed" };
@@ -91,7 +103,8 @@ export function startReminderArmWatchdog(
   // (it matters for daemons that fire locally and report afterwards). Marked
   // done whether or not the push landed: an offline Computer's reconnect
   // snapshot lists scheduled rows only, and retrying every tick for Computers
-  // that stay offline would never end.
+  // that stay offline would never end. The mark is the cross-replica claim and
+  // runs first: only the replica whose CAS moved the row sends the cancel.
   const disarmMigrated = async () => {
     const rows = await reminderService.listMigratedRemindersToDisarm({ limit: batchSize, clock });
     for (const row of rows) {
@@ -103,9 +116,10 @@ export function startReminderArmWatchdog(
           attrs: { reminder_id: row.id, owner_agent_id: row.ownerAgentId, version: row.version },
         },
         async () => {
+          const claimed = await reminderService.markMigratedReminderDisarmed(row.id, row.version, { clock });
+          if (!claimed) return { outcome: "not_claimed" };
           const delivered = await opts.orchestrator.pushReminderCancel(row.ownerAgentId, row.id, row.version);
-          const marked = await reminderService.markMigratedReminderDisarmed(row.id, row.version, { clock });
-          return { outcome: delivered ? "pushed" : "owner_unreachable", marked };
+          return { outcome: delivered ? "pushed" : "owner_unreachable" };
         },
         { onSuccess: (result) => result },
       );

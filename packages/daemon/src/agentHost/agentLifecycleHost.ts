@@ -222,6 +222,12 @@ export interface AgentLifecycleHost {
    */
   showAgentCredentialRefusedNotice?(agentId: string, launchId: string | null, text: string): boolean;
   /**
+   * #proj-o11y:#47: the refused key is taken again: while the agent is still
+   * idle on launch `launchId` showing that notice, say its idle status again
+   * (without the notice and its typed hold).
+   */
+  clearAgentCredentialRefusedNotice?(agentId: string, launchId: string | null): void;
+  /**
    * A start of the agent now would be carried by a process or start this
    * host already holds (a rebind), never spawn one: the core mints no runner
    * credential for it (#wg-rbac:#27).

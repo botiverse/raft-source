@@ -31,6 +31,7 @@ import { useStripLayout } from "./useStripLayout";
 import { useElasticSearch } from "./useElasticSearch";
 import { HistoryControls } from "./HistoryControls";
 import { TopBarTrailingRoomContext } from "./topBarHostContext";
+import { TOPBAR_RAIL_WIDTH_CLASS, WORKSPACE_LEAD_PAD, WORKSPACE_LEAD_PULL } from "./workspaceLead";
 import { isHistoryNavigationSupported } from "./historyNavigation";
 import type { FrameDecorTop } from "./useElasticSearch";
 import { stripCapacity, stripItems } from "./workspaceStripLayout";
@@ -54,15 +55,17 @@ import { serverSlugOfPath } from "../../utils/serverSlugOfPath";
 //
 // Each side's total is the shell's inset plus the region's own horizontal
 // padding (box-content, so the bases above are content widths and the padding
-// counts on top of them). On the web the left region is LEAD_PAD + pr-2 (17px on
-// a touch screen, 15px with a mouse) and the right one pl-2 + TRAIL_PAD (20px,
+// counts on top of them). On the web the left region is WORKSPACE_LEAD_PAD + pr-2
+// (the pad, with the button slot's WORKSPACE_LEAD_PULL, puts the workspace
+// avatar's centre on the rail icons' centre line, workspaceLead.ts; the pull is
+// a margin inside the region, so only the pad counts here) and the right one
+// pl-2 + TRAIL_PAD (20px,
 // 22px with a mouse); in title-bar mode the right region is pl-3 + TRAIL_PAD and
 // the left has none, the reserved corner already spacing it. The pads follow
 // raft-ui's rail and frame-item tokens, so the sums are written the same way.
-const LEAD_PAD = "((var(--rail-width) - 1px - var(--rail-item)) / 2 + 1px)";
 const TRAIL_PAD = "(20px - (var(--frame-item-height) - 20px) / 2)";
 function edgeBalance(titleBar: boolean) {
-  const start = `(var(--raft-titlebar-inset-start, 0px) + ${titleBar ? "0px" : `${LEAD_PAD} + 8px`})`;
+  const start = `(var(--raft-titlebar-inset-start, 0px) + ${titleBar ? "0px" : `${WORKSPACE_LEAD_PAD} + 8px`})`;
   const end = `(var(--raft-titlebar-inset-end, 0px) + ${titleBar ? "12px" : "8px"} + ${TRAIL_PAD})`;
   return {
     leading: { flexBasis: `max(0px, calc(${end} - ${start}))` },
@@ -77,14 +80,13 @@ const EDGE_BALANCE = { web: edgeBalance(false), titleBar: edgeBalance(true) };
 // desktop header; 48px on a touch screen), the desktop app's title bar row,
 // whose controls fill it: raft-ui `frame-item-height` items (Button
 // `on-frame`, WorkspaceButton, SearchTrigger), 6px off its top and bottom edges (the rail's gap between items). On the
-// left, the rail's 8px side inset, so the workspace button lines up with the
-// rail buttons under it; on the right, the bell's icon box ends 20px from the
+// left, the workspace avatar's centre is on the rail icons' centre line; on the right, the bell's icon box ends 20px from the
 // edge, on the line the last icon of the header under it ends on.
 // `frame-decor-top`: the theme's pixel art on the bar's right (themes.css;
 // none for Raft Yellow, Boring Gray or with the decorations off), in the room
 // between the search field and the trailing actions (decorTopStyle).
 const BAR_FRAME =
-  "relative flex h-[calc(var(--frame-item-height)+2*var(--header-air))] w-full shrink-0 items-center border-b border-line-seam bg-layer-frame text-foreground-on-frame frame-decor-top";
+  `relative flex h-[calc(var(--frame-item-height)+2*var(--header-air))] w-full shrink-0 items-center border-b border-line-seam bg-layer-frame text-foreground-on-frame frame-decor-top ${TOPBAR_RAIL_WIDTH_CLASS}`;
 
 // The theme's strip (raft-ui `frame-decor-top`) ends 16px before the trailing
 // actions, counted from the bar's edge inside the reserved corner: raft-ui adds
@@ -172,7 +174,10 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
   // bar has no window controls at its edges and keeps its own layout.
   const nameSlotMinPx = Math.max(stripShown ? nameSlotPx : 0, titleBar ? switcherFloorPx : 0);
   const nameStyle = useMemo(() => (stripShown ? { maxWidth: namePx } : undefined), [stripShown, namePx]);
-  const nameSlotStyle = useMemo(() => (nameSlotMinPx > 0 ? { minWidth: nameSlotMinPx } : undefined), [nameSlotMinPx]);
+  const nameSlotStyle = useMemo<CSSProperties>(() => ({
+    ...(nameSlotMinPx > 0 ? { minWidth: nameSlotMinPx } : {}),
+    ...(titleBar ? {} : { marginLeft: WORKSPACE_LEAD_PULL }),
+  }), [nameSlotMinPx, titleBar]);
   // Another workspace has unread activity but no avatar in the strip to carry
   // the dot (strip collapsed, or that workspace is beyond what fits): the
   // current workspace's avatar carries it — in the strip when it shows, else
@@ -276,11 +281,12 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
 
   return (
     <div {...(titleBar ? { "data-raft-titlebar": "" } : {})} data-testid="app-top-bar" className={BAR_FRAME} style={barStyle}>
-      {/* Web: 9px on the left, so the switcher's avatar (inside the button's
-          1.5px border and 10px padding) sits 20px from the window, as the bell's icon does on
-          the right; edgeBalance() makes up the difference to the right
-          region, so the search field stays centred on the window. */}
-      <div ref={leadingRegionRef} className={`box-content flex min-w-0 flex-1 items-center ${titleBar ? "" : "pr-2 pl-[calc((var(--rail-width)-1px-var(--rail-item))/2+1px)]"}`} style={edges.leading}>
+      {/* Web: the left pad and the button slot's pull put the switcher's
+          avatar (inside the button's 1.5px border and 10px padding) centred
+          on the rail icons' centre line (workspaceLead.ts); edgeBalance()
+          makes up the difference to the right region, so the search field
+          stays centred on the window. */}
+      <div ref={leadingRegionRef} className={`box-content flex min-w-0 flex-1 items-center ${titleBar ? "" : "pr-2"}`} style={titleBar ? edges.leading : { ...edges.leading, paddingLeft: WORKSPACE_LEAD_PAD }}>
         <div
           ref={workspaceNameRef}
           className="flex min-w-0 w-fit shrink"

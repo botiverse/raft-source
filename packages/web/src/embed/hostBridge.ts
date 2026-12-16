@@ -25,6 +25,8 @@
 
 /** Every event `kind` this web version knows how to emit. */
 export type HostEventKind =
+  | "navigation:back-intercept"
+  | "navigation:back-result"
   | "onboarding:completed"
   | "onboarding:server-switch-request"
   | "session:logout"
@@ -34,8 +36,28 @@ export type HostEventKind =
   | "session:token-refresh-failed"
   | "viewport:orientation";
 
+/**
+ * Top-window CustomEvent name dispatched by native mobile hosts when intercepting
+ * Back (`detail: { id: string }`). Web replies with `navigation:back-result`.
+ */
+export const RAFT_HOST_BACK_EVENT = "raft:host-back";
+
 /** Per-kind payload shapes. `never` = no payload; empty `{}` is emitted. */
 export interface HostEventPayloads {
+  /**
+   * Idempotent state telling the native mobile host whether an in-page overlay
+   * (e.g. Markdown fullscreen table or image viewer) is currently open and should
+   * intercept native Back / iOS edge swipe-back. Only emitted when the host
+   * advertises `"navigation:back-intercept"` in `window.RaftHost.capabilities`;
+   * while `active: false`, native gestures stay untouched.
+   */
+  "navigation:back-intercept": { active: boolean };
+  /**
+   * Reply to a `RAFT_HOST_BACK_EVENT` (`{ id }`) dispatched by the native mobile
+   * host. Echoes `id` verbatim with `handled: true` if an in-page overlay consumed
+   * the Back event, or `handled: false` so native performs its default Back action.
+   */
+  "navigation:back-result": { id: string; handled: boolean };
   /**
    * A wake signal only. The host MUST re-read setup-projection and may release its
    * gate only when the current account/server generation reports blocksChat=false.

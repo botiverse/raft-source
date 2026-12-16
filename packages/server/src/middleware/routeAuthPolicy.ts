@@ -129,6 +129,12 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   },
   {
     method: "GET",
+    path: "/internal/agent-api/server/create-choices",
+    principal: "sk_agent",
+    note: "#triage:#821 — what the Create Agent dialog offers, by the agent's own server role on its credential's server",
+  },
+  {
+    method: "GET",
     path: "/internal/agent-api/knowledge",
     principal: "sk_agent",
     note: "Slock Manual for Agents v0 — authenticated operating-manual retrieval",
@@ -138,6 +144,18 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
     path: "/internal/agent-api/knowledge/search",
     principal: "sk_agent",
     note: "Slock Manual for Agents v0 — authenticated operating-manual search",
+  },
+  {
+    method: "GET",
+    path: "/internal/agent-api/ui/guide",
+    principal: "sk_agent",
+    note: "#proj-chat:#74 — the guide for views in a message; the catch-all 404 where message_gen_ui_v0 is off",
+  },
+  {
+    method: "GET",
+    path: "/internal/agent-api/messages/:messageId/ui-source",
+    principal: "sk_agent",
+    note: "#proj-chat:#74 — a view's source, read back only by the agent that sent it; the catch-all 404 where message_gen_ui_v0 is off",
   },
   {
     method: "GET",

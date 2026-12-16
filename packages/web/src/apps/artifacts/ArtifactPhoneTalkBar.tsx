@@ -30,10 +30,11 @@ import { readsInOwnServer } from "./artifactOwnServer";
 import { resolvePhoneStatusLine } from "./artifactPhoneStatusModel";
 import type { PhoneStatusLine } from "./artifactPhoneStatusModel";
 import { ArtifactPhoneTalkContext, useArtifactPhoneTalk } from "./artifactPhoneTalkContext";
+import type { ArtifactPhoneTalkComposerPlacement, ArtifactPhoneTalkState } from "./artifactPhoneTalkContext";
 import { ArtifactPhoneTalkMic } from "./ArtifactPhoneTalkMic";
 import { pressBoxMic } from "./artifactTalkMicPress";
 import type { TalkMicPress } from "./artifactTalkMicPress";
-import type { ArtifactPhoneTalkState } from "./artifactPhoneTalkContext";
+import type { DismissBy } from "./artifactDismissLayer";
 import { useArtifactReview } from "./ArtifactReviewContext";
 import { useSoftKeyboardBox } from "./artifactSoftKeyboard";
 import { useArmed } from "./useArmed";
@@ -118,7 +119,8 @@ export function ArtifactPhoneTalkProvider({
   const canUse = enabled && comments !== null && data.capabilities.comment && readsInOwnServer(data.card);
   const agentWorking = useAgentWorkingActive(canUse && author.type === "agent" ? (presence?.agentWorking ?? null) : null);
 
-  const [composerOpen, setComposerOpen] = useState(false);
+  const [composerPlacement, setComposerPlacement] = useState<ArtifactPhoneTalkComposerPlacement | null>(null);
+  const composerOpen = composerPlacement !== null;
   const [composerInsert, setComposerInsert] = useState<{ key: number; text: string } | null>(null);
   const insertSeq = useRef(0);
   const [explicitSentId, setExplicitSentId] = useState<ArtifactCommentId | null>(null);
@@ -146,7 +148,7 @@ export function ArtifactPhoneTalkProvider({
       commentIds: commentList ? new Set(commentList.map((c) => c.id)) : null,
       initialVersion: version,
     });
-    setComposerOpen(false);
+    setComposerPlacement(null);
     setComposerInsert(null);
     setExplicitSentId(null);
     setDismissedReplyId(null);
@@ -157,6 +159,27 @@ export function ArtifactPhoneTalkProvider({
       ...baseline,
       commentIds: new Set(commentList.map((c) => c.id)),
     });
+  }
+
+  // Keep composer placement aligned with the Comments sheet's transitions: closing the sheet (or
+  // opening a thread/review inside it) drops a sheet composer so reopening starts closed, and
+  // opening the sheet drops a page composer so no page portal lingers behind the modal Drawer (#proj-workspace:#519).
+  const panelOpen = comments?.panelOpen ?? false;
+  const activeThreadId = comments?.activeThreadId ?? null;
+  const reviewShown = comments?.reviewShown ?? null;
+  const [seenSheet, setSeenSheet] = useState({ panelOpen, activeThreadId, reviewShown });
+  if (seenSheet.panelOpen !== panelOpen || seenSheet.activeThreadId !== activeThreadId || seenSheet.reviewShown !== reviewShown) {
+    const panelChanged = seenSheet.panelOpen !== panelOpen;
+    const threadOpened = seenSheet.activeThreadId !== activeThreadId && activeThreadId !== null;
+    const reviewOpened = seenSheet.reviewShown !== reviewShown && reviewShown !== null;
+    setSeenSheet({ panelOpen, activeThreadId, reviewShown });
+    if (
+      (panelChanged && panelOpen && composerPlacement === "page")
+      || (composerPlacement === "sheet" && ((panelChanged && !panelOpen) || threadOpened || reviewOpened))
+    ) {
+      setComposerPlacement(null);
+      setComposerInsert(null);
+    }
   }
 
   const { sentCommentId, latestAgentReplyId } = useMemo(() => {
@@ -231,18 +254,18 @@ export function ArtifactPhoneTalkProvider({
   const openComposer = useCallback((surface: ArtifactPhoneTalkSurface = "talk_bar") => {
     composerSurfaceRef.current = surface;
     setComposerInsert(null);
-    setComposerOpen(true);
+    setComposerPlacement(surface === "list" ? "sheet" : "page");
     trackArtifactPhoneTalk({ action: "opened", surface });
   }, []);
   const openComposerWithText = useCallback((text: string) => {
     composerSurfaceRef.current = "talk_bar";
     insertSeq.current += 1;
     setComposerInsert({ key: insertSeq.current, text });
-    setComposerOpen(true);
+    setComposerPlacement("page");
     trackArtifactPhoneTalk({ action: "opened", surface: "talk_bar" });
   }, []);
   const closeComposer = useCallback(() => {
-    setComposerOpen(false);
+    setComposerPlacement(null);
     setComposerInsert(null);
   }, []);
   const noteSentComment = useCallback((commentId: ArtifactCommentId) => {
@@ -336,6 +359,7 @@ export function ArtifactPhoneTalkProvider({
   const value = useMemo<ArtifactPhoneTalkState>(() => ({
     enabled: canUse,
     composerOpen,
+    composerPlacement,
     composerInsert,
     openComposer,
     openComposerWithText,
@@ -350,6 +374,7 @@ export function ArtifactPhoneTalkProvider({
   }), [
     canUse,
     composerOpen,
+    composerPlacement,
     composerInsert,
     openComposer,
     openComposerWithText,
@@ -556,7 +581,7 @@ export function ArtifactPhoneTalkBar({
   // the composer never bounces the document/iframe height (#proj-workspace:#457, #460).
   // While text is selected (not yet writing), the talk bar stays visible and attaches a
   // single-line quote strip overlay directly above it so selection handles never jump (#460).
-  const reservedForComposer = variant === "page" && (talk.composerOpen || selectionWriting);
+  const reservedForComposer = variant === "page" && (talk.composerPlacement === "page" || selectionWriting);
   const showQuoteStrip = pendingSelection !== null && !reservedForComposer;
 
   const count = comments ? commentCount(comments) : 0;
@@ -650,8 +675,20 @@ export function ArtifactPhoneTalkBar({
  * Shares `ArtifactCommentBox` (`barClose`) with #1431's selection reply box: closing with
  * typed words saves them as a draft, and Android hugs the container bottom while iOS lifts
  * by `visualViewport` (`useSoftKeyboardBox`).
+ *
+ * When opened from the Comments bottom sheet (`placement="sheet"`), it renders inline in the
+ * sheet's footer instead of portaling at `z-app` outside the modal `Drawer`, so it stays above
+ * the sheet surface and inside Base UI's modal focus scope (#proj-workspace:#519).
  */
-export function ArtifactPhoneTalkComposer({ author, viewer }: { author: ArtifactShownActor; viewer: () => HTMLElement | null }) {
+export function ArtifactPhoneTalkComposer({
+  author,
+  viewer,
+  placement = "page",
+}: {
+  author: ArtifactShownActor;
+  viewer: () => HTMLElement | null;
+  placement?: ArtifactPhoneTalkComposerPlacement;
+}) {
   const { formatMessage } = useIntl();
   const talk = useArtifactPhoneTalk();
   const ownDoc = useOwnerDocument();
@@ -660,7 +697,7 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
   const draftOption = useDraftOptionAt(LIST_ON_ARTIFACT, pagePlace.place);
   const placeholder = useTalkPlaceholder(author);
 
-  const open = Boolean(talk?.enabled && talk.composerOpen);
+  const open = Boolean(talk?.enabled && talk.composerPlacement === placement);
   const closeComposer = talk?.closeComposer;
   const noteSentComment = talk?.noteSentComment;
   const reportTalkEvent = talk?.reportTalkEvent;
@@ -676,9 +713,10 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
 
   const keyboard = useSoftKeyboardBox(open && barEl !== null);
 
-  const finishClose = useCallback(() => {
+  const finishClose = useCallback((restoreFocus: boolean) => {
     ownText.current = false;
     closeComposer?.();
+    if (!restoreFocus) return;
     queueMicrotask(() => {
       const active = ownDoc.activeElement;
       if (!active || active === ownDoc.body || barRef.current?.contains(active)) {
@@ -687,12 +725,12 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
     });
   }, [closeComposer, ownDoc, viewer]);
 
-  const dismiss = useCallback(() => {
+  const dismiss = useCallback((by?: DismissBy | "closed") => {
     if (ownText.current) keep.current?.();
-    finishClose();
+    finishClose(by !== "press" && by !== "externalPress");
   }, [finishClose]);
 
-  const dismissHere = useCallback(() => { dismiss(); }, [dismiss]);
+  const dismissHere = useCallback(() => { dismiss("closed"); }, [dismiss]);
 
   const { signal } = useDismissable(open, {
     surface: TALK_COMPOSER_SURFACE,
@@ -716,23 +754,29 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
   }, [noteSentComment, reportTalkEvent]);
 
   const onDone = useCallback(() => {
-    finishClose();
+    finishClose(true);
   }, [finishClose]);
 
   if (!open) return null;
 
-  return createPortal(
+  const inline = placement === "sheet";
+  const box = (
     <div
       ref={bindBar}
       role="group"
       aria-label={formatMessage({ id: "artifacts.comments.boxLabel" })}
       onKeyDown={onKeyDown}
       onFocus={pagePlace.ask}
-      style={keyboard ? { bottom: `${keyboard.inset}px` } : undefined}
-      className={`fixed inset-x-0 bottom-0 z-app border-t border-line-seam bg-layer-popover px-2.5 pt-2 text-foreground shadow-float ${
-        keyboard ? "pb-2" : "pb-[max(0.5rem,env(safe-area-inset-bottom))]"
-      }`}
+      style={!inline && keyboard ? { bottom: `${keyboard.inset}px` } : undefined}
+      className={inline
+        ? `shrink-0 border-t border-line-seam bg-layer-popover px-2.5 pt-2 text-foreground ${ON_SHEET_SURFACE_CLASS} ${
+          keyboard ? "pb-2" : "pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+        }`
+        : `fixed inset-x-0 bottom-0 z-app border-t border-line-seam bg-layer-popover px-2.5 pt-2 text-foreground shadow-float ${
+          keyboard ? "pb-2" : "pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+        }`}
       data-testid="artifact-phone-talk-composer"
+      data-placement={placement}
       data-above-keyboard={keyboard !== null || undefined}
     >
       <ArtifactCommentBox
@@ -749,7 +793,8 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
         keepRef={keep}
         barClose={dismissHere}
       />
-    </div>,
-    portalRoot,
+    </div>
   );
+
+  return inline ? box : createPortal(box, portalRoot);
 }

@@ -6,7 +6,12 @@ import { randomBytes } from "node:crypto";
 
 import { afterEach, beforeEach, describe, test } from "vitest";
 
-import type { ExternalAttachmentAuthority, ExternalAttachmentProviderFailure } from "./externalAttachmentProviderAdapter";
+import {
+  type ExternalAttachmentAuthority,
+  type ExternalAttachmentProviderFailure,
+  INBOUND_ATTACHMENT_MIN_ATTEMPTS,
+  INBOUND_ATTACHMENT_RETRY_WINDOW_MS,
+} from "./externalAttachmentProviderAdapter";
 import { createFakeFeishuServer, type FakeFeishuServer } from "./feishuBridgeFakeServer.testkit";
 import {
   type FeishuInboundAttachmentRef,
@@ -17,8 +22,6 @@ import {
 import { createFeishuOpenApi, FEISHU_RESOURCE_MAX_BYTES, type FeishuOpenApi } from "./feishuBridgeOpenApi";
 import {
   createFeishuInboundAttachmentAdapter,
-  FEISHU_ATTACHMENT_MIN_ATTEMPTS,
-  FEISHU_ATTACHMENT_RETRY_WINDOW_MS,
   FeishuInboundAttachmentError,
   type FeishuInboundFileSource,
   feishuInboundFilename,
@@ -418,22 +421,22 @@ describe("retries are bounded", () => {
   test("30 minutes after its first attempt, and after a few tries, a failure that would be retried ends the file", () => {
     const { adapter } = harness();
     const created = new Date("2026-12-01T00:00:00.000Z");
-    const at = (ms: number, attempts = FEISHU_ATTACHMENT_MIN_ATTEMPTS, firstAttemptAt: Date | null = created) =>
+    const at = (ms: number, attempts = INBOUND_ATTACHMENT_MIN_ATTEMPTS, firstAttemptAt: Date | null = created) =>
       ({ jobCreatedAt: created, firstAttemptAt, attempts, now: new Date(created.getTime() + ms) });
     const exhausted = { class: "deterministic", reason: "provider_attachment_retry_exhausted", retryAfterMs: null, scope: "occurrence_local" };
     const transient = new FeishuInboundAttachmentError({ class: "transient", reason: "feishu_resource_unavailable", retryAfterMs: null, scope: "occurrence_local" });
     const limited = new FeishuInboundAttachmentError({ class: "rate_limited", reason: "feishu_rate_limited", retryAfterMs: 5_000, scope: "occurrence_local" });
     const refused = new FeishuInboundAttachmentError({ class: "deterministic", reason: "feishu_scope_missing", retryAfterMs: null, scope: "occurrence_local" });
     // Before the window: retried as before.
-    assert.deepEqual(adapter.classifyFailure(transient, at(FEISHU_ATTACHMENT_RETRY_WINDOW_MS - 1)), transient.failure);
-    assert.deepEqual(adapter.classifyFailure(limited, at(FEISHU_ATTACHMENT_RETRY_WINDOW_MS - 10_000)), limited.failure);
+    assert.deepEqual(adapter.classifyFailure(transient, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS - 1)), transient.failure);
+    assert.deepEqual(adapter.classifyFailure(limited, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS - 10_000)), limited.failure);
     assert.equal(adapter.classifyFailure(new Error("socket hang up"), at(60_000)).class, "transient");
     // From it on: every retryable failure (an unknown error too) ends the file; a refusal keeps its own reason.
-    assert.deepEqual(adapter.classifyFailure(transient, at(FEISHU_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
-    assert.deepEqual(adapter.classifyFailure(limited, at(FEISHU_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
-    assert.deepEqual(adapter.classifyFailure(new Error("socket hang up"), at(2 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
-    assert.deepEqual(adapter.classifyFailure(refused, at(2 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS)), refused.failure);
-    assert.ok(FEISHU_ATTACHMENT_RETRY_WINDOW_MS <= 60 * 60_000, "well before the shared event's 24 h expiry");
+    assert.deepEqual(adapter.classifyFailure(transient, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
+    assert.deepEqual(adapter.classifyFailure(limited, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
+    assert.deepEqual(adapter.classifyFailure(new Error("socket hang up"), at(2 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
+    assert.deepEqual(adapter.classifyFailure(refused, at(2 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), refused.failure);
+    assert.ok(INBOUND_ATTACHMENT_RETRY_WINDOW_MS <= 60 * 60_000, "well before the shared event's 24 h expiry");
   });
 
   test("Feishu's reset is waited for in full; a wait as long as the window, or past its end after the tries, ends the file", () => {
@@ -448,10 +451,10 @@ describe("retries are bounded", () => {
     // An hour (Feishu's longest): the group would wait that long, so the file ends now, on any try.
     assert.equal(adapter.classifyFailure(limited(60 * 60_000), context(1, 0)).reason, "provider_attachment_retry_exhausted");
     // Past the window's end: waited for while the file has had fewer tries than it is owed, ended after.
-    const late = FEISHU_ATTACHMENT_RETRY_WINDOW_MS - 60_000;
-    assert.equal(adapter.classifyFailure(limited(5 * 60_000), context(FEISHU_ATTACHMENT_MIN_ATTEMPTS - 1, late)).retryAfterMs, 5 * 60_000);
+    const late = INBOUND_ATTACHMENT_RETRY_WINDOW_MS - 60_000;
+    assert.equal(adapter.classifyFailure(limited(5 * 60_000), context(INBOUND_ATTACHMENT_MIN_ATTEMPTS - 1, late)).retryAfterMs, 5 * 60_000);
     assert.equal(
-      adapter.classifyFailure(limited(5 * 60_000), context(FEISHU_ATTACHMENT_MIN_ATTEMPTS, late)).reason,
+      adapter.classifyFailure(limited(5 * 60_000), context(INBOUND_ATTACHMENT_MIN_ATTEMPTS, late)).reason,
       "provider_attachment_retry_exhausted",
     );
   });
@@ -459,24 +462,24 @@ describe("retries are bounded", () => {
   test("a job first worked on late (a busy queue, a paused bridge) still gets its window and its tries", () => {
     const { adapter } = harness();
     const created = new Date("2026-12-01T00:00:00.000Z");
-    const late = new Date(created.getTime() + 2 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS);
+    const late = new Date(created.getTime() + 2 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS);
     const transient = new FeishuInboundAttachmentError({ class: "transient", reason: "feishu_resource_unavailable", retryAfterMs: null, scope: "occurrence_local" });
     const context = (attempts: number, firstAttemptAt: Date | null, nowMs: number) =>
       ({ jobCreatedAt: created, firstAttemptAt, attempts, now: new Date(created.getTime() + nowMs) });
     // First claimed an hour after the hand-off: its first failure is retried, the window counts from that claim.
-    assert.deepEqual(adapter.classifyFailure(transient, context(1, late, 2 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS)), transient.failure);
+    assert.deepEqual(adapter.classifyFailure(transient, context(1, late, 2 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), transient.failure);
     assert.deepEqual(
-      adapter.classifyFailure(transient, context(FEISHU_ATTACHMENT_MIN_ATTEMPTS, late, 3 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS - 1)),
+      adapter.classifyFailure(transient, context(INBOUND_ATTACHMENT_MIN_ATTEMPTS, late, 3 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS - 1)),
       transient.failure,
     );
     // Window passed but too few tries (it waited behind other files): retried.
     assert.deepEqual(
-      adapter.classifyFailure(transient, context(FEISHU_ATTACHMENT_MIN_ATTEMPTS - 1, created, 2 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS)),
+      adapter.classifyFailure(transient, context(INBOUND_ATTACHMENT_MIN_ATTEMPTS - 1, created, 2 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS)),
       transient.failure,
     );
     // Both passed: ends.
     assert.equal(
-      adapter.classifyFailure(transient, context(FEISHU_ATTACHMENT_MIN_ATTEMPTS, late, 3 * FEISHU_ATTACHMENT_RETRY_WINDOW_MS)).reason,
+      adapter.classifyFailure(transient, context(INBOUND_ATTACHMENT_MIN_ATTEMPTS, late, 3 * INBOUND_ATTACHMENT_RETRY_WINDOW_MS)).reason,
       "provider_attachment_retry_exhausted",
     );
   });

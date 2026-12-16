@@ -113,8 +113,9 @@ export async function resolveIntegrationEnv(input: {
     };
   }
 
+  const fetchOne = (url: string) => fetchAgentManifest(url, input.env ?? process.env, input.service);
   const fetchManifestImpl = input.fetchManifest ?? (
-    isInferredWellKnownManifest(input.service) ? fetchAgentManifestWithWellKnownAliases : fetchAgentManifest
+    isInferredWellKnownManifest(input.service) ? (url: string) => fetchAgentManifestWithWellKnownAliases(url, fetchOne) : fetchOne
   );
   let manifest;
   try {

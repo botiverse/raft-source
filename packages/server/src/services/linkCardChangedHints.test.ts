@@ -165,7 +165,7 @@ test("budget full on trailing change: coalescer + shaper queues (reader, object)
     isEligible: async () => true,
     deliver: async (_app, batch) => {
       delivered.push({ at: Date.now() - start, pairs: batch.map((b) => `${b.reader.viewerId}:${b.objectKey}`) });
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: limit,
   });
@@ -215,7 +215,7 @@ test("shaper deduplicates (reader, object) and drains multi-minute backlogs in F
     isEligible: async () => true,
     deliver: async (_app, batch) => {
       batches.push(batch.map((b) => `${b.reader.viewerId.slice(-1)}:${b.objectKey === key("pr:1") ? "pr:1" : "pr:2"}`));
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: limit,
   });
@@ -266,7 +266,7 @@ test("shaper clears the queue without emitting if the App becomes ineligible bef
     isEligible: async () => eligible,
     deliver: async (_app, batch) => {
       deliveries += batch.length;
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: 1,
     onSent: (_app, counts) => sentCounts.push(counts),
@@ -280,7 +280,7 @@ test("shaper clears the queue without emitting if the App becomes ineligible bef
   await advance(60_000);
   assert.equal(deliveries, 1, "no delivery after becoming ineligible");
   assert.equal(shaper.queuedCount(app.id), 0, "queue cleared");
-  assert.deepEqual(sentCounts.at(-1), { objects: 1, trailing: true, ineligible: true, readers: 1, over_cap: 0, not_member: 0, flag_off: 0, sent: 0 });
+  assert.deepEqual(sentCounts.at(-1), { objects: 1, trailing: true, ineligible: true, readers: 1, over_cap: 0, not_member: 0, sent: 0 });
   shaper.clear();
 });
 
@@ -302,7 +302,7 @@ test("items arriving mid-drain when the fresh window still has budget drain imme
         await secondDeliverPromise;
       }
       batches.push(batch.map((b) => Number(b.reader.viewerId.slice(-1))));
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: limit,
   });
@@ -337,7 +337,7 @@ test("safety ceiling bounds runaway queue growth while keeping already-queued pa
     isEligible: async () => true,
     deliver: async (_app, batch) => {
       delivered.push(...batch.map((b) => Number(b.reader.viewerId.slice(-1))));
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: 1,
     maxQueuedPerApp: 2,
@@ -377,7 +377,7 @@ test("a transient deliver error on drain re-queues the batch so it is retried in
         throw new Error("transient db error");
       }
       delivered.push(...batch.map((b) => Number(b.reader.viewerId.slice(-1))));
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: 1,
   });
@@ -407,7 +407,7 @@ test("concurrent dispatches exhausting budget together, multi-replica zero-grant
     isEligible: async () => true,
     deliver: async (_app, batch) => {
       delivered.push(...batch.map((b) => `${b.reader.viewerId.slice(-1)}@${b.reader.serverId.slice(-1)}`));
-      return { not_member: 0, flag_off: 0, sent: batch.length };
+      return { not_member: 0, sent: batch.length };
     },
     maxPerWindow: limit,
   });

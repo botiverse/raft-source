@@ -1,0 +1,50 @@
+{
+  "formatVersion": 1,
+  "id": "inplace_check_answer_behind_judges_merged_drift",
+  "rule": "inplace_check",
+  "title": "A row re-read's answer behind the row judges the merged row: unread_up_to_answer with answer_behind=1; the next check on the row is always sent with after_up_to_answer=1, the one after it is sampled again",
+  "why": "99 comes late (at or below the row's 100): the row is re-read. 101 arrives and is applied before that answer, which is at 100 with 99 counted. The answer cannot speak for 101, so the check judges the row once the answer is taken (its 1 plus the live 101: 2 at 101) against the 1 shown, not the raw answer, whatever the re-read's trigger. The row did miss 99, so it is a drift, verified only up to the answer: unread_up_to_answer with outcome noop (conflict counts are for full judgments only; Tenny 56812907), answer_behind=1, merged=2/101, always sent, and no follow-up read for a re-read that is not an audit. The next check that judges the row is always sent and says after_up_to_answer=1, so the share of rows never judged again can be counted; then the mark is gone and a plain match is sampled again (Tenny, #raft-architecture:#81 option A, fd900748, 8e6dea96).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxInPlaceUnread.ts (checkRowAnswerDrift, checkInPlaceDrift)",
+      "packages/web/src/store/inboxUpToAnswer.ts (the mark)"
+    ],
+    "app": [
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/ActivityInPlaceDriftCheck.kt (checkRow)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "99", "counts": true, "mentionsViewer": false },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+    { "act": "liveMessage", "seq": "98", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 2, "hasMention": false, "position": "101", "mentionOnly": false } },
+    { "act": "liveMessage", "seq": "97", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 2, "hasMention": false, "position": "101", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 2, "row": { "unreadCount": 1, "position": "101" }, "checks": [] },
+    {
+      "afterStep": 3,
+      "row": { "unreadCount": 2, "position": "101" },
+      "checks": [
+        { "result": "unread_up_to_answer", "outcome": "noop", "answerBehind": true, "merged": { "unreadCount": 2, "position": "101" }, "afterUpToAnswer": false, "reported": "always" }
+      ]
+    },
+    {
+      "afterStep": 5,
+      "row": { "unreadCount": 2, "position": "101" },
+      "checks": [
+        { "result": "match", "outcome": "noop", "answerBehind": false, "afterUpToAnswer": true, "reported": "always" }
+      ]
+    }
+  ],
+  "expect": {
+    "row": { "unreadCount": 2, "position": "101" },
+    "checks": [
+      { "result": "match", "outcome": "noop", "answerBehind": false, "afterUpToAnswer": false, "reported": "sampled" }
+    ]
+  }
+}

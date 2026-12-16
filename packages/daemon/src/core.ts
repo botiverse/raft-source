@@ -14,7 +14,7 @@ import {
 } from "./runtimeCliVersionTracker";
 import path from "node:path";
 import { ComputerChecksService } from "./computerChecks/service";
-import { resolveWorkspaceDirectoryPath } from "./workspaces";
+import { readWorkspaceOwnerServerId, resolveWorkspaceDirectoryPath } from "./workspaces";
 import { readVolumeCapacity } from "./volumeCapacity";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -45,6 +45,7 @@ import {
   currentDate,
   currentTimeMs,
   errorClassOf,
+  errorCodeOf,
   formatTraceparent,
   getStaticRuntimeModelSourceSet,
   isRuntimeRetired,
@@ -68,6 +69,7 @@ import {
   type MentionDeliveryTerminalErrorCode,
   type MachineShutdownReason,
   type RuntimeModelSourceOutcome,
+  RUNTIME_MODEL_CATALOG_MAX_ENTRIES,
   type RuntimeAccountUsageProvider,
   type RuntimeAccountUsageSnapshot,
   type ServerToMachineMessage,
@@ -95,6 +97,7 @@ import {
   DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
   DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
+  DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
   DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
   DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
@@ -133,6 +136,8 @@ import {
   DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1,
   DAEMON_CAPABILITY_TASK_CREATE_FRESHNESS,
   FORWARDED_RESOLVE_CAPABILITY,
+  DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
+  OPEN_CARD_HINT_CAPABILITY,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_V0,
   DAEMON_CAPABILITY_AGENT_CONTEXT_SEARCH_V0,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_CODEX_ROOT_V1,
@@ -186,6 +191,7 @@ import {
   SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1,
   SERVER_CAPABILITY_RUNTIME_UPGRADE_V1,
   SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1,
+  SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1,
   SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1,
   SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1,
   SERVER_CAPABILITY_RUNTIME_INSTALL_V1,
@@ -203,6 +209,7 @@ import {
   SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1,
   SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1,
   SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1,
+  SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1,
   SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1,
   SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1,
   SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1,
@@ -282,6 +289,7 @@ import { workerProxyScopeProvider } from "./worker/workerProxyScopeProvider";
 import { WorkerItemWake } from "./worker/workerItemWake";
 import { WorkerFocus } from "./worker/workerFocus";
 import { WorkerHandBackRelay } from "./worker/workerHandBackRelay";
+import { isRuntimeAllowed, reportAllowedRuntimes } from "./allowedRuntimes";
 import { CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS, getDriver, resolveKimiHome, runtimeIdsShippedWithComputer, tryGetDriver } from "./drivers/index";
 import type { RuntimeDriver, RuntimeProbeResult, RuntimeProbeUnavailableReason } from "./drivers/types";
 import { readCommandVersion, resolveCommandOnPath } from "./drivers/probe";
@@ -334,7 +342,7 @@ import { ServerFeaturesRefresh, type ServerFeaturesRefreshOptions } from "./serv
 import { ScopeAttestationSocket } from "./scopeAttestationSocket";
 import { releaseScopeAttestationSocket, setScopeAttestationSocket } from "./directUploadCapability";
 import { oarRuntimeHostCapabilities, runtimeCapabilityReport, type OarHostFacts } from "./runtimeCapabilityReport";
-import { cursorSdkAdvertised, cursorSdkAvailable, loadOarOpencodeProviderAuth, loadOarPiProviderAuth, loadOarQwenProviderAuth, loadOarRuntime, piRpcAvailable } from "./oarLoader";
+import { cursorSdkAdvertised, cursorSdkAvailable, loadOarOpencodeProviderAuth, loadOarPiCliProviderAuth, loadOarPiProviderAuth, loadOarQwenProviderAuth, loadOarRuntime, piRpcAvailable } from "./oarLoader";
 import { OPENCODE_LOGIN_TIMEOUT_MS, OPENCODE_SIGN_IN_IDLE_MS, OPENCODE_SIGN_IN_TIMEOUT_MS, OpencodeSignIn } from "./runtimeAuth/opencodeProviderSignIn";
 import { piSignInDeviceId, piSignInPaths } from "./runtimeAuth/piSignInStore";
 import { RuntimeAuthHost, RUNTIME_AUTH_OAR_ENV, runtimeAuthRunsOn, runtimeAuthRuntimesReadBy } from "./runtimeAuth/runtimeAuthHost";
@@ -356,6 +364,14 @@ import { buildCliStableEntryDir, RAFT_CURRENT_RUNTIME_ENV, regenerateExistingOpe
 import { migrateAllLegacyBridgeArtifacts } from "./legacyBridgeArtifacts";
 import { isLegacyMachineKey, legacyCredentialExposureForReady, recordLegacyCredentialExposure } from "./legacyCredentialExposure";
 import { daemonFetch } from "./daemonFetch";
+import {
+  describeFetchNetworkFailure,
+  FETCH_NETWORK_FAILURE_TRACE_ATTRS,
+  fetchNetworkFailureOf,
+  fetchNetworkFailureTraceAttrs,
+  type FetchNetworkFailure,
+} from "./fetchNetworkFailure";
+import { fetchUsesHttpProxy } from "./proxy";
 import {
   AGENT_INBOX_REVALIDATE_MAX_ITEMS,
   COMPUTER_UPGRADE_ALREADY_RUNNING_CODE,
@@ -389,6 +405,7 @@ import {
   scheduleRaftDiskJanitor,
   type RaftDiskFootprint,
 } from "./raftDiskJanitor";
+import { measureRuntimeHomesDiskFootprintForJanitor } from "./runtimeHomesDiskFootprint";
 import { fsErrorCode } from "./removeTree";
 import type { AgentMigrationExportProgress } from "./agentMigrationExport";
 import { AgentMigrationObjectStoreEntryCountLimitError } from "./agentMigrationObjectStoreBundle";
@@ -436,8 +453,10 @@ import {
   missingAgentMigrationChunks,
   stageAndCommitAgentMigrationResumableBundle,
   commitAgentMigrationStagedWorkspace,
+  readAgentMigrationSkippedLinks,
   streamAgentMigrationPathListBundle,
   type StageAgentMigrationResumableBundleResult,
+  type AgentMigrationSkippedLinks,
   streamAgentMigrationResumableBundle,
   assertAgentMigrationWorkspaceMayFit,
   agentMigrationGenerationRootPath,
@@ -519,6 +538,47 @@ const MIGRATION_CONTROL_WAIT_RETRY_MAX_MS = 15_000;
 // the migration fails with that reason instead of retrying until the lease
 // expires hours later.
 const MIGRATION_OBJECT_STORE_UNREACHABLE_MS = 5 * 60 * 1000;
+/** DNS caps a host name at 253 characters; the failure message keeps no more of it, encoded. */
+const MIGRATION_OBJECT_STORE_HOST_MAX_CHARS = 253;
+
+/**
+ * A chunk transfer got no HTTP response from object storage for
+ * MIGRATION_OBJECT_STORE_UNREACHABLE_MS (#wg-agent-migration:#49). The message
+ * is `MIGRATION_OBJECT_STORE_UNREACHABLE:host=<host>:layer=<layer>:code=<code>:attempts=<n>`,
+ * the established `CODE:key=value` wire form (as
+ * MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE), so every reader that takes the code
+ * from the front (migrationTransferFailureDetailCode, the Server's
+ * transport_error_code, the failure trace's error_code) still gets exactly
+ * MIGRATION_OBJECT_STORE_UNREACHABLE, and the Server stores the rest in
+ * transport_error_message. From the last failed request: `host` is the
+ * hostname only (fetchNetworkFailureOf: never the path or the presigned
+ * query), URI-encoded since an IPv6 literal has colons; `layer` is where it
+ * stopped (dns, tcp, tls, proxy, timeout, other); `code` is errorCodeOf's
+ * bounded code (an allowlisted code, `other`, or `none` when it had none).
+ * `attempts` counts the requests of this header-level retry run, including
+ * ones answered with a retryable status (a chunk_download body retry starts a
+ * new run, and its 5 minutes, over). The name stays "Error" so the failure
+ * trace's error_class does not change.
+ */
+export class MigrationObjectStoreUnreachableError extends Error {
+  static readonly code = "MIGRATION_OBJECT_STORE_UNREACHABLE";
+
+  constructor(
+    readonly networkFailure: FetchNetworkFailure | null,
+    readonly lastErrorCode: string | null,
+    readonly attempts: number,
+  ) {
+    // Cut at the cap without splitting a %XX escape.
+    const host = networkFailure
+      ? encodeURIComponent(networkFailure.host).slice(0, MIGRATION_OBJECT_STORE_HOST_MAX_CHARS).replace(/%[0-9A-F]?$/, "")
+      : "unknown-host";
+    super(
+      `${MigrationObjectStoreUnreachableError.code}:host=${host}:layer=${networkFailure?.layer ?? "other"}`
+      + `:code=${lastErrorCode ?? "none"}:attempts=${attempts}`,
+    );
+  }
+}
+
 // Matches the source's upload concurrency.
 const MIGRATION_TARGET_CHUNK_DOWNLOAD_CONCURRENCY = 3;
 /** A chunk whose bytes keep failing their digest is corrupt, not a network blip. */
@@ -807,7 +867,7 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   // closed sets only, never the account). These four were emitted since #11069
   // but missing here, so the filter dropped them (#oar-raft:eea998ea).
   "daemon.runtime_auth.status.reported": {
-    spanAttrs: ["trigger", ...(["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"] as const).flatMap((runtime) => [
+    spanAttrs: ["trigger", ...(["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin", "minimax-code"] as const).flatMap((runtime) => [
       runtime,
       `${runtime}_method`,
       `${runtime}_plan`,
@@ -1135,10 +1195,12 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
     endAttrs: ["error_class"],
   },
   "daemon.runner_credential_mint.retry": {
-    spanAttrs: ["agentId", "runtime", "attempt", "max_attempts", "http_status", "code", "reason", "retryable"],
+    // #proj-raft-computer:#210: a mint with no response names where it stopped (host only, never the URL).
+    spanAttrs: ["agentId", "runtime", "attempt", "max_attempts", "http_status", "code", "reason", "retryable", ...FETCH_NETWORK_FAILURE_TRACE_ATTRS],
   },
   "daemon.runner_credential_mint.failed": {
-    spanAttrs: ["agentId", "runtime", "http_status", "code", "reason", "retryable", "max_attempts"],
+    // #proj-raft-computer:#210: a mint with no response names where it stopped (host only, never the URL).
+    spanAttrs: ["agentId", "runtime", "http_status", "code", "reason", "retryable", "max_attempts", ...FETCH_NETWORK_FAILURE_TRACE_ATTRS],
   },
   "daemon.agent.spawn.risky_variables": {
     spanAttrs: ["agentId", "runtime", "risky_variable_names", "invalid_variable_name_count"],
@@ -1562,6 +1624,9 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "http_status",
       "attempt",
       "retry_delay_ms",
+      // Where a chunk_upload / chunk_download retry's request failed
+      // (#wg-agent-migration:#49): network_host is the hostname only, never the presigned URL.
+      ...FETCH_NETWORK_FAILURE_TRACE_ATTRS,
       "chunk_count",
       "bundle_size_bucket",
       "control_bytes",
@@ -1573,6 +1638,10 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       // aead-v1 | none (#wg-agent-migration:#35). Never key material, not even public keys.
       "bundle_encryption",
       "peer_accepts_bundle_encryption",
+      // Symlinks a Windows target could not create (EPERM) and left out; a count, never a path.
+      "skipped_link_count",
+      // Whether that count went to the Server on /arrived (migration:skipped-links-v1).
+      "skipped_links_reported",
     ],
   },
   "daemon.migration_transport.lease": {
@@ -1711,13 +1780,16 @@ class RunnerCredentialMintError extends Error {
   readonly code: string;
   readonly retryable: boolean;
   readonly status?: number;
+  /** #proj-raft-computer:#210: the mint got no response; where the request stopped (host, layer, code). */
+  readonly networkFailure?: FetchNetworkFailure;
 
-  constructor(message: string, opts: { code: string; retryable?: boolean; status?: number }) {
+  constructor(message: string, opts: { code: string; retryable?: boolean; status?: number; networkFailure?: FetchNetworkFailure }) {
     super(message);
     this.name = "RunnerCredentialMintError";
     this.code = opts.code;
     this.retryable = opts.retryable ?? false;
     this.status = opts.status;
+    if (opts.networkFailure) this.networkFailure = opts.networkFailure;
   }
 }
 
@@ -1726,21 +1798,51 @@ function isRetryableMintHttpFailure(status: number, code: string | null): boolea
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function runnerCredentialErrorDetail(error: unknown): { message: string; code: string; retryable: boolean; status?: number } {
+type RunnerCredentialErrorDetail = {
+  message: string;
+  code: string;
+  retryable: boolean;
+  status?: number;
+  networkFailure?: FetchNetworkFailure;
+};
+
+/**
+ * A failed mint attempt. Anything but a RunnerCredentialMintError is the
+ * request failing before any response; with the mint URL it names where it
+ * stopped (#proj-raft-computer:#210), from `fetch`'s cause, not its "fetch failed".
+ */
+function runnerCredentialErrorDetail(error: unknown, mintUrl?: URL): RunnerCredentialErrorDetail {
   if (error instanceof RunnerCredentialMintError) {
     return {
       message: error.message,
       code: error.code,
       retryable: error.retryable,
       status: error.status,
+      ...(error.networkFailure ? { networkFailure: error.networkFailure } : {}),
     };
   }
   const message = error instanceof Error ? error.message : String(error);
+  const networkFailure = mintUrl
+    ? fetchNetworkFailureOf(mintUrl, error, fetchUsesHttpProxy(mintUrl.toString(), process.env))
+    : undefined;
   return {
-    message,
+    message: networkFailure ? `${message}: ${describeFetchNetworkFailure(networkFailure)}` : message,
     code: "runner_credential_mint_network_error",
     retryable: true,
+    ...(networkFailure ? { networkFailure } : {}),
   };
+}
+
+/** The exhausted mint's error text: a request that got no response is the network's, not the Server's deploy. */
+function runnerCredentialMintFailedMessage(detail: RunnerCredentialErrorDetail): string {
+  if (detail.networkFailure) {
+    return `runner_credential_mint_failed: ${detail.message}. No response from the server: check this Computer's network or proxy.`;
+  }
+  return `runner_credential_mint_failed: ${detail.message}. Managed runner startup requires /internal/computer credential mint; deploy server first or roll back the daemon binary.`;
+}
+
+function runnerCredentialMintUrl(serverUrl: string, agentId: string): URL {
+  return new URL(`/internal/computer/runners/${encodeURIComponent(agentId)}/credentials`, serverUrl);
 }
 
 async function waitForAmbientBackoff(delayMs: number, signal?: AbortSignal): Promise<void> {
@@ -1943,6 +2045,8 @@ const UNSAFE_AGENT_ID_PROBE_ROOT = path.resolve("/raft-agent-workspaces");
  */
 export function migrationTransferFailureDetailCode(err: unknown): string | undefined {
   if (err instanceof AgentMigrationUserIgnoreWriteError) return `${MIGRATION_USER_IGNORE_WRITE_FAILED}:${err.reason}`;
+  // The code alone: the host, layer, code and attempts go in the message.
+  if (err instanceof MigrationObjectStoreUnreachableError) return MigrationObjectStoreUnreachableError.code;
   const known = migrationTransferFailureCode(err);
   if (known) return known;
   if (err instanceof MigrationStepResponseError) {
@@ -2219,7 +2323,7 @@ const MODEL_CATALOG_RECONNECT_MIN_START_INTERVAL_MS = 5 * 60_000;
 const MODEL_CATALOG_CLOSED_REFRESH_INTERVAL_MS = 6 * 60 * 60_000;
 /** Coalesce back-to-back `model_unsupported` failures from sibling agents on one runtime. */
 const MODEL_UNSUPPORTED_CATALOG_REFRESH_COOLDOWN_MS = 60_000;
-const MODEL_CATALOG_MAX_MODELS = 300;
+const MODEL_CATALOG_MAX_MODELS = RUNTIME_MODEL_CATALOG_MAX_ENTRIES;
 const MODEL_CATALOG_MAX_ID_LENGTH = 200;
 const MODEL_CATALOG_MAX_LABEL_LENGTH = 80;
 const CATALOG_CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
@@ -2244,8 +2348,22 @@ export function runtimeModelCatalogFrame(
   outcome: RuntimeModelSourceOutcome,
   authoritative: boolean,
 ): Extract<MachineToServerMessage, { type: "machine:runtime_models:catalog" }> | null {
-  const models = outcome.kind === "live" ? sanitizeCatalogModels(outcome.value.models) : [];
-  if (models.length > 0) return { type: "machine:runtime_models:catalog", runtime, models };
+  // #proj-runtime:#165: Built-in's model table is compile-time static and
+  // Computers advertising `builtin-optimistic-preset-models@1` pass unlisted
+  // preset models straight through to the provider; never push the 1,185-entry
+  // static list over WS/Redis per Computer.
+  if (runtime === "builtin") return null;
+  const sanitized = outcome.kind === "live"
+    ? sanitizeCatalogModelsWithTruncation(outcome.value.models)
+    : { models: [], truncated: false };
+  if (sanitized.models.length > 0) {
+    return {
+      type: "machine:runtime_models:catalog",
+      runtime,
+      models: sanitized.models,
+      ...(sanitized.truncated ? { truncated: true } : {}),
+    };
+  }
   const authRuntime = runtimeAuthRuntimeFor(runtime);
   if (
     authoritative
@@ -2258,18 +2376,28 @@ export function runtimeModelCatalogFrame(
   return null;
 }
 
-export function sanitizeCatalogModels(
+export function sanitizeCatalogModelsWithTruncation(
   models: ReadonlyArray<{ id: string; label: string }>,
-): Array<{ id: string; label: string }> {
+): { models: Array<{ id: string; label: string }>; truncated: boolean } {
   const out: Array<{ id: string; label: string }> = [];
+  let truncated = false;
   for (const model of models) {
-    if (out.length >= MODEL_CATALOG_MAX_MODELS) break;
     const id = typeof model.id === "string" ? model.id.trim() : "";
     if (!id || id.length > MODEL_CATALOG_MAX_ID_LENGTH || /[\u0000-\u001f\u007f]/.test(id)) continue;
+    if (out.length >= MODEL_CATALOG_MAX_MODELS) {
+      truncated = true;
+      break;
+    }
     const label = (typeof model.label === "string" ? model.label : "").replace(CATALOG_CONTROL_CHARS, "").trim();
     out.push({ id, label: (label || id).slice(0, MODEL_CATALOG_MAX_LABEL_LENGTH) });
   }
-  return out;
+  return { models: out, truncated };
+}
+
+export function sanitizeCatalogModels(
+  models: ReadonlyArray<{ id: string; label: string }>,
+): Array<{ id: string; label: string }> {
+  return sanitizeCatalogModelsWithTruncation(models).models;
 }
 
 // Who asked this daemon to stop. The host knows (the Computer service records
@@ -2838,7 +2966,7 @@ export interface RuntimeDetectionHooks {
  * in how a driver is probed.
  */
 function activeDetectionRuntimes() {
-  return RUNTIMES.filter((runtime) => !isRuntimeRetired(runtime.id));
+  return RUNTIMES.filter((runtime) => !isRuntimeRetired(runtime.id) && isRuntimeAllowed(runtime.id));
 }
 
 function startRuntimeDetection(tracer: Tracer, hooks: RuntimeDetectionHooks) {
@@ -2960,7 +3088,8 @@ function startRuntimeDetection(tracer: Tracer, hooks: RuntimeDetectionHooks) {
 export function detectRuntimes(tracer: Tracer = noopTracer, hooks: RuntimeDetectionHooks = {}): RuntimeDetection {
   const round = startRuntimeDetection(tracer, hooks);
   for (const runtime of RUNTIMES) {
-    if (isRuntimeRetired(runtime.id)) continue;
+    // Not probed, so never declared: retired, or left out by RAFT_DAEMON_ALLOWED_RUNTIMES (before getDriver, which refuses it).
+    if (isRuntimeRetired(runtime.id) || !isRuntimeAllowed(runtime.id)) continue;
     const driver = getDriver(runtime.id);
     if (!round.shouldProbe(runtime.id, driver)) continue;
     let probe: RuntimeProbeResult | null = null;
@@ -2984,7 +3113,8 @@ export function detectRuntimes(tracer: Tracer = noopTracer, hooks: RuntimeDetect
 export async function detectRuntimesAsync(tracer: Tracer = noopTracer, hooks: RuntimeDetectionHooks = {}): Promise<RuntimeDetection> {
   const round = startRuntimeDetection(tracer, hooks);
   for (const runtime of RUNTIMES) {
-    if (isRuntimeRetired(runtime.id)) continue;
+    // Not probed, so never declared: retired, or left out by RAFT_DAEMON_ALLOWED_RUNTIMES (before getDriver, which refuses it).
+    if (isRuntimeRetired(runtime.id) || !isRuntimeAllowed(runtime.id)) continue;
     const driver = getDriver(runtime.id);
     if (!round.shouldProbe(runtime.id, driver)) continue;
     let probe: RuntimeProbeResult | null = null;
@@ -3835,6 +3965,8 @@ export class DaemonCore {
   private serverReadsRuntimeUpgradable = false;
   /** Upgrade on the web: the server reads `kind: "broken"` on `machine:runtime:upgrade:result` (SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1). */
   private serverReadsRuntimeUpgradeBroken = false;
+  /** Upgrade on the web: the server reads `reason` on `kind: "failed"` (SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1). */
+  private serverReadsRuntimeUpgradeFailedReason = false;
   /** Install on the web: the server reads `installable` in a status report (SERVER_CAPABILITY_RUNTIME_INSTALL_V1). */
   private serverReadsRuntimeInstallable = false;
   /** Upgrade on the web: the server reads `updates` in a status report (SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1). */
@@ -3941,6 +4073,12 @@ export class DaemonCore {
       // Pi's sign-ins in the daemon's own Pi agent dir: the auth.json the Pi runtime's agents read
       // unless one sets its own PI_CODING_AGENT_DIR. Never Built-in Pi's (per agent).
       loadPiAuth: () => loadOarPiProviderAuth(piSignInPaths()),
+      // External official Pi CLI sign-ins (OAR 0.151 `createPiCliProviderAuth`, #proj-runtime:#163):
+      // uses the probed external `pi` installation and ambient daemon environment so RPC and login
+      // share the exact same credential store. Built-in Pi is never passed here.
+      loadPiCliAuth: (installation) => loadOarPiCliProviderAuth(installation, {
+        env: Object.fromEntries(Object.entries(ambientProcessEnv()).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+      }),
       piDeviceId: piSignInDeviceId,
       // OpenCode 2's sign-ins through its own server, in the daemon's environment (the store its agents
       // read): one facade for the daemon's life, closed in stop(). `loopback: "refuse"`: the person signs
@@ -3986,6 +4124,7 @@ export class DaemonCore {
       forgetUpdateCheck: (runtime) => this.runtimeAuth.forgetUpdateChecks(runtime),
       keepUpdateCheck: (runtime, installation, check) => this.runtimeAuth.keepUpdateCheck(runtime, installation, check),
       serverReadsBroken: () => this.serverReadsRuntimeUpgradeBroken,
+      serverReadsFailedReason: () => this.serverReadsRuntimeUpgradeFailedReason,
       recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
       now: currentTimeMs,
     });
@@ -4261,6 +4400,9 @@ export class DaemonCore {
         onAgentConfigTaken: (agentId, config) => this.workerHost?.parentConfigChanged(agentId, config),
         // Worker v1: a parent's new session takes what its Workers handed back, and lets go of
         // the Focus a crash left behind.
+        // #200: leftovers the Worker host's start left alone (not known as this server's agent) are taken at its first launch here.
+        // The launch waits for them (never rejects: WorkerHost.parentLaunching).
+        onAgentWorkspaceOwned: (agentId) => this.workerHost?.parentLaunching(agentId),
         onAgentCommitted: (agentId) => {
           this.workerHandBack.flush(agentId);
           void this.workerFocus?.flush(agentId);
@@ -4292,6 +4434,9 @@ export class DaemonCore {
       });
       this.workerHost = new WorkerHost({
         dataDir: this.agentsDataDir,
+        // #200: only the agents whose workspace owner marker names this runner's server (known from its start for a
+        // managed runner) are this one's to hand back, keep or remove at its start (`ownsAgentState`).
+        ownsAgentState: (agentId) => this.ownsAgentState(agentId),
         slockHome: this.slockHome,
         slockCliPath: this.slockCliPath,
         daemonApiKey: options.apiKey,
@@ -4443,6 +4588,7 @@ export class DaemonCore {
       recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
       // #proj-o11y:#47: the owner sees, as the agent's status, that its key is refused.
       showRefusedNotice: (agentId, launchId, text) => this.agentHosts.showAgentCredentialRefusedNotice?.(agentId, launchId, text) ?? false,
+      clearRefusedNotice: (agentId, launchId) => this.agentHosts.clearAgentCredentialRefusedNotice?.(agentId, launchId),
     });
     // Reconciler step 15: a terminal sign-in releases a held credential as a
     // web login does (B7 / B8 / B9). Runs only while a credential is held.
@@ -4783,6 +4929,16 @@ export class DaemonCore {
       // A fresh measurement after the sweep, so reports compare before/after.
       this.raftDiskFootprint = null;
       const footprint = await this.measureRaftDiskFootprintCached();
+      // duration_ms keeps meaning the sweep and the footprint above.
+      const durationMs = currentTimeMs() - startedAtMs;
+      // #213 (observe-only): runtime CLI session data in the daemon user's
+      // homes, its own bounded walk, daily only. Never throws.
+      const runtimeHomes = await measureRuntimeHomesDiskFootprintForJanitor(() => ({
+        env: ambientProcessEnv(),
+        homeDir: os.homedir(),
+        platform: process.platform,
+        cwd: process.cwd(),
+      }));
       this.recordDaemonEvent("daemon.disk_janitor.run", {
         outcome: "ok",
         migration_generations_cleaned: result.migrationGenerationsCleaned,
@@ -4801,8 +4957,9 @@ export class DaemonCore {
           ...(result.failures[0].migrationId ? { first_failed_migration_id: result.failures[0].migrationId } : {}),
         } : {}),
         sweep_outcome: result.sweepOutcome,
-        duration_ms: currentTimeMs() - startedAtMs,
+        duration_ms: durationMs,
         ...footprint,
+        ...runtimeHomes,
       });
     } catch (error) {
       this.recordDaemonEvent("daemon.disk_janitor.run", {
@@ -4991,6 +5148,7 @@ export class DaemonCore {
           ...(reclaimed.identitySource ? { identity_source: reclaimed.identitySource } : {}),
         }, "ok", lifecycleSpan.context);
       }
+      reportAllowedRuntimes((name, attrs) => this.recordDaemonEvent(name, attrs, "ok", lifecycleSpan?.context), (line) => logger.info(line));
     }
     this.upgradeDrain?.start();
     this.startClosedModelCatalogRefreshTimer();
@@ -6813,6 +6971,7 @@ export class DaemonCore {
         body: bytes as Uint8Array<ArrayBuffer>,
         signal,
       }),
+      uploadUrl,
     );
     if (!upload.ok) throw new Error(`MIGRATION_CHUNK_UPLOAD_FAILED:${upload.status}`);
     await this.reportResumableChunkReceipt(lease, "source", chunk, upload.headers.get("etag"), signal, routePrefix);
@@ -7285,6 +7444,17 @@ export class DaemonCore {
     run.flipCommitted = true;
     await this.writeMigrationCancellationMarker(lease, run, finalWorkspacePath);
     signal.throwIfAborted();
+    // Symlinks Windows refused to create here (EPERM), recorded before the commit.
+    const skippedLinks = await readAgentMigrationSkippedLinks(residue.generationRootPath);
+    const reportsSkippedLinks = skippedLinks.count > 0 && this.serverAcceptsMigrationSkippedLinks();
+    if (skippedLinks.count > 0) {
+      this.recordDaemonEvent("daemon.migration_transport.resumable", {
+        ...migrationTraceIdentityAttrs(lease, "arrival_report"),
+        outcome: "links_skipped",
+        skipped_link_count: skippedLinks.count,
+        skipped_links_reported: reportsSkippedLinks,
+      });
+    }
     const reportPath = path.join(residue.generationRootPath, "arrival-report-v2.json");
     const reportPayload = `${JSON.stringify({
       schemaVersion: "agent-arrival/v2",
@@ -7299,6 +7469,7 @@ export class DaemonCore {
       commitOutcome: committed.outcome,
       residueClass: residue.classification,
       finalWorkspacePath: committed.finalWorkspacePath,
+      ...(skippedLinks.count > 0 ? { skippedLinks } : {}),
       arrivedAt: currentDate().toISOString(),
     })}\n`;
     await mkdir(path.dirname(reportPath), { recursive: true });
@@ -7311,6 +7482,7 @@ export class DaemonCore {
         migrationGeneration: flipped.migrationGeneration,
         reportPath,
         reportSha256,
+        ...(reportsSkippedLinks ? { skippedLinks } : {}),
       },
     );
     await rm(this.migrationCancellationDirectory(lease.sessionId), { recursive: true, force: true });
@@ -7374,6 +7546,7 @@ export class DaemonCore {
       finalWorkspacePath: input.finalWorkspacePath,
       extraction: { entries: merged.entries, bytes: merged.bytes },
       precopyControlSha256: merged.pass1ControlSha256,
+      skippedLinks: { generationRootPath: input.generationRootPath, paths: merged.skippedLinks },
     }));
   }
 
@@ -7599,7 +7772,7 @@ export class DaemonCore {
       headers: { "Content-Type": "application/octet-stream", "Content-Length": String(chunk.sizeBytes) },
       body: bytes as Uint8Array<ArrayBuffer>,
       signal,
-    }));
+    }), uploadUrl);
     if (!upload.ok) throw new Error(`MIGRATION_CHUNK_UPLOAD_FAILED:${upload.status}`);
     await upload.body?.cancel().catch(() => undefined);
   }
@@ -7806,6 +7979,7 @@ export class DaemonCore {
   ): Promise<void> {
     // Refused before the first request: a plaintext URL fails the transfer, not retried.
     const chunkUrl = assertAgentMigrationObjectUrl(chunk.url);
+    const chunkViaProxy = fetchUsesHttpProxy(chunkUrl, process.env);
     const expiresAtMs = Date.parse(lease.expiresAt);
     let attempt = 0;
     let digestMismatches = 0;
@@ -7819,6 +7993,7 @@ export class DaemonCore {
         true,
         signal,
         () => daemonFetch(chunkUrl, { method: "GET", signal }),
+        chunkUrl,
       );
       if (!response.ok || !response.body) {
         throw new Error(`MIGRATION_CHUNK_DOWNLOAD_FAILED:${response.status}`);
@@ -7854,6 +8029,11 @@ export class DaemonCore {
           // A 2xx status marks a body failure: header-level retries never have one.
           http_status: response.status,
           error_class: errorClassOf(error),
+          // A network-stream failure: its code and where it stopped (host only, never the URL).
+          ...(error instanceof AgentMigrationChunkDigestMismatchError ? {} : {
+            error_code: errorCodeOf(error),
+            ...fetchNetworkFailureTraceAttrs(fetchNetworkFailureOf(chunkUrl, error, chunkViaProxy)),
+          }),
           retry_delay_ms: sleepMs,
         });
         await waitForAmbientBackoff(sleepMs, signal);
@@ -7868,12 +8048,22 @@ export class DaemonCore {
     retryNotFound: boolean,
     signal: AbortSignal,
     request: () => Promise<Response>,
+    /**
+     * The presigned object-storage URL of a chunk_upload / chunk_download, for
+     * where a request without a response failed (fetchNetworkFailureOf keeps
+     * its hostname only; the URL itself is never recorded).
+     */
+    objectUrl: string | null = null,
   ): Promise<Response> {
     const expiresAtMs = Date.parse(lease.expiresAt);
     let attempt = 0;
     let delayMs = MIGRATION_OBJECT_STORE_DOWNLOAD_RETRY_INITIAL_MS;
     let lastStatus: number | null = null;
     let lastErrorClass: string | null = null;
+    // The bounded code under the fetch failure (undici puts it on err.cause): err.name is always TypeError.
+    let lastErrorCode: string | null = null;
+    let lastNetworkFailure: FetchNetworkFailure | null = null;
+    const objectViaProxy = objectUrl ? fetchUsesHttpProxy(objectUrl, process.env) : false;
     let noResponseSinceMs: number | null = null;
 
     while (currentTimeMs() < expiresAtMs) {
@@ -7887,17 +8077,23 @@ export class DaemonCore {
         }
         lastStatus = response.status;
         lastErrorClass = null;
+        lastErrorCode = null;
+        lastNetworkFailure = null;
         await response.body?.cancel().catch(() => undefined);
       } catch (error) {
         signal.throwIfAborted();
         lastStatus = null;
         lastErrorClass = errorClassOf(error);
+        lastErrorCode = errorCodeOf(error);
+        lastNetworkFailure = objectUrl
+          ? fetchNetworkFailureOf(objectUrl, error, objectViaProxy)
+          : null;
         noResponseSinceMs ??= currentTimeMs();
         if (
           (operation === "chunk_upload" || operation === "chunk_download")
           && currentTimeMs() - noResponseSinceMs >= MIGRATION_OBJECT_STORE_UNREACHABLE_MS
         ) {
-          throw new Error("MIGRATION_OBJECT_STORE_UNREACHABLE");
+          throw new MigrationObjectStoreUnreachableError(lastNetworkFailure, lastErrorCode, attempt);
         }
       }
 
@@ -7917,6 +8113,8 @@ export class DaemonCore {
         attempt,
         http_status: lastStatus,
         error_class: lastErrorClass,
+        error_code: lastErrorCode,
+        ...fetchNetworkFailureTraceAttrs(lastNetworkFailure ?? undefined),
         retry_delay_ms: sleepMs,
       });
       await waitForAmbientBackoff(sleepMs, signal);
@@ -8298,6 +8496,8 @@ export class DaemonCore {
       migrationGeneration: string;
       reportPath?: string;
       reportSha256?: string;
+      /** `/arrived` only, when the Server advertises SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1. */
+      skippedLinks?: AgentMigrationSkippedLinks;
     },
   ): Promise<MigrationTargetImportView> {
     return await retryMigrationTargetStep({
@@ -8321,6 +8521,7 @@ export class DaemonCore {
       migrationGeneration: string;
       reportPath?: string;
       reportSha256?: string;
+      skippedLinks?: AgentMigrationSkippedLinks;
     },
     allowStartGenerationRefresh: boolean,
   ): Promise<MigrationTargetImportView> {
@@ -8460,6 +8661,8 @@ export class DaemonCore {
     };
     this.observedMachineId = context.machineId;
     this.observedServerId = context.serverId;
+    // #200: a raw daemon learns its server only now: the Worker leftovers its start left alone are taken if they are its server's.
+    void this.workerHost?.serverKnown();
     this.scopedAppStorageObserver = createScopedAppStorageObserver({
       clock: this.appScheduleClock,
       trace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
@@ -8498,7 +8701,7 @@ export class DaemonCore {
   }
 
   private async requestRunnerCredentialOnce(agentId: string, config: Pick<AgentConfig, "runtime">): Promise<RunnerCredential> {
-    const url = new URL(`/internal/computer/runners/${encodeURIComponent(agentId)}/credentials`, this.options.serverUrl);
+    const url = runnerCredentialMintUrl(this.options.serverUrl, agentId);
     const res = await daemonFetch(url, {
       method: "POST",
       headers: {
@@ -8581,13 +8784,14 @@ export class DaemonCore {
     // legacy `/internal/agent/:id/*` machine-on-behalf data plane. Server is
     // deployed first; daemon binary rollback is the release-safety mechanism.
     // Retry only retryable mint failures, then hard-fail agent:start loudly.
+    const mintUrl = runnerCredentialMintUrl(this.options.serverUrl, agentId);
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS; attempt += 1) {
       try {
         return await this.requestRunnerCredentialOnce(agentId, config);
       } catch (err) {
         lastError = err;
-        const detail = runnerCredentialErrorDetail(err);
+        const detail = runnerCredentialErrorDetail(err, mintUrl);
         this.recordDaemonEvent("daemon.runner_credential_mint.retry", {
           agentId,
           runtime: config.runtime,
@@ -8597,13 +8801,14 @@ export class DaemonCore {
           code: detail.code,
           reason: detail.message,
           retryable: detail.retryable,
+          ...fetchNetworkFailureTraceAttrs(detail.networkFailure),
         }, detail.retryable && attempt < RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS ? "ok" : "error", mintSpan);
         if (!detail.retryable || attempt >= RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS) break;
         await waitForRunnerCredentialRetry();
       }
     }
 
-    const detail = runnerCredentialErrorDetail(lastError);
+    const detail = runnerCredentialErrorDetail(lastError, mintUrl);
     this.recordDaemonEvent("daemon.runner_credential_mint.failed", {
       agentId,
       runtime: config.runtime,
@@ -8612,15 +8817,14 @@ export class DaemonCore {
       reason: detail.message,
       retryable: detail.retryable,
       max_attempts: RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS,
+      ...fetchNetworkFailureTraceAttrs(detail.networkFailure),
     }, "error", mintSpan);
-    throw new RunnerCredentialMintError(
-      `runner_credential_mint_failed: ${detail.message}. Managed runner startup requires /internal/computer credential mint; deploy server first or roll back the daemon binary.`,
-      {
-        code: detail.code,
-        retryable: detail.retryable,
-        status: detail.status,
-      },
-    );
+    throw new RunnerCredentialMintError(runnerCredentialMintFailedMessage(detail), {
+      code: detail.code,
+      retryable: detail.retryable,
+      status: detail.status,
+      ...(detail.networkFailure ? { networkFailure: detail.networkFailure } : {}),
+    });
   }
 
   private sendDeliveryAck(msg: AgentDeliverMessage, traceparent?: string): void {
@@ -9318,6 +9522,8 @@ export class DaemonCore {
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPGRADE_V1);
           this.serverReadsRuntimeUpgradeBroken = !this.machineContextConflict
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1);
+          this.serverReadsRuntimeUpgradeFailedReason = !this.machineContextConflict
+            && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1);
           this.serverReadsRuntimeInstallable = !this.machineContextConflict
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_INSTALL_V1);
           this.serverReadsRuntimeUpdates = !this.machineContextConflict
@@ -10263,7 +10469,7 @@ export class DaemonCore {
       // (a code is never echoed into a log or a trace, valid or not).
       case "machine:runtime_auth:login:start": {
         const loginId = typeof msg.loginId === "string" ? asRuntimeAuthLoginId(msg.loginId) : null;
-        // Kimi's start carries the region the person chose, and no other runtime's does;
+        // Kimi's and MiniMax Code's starts carry the region the person chose, and no other runtime's does;
         // Pi's and OpenCode's the provider to sign in, and no other runtime's does;
         // OpenCode's may name the OAuth method the person chose.
         if (!loginId || !isRuntimeAuthRuntime(msg.runtime) || !runtimeAuthLoginRegionFits(msg.runtime, msg.region)
@@ -10521,6 +10727,8 @@ export class DaemonCore {
     span: ActiveSpan,
     force: boolean,
   ): Promise<{ outcome: RuntimeModelSourceOutcome; cache: RuntimeModelCacheRead | "static" }> {
+    // RAFT_DAEMON_ALLOWED_RUNTIMES: a runtime this Computer does not run is never spawned to list its models.
+    if (!isRuntimeAllowed(runtime)) return Promise.resolve({ outcome: { kind: "unsupported" }, cache: "static" });
     if (typeof tryGetDriver(runtime)?.detectModels !== "function") {
       return this.detectRuntimeModelOutcome(runtime, span).then((outcome) => ({ outcome, cache: "static" as const }));
     }
@@ -10632,6 +10840,17 @@ export class DaemonCore {
     }
   }
 
+  /**
+   * #200/#201: the agents dir is shared by every server's runner on this
+   * Computer: an agent's state there is this runner's to hand back, keep,
+   * sweep or remove only when its workspace owner marker names this runner's
+   * server. Unknown server, no marker, another server's: not this runner's.
+   */
+  private ownsAgentState(agentId: string): boolean {
+    const serverId = this.localServerId();
+    return serverId !== null && readWorkspaceOwnerServerId(this.agentsDataDir, agentId) === serverId;
+  }
+
   private sweepIdleVoiceSessions(): void {
     try {
       const { expired, agents } = sweepIdleVoiceSessions({
@@ -10639,6 +10858,8 @@ export class DaemonCore {
         homeDirs: this.agentHosts.voiceSessionHomeDirs?.() ?? [],
         nowMs: currentTimeMs(),
         busy: (agentId) => this.agentHosts.sideAskRunning?.(agentId) ?? false,
+        // #201: another server's runner on this Computer sweeps its own agents' sessions.
+        owns: (agentId) => this.ownsAgentState(agentId),
       });
       if (expired > 0) this.recordDaemonEvent("daemon.agent.voice_session.expired", { count: expired, agents });
     } catch {
@@ -10717,7 +10938,7 @@ export class DaemonCore {
   private async publishRuntimeModelCatalogs(onlyRuntimes?: readonly string[] | null): Promise<boolean> {
     const generation = this.lifecycleOriginConnectionGeneration;
     const sameConnection = () => this.connection.connected && generation === this.lifecycleOriginConnectionGeneration;
-    const runtimes = onlyRuntimes ?? this.lastReadyRuntimes;
+    const runtimes = (onlyRuntimes ?? this.lastReadyRuntimes).filter((runtime) => runtime !== "builtin" && isRuntimeAllowed(runtime));
     for (const runtime of runtimes) {
       if (!sameConnection()) return false;
       const span = this.tracer.startSpan("daemon.runtime_models.catalog", {
@@ -10780,6 +11001,12 @@ export class DaemonCore {
     if (this.machineContextConflict) return false;
     const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
     return capabilities.has(SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1);
+  }
+  /** The server reads `/arrived`'s `skippedLinks` into the migration summary. Context wins over the handshake header. */
+  private serverAcceptsMigrationSkippedLinks(): boolean {
+    if (this.machineContextConflict) return false;
+    const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
+    return capabilities.has(SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1);
   }
   /** The server's migration summary accepts `ignoreLinesNotApplied`. Context wins over the handshake header. */
   private serverAcceptsMigrationIgnoreLinesNotApplied(): boolean {
@@ -10938,10 +11165,12 @@ export class DaemonCore {
     const matchesPool = (pool: string | undefined) => provider === "kimi"
       ? isKimiManagedQuotaPool(pool)
       : pool === undefined;
-    // #proj-runtime:#102: a Claude model's window (`model:fable`) is the same
-    // account's: a redeemed reset or a reading with room ends it too (a window
-    // still full is hit, and recorded, again).
-    const releasesPool = (pool: string | undefined) => matchesPool(pool) || (provider === "claude" && pool !== undefined && pool.startsWith("model:"));
+    // #proj-runtime:#102, #proj-runtime:#161: Claude quota holds live in per-model
+    // (`model:*`) or per-agent (`self:*`) pools on the shared credential; a
+    // redeemed reset or a clear account-wide reading releases them too (leaving
+    // third-party `provider:*` gateways untouched).
+    const releasesPool = (pool: string | undefined) => matchesPool(pool)
+      || (provider === "claude" && pool !== undefined && (pool.startsWith("model:") || pool.startsWith("self:")));
     if (options.redeemed) {
       const evidenceAtMs = options.evidenceAtMs ?? now;
       ledger.releaseMatching(
@@ -11425,6 +11654,8 @@ export class DaemonCore {
         DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
         // Meta Muse Code's status, device-code login and logout (OAR 0.147).
         DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
+        // MiniMax Code's device-code login, in MiniMax Global or China (OAR 0.150 community runtime); no logout or status query.
+        DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE,
         // Spends an account's limit reset from the web (OAR `redeemLimitReset`, Codex).
         DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
         // Reads Antigravity's account usage: the bundled OAR (0.142.0+) reads
@@ -11524,6 +11755,13 @@ export class DaemonCore {
         // The CLI this daemon ships has `raft message resolve --forwarded`, so
         // a forward delivered here may name it for a cut forwarded message.
         FORWARDED_RESOLVE_CAPABILITY,
+        // Prints a delivered message's `open_card_hint` (agentRuntimeInput.ts),
+        // so the Server may attach it for a card an agent here asked.
+        OPEN_CARD_HINT_CAPABILITY,
+        // #proj-runtime:#165: Built-in optimistically passes unlisted preset
+        // models through on known single-transport providers + OpenRouter and
+        // stops pushing the static 1,185-entry `builtin` catalog into Redis.
+        DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
         ...BUILT_IN_READY_CAPABILITIES,
         ...(this.options.computerControlViaSupervisor
           ? [COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS]
@@ -12209,6 +12447,7 @@ export class DaemonCore {
     this.serverReadsRuntimeCredentialsChanged = false;
     this.serverReadsRuntimeUpgradable = false;
     this.serverReadsRuntimeUpgradeBroken = false;
+    this.serverReadsRuntimeUpgradeFailedReason = false;
     this.serverReadsRuntimeInstallable = false;
     this.serverReadsRuntimeUpdates = false;
     this.serverReadsRuntimeLastAccount = false;

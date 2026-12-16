@@ -11,7 +11,7 @@
 
 import { formatHint, RAFT_HINTS } from "./agentOps/hint";
 import { currentTimeMs } from "./clock";
-import { foldAgentOneLineText } from "./agentMessageText";
+import { AGENT_INBOX_PREVIEW_MAX_CHARS, firstLinePreview, foldAgentOneLineText } from "./oneLinePreview";
 import { renderThirdPartyInertText } from "./thirdPartyInertRenderer";
 import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
 import { AGENT_ROW_UNPRINTABLE, formatAgentRowTexts, hasAgentRowText, type AgentRowText } from "./agentText/rowText";
@@ -83,8 +83,7 @@ export type AgentInboxAppItem = {
   seal?: AgentInboxItemSeal;
 };
 
-/** Preview (title/summary) bounds — OS mint fail-closed; prevents multi-line action forgery. */
-export const AGENT_INBOX_PREVIEW_MAX_CHARS = 120;
+export { AGENT_INBOX_PREVIEW_MAX_CHARS };
 
 /**
  * The preview of a message or item text: its first non-blank line, folded to
@@ -95,16 +94,10 @@ export const AGENT_INBOX_PREVIEW_MAX_CHARS = 120;
  * message.
  */
 export function agentInboxPreview(text: string | null | undefined, inert = false): { preview: string | null; previewTruncated: boolean } {
-  if (!text) return { preview: null, previewTruncated: false };
-  const firstLine = text.split(/\r\n|[\r\n\u0085\u2028\u2029]/).find((line) => line.trim()) ?? "";
-  const folded = foldAgentOneLineText(inert ? renderThirdPartyInertText({ field: "tool_result", value: firstLine }) : firstLine);
-  if (!folded) return { preview: null, previewTruncated: false };
-  const cutForLines = firstLine.length < text.trim().length;
-  if (folded.length <= AGENT_INBOX_PREVIEW_MAX_CHARS) return { preview: folded, previewTruncated: cutForLines };
-  let cut = AGENT_INBOX_PREVIEW_MAX_CHARS;
-  const last = folded.charCodeAt(cut - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut -= 1; // never split a surrogate pair
-  return { preview: folded.slice(0, cut), previewTruncated: true };
+  return firstLinePreview(
+    text,
+    inert ? (line) => renderThirdPartyInertText({ field: "tool_result", value: line }) : undefined,
+  );
 }
 
 /** Message-target envelope for the unified items list (row format stays legacy). */

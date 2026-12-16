@@ -185,3 +185,12 @@ test("lines with today's wording but no structure (a task whose channel is gone)
   );
   assert.equal(states[0]?.kind === "summary" ? states[0].content : "", "✏️ Well edited #132 2 times, now \"Steps: 1) go\"");
 });
+
+test("a status line with its structure is a task update whatever its text says", () => {
+  const structured = {
+    ...system("anything"),
+    actionMetadata: { kind: "task-status", version: 1, taskNumber: 7, actor: { kind: "user", id: "9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e", fallback: "Bob" }, status: "done", title: "Ship it" },
+  };
+  const states = buildSystemMessageRenderStates([structured, system("Bob moved #8 to Backlog")], enIntl.formatMessage);
+  assert.equal(states[0]?.kind === "summary" ? states[0].content : "", "There are 2 task updates");
+});

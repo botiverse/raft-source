@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import { and, eq, sql } from "drizzle-orm";
 
-import { PUBLIC_SERVER_FEATURE_FLAG_KEY, STORED_ACTION_CARD_ACTION_TYPES, actionCardTypeAuthority, asServerId } from "@botiverse/raft-shared";
+import { AGENT_CREATE_EXTERNAL_CARD_FEATURE_FLAG_KEY, PUBLIC_SERVER_FEATURE_FLAG_KEY, STORED_ACTION_CARD_ACTION_TYPES, actionCardTypeAuthority, asServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { actionCards, agents, channelExternalInvites, channelHumans, channelServerConnectRequests, channels, featureFlags, messages, oauthClients, serverAgentMembers, serverMembers, serverMembershipDepartures, servers, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
@@ -1083,6 +1083,9 @@ test("every action card type is gated by its authority row, on execute and mark-
   const channelCount = async () => (await db.select({ id: channels.id }).from(channels).where(eq(channels.serverId, server.id))).length;
   const agentCount = async () => (await db.select({ id: agents.id }).from(agents).where(eq(agents.serverId, server.id))).length;
 
+  // agent:create_external's execute is its confirm, which answers 404 while its flag is off: on, so its authority row decides.
+  await db.insert(featureFlags).values({ key: AGENT_CREATE_EXTERNAL_CARD_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: true, randomizationUnit: "server", salt: "ext-agent-card" })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
   // The same list the authority table is total over (STORED_ACTION_CARD_ACTION_TYPES):
   // a new type without a row does not compile, and gets checked here.
   for (const type of STORED_ACTION_CARD_ACTION_TYPES) {

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import {
-  AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY,
   MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY,
   type AgentInboxRevalidateResponse,
@@ -224,7 +223,6 @@ test("POST /internal/agent-api/inbox/revalidate revalidates third_party_event ro
   process.env.RAFT_INBOX_ITEMS_LAUNCH_AT = "2026-01-01T00:00:00.000Z";
   try {
     await enableMutations();
-    await enableFeatureFlag(AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY);
     await enableFeatureFlag(AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY);
 
   const suffix = randomUUID().slice(0, 8);

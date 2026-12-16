@@ -1,3 +1,4 @@
+import { hasLoneSurrogate } from "./loneSurrogates";
 import type { ServerId } from "./brandedIds";
 import type { ActionCardFormSubmission, ActionCardSpecCard } from "./actionCardSpec";
 // Operation cards (B-mode) — agents prepare a privileged action and post it
@@ -21,6 +22,7 @@ import type { ActionCardFormSubmission, ActionCardSpecCard } from "./actionCardS
 
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { REASONING_EFFORTS, type KnownReasoningEffort } from "./runtimeConfigPrimitives";
 import { FEEDBACK_SUBMIT_MESSAGE_MAX_LENGTH, FEEDBACK_SUBMIT_TYPES } from "./feedbackSubmit";
 import { AGENT_UPGRADE_CARD_GATES } from "./upgradeGates";
 import { validateEmailAddress } from "./emailValidation";
@@ -102,15 +104,16 @@ export const agentCreateOperationSchema = lazySchema("agentCreateOperationSchema
    * any other computer.
    *
    * Runtime / model / reasoning effort remain the person's pick. The agent may
-   * only suggest the starting runtime (`suggestedRuntime` below) and, for a
-   * hosted agent, its model; the person still picks in the dialog.
+   * only suggest the starting runtime, model and effort (`suggestedRuntime`,
+   * `suggestedModel`, `suggestedEffort` below) and, for a hosted agent, its
+   * model; the person still picks in the dialog.
    */
   suggestedComputer: idOrHandleSchema.optional(),
   requiredComputer: idOrHandleSchema.optional(),
   /**
    * Runtime id the Create Agent dialog starts on, marked as this agent's
-   * suggestion. A suggestion only: there is no required runtime, and model and
-   * reasoning effort stay unset. Prepare refuses an id this server does not
+   * suggestion. A suggestion only: there is no required runtime (model and
+   * effort have their own suggestions below). Prepare refuses an id this server does not
    * offer for new agents now (unknown, deprecated, or behind a flag that is
    * off), naming the ids it offers, and refuses it with `hosting:
    * "antiproton"`. Where the chosen computer cannot run it, the dialog says so
@@ -118,6 +121,27 @@ export const agentCreateOperationSchema = lazySchema("agentCreateOperationSchema
    */
   suggestedRuntime: z.string().trim().min(1).max(40).optional()
     .describe('Runtime id to start the Create Agent dialog on (for example "claude" or "codex"), only when the person named that runtime; the person still picks, and sees it was your suggestion. An id this server does not offer for new agents is refused, and the refusal lists the offered ids. Not with hosting: "antiproton".'),
+  /**
+   * Model id the Create Agent dialog starts on (#triage:#822). Pre-selection
+   * only: the dialog applies it only when the chosen Computer + runtime list
+   * that model, and drops it once the person changes the Computer or the
+   * runtime; otherwise the dialog's own default stands. Prepare only checks
+   * its shape (the agent may not be able to list a Computer's models), and the
+   * create route checks the submitted value as for any hand-filled form. Not
+   * with `hosting: "antiproton"`: a cloud agent's model is `model`.
+   */
+  suggestedModel: z.string().trim().min(1).max(200).optional()
+    .describe('Model id to start the Create Agent dialog on (for example "claude-opus-5-5"), only when the person named that model. Used only if the chosen Computer and runtime offer it, else the dialog keeps its default; the person can change it. Not with hosting: "antiproton" (use model).'),
+  /**
+   * Reasoning effort the dialog starts on, one of the known effort ids.
+   * "That effort for that model": with `suggestedModel`, applied only when the
+   * dialog starts on that model and it offers the effort (an unlisted model
+   * takes its effort with it); alone, applied to the model the dialog starts
+   * on if offered. Dropped with the suggestion on a Computer or runtime change. Not with `hosting: "antiproton"` (a cloud
+   * agent has no effort pick).
+   */
+  suggestedEffort: z.enum(REASONING_EFFORTS.map((effort) => effort.id) as [KnownReasoningEffort, ...KnownReasoningEffort[]]).optional()
+    .describe(`Reasoning effort to start the Create Agent dialog on (${REASONING_EFFORTS.map((effort) => effort.id).join(", ")}), only when the person named it. With suggestedModel it applies only to that model, and not at all when the dialog cannot offer that model; alone, it applies to the model the dialog starts on if that model offers it. The person can change it. Not with hosting: "antiproton".`),
   /**
    * Non-secret environment variables the agent proposes for the new agent,
    * name → value. The dialog shows them open (not under Advanced), labelled
@@ -897,7 +921,8 @@ const QUESTION_OPTION_VALUE = new RegExp(`^[A-Za-z0-9_.:-]{1,${QUESTION_ASK_LIMI
  * controls but tab and newline, and lone surrogates), which would break the
  * card's size bound (QUESTION_ASK_LIMITS).
  */
-const JSON_ESCAPED = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const JSON_ESCAPED_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/;
+const jsonEscaped = (value: string) => JSON_ESCAPED_CONTROL.test(value) || hasLoneSurrogate(value);
 
 const codePointsWithin = (min: number, max: number) => (value: string) => {
   const length = Array.from(value).length;
@@ -925,7 +950,7 @@ const questionText = (max: number, what: string, overflow?: string) => z.string(
     },
     abort: true,
   })
-  .refine((value) => !JSON_ESCAPED.test(value), { error: `${what}: no control characters`, params: { traceRule: "pattern" } });
+  .refine((value) => !jsonEscaped(value), { error: `${what}: no control characters`, params: { traceRule: "pattern" } });
 
 /** Where a question's background goes when its `text` is too long. */
 const QUESTION_TEXT_OVERFLOW = `keep the question itself here and put the background in its "description" (up to ${QUESTION_ASK_LIMITS.description}), the card's "reason" (up to ${QUESTION_ASK_LIMITS.reason}) or the message you post with the card`;
@@ -1502,6 +1527,18 @@ export function actionCardActionCrossFieldIssue(action: ActionCardAction): Actio
         message: 'agent:create with hosting: "antiproton" makes a cloud agent, which runs on Raft\'s cloud runtime, not a runtime you suggest; leave out suggestedRuntime',
       };
     }
+    if (action.hosting === "antiproton" && action.suggestedModel !== undefined) {
+      return {
+        path: "suggestedModel",
+        message: 'agent:create with hosting: "antiproton" makes a cloud agent: leave out suggestedModel, and set `model` only when the person named one',
+      };
+    }
+    if (action.hosting === "antiproton" && action.suggestedEffort !== undefined) {
+      return {
+        path: "suggestedEffort",
+        message: 'agent:create with hosting: "antiproton" makes a cloud agent, which has no reasoning effort to pick: leave out suggestedEffort',
+      };
+    }
     if (action.hosting === "antiproton" && action.suggestedEnvVars !== undefined) {
       return {
         path: "suggestedEnvVars",
@@ -2011,10 +2048,37 @@ export interface ActionCardEndedBody {
 }
 
 /**
+ * 409 on a press whose `expectedConfirmationVersion` (or
+ * `actionCardConfirmationVersion` on a card's create dialog) is not the
+ * card's current one: the card was reopened, or confirmed again after a
+ * conversation move, since this client drew it. Any card type. Nothing ran.
+ * When the caller may see the card, the body carries it as served now
+ * (`metadata`, with its current `confirmationVersion`), so a client redraws
+ * it and the person checks it and presses again; without `metadata` (the card
+ * is gone or no longer theirs to see) the refusal stands alone.
+ */
+export const ACTION_CARD_CONFIRMATION_VERSION_MISMATCH_ERROR_CODE = "CONFIRMATION_VERSION_MISMATCH" as const;
+export const ACTION_CARD_CONFIRMATION_VERSION_MISMATCH_STATUS = 409;
+export interface ActionCardConfirmationVersionMismatchBody {
+  error: string;
+  code: typeof ACTION_CARD_CONFIRMATION_VERSION_MISMATCH_ERROR_CODE;
+  errorCode: typeof ACTION_CARD_CONFIRMATION_VERSION_MISMATCH_ERROR_CODE;
+  metadata?: ActionCardMetadata;
+}
+
+/**
  * What an agent does once a person closed its plain card (PLAIN_ENDABLE_CARD_TYPES):
  * said in the reply that tells it, and as the next step of a withdraw that finds it closed.
  */
 export const PLAIN_CARD_CLOSED_NEXT_STEP = "Treat it as a no for this request: nothing ran. Don't prepare the same card again unless they ask for it.";
+
+/**
+ * The next step of a withdraw that finds a person pressed the plain card first (409 ALREADY_EXECUTED): one text for
+ * the Server's refusal and the CLI's own. `read`: the command that reads the card's thread, as the caller writes one.
+ */
+export function plainCardAlreadyRanNextStep(read: string): string {
+  return `Nothing was withdrawn: it already ran. Its result is a reply in the card's thread: ${read}`;
+}
 
 /**
  * When a card stops being completable, as a read serves it
@@ -2213,6 +2277,8 @@ export const ACTION_CARD_ACTION_KEYS = {
   hosting: "v2-drops",
   model: "v2-drops",
   suggestedRuntime: "v2-drops",
+  suggestedModel: "v2-drops",
+  suggestedEffort: "v2-drops",
   suggestedEnvVars: "v2-drops",
   // integration:connect_mcp
   mcpServerId: "v2-drops",

@@ -210,6 +210,16 @@
               }
             }
           },
+          "429": {
+            "description": "Client error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V1ReadMutationBusyBody"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Server error",
             "content": {
@@ -284,6 +294,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/V1ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Client error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V1ReadMutationBusyBody"
                 }
               }
             }
@@ -386,6 +406,16 @@
               }
             }
           },
+          "429": {
+            "description": "Client error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V1ReadMutationBusyBody"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Server error",
             "content": {
@@ -479,6 +509,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/V1ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Client error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V1ReadMutationBusyBody"
                 }
               }
             }
@@ -2719,6 +2759,41 @@
         "unevaluatedProperties": {
           "not": {}
         }
+      },
+      "V1ReadMutationBusyBody": {
+        "type": "object",
+        "required": [
+          "error",
+          "code",
+          "errorCode",
+          "retryAfterSeconds"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "read_mutation_busy"
+            ]
+          },
+          "errorCode": {
+            "type": "string",
+            "enum": [
+              "read_mutation_busy"
+            ]
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1
+          }
+        },
+        "unevaluatedProperties": {
+          "not": {}
+        },
+        "description": "The caller already has the server's cap of read writes in flight on the task\nthat answered (#triage:#824): refused before anything was admitted, so\nnothing was written. Retry-After carries `retryAfterSeconds`. Unlike the 202,\nthe write is not kept: a client that still wants it sends it again."
       }
     }
   }

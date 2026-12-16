@@ -31,9 +31,8 @@
  *   where it is written: a server-local App created, an App's homepage, name
  *   or icon changed (its servers, and its own server).
  *
- * Feature flags that gate a list (pro_seat_add, app_prompt_text_consent)
- * are written by Feature Flag Admin straight to Postgres, with no writer
- * here: the web asks the gated list again on `server:features-changed`.
+ * Feature flags that gate a list (pro_seat_add) are written by Feature Flag
+ * Admin straight to Postgres, with no writer here: the web asks the gated list again on `server:features-changed`.
  *
  * An operation that commits more than one transaction (a joint invite and
  * its same-admin accept) runs in coalesceListChanges: what its transactions

@@ -23,7 +23,6 @@ import type { Request, RequestHandler, Response } from "express";
 import type { Server as SocketServer } from "socket.io";
 import * as actionCardsService from "../services/actionCardsService";
 import * as seatRequestService from "../services/seatRequestService";
-import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "../services/historyWindow";
 import * as productEventsService from "../services/productEventsService";
 import { requestClient, requestClientPlatform } from "../services/productEventContext";
 import { eq } from "drizzle-orm";
@@ -42,11 +41,12 @@ import {
   seatsAddPurposeSchema,
   type ActionCardAction,
   type ActionCardAlreadyExecutedBody,
+  type ActionCardConfirmationVersionMismatchBody,
   type ActionCardEndedBody,
   type ActionCardFormInvalidBody,
   type ActionCardFormSubmission,
 } from "@botiverse/raft-shared";
-import { reconfirmActionCard } from "../services/actionCardConversionService";
+import { ActionCardConfirmationVersionMismatchError, reconfirmActionCard } from "../services/actionCardConversionService";
 import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { servedActionCardMetadata } from "../services/actionCardExpiry";
 import { sendJsonServerError } from "./errorResponse";
@@ -58,8 +58,7 @@ import { CapacityLimitError } from "../services/planService";
 import { AssistantReservedHandleError, HandleConfusableError, isPrincipalHandleConflictError } from "../services/principalHandleService";
 import { FencedAuthorizationDeniedError, ServerMembershipRevokedError } from "../lib/actorMembershipFence";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
-import { listToAnswer, toAnswerListEnabled } from "../services/toAnswerList";
-import { requestedPath, unknownRouteBody } from "../lib/unknownRoute";
+import { listToAnswer } from "../services/toAnswerList";
 
 /**
  * The owner a person's request goes to. Optional: for a member the server
@@ -103,6 +102,11 @@ function getOrchestrator(req: Request): AgentOrchestrator | null {
   return (req.app.get("agentOrchestrator") ?? null) as AgentOrchestrator | null;
 }
 
+/** A stale-version press on this route's card: the card as served now, to redraw from (actionCardsService). */
+function withCurrentCardOnVersionMismatch(req: Request, err: unknown): Promise<void> {
+  return actionCardsService.withCurrentCardOnVersionMismatch(err, { messageId: String(req.params.messageId), serverId: req.serverId, userId: req.userId });
+}
+
 function handleError(req: Request, res: Response, err: unknown): void {
   // A historical joint task's conversation, from a participant workspace: refused as a send or a reaction there is.
   if (err instanceof actionCardsService.ActionCardConversationReadOnlyError) {
@@ -131,6 +135,19 @@ function handleError(req: Request, res: Response, err: unknown): void {
       code: err.code as ActionCardEndedBody["code"],
       errorCode: err.code as ActionCardEndedBody["code"],
       metadata: withStoredActionCardSpec(err.metadata),
+    };
+    res.status(err.status).json(body);
+    return;
+  }
+  // A press under a confirmation version the card has moved past (reopened, confirmed again): any card type,
+  // with the card as served now when the route attached it (withCurrentCardOnVersionMismatch), to redraw from.
+  if (err instanceof ActionCardConfirmationVersionMismatchError) {
+    setRequestTraceErrorCode(res, err.code);
+    const body: ActionCardConfirmationVersionMismatchBody = {
+      error: err.message,
+      code: err.code,
+      errorCode: err.code,
+      ...(err.metadata ? { metadata: err.metadata } : {}),
     };
     res.status(err.status).json(body);
     return;
@@ -175,21 +192,19 @@ actionsRouter.post("/migration-export", async (req, res) => {
 /**
  * A card behind the plan's history window is not this person's to act on
  * (services/historyWindow.ts). Visibility first, so a card they can't see is
- * never said to exist (the visibility check throws its own refusal); its
- * message time comes from that check's own read. Cards keep their own
- * visibility rule (services/messageResourceAccess.ts wraps the message one).
- * Returns the card's action type from the same read, or null once it answered.
+ * never said to exist; both refuse 404 through the error handler
+ * (actionCardsService.assertActionCardUsableByUser, the rule a card dialog's
+ * write uses too). Cards keep their own visibility rule
+ * (services/messageResourceAccess.ts wraps the message one). Returns the
+ * card's action type from the same read.
  */
-async function cardInHistoryWindow(req: Request, res: Response): Promise<{ actionType: string | null } | null> {
-  const { createdAt, actionType } = await actionCardsService.assertActionCardVisibleToUser({
+async function cardInHistoryWindow(req: Request): Promise<{ actionType: string | null }> {
+  const { actionType } = await actionCardsService.assertActionCardUsableByUser({
     messageId: String(req.params.messageId),
     serverId: req.serverId!,
     userId: req.userId!,
   });
-  const historyWindow = await getServerHistoryWindowForRead(req.serverId!);
-  if (!isBehindHistoryWindow(createdAt, historyWindow)) return { actionType };
-  refuse(res, 404, humanHistoryLimitedError(historyWindow));
-  return null;
+  return { actionType };
 }
 
 /** The app's product feedback limiter (app.ts), the one `/api/product-feedback` is mounted behind. */
@@ -246,8 +261,7 @@ function parseExecuteForm(body: Record<string, unknown>): ActionCardFormSubmissi
 // POST /api/actions/:messageId/execute
 actionsRouter.post("/:messageId/execute", async (req, res) => {
   try {
-    const card = await cardInHistoryWindow(req, res);
-    if (!card) return;
+    const card = await cardInHistoryWindow(req);
     const body = (isPlainObject(req.body) ? req.body : {}) as { expectedState?: unknown; expectedConfirmationVersion?: unknown } & Record<string, unknown>;
     // Only a feedback card's form: other cards, and an execute without a form, are not feedback sends.
     if (carriesForm(body) && card.actionType === "feedback:submit" && !await withinLimit(req, res, PRODUCT_FEEDBACK_LIMITER)) return;
@@ -256,6 +270,14 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
     const runsOwnRoute = card.actionType === PREPARED_REQUEST_ACTION_TYPE;
     if (isOwnerDispatch(req)) {
       refuse(res, 403, { code: "OWNER_ACTION_NESTED_DISPATCH", error: "An action an assistant asked for can't confirm another one" });
+      return;
+    }
+    // The card's Create agent: the dialog's own confirm with the card as proposed (one code path, every check of it).
+    if (card.actionType === "agent:create_external") {
+      await confirmExternalAgentCardRoute(req, res, {
+        from: "execute",
+        expectedConfirmationVersion: typeof body.expectedConfirmationVersion === "number" ? body.expectedConfirmationVersion : undefined,
+      });
       return;
     }
     const form = parseExecuteForm(body);
@@ -309,6 +331,7 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
     // An idempotent replay answers with the stored card, which may predate presentation.card.
     res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata) });
   } catch (err) {
+    await withCurrentCardOnVersionMismatch(req, err);
     handleError(req, res, err);
   }
 });
@@ -329,8 +352,7 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
 // type has no close.
 actionsRouter.post("/:messageId/close", async (req, res) => {
   try {
-    const card = await cardInHistoryWindow(req, res);
-    if (!card) return;
+    const card = await cardInHistoryWindow(req);
     const close = card.actionType === "channel:invite_external"
       ? actionCardsService.declineExternalInviteCard
       : isPlainEndableCardType(card.actionType)
@@ -438,7 +460,7 @@ actionsRouter.post("/:messageId/event", async (req, res) => {
     // behind the history window all get the visibility check's own refusal,
     // so an outsider holding a message id never learns whether it exists or
     // is a card. Only a message they can see is then said not to be a card.
-    if (!await cardInHistoryWindow(req, res)) return;
+    await cardInHistoryWindow(req);
     const db = getDb();
     const [row] = await db.select({ actionMetadata: messages.actionMetadata }).from(messages).where(eq(messages.id, req.params.messageId));
     const meta = (row?.actionMetadata ?? null) as { kind?: string; action?: ActionCardAction } | null;
@@ -543,7 +565,7 @@ actionsRouter.post("/:messageId/event", async (req, res) => {
 // with a link.
 actionsRouter.post("/:messageId/mark-executed", async (req, res) => {
   try {
-    if (!await cardInHistoryWindow(req, res)) return;
+    await cardInHistoryWindow(req);
     const body = (req.body ?? {}) as { result?: unknown };
     if (!body.result || typeof body.result !== "object") {
       refuse(res, 400, { code: "invalid_request", error: "result is required" });
@@ -563,6 +585,7 @@ actionsRouter.post("/:messageId/mark-executed", async (req, res) => {
     // An idempotent replay answers with the stored card, which may predate presentation.card.
     res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata) });
   } catch (err) {
+    await withCurrentCardOnVersionMismatch(req, err);
     handleError(req, res, err);
   }
 });
@@ -608,18 +631,11 @@ actionsRouter.get("/:messageId/external-invite-addresses", async (req, res) => {
 // docs/contracts/to-answer.md): the open question and request cards waiting
 // on the caller in this Server, newest first, and how many. Each card passes
 // canView on the caller's conversation for it, the history window and the
-// card's own authority; never an answer. `to_answer_list` off: the 404 of a
-// route that isn't there. Never cached.
+// card's own authority; never an answer. Never cached.
 actionsRouter.get("/to-answer", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   try {
-    const serverId = asServerId(req.serverId!);
-    if (!await toAnswerListEnabled(serverId)) {
-      // refusal-ok: the catch-all's body, as from a server without the route
-      res.status(404).json(unknownRouteBody(requestedPath(req)));
-      return;
-    }
-    res.json(await listToAnswer({ serverId, userId: req.userId! }));
+    res.json(await listToAnswer({ serverId: asServerId(req.serverId!), userId: req.userId! }));
   } catch (err) {
     handleError(req, res, err);
   }
@@ -679,7 +695,7 @@ actionsRouter.post("/upgrade-requests", async (req, res) => {
 // many seats are short now. Owners only.
 actionsRouter.get("/:messageId/seat-request", async (req, res) => {
   try {
-    if (!await cardInHistoryWindow(req, res)) return;
+    await cardInHistoryWindow(req);
     res.json(await seatRequestService.checkSeatRequest({
       io: getIo(req),
       orchestrator: getOrchestrator(req),
@@ -694,7 +710,7 @@ actionsRouter.get("/:messageId/seat-request", async (req, res) => {
 
 actionsRouter.post("/:messageId/seats-added", async (req, res) => {
   try {
-    if (!await cardInHistoryWindow(req, res)) return;
+    await cardInHistoryWindow(req);
     const out = await seatRequestService.completeSeatRequest({
       io: getIo(req),
       orchestrator: getOrchestrator(req),
@@ -714,7 +730,7 @@ actionsRouter.post("/:messageId/seats-added", async (req, res) => {
 // one per request, a repeat answers with it).
 actionsRouter.post("/:messageId/send-create-agent-card", async (req, res) => {
   try {
-    if (!await cardInHistoryWindow(req, res)) return;
+    await cardInHistoryWindow(req);
     const out = await seatRequestService.sendCreateAgentCard({
       io: getIo(req),
       orchestrator: getOrchestrator(req),
@@ -743,24 +759,54 @@ actionsRouter.post("/:messageId/send-create-agent-card", async (req, res) => {
 // its agent told. No key is made here. createAgent's refusals answer as on
 // POST /api/agents (seats, name).
 actionsRouter.post("/:messageId/create-external-agent", async (req, res) => {
+  await confirmExternalAgentCardRoute(req, res, { from: "dialog", body: req.body });
+});
+
+/**
+ * The one confirm of an `agent:create_external` card, for both of its
+ * presses (Warden, #raft-architecture 82386d12: one code path, no second
+ * copy): the dialog's (POST /:messageId/create-external-agent, the body the
+ * person edited) and the card's Create agent (`execute`, action-card.v1
+ * schemaVersion 15: the card exactly as proposed, built by
+ * externalAgentConfirmBodyFromCard). Every check either press gets is here:
+ * the flag, the card's history window and type, who may confirm it
+ * (createAgents, sees the card) before the second step and again under the
+ * card's lock, the card's own second-factor rule, its 30 days, and the
+ * session family recorded for the login claim; an assistant's dispatched
+ * request refused (OWNER_ACTION_NESTED_DISPATCH). One difference by press: a
+ * second execute on an executed card replays it (200), as execute does for
+ * every card; the dialog's answers 409 BAD_STATE. Answers the response itself.
+ */
+async function confirmExternalAgentCardRoute(
+  req: Request,
+  res: Response,
+  press: { from: "dialog"; body: unknown } | { from: "execute"; expectedConfirmationVersion: number | undefined },
+): Promise<void> {
+  // Past who may confirm it and the second step: from here an execute on a card now executed replays it.
+  let confirmStarted = false;
   try {
+    // An assistant's dispatched request never confirms a card, from either press (as execute refuses any card).
+    if (isOwnerDispatch(req)) {
+      refuse(res, 403, { code: "OWNER_ACTION_NESTED_DISPATCH", error: "An action an assistant asked for can't confirm another one" });
+      return;
+    }
     const external = await import("../services/externalAgentCardService");
     if (!await external.isAgentCreateExternalCardEnabled(req.serverId!)) {
       refuse(res, 404, { code: "FEATURE_DISABLED", error: "External agent cards are off on this server" });
       return;
     }
-    const card = await cardInHistoryWindow(req, res);
-    if (!card) return;
+    const card = await cardInHistoryWindow(req);
     if (card.actionType !== "agent:create_external") {
       refuse(res, 409, { code: "NOT_EXTERNAL_AGENT_CARD", error: "This card does not propose an external agent" });
       return;
     }
-    const parsed = createExternalAgentFromCardRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
+    // The dialog's body as the person edited it; execute's is read from the card once the checks below passed.
+    const parsed = press.from === "dialog" ? createExternalAgentFromCardRequestSchema.safeParse(press.body) : null;
+    if (parsed && !parsed.success) {
       refuseInvalidBody(res, parsed.error.issues[0]?.message);
       return;
     }
-    const messageId = req.params.messageId;
+    const messageId = String(req.params.messageId);
     const userId = req.userId!;
     const serverId = req.serverId!;
     await actionCardsService.assertActionCardConversationWritable({ messageId, serverId });
@@ -772,8 +818,17 @@ actionsRouter.post("/:messageId/create-external-agent", async (req, res) => {
     const webSessionFamilyId = webSessionFamilyOf(req);
     const secondFactor = await actionCardSecondFactorRefusal({ actionType: "agent:create_external", userId, webSessionFamilyId });
     if (secondFactor) throw new actionCardsService.ActionCardSecondFactorRequiredError(secondFactor.error, secondFactor.methods);
+    const fromCard = parsed ?? createExternalAgentFromCardRequestSchema.safeParse(await external.externalAgentConfirmBodyFromCard({
+      messageId, serverId, expectedConfirmationVersion: press.from === "execute" ? press.expectedConfirmationVersion : undefined,
+    }));
+    if (!fromCard.success) {
+      refuseInvalidBody(res, fromCard.error.issues[0]?.message);
+      return;
+    }
+    const body = fromCard.data;
+    confirmStarted = true;
     const out = await external.confirmExternalAgentCard(
-      { serverId, messageId, userId, webSessionFamilyId, body: parsed.data },
+      { serverId, messageId, userId, webSessionFamilyId, body },
       {
         assertCardWritableInTransaction: async (tx, carrier) => {
           await actionCardsService.assertActionCardWritableByUser({
@@ -813,8 +868,20 @@ actionsRouter.post("/:messageId/create-external-agent", async (req, res) => {
     });
     res.json({ messageId, metadata: withStoredActionCardSpec(out.metadata), agentId: out.agent.id });
   } catch (err) {
+    await withCurrentCardOnVersionMismatch(req, err);
     // The card's own refusals, with the step to take (INVALID_NAME, CONFIRM_WIDENS_CARD, PROPOSER_GONE, BAD_STATE, ...).
-    const { ExternalAgentCardError } = await import("../services/externalAgentCardService");
+    const { ExternalAgentCardError, executedExternalAgentCard } = await import("../services/externalAgentCardService");
+    // Execute's press on a card already executed (a second tap, another tab, a retry, the loser of two at once, which
+    // may be refused by the preflight's BAD_STATE or by the create's own card gate) answers as execute does for every
+    // card: 200 with the card as stored, nothing made. Only once its authority and second step passed. The dialog
+    // keeps its refusal.
+    if (press.from === "execute" && confirmStarted) {
+      const executed = await executedExternalAgentCard(String(req.params.messageId), req.serverId!).catch(() => null);
+      if (executed) {
+        res.json({ messageId: String(req.params.messageId), metadata: withStoredActionCardSpec(executed) });
+        return;
+      }
+    }
     if (err instanceof ExternalAgentCardError && isRefusalStatus(err.status)) {
       refuse(res, err.status, { code: err.code, error: err.message, ...(err.suggestedNextAction ? { suggestedNextAction: err.suggestedNextAction } : {}) });
       return;
@@ -842,7 +909,7 @@ actionsRouter.post("/:messageId/create-external-agent", async (req, res) => {
     }
     handleError(req, res, err);
   }
-});
+}
 
 // POST /api/actions/:messageId/external-agent-login/cancel
 //
@@ -874,8 +941,7 @@ actionsRouter.post("/:messageId/external-agent-login/cancel", async (req, res) =
 // revived by a stale click or a telemetry /event call.
 actionsRouter.post("/:messageId/reconfirm", async (req, res) => {
   try {
-    const card = await cardInHistoryWindow(req, res);
-    if (!card) return;
+    const card = await cardInHistoryWindow(req);
     // RFC 085: a request card whose summary changed is confirmed again by its person (preparedRequestCards.ts).
     // One a channel conversion asks to be confirmed again goes down the conversion's path below, with its checks.
     if (card.actionType === PREPARED_REQUEST_ACTION_TYPE) {

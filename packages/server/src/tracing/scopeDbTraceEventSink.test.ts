@@ -668,6 +668,7 @@ test("ScopeDbTraceEventSink sends strictly encoded NDJSON to the 0.4 Append endp
 });
 
 test("ScopeDbTraceEventSink re-queues a batch refused with a plain-text 429 (real SDK) and exports it once", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: 0 });
   const posts: Array<{ status: number; rows: string[] }> = [];
   let appendCalls = 0;
   const client = new Client("https://scopedb.example", {
@@ -714,11 +715,27 @@ test("ScopeDbTraceEventSink re-queues a batch refused with a plain-text 429 (rea
     },
   });
 
-  sink.recordEvent(makeEventRecord({ event: { name: "first", timeMs: 1 }, eventIndex: 0 }));
-  sink.recordEvent(makeEventRecord({ event: { name: "second", timeMs: 2 }, eventIndex: 1 }));
-  const deadline = Date.now() + 2_000;
-  while (exported.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
-  await sink.shutdown();
+  const attempts = vi.spyOn(sink, "flush");
+  try {
+    sink.recordEvent(makeEventRecord({ event: { name: "first", timeMs: 1 }, eventIndex: 0 }));
+    sink.recordEvent(makeEventRecord({ event: { name: "second", timeMs: 2 }, eventIndex: 1 }));
+    // Observe the actual flush promises. Calling flush ourselves could start
+    // a missing retry, and counting POST bodies races the SDK's async reads.
+    assert.equal(attempts.mock.calls.length, 1);
+    await attempts.mock.results[0]!.value;
+    assert.deepEqual(flushes, ["error"]);
+    assert.deepEqual(exported, []);
+    await vi.advanceTimersByTimeAsync(4);
+    assert.equal(attempts.mock.calls.length, 1);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(attempts.mock.calls.length, 2);
+    await attempts.mock.results[1]!.value;
+    assert.deepEqual(exported, [2], "timer retry committed before shutdown");
+  } finally {
+    attempts.mockRestore();
+    vi.useRealTimers();
+    await sink.shutdown();
+  }
 
   assert.deepEqual(dropped, []);
   assert.deepEqual(exported, [2]);
@@ -1264,4 +1281,131 @@ test("ScopeDbTraceEventSink drops draft_before/draftBefore/draft_after/draftAfte
     assert.equal("contact_hints" in row, false);
     assert.equal("contactHints" in row, false);
   }
+});
+
+test("ScopeDbTraceEventSink keeps one sink flush in one SDK append request when feeding rows spans flushIntervalMs", async () => {
+  const posts: Array<{ status: number; rows: string[] }> = [];
+  let appendCalls = 0;
+  const rawClient = new Client("https://scopedb.example", {
+    apiKey: "test-token",
+    fetch: async (_input, init) => {
+      if (init?.method === undefined || init.method === "GET") {
+        return new Response(JSON.stringify({
+          name: "trace_events_v2",
+          columns: TRACE_EVENT_ROW_V2_PROJECTION_COLUMNS.map(([name, dataType]) => ({ name, data_type: dataType })),
+        }), { status: 200, headers: { "content-type": "application/json", etag: '"1"' } });
+      }
+      appendCalls += 1;
+      const rows = (await requestBodyText(init)).split("\n").filter((line) => line.trim());
+      if (appendCalls === 1) {
+        posts.push({ status: 429, rows });
+        return new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain" } });
+      }
+      posts.push({ status: 200, rows });
+      return new Response(JSON.stringify({ status: "committed", num_rows_inserted: rows.length }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  let pausedOnce = false;
+  const client: Pick<Client, "table"> = {
+    table(name, options) {
+      const table = rawClient.table(name, options);
+      return {
+        catalog: () => table.catalog(),
+        appendStream() {
+          const builder = table.appendStream();
+          const origBuild = builder.build.bind(builder);
+          builder.build = (() => {
+            const stream = origBuild();
+            const origSend = stream.send.bind(stream);
+            stream.send = async (record, waitOpts) => {
+              await origSend(record, waitOpts);
+              if (appendCalls >= 1 && !pausedOnce) {
+                pausedOnce = true;
+                await new Promise((resolve) => setTimeout(resolve, 15));
+              }
+            };
+            return stream;
+          }) as typeof builder.build;
+          return builder;
+        },
+      } as ReturnType<Client["table"]>;
+    },
+  };
+
+  const exported: number[] = [];
+  const flushes: string[] = [];
+  const sink = new ScopeDbTraceEventSink({
+    endpoint: "https://scopedb.example",
+    token: "test-token",
+    serviceName: "slock-server-test",
+    batchSize: 2,
+    flushIntervalMs: 5,
+    flushJitterMs: 0,
+    client,
+    onError: () => {},
+    observer: {
+      setQueueSize: () => {},
+      recordFlush: (outcome) => flushes.push(outcome),
+      recordRowsExported: (count) => exported.push(count),
+      recordRowsDropped: () => assert.fail("no drop expected"),
+    },
+  });
+
+  sink.recordEvent(makeEventRecord({ event: { name: "first", timeMs: 1 }, eventIndex: 0 }));
+  sink.recordEvent(makeEventRecord({ event: { name: "second", timeMs: 2 }, eventIndex: 1 }));
+  const deadline = Date.now() + 2_000;
+  while (exported.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  await sink.shutdown();
+
+  assert.deepEqual(exported, [2]);
+  assert.deepEqual(flushes, ["error", "success"]);
+  assert.deepEqual(posts.map((post) => post.status), [429, 200], "inner stream timer must not split a single sink flush");
+  assert.deepEqual(posts[1]!.rows.map((line) => JSON.parse(line).event_name), ["first", "second"]);
+});
+
+test("ScopeDbTraceEventSink re-queues only uncommitted suffix rows when a stream splits and partially commits before 429", async () => {
+  const partialThrottle = Object.assign(new Error("Too Many Requests"), {
+    httpStatus: 429,
+    outcome: "ambiguous",
+    cause: Object.assign(new Error("Too Many Requests"), { httpStatus: 429 }),
+    context: () => new Map<string, unknown>([["committed_batches", 1], ["num_rows_inserted", 1]]),
+  });
+  const fake = makeFakeClient(failingStream([partialThrottle]));
+  const exported: number[] = [];
+  const dropped: Array<{ reason: string; count: number }> = [];
+  const sink = new ScopeDbTraceEventSink({
+    endpoint: "https://scopedb.example",
+    token: "test-token",
+    serviceName: "slock-server-test",
+    batchSize: 2,
+    flushIntervalMs: 5,
+    flushJitterMs: 0,
+    validateLiveSchema: false,
+    client: fake.client as never,
+    onError: () => {},
+    observer: {
+      setQueueSize: () => {},
+      recordFlush: () => {},
+      recordRowsExported: (count) => exported.push(count),
+      recordRowsDropped: (reason, count) => dropped.push({ reason, count }),
+    },
+  });
+
+  sink.recordEvent(makeEventRecord({ event: { name: "already-committed", timeMs: 1 }, eventIndex: 0 }));
+  sink.recordEvent(makeEventRecord({ event: { name: "needs-replay", timeMs: 2 }, eventIndex: 1 }));
+  const deadline = Date.now() + 2_000;
+  while (exported.reduce((sum, n) => sum + n, 0) < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await sink.shutdown();
+
+  assert.deepEqual(dropped, []);
+  assert.deepEqual(exported, [1, 1]);
+  assert.deepEqual(
+    fake.streams[1]?.flushed[0]?.map((row) => (row as Record<string, unknown>).event_name),
+    ["needs-replay"],
+  );
 });

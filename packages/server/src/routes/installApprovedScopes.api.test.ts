@@ -22,6 +22,7 @@ import { getAppNotificationInstallationState } from "../services/appNotification
 import { createAppOutboundPermissionRevision, updateAppInstallationGrant } from "../services/appOutboundPermissionService";
 import { approvePermissionReview } from "../test/marketplaceReviewFixture";
 import { AgentAudienceJwtError, issueAgentAudienceJwt } from "../services/agentAudienceJwtService";
+import { currentAppPermissions } from "../test/integration/appPermissions";
 
 // Task #2 (#proj-apps): an installed third-party app's login scopes count as
 // approved only as installed; a scope the developer adds later waits for an
@@ -67,7 +68,7 @@ async function seedInstalledApp() {
     serverId: server.id,
     clientId: client.id,
     installedByUserId: owner.id,
-    expected: { scopes: ["openid", "profile"], groups: [] },
+    expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: (await currentAppPermissions(client.id)).textRevisionId },
   });
   assert.ok(installed);
   const [install] = await getDb().select().from(oauthClientInstalls).where(eq(oauthClientInstalls.clientId, client.id));
@@ -214,7 +215,7 @@ test("marketplace permission notices follow each active installation, not platfo
   assert.equal((await getAppNotificationInstallationState({ clientId: client.id, serverId: server.id }))?.approvalRequired, true);
   const second = await createServer("New installer", `scope-new-${randomUUID().slice(0, 8)}`, owner.id);
   await installMarketplaceOAuthClient({ serverId: second.id, clientId: client.id, installedByUserId: owner.id,
-    expected: { scopes: ["openid", "profile"], groups: ["agent"] } });
+    expected: { scopes: ["openid", "profile"], groups: ["agent"], textRevisionId: (await currentAppPermissions(client.id)).textRevisionId } });
   assert.equal((await read(second.id)).permissionApprovalRequired, false, "a newer installation already approved the group");
   const third = await createServer("Not installed", `scope-none-${randomUUID().slice(0, 8)}`, owner.id);
   assert.equal((await read(third.id)).permissionApprovalRequired, false, "an uninstalled listing is not an update request");

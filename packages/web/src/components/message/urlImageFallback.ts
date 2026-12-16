@@ -76,11 +76,17 @@ export function getImageGalleryPreviewSrc(
   return att.localPreviewUrl || att.thumbnailUrl || att.rasterPreviewUrl || fallbackUrls[att.id];
 }
 
+/**
+ * A previewable image is a file card only once no source can be had: while its
+ * attachment URL is still being fetched (`pendingIds`) it keeps its gallery
+ * tile, blank, so the message never flashes a file card first (#triage:#855).
+ */
 export function shouldRenderImageAsAttachmentChip(
   att: ImageGalleryPreviewSource,
   fallbackUrls: Record<string, string>,
+  pendingIds?: ReadonlySet<string>,
 ): boolean {
-  return !getImageGalleryPreviewSrc(att, fallbackUrls);
+  return !getImageGalleryPreviewSrc(att, fallbackUrls) && !pendingIds?.has(att.id);
 }
 
 export function retainImageInlineFallbackUrls(

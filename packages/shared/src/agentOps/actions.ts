@@ -12,7 +12,7 @@
 
 import { z } from "zod";
 
-import { ACTION_CARD_ENDED_ERROR_CODES, actionCardActionSchema, isActionCardExpiryExempt, isPlainEndableCardType, PLAIN_CARD_CLOSE_BUTTON_ENABLED, PLAIN_CARD_CLOSED_NEXT_STEP, TARGET_RUNTIME_UNVERIFIED, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_CLOSED_NEXT_STEP, QUESTION_CARD_ERROR_CODES } from "../actionCards";
+import { ACTION_CARD_ENDED_ERROR_CODES, actionCardActionSchema, isActionCardExpiryExempt, isPlainEndableCardType, PLAIN_CARD_CLOSE_BUTTON_ENABLED, PLAIN_CARD_CLOSED_NEXT_STEP, plainCardAlreadyRanNextStep, TARGET_RUNTIME_UNVERIFIED, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_CLOSED_NEXT_STEP, QUESTION_CARD_ERROR_CODES } from "../actionCards";
 import { QUESTION_ASK_INLINE_LIMITS, questionAskSheetReasons, type QuestionAskSheetReason } from "../questionAskPlacement";
 import type { AgentApiClient, AgentApiClientResult } from "../agentApiClient";
 import { agentApiActionPrepareBodySchema, type AgentApiActionListResponse, type AgentApiActionOperationsResponse, type AgentApiActionPrepareBody, type AgentApiActionPrepareResponse, type AgentApiActionViewResponse, type AgentApiActionWithdrawResponse } from "../agentApiContract";
@@ -812,7 +812,7 @@ function withdrawFailure(
     return failureOutcome({ ...failure.error, message: `The action card (${questionCardRefInline(messageId, null)}) was closed${by} before it could be withdrawn: that is a no, and nothing ran or was withdrawn.`, nextAction: PLAIN_CARD_CLOSED_NEXT_STEP });
   }
   if (code === "ALREADY_EXECUTED") {
-    return failureOutcome({ ...failure.error, message: sentence, nextAction: step("Nothing was withdrawn: a person already pressed it and it ran. Its result came to you as a reply in the card's thread.") });
+    return failureOutcome({ ...failure.error, message: sentence, nextAction: step(plainCardAlreadyRanNextStep(formatHint(RAFT_HINTS.messageRead({ target: "<thread>" }), style))) });
   }
   if (code === QUESTION_CARD_ERROR_CODES.expired) {
     return failureOutcome({

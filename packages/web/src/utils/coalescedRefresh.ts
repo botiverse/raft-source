@@ -12,6 +12,11 @@
 export type CoalescedRefresh = {
   /** Ask for a reload; coalesced with others in the window, deferred while hidden. */
   request: () => void;
+  /**
+   * Ask for a reload now (the caller has waited out its own window already):
+   * folds in any scheduled or deferred requests, or defers while hidden.
+   */
+  requestNow: () => void;
   /** Run a reload that was deferred while the page was hidden. */
   flushIfPending: () => void;
   /** Drop any scheduled or deferred reload. */
@@ -40,6 +45,19 @@ export function createCoalescedRefresh({
     asks += 1;
     schedule_();
   };
+  const requestNow = () => {
+    asks += 1;
+    if (timer !== null) clear(timer);
+    timer = null;
+    if (!isVisible()) {
+      deferred = true;
+      return;
+    }
+    deferred = false;
+    const folded = Math.max(1, asks);
+    asks = 0;
+    run(folded);
+  };
   const schedule_ = () => {
     if (!isVisible()) {
       deferred = true;
@@ -60,6 +78,7 @@ export function createCoalescedRefresh({
 
   return {
     request,
+    requestNow,
     flushIfPending: () => {
       if (!deferred || !isVisible()) return;
       deferred = false;

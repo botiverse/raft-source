@@ -24,6 +24,7 @@ import { useVideoPlayerFrameRate } from "./videoFrameRate";
 import { useVideoFullscreen } from "./videoFullscreen";
 import { videoMomentLink } from "./videoMoment";
 import { useKeepPlaybackRate, useSettledSeek } from "./videoSeek";
+import { usePreviewVideoHandoff } from "./videoHandoff";
 
 /** raft-ui useVideoPlayback's step until the file's rate is known (videoFrameRate.ts); on a 24 or 25 fps file it may repeat the same frame. */
 const FALLBACK_FRAME_RATE = 30;
@@ -100,6 +101,8 @@ export function VideoPreviewBody({
   const { fullscreen, toggleFullscreen } = useVideoFullscreen(rootRef);
 
   useKeepPlaybackRate(element);
+  // The lightbox opened from a message's inline player goes on from its time (#triage:#858); a file tab never.
+  usePreviewVideoHandoff(inPreview ? fileId : null, element, settled.seek);
   const previousFrame = useCallback(() => stepFrame(-1), [stepFrame]);
   const nextFrame = useCallback(() => stepFrame(1), [stepFrame]);
 

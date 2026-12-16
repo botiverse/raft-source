@@ -67,6 +67,7 @@ import { registerChannelJoinCommand } from "./commands/channel/join";
 import { registerChannelMuteCommand, registerChannelUnmuteCommand } from "./commands/channel/mute";
 import { registerServerInfoCommand } from "./commands/server/info";
 import { registerServerUpdateCommand } from "./commands/server/update";
+import { registerServerRuntimesCommand } from "./commands/server/runtimes";
 import { registerUserInfoCommand } from "./commands/user/info";
 import { registerKnowledgeGetCommand } from "./commands/knowledge/get";
 import { registerKnowledgeSearchCommand } from "./commands/knowledge/search";
@@ -150,6 +151,7 @@ import { registerReminderLogCommand } from "./commands/reminder/log";
 import { registerReminderTriggerCommand } from "./commands/reminder/trigger";
 import { registerAppConfigCommand } from "./commands/app/config";
 import { registerContinueCommand } from "./commands/continuation/continue";
+import { registerUiCommands } from "./commands/ui";
 import { addOneLineOption } from "./core/command";
 import { laterLinesQuoted, oneLineValue } from "./core/outsideText";
 
@@ -359,6 +361,7 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   const serverCmd = program.command("server").description("Server / workspace introspection");
   registerServerInfoCommand(serverCmd, runtimeOptions);
   registerServerUpdateCommand(serverCmd, runtimeOptions);
+  registerServerRuntimesCommand(serverCmd, runtimeOptions);
 
   const userCmd = program.command("user").description("User and agent introspection");
   registerUserInfoCommand(userCmd, runtimeOptions);
@@ -488,6 +491,9 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerActionWithdrawCommand(actionCmd, runtimeOptions);
   registerActionListCommand(actionCmd, runtimeOptions);
   registerActionViewCommand(actionCmd, runtimeOptions);
+
+  // Hidden (#proj-chat:#74): `raft ui guide` and `raft ui source`, named only by the prompt of a Server that takes views.
+  registerUiCommands(program, runtimeOptions);
 
   // Hidden: `cont <id> [choice]` (the daemon's wrapper) answers a command that paused.
   registerContinueCommand(program, runtimeOptions);

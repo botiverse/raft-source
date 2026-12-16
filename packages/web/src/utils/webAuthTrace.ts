@@ -121,7 +121,7 @@ export type WebEventName =
   | UpdateGateTraceEventName
   | UploadCapabilityFallbackTraceEventName | DirectPutFailureTraceEventName | "slock.attachment.upload_finished" // utils/attachmentUploadOutcomeTrace.ts
   | MediaPreviewErrorTraceEventName
-  | BootTimingTraceEventName | "slock.web.vitals" | "slock.web.jank" | "slock.web.memory" | "slock.web.shell_keep_failed" | "slock.web.message_receive" | "slock.web.sync_gap_recovered"
+  | BootTimingTraceEventName | "slock.web.cached_paint_late" /* boot/bootTiming.ts emitBootCachedPaintLate (#proj-desktop:#72) */ | "slock.web.vitals" | "slock.web.jank" | "slock.web.memory" | "slock.web.shell_keep_failed" | "slock.web.message_receive" | "slock.web.sync_gap_recovered"
   | "slock.web.message_merge_shadow" // Sync Core 1B shadow compare of mergeIncomingMessage: store/messageMergeShadow.ts (#raft-architecture:#61)
   | "slock.computer.version_notice" // the refused-Computer reinstall notice shown / acted on: utils/computerVersionNoticeTrace.ts (#proj-raft-computer:#148)
   | ContextViewTraceEventName | "slock.open_in_app" | "slock.message_not_found" // utils/openInAppTrace.ts (#proj-mobile:#128), utils/messageNotFoundTrace.ts (#555)

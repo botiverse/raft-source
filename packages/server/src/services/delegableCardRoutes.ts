@@ -1198,7 +1198,7 @@ export const DELEGABLE_CARD_ROUTES: Readonly<Record<DelegableRouteKey, Delegable
   // an external or hosted agent's provider and model, the onboarding agent, an avatar and an action card's ids; none
   // is a key this schema takes, and the body backstop refuses envVars besides. The route gives the agent the server's
   // default runtime and model and the first Computer that takes agents (and starts it there), as a web create with
-  // no choices would; the card shows that Computer (by id), the runtime, the model and the seats used with it. The person confirming becomes its creator (and so may edit and delete it).
+  // no choices would; the card shows that Computer (by id), the runtime and the model. The person confirming becomes its creator (and so may edit and delete it).
   // No credential is returned to anyone; no server role, scope or grant changes. A new agent counts toward the
   // plan's agent capacity: the route refuses one over it, and nothing is bought. No params.
   "POST /api/agents": {

@@ -151,7 +151,6 @@ async function mountArtifactFrame(
         version={1}
         kind={kind}
         title="Test Page"
-        pageUrl="https://app.raft.build/artifacts/pt_1"
         locate={locateArtifact}
         analytics={false}
         links={emptyLinks}

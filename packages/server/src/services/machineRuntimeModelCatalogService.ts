@@ -1,8 +1,11 @@
 import {
   currentTimeMs,
+  RUNTIME_MODEL_CATALOG_MAX_MACHINE_BYTES,
+  RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEYS,
   runtimeAuthRuntimeFor,
   runtimeAuthSignsInPerProvider,
   safeParseRuntimeModelCatalogEntries,
+  safeParseRuntimeModelCatalogKey,
   type MachineRuntimeModelCatalog,
 } from "@botiverse/raft-shared";
 
@@ -27,6 +30,7 @@ const CACHE_KEY_PREFIX = "slock:machine-runtime-model-catalog:v1";
 export interface MachineRuntimeModelCatalogBackend {
   hGetAll(key: string): Promise<Record<string, string>>;
   hSet(key: string, field: string, value: string): Promise<void>;
+  hDel?(key: string, field: string): Promise<void>;
 }
 
 const localHashes = new Map<string, Map<string, string>>();
@@ -40,6 +44,9 @@ const localBackend: MachineRuntimeModelCatalogBackend = {
     hash.set(field, value);
     localHashes.set(key, hash);
   },
+  async hDel(key, field) {
+    localHashes.get(key)?.delete(field);
+  },
 };
 
 const redisBackend: MachineRuntimeModelCatalogBackend = {
@@ -48,6 +55,9 @@ const redisBackend: MachineRuntimeModelCatalogBackend = {
   },
   async hSet(key, field, value) {
     await getRedis().hset(key, field, value);
+  },
+  async hDel(key, field) {
+    await getRedis().hdel(key, field);
   },
 };
 
@@ -67,6 +77,10 @@ export function createMachineRuntimeModelCatalogRoutingBackend({
     },
     async hSet(key, field, value) {
       await current().hSet(key, field, value);
+    },
+    async hDel(key, field) {
+      const target = current();
+      if (target.hDel) await target.hDel(key, field);
     },
   };
 }
@@ -96,38 +110,90 @@ function parseStoredRuntimeSlice(raw: string): MachineRuntimeModelCatalog["runti
   const models = safeParseRuntimeModelCatalogEntries(record.models);
   if (!models) return null;
   const updatedAt = typeof record.updatedAt === "string" ? record.updatedAt : "";
-  return { models, updatedAt };
+  return record.truncated === true
+    ? { models, updatedAt, truncated: true }
+    : { models, updatedAt };
+}
+
+function utf8ByteLength(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+
+export interface MachineRuntimeModelCatalogLimits {
+  maxRuntimeKeys?: number;
+  maxMachineBytes?: number;
 }
 
 export class MachineRuntimeModelCatalogService {
+  private readonly maxRuntimeKeys: number;
+  private readonly maxMachineBytes: number;
+
   constructor(
     private readonly backend: MachineRuntimeModelCatalogBackend = defaultBackend(),
     private readonly now: () => number = currentTimeMs,
-  ) {}
+    limits: MachineRuntimeModelCatalogLimits = {},
+  ) {
+    this.maxRuntimeKeys = Math.max(1, Math.floor(limits.maxRuntimeKeys ?? RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEYS));
+    this.maxMachineBytes = Math.max(1, Math.floor(limits.maxMachineBytes ?? RUNTIME_MODEL_CATALOG_MAX_MACHINE_BYTES));
+  }
 
   async read(machineId: string): Promise<MachineRuntimeModelCatalog> {
     const raw = await this.backend.hGetAll(cacheKey(machineId));
     const catalog: MachineRuntimeModelCatalog = { runtimes: {} };
+    let acceptedKeys = 0;
+    let totalBytes = 0;
     for (const [runtime, value] of Object.entries(raw)) {
+      const runtimeId = safeParseRuntimeModelCatalogKey(runtime);
+      if (!runtimeId || runtimeId !== runtime) continue;
       const slice = parseStoredRuntimeSlice(value);
-      if (slice) catalog.runtimes[runtime] = slice;
+      if (!slice) continue;
+      const entryBytes = utf8ByteLength(runtimeId) + utf8ByteLength(value);
+      if (acceptedKeys >= this.maxRuntimeKeys || totalBytes + entryBytes > this.maxMachineBytes) {
+        continue;
+      }
+      catalog.runtimes[runtimeId] = slice;
+      acceptedKeys += 1;
+      totalBytes += entryBytes;
     }
     return catalog;
   }
 
-  /** Whole-list replacement for one runtime (a single HSET, no read-modify-
-   *  write); returns false when the report carried nothing valid, in which
-   *  case the previous copy is kept. */
-  async writeRuntime(machineId: string, runtime: string, models: unknown): Promise<boolean> {
-    const runtimeId = runtime.trim();
+  /** Whole-list replacement for one runtime (a single HSET per runtime so
+   *  concurrent updates to different runtimes do not clobber each other);
+   *  returns false when the report is invalid or would push the machine over
+   *  its runtime-key or byte budget, keeping the previous copy intact. */
+  async writeRuntime(
+    machineId: string,
+    runtime: string,
+    models: unknown,
+    options?: { truncated?: boolean },
+  ): Promise<boolean> {
+    const runtimeId = safeParseRuntimeModelCatalogKey(runtime);
     if (!runtimeId) return false;
     const parsed = safeParseRuntimeModelCatalogEntries(models);
     if (!parsed) return false;
-    await this.backend.hSet(
-      cacheKey(machineId),
-      runtimeId,
-      JSON.stringify({ models: parsed, updatedAt: new Date(this.now()).toISOString() }),
-    );
+    const serialized = JSON.stringify({
+      models: parsed,
+      updatedAt: new Date(this.now()).toISOString(),
+      ...(options?.truncated === true ? { truncated: true } : {}),
+    });
+    const newEntryBytes = utf8ByteLength(runtimeId) + utf8ByteLength(serialized);
+    if (newEntryBytes > this.maxMachineBytes) return false;
+
+    const key = cacheKey(machineId);
+    const existing = await this.backend.hGetAll(key);
+    const existingEntries = Object.entries(existing);
+    const hasExistingKey = Object.prototype.hasOwnProperty.call(existing, runtimeId);
+    if (!hasExistingKey && existingEntries.length >= this.maxRuntimeKeys) return false;
+
+    let totalBytes = newEntryBytes;
+    for (const [field, value] of existingEntries) {
+      if (field === runtimeId) continue;
+      totalBytes += utf8ByteLength(field) + utf8ByteLength(value);
+      if (totalBytes > this.maxMachineBytes) return false;
+    }
+
+    await this.backend.hSet(key, runtimeId, serialized);
     return true;
   }
 
@@ -138,10 +204,38 @@ export class MachineRuntimeModelCatalogService {
    * HSET like a write; no field delete is needed by the backends.
    */
   async clearRuntime(machineId: string, runtime: string): Promise<boolean> {
-    const runtimeId = runtime.trim();
+    const runtimeId = safeParseRuntimeModelCatalogKey(runtime);
     if (!runtimeId) return false;
-    await this.backend.hSet(cacheKey(machineId), runtimeId, JSON.stringify({ models: [], updatedAt: new Date(this.now()).toISOString() }));
+    const serialized = JSON.stringify({ models: [], updatedAt: new Date(this.now()).toISOString() });
+    const key = cacheKey(machineId);
+    const existing = await this.backend.hGetAll(key);
+    const existingEntries = Object.entries(existing);
+    const hasExistingKey = Object.prototype.hasOwnProperty.call(existing, runtimeId);
+    if (!hasExistingKey) {
+      if (existingEntries.length >= this.maxRuntimeKeys) return false;
+      let totalBytes = utf8ByteLength(runtimeId) + utf8ByteLength(serialized);
+      for (const [field, value] of existingEntries) {
+        totalBytes += utf8ByteLength(field) + utf8ByteLength(value);
+        if (totalBytes > this.maxMachineBytes) return false;
+      }
+    }
+    await this.backend.hSet(key, runtimeId, serialized);
     return true;
+  }
+
+  /**
+   * Remove one runtime's hash field completely (used when a Computer upgrades
+   * to `builtin-optimistic-preset-models@1` and no longer pushes `builtin`).
+   * Falls back to `clearRuntime` on custom test backends without `hDel`.
+   */
+  async deleteRuntime(machineId: string, runtime: string): Promise<boolean> {
+    const runtimeId = safeParseRuntimeModelCatalogKey(runtime);
+    if (!runtimeId) return false;
+    if (this.backend.hDel) {
+      await this.backend.hDel(cacheKey(machineId), runtimeId);
+      return true;
+    }
+    return this.clearRuntime(machineId, runtimeId);
   }
 }
 
@@ -157,9 +251,9 @@ export const machineRuntimeModelCatalogService = new MachineRuntimeModelCatalogS
 export async function applyRuntimeModelCatalogReport(
   service: Pick<MachineRuntimeModelCatalogService, "writeRuntime" | "clearRuntime">,
   machineId: string,
-  report: { runtime: string; models: unknown; authoritative?: unknown },
+  report: { runtime: string; models: unknown; authoritative?: unknown; truncated?: unknown },
 ): Promise<"written" | "cleared" | "kept"> {
-  const runtime = typeof report.runtime === "string" ? report.runtime.trim() : "";
+  const runtime = safeParseRuntimeModelCatalogKey(report.runtime) ?? "";
   const authRuntime = runtimeAuthRuntimeFor(runtime);
   if (
     report.authoritative === true
@@ -168,8 +262,10 @@ export async function applyRuntimeModelCatalogReport(
   ) {
     return (await service.clearRuntime(machineId, runtime)) ? "cleared" : "kept";
   }
-  if (typeof report.runtime !== "string") return "kept";
-  return (await service.writeRuntime(machineId, report.runtime, report.models)) ? "written" : "kept";
+  if (!runtime) return "kept";
+  return (await service.writeRuntime(machineId, runtime, report.models, {
+    truncated: report.truncated === true,
+  })) ? "written" : "kept";
 }
 
 export function __clearMachineRuntimeModelCatalogLocalCacheForTests(): void {

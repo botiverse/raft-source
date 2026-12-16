@@ -30,7 +30,7 @@ import {
   type RuntimeAuthRuntime,
   type RuntimeConfigHydrationInput,
 } from "@botiverse/raft-shared";
-import { claudeAgentModel, claudeModelQuotaPool, claudeModelWindowName, claudeUnknownModelPool } from "./claudeModelQuota";
+import { claudeAgentModel, claudeAgentModelWindowName, claudeModelQuotaPool, claudeUnknownModelPool } from "./claudeModelQuota";
 import type { CredentialAccount } from "./credentialSource";
 import { resolveKimiHome } from "./drivers/index";
 import type { ProviderQuotaRateLimitType } from "./drivers/types";
@@ -248,17 +248,18 @@ export function providerLimitCredentialKeyKind(key: ProviderLimitCredentialKey):
  *   independent upstream providers; a limit on one provider must not hold
  *   agents running another provider.
  *
- * - `claude` (#proj-runtime:#102): one sign-in, one quota, except Claude's
- *   per-model weekly windows (Fable, Opus, Sonnet): the agent's model's
- *   window (`model:fable`). Only a hit on that window is recorded in the pool
- *   (`providerLimitRecordPool`); every other Claude limit is the sign-in's.
- *   An unknown model (`default`, `opusplan`, an unmatched name;
- *   #proj-runtime:#107) reads only its own pool (`claudeUnknownModelPool`,
- *   given `agentId`; none without it): no other agent's model window holds
- *   it, only the sign-in's limits and a limit it hit itself.
+ * - `claude` (#proj-runtime:#102, #proj-runtime:#161): always isolated per
+ *   `(credential, model)` pool (`model:fable`, `model:opus`, `model:sonnet`,
+ *   `model:haiku`, or `model:<explicit>` for future models; `provider:<prefix>`
+ *   for slash-prefixed non-Anthropic gateways; `self:<agentId>` for unknown /
+ *   `default` / `opusplan`). Never broadcasts across models on the same
+ *   sign-in: a hit on model M only proves model M is unavailable; if an
+ *   account-wide window is full, each other active model hits once and locks
+ *   its own pool.
  *
- * `"default"` or empty returns `undefined` (unknown model -> whole credential
- * when recording; not held by a specific pool's limit when reading).
+ * `"default"` or empty returns `undefined` for other runtimes (unknown model
+ * -> whole credential when recording; not held by a specific pool's limit when
+ * reading).
  */
 const CLAUDE_GATEWAY_PROVIDER_PREFIX = /^([a-z0-9][a-z0-9._-]*)\/./;
 
@@ -266,13 +267,13 @@ export function providerLimitPoolForModel(runtime: string | null | undefined, mo
   const rt = (runtime || "claude").trim().toLowerCase();
   const raw = (model ?? "").trim().toLowerCase();
   if (rt === "claude") {
-    const window = claudeModelWindowName(raw);
-    if (window) return claudeModelQuotaPool(window);
     // #proj-runtime:#152: slash-prefixed non-Anthropic gateway models (e.g.
     // `zcode/GLM-5.4` routed through host `~/.claude/settings.json`) belong to
-    // their own provider pool, never official Claude's whole-account pool.
+    // their own provider pool, never official Claude's pools.
     const gatewayPrefix = CLAUDE_GATEWAY_PROVIDER_PREFIX.exec(raw)?.[1];
     if (gatewayPrefix) return `provider:${gatewayPrefix}`;
+    const window = claudeAgentModelWindowName(raw);
+    if (window) return claudeModelQuotaPool(window);
     return agentId ? claudeUnknownModelPool(agentId) : undefined;
   }
   if (!raw || raw === "default") return undefined;
@@ -473,43 +474,18 @@ export function providerLimitPoolForAgent(agentId: string, config: RuntimeConfig
 }
 
 /**
- * The pool a provider limit hit by `agentId` on `config` is recorded in. As
- * `providerLimitPoolForAgent`, except Claude (#proj-runtime:#102): its quota
- * is the sign-in's, so a hit is recorded for the whole credential unless the
- * refusal named the per-model window the agent's model draws on
- * (`limit.modelWindow`, claudeQuotaHitModelWindow): then only that model's
- * agents wait for it. An agent of unknown model (#107) records a named window
- * in its own pool: only it waits (`providerLimitEvidencePool` adds the
- * window's pool).
+ * The pool a provider limit hit by `agentId` on `config` is recorded in:
+ * always `providerLimitPoolForAgent(agentId, config)`. For Claude
+ * (#proj-runtime:#161), this isolates hits to `(credential, model)` (or
+ * `self:<agentId>` when model is unknown) instead of cross-model broadcasting
+ * based on upstream `rateLimitType` or error prose.
  */
 export function providerLimitRecordPool(
   agentId: string,
   config: RuntimeConfigHydrationInput,
-  limit: { modelWindow?: string } | undefined,
+  _limit?: { modelWindow?: string } | undefined,
 ): string | undefined {
-  const pool = providerLimitPoolForAgent(agentId, config);
-  if ((config.runtime || "claude").trim().toLowerCase() !== "claude") return pool;
-  if (pool?.startsWith("provider:")) return pool;
-  if (!limit?.modelWindow) return undefined;
-  const named = claudeModelQuotaPool(limit.modelWindow);
-  if (pool === named) return named;
-  return pool === claudeUnknownModelPool(agentId) ? pool : undefined;
-}
-
-/**
- * #107: a Claude agent of unknown model hit a per-model window the refusal
- * itself named (its `rateLimitType` `seven_day_<x>` or Claude's own text,
- * `claudeQuotaHitModelWindow`; never a window inferred from a usage read):
- * that is evidence the window is used up, so it is also recorded in the
- * window's pool and that model's agents wait. Undefined otherwise.
- */
-export function providerLimitEvidencePool(
-  agentId: string,
-  config: RuntimeConfigHydrationInput,
-  limit: { modelWindow?: string } | undefined,
-): string | undefined {
-  if ((config.runtime || "claude").trim().toLowerCase() !== "claude" || !limit?.modelWindow) return undefined;
-  return providerLimitRecordPool(agentId, config, limit) === claudeUnknownModelPool(agentId) ? claudeModelQuotaPool(limit.modelWindow) : undefined;
+  return providerLimitPoolForAgent(agentId, config);
 }
 
 /**

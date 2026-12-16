@@ -1,0 +1,20 @@
+{
+  "formatVersion": 1,
+  "id": "local_read_hold_covers_live_at_or_below_it",
+  "rule": "position",
+  "title": "A local read of the row as shown covers the live message it showed; a later one counts alone",
+  "why": "Live 101 is applied and then the viewer reads the row through 101 here. An answer at the old position must not bring 101 back. Live 102, after the read, counts by itself (#raft-architecture:#67 class A).",
+  "status": "agreed",
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": false },
+    { "act": "localRead", "seq": "101" },
+    { "act": "answer", "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+    { "act": "liveMessage", "seq": "102", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 3, "row": { "unreadCount": 0, "position": "101" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": false, "position": "102" }, "reread": false }
+}

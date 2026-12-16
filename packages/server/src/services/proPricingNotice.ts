@@ -254,8 +254,9 @@ export function planSubscriptionNotice(row: CutoverReportRow, server: NoticeServ
   });
   const change = changeOf(row);
   if ("held" in change) return { serverId: row.serverId, reason: change.held, ...(change.reasons ? { reasons: change.reasons } : {}) };
-  // Set to end: left to a person, or (a cheaper one) moved by the cutover and still ending.
-  const ending = (row.decision.kind === "manual" && row.decision.reasons.includes("cancel_at_period_end")) || (row.decision.kind === "move" && row.decision.ending === true);
+  // Set to end: left to a person, or moved (or waiting to be) by the cutover and still ending.
+  const ending = (row.decision.kind === "manual" && row.decision.reasons.includes("cancel_at_period_end"))
+    || ((row.decision.kind === "move" || row.decision.kind === "wait") && row.decision.ending === true);
   const renewsAt = row.renewsAt ? new Date(row.renewsAt) : null;
   const anchor = row.billingCycleAnchor ? new Date(row.billingCycleAnchor) : null;
   const switchAt = options.switchAt;

@@ -1,9 +1,8 @@
 /**
  * "To answer" (待回答, #triage:#654): the open action cards waiting on one
  * person in one Server, as Activity's "To answer" filter lists them
- * (docs/contracts/to-answer.md). Behind `to_answer_list`
- * (TO_ANSWER_LIST_FEATURE_FLAG_KEY): off, GET /api/actions/to-answer answers
- * 404 and no `to-answer:changed` is sent.
+ * (docs/contracts/to-answer.md). On for every Server: the server and the web
+ * no longer read `to_answer_list` (#raft-feature-flag:#122).
  *
  * A card is listed when it is a question card (`question:ask`, a one-option
  * "confirm" included) or a request card (`request:prepare`), still open (not

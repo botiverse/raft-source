@@ -279,7 +279,7 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
       {/* One line of details at the foot (ArtifactMetaLine): author · time · comments, the version only when the card is
           behind; no channel tag, wherever the card is (xxchan). What is new to the reader is drawn in it ("Updated"
           after the time, "💬 5 · 2 new"); a preview has none (unseenMarks), and its comment count opens nothing. */}
-      <ArtifactMetaLine card={card} news={marks} onOpenComments={preview ? undefined : handleOpenComments} className="px-3 pt-2 pb-3" />
+      <ArtifactMetaLine card={card} news={marks} onOpenComments={preview ? undefined : handleOpenComments} interactive={!preview} className="px-3 pt-2 pb-3" />
     </>
   );
   // A preview is inert as a whole: it opens nothing, so it shows no hover or press and has no menu.

@@ -10,12 +10,11 @@
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { and, asc, eq } from "drizzle-orm";
-import { PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY, TO_ANSWER_CHANGED_SOCKET_EVENT, TO_ANSWER_LIST_FEATURE_FLAG_KEY, asServerId } from "@botiverse/raft-shared";
+import { PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY, TO_ANSWER_CHANGED_SOCKET_EVENT, asServerId } from "@botiverse/raft-shared";
 import type { Server as SocketServer } from "socket.io";
 import type { Database } from "../db";
 import {
   channels,
-  featureFlagRules,
   featureFlags,
   jointChannelAdmissions,
   jointChannelMembers,
@@ -198,8 +197,6 @@ test("filterUsersWithChannelAccess on a joint copy: J members (with or without a
 
 test("to-answer realtime: an anyone-question in a joint thread reaches every J member on that server, through the thread's local parent", async ({ db, seed }) => {
   const j = await seedJoint(db, seed);
-  await db.insert(featureFlags).values({ key: TO_ANSWER_LIST_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "t735", defaultEnabled: false }).onConflictDoNothing();
-  await db.insert(featureFlagRules).values({ flagKey: TO_ANSWER_LIST_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [j.b.id] });
   const thread = j.children[0]!;
   // As the send path creates it: a joint thread's local face has no parent ids.
   await db.update(channels).set({ parentChannelId: null }).where(eq(channels.id, thread.local.id));

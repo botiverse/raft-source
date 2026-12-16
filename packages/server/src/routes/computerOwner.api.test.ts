@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { and, eq, like } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
@@ -16,7 +16,7 @@ import type { createSeed } from "../test/integration/seed";
 // Computer owner v1 (#wg-rbac:#32): PUT /api/servers/:id/machines/:machineId/owner. Public (no owner) by
 // default; owner/admin assign, transfer and clear; the current owner transfers or clears; the connector (the
 // live attacher, computerControllerUserId) may only claim a Public Computer they connected; the new owner is a non-Guest person in the server. Audited,
-// the new owner notified; leaving the server makes their Computers Public; a re-adoption keeps the owner.
+// the new owner, the previous owner and the connector notified; leaving the server makes their Computers Public; a re-adoption keeps the owner.
 
 const test = createApiTest();
 
@@ -63,6 +63,15 @@ async function ownerNotices(receiverId: string) {
   return getDb().select({ eventKey: notificationOutbox.eventKey, category: notificationOutbox.category, payload: notificationOutbox.payload })
     .from(notificationOutbox)
     .where(and(eq(notificationOutbox.receiverId, receiverId), like(notificationOutbox.eventKey, "computer_owner:%")));
+}
+
+/** The notices telling a previous owner or the connector that the owner changed. */
+async function changeNotices(receiverId: string): Promise<Json[]> {
+  const rows = await getDb().select({ category: notificationOutbox.category, payload: notificationOutbox.payload })
+    .from(notificationOutbox)
+    .where(and(eq(notificationOutbox.receiverId, receiverId), like(notificationOutbox.eventKey, "computer_owner_changed:%")));
+  for (const row of rows) assert.equal(row.category, "system_notice");
+  return rows.map((row) => row.payload as Json);
 }
 
 /** A server: its owner, an admin, two members (one the connector), and a Computer the connector attached. */
@@ -148,6 +157,75 @@ test("the owner transfers to another member and the new owner makes it Public; a
   const reasons = (await ownerAudits(server.id)).map((row) => (row.metadata as Json).reason);
   assert.deepEqual(reasons, ["transfer", "made_public", "transfer", "transfer", "made_public"]);
   assert.equal((await ownerNotices(owner.id)).length, 1);
+});
+
+// #proj-apps:#173: an owner change is never silent for the people whose Computer it was.
+test("an admin who takes a member's Computer: the previous owner and the connector are told who did it, the admin is not", async ({ app, seed }) => {
+  const { admin, connector, member, server, box, token } = await seedServer(seed);
+  await getDb().update(machines).set({ ownerUserId: member.id }).where(eq(machines.id, box.id));
+  const adminToken = await token(admin.id);
+  const put = (ownerUserId: string | null) => call(app.baseUrl, adminToken, "PUT", ownerPath(server.id, box.id), { ownerUserId });
+
+  assert.equal((await put(admin.id)).status, 200);
+  for (const person of [member, connector]) {
+    const [notice, ...more] = await changeNotices(person.id);
+    assert.equal(more.length, 0);
+    assert.equal(notice!.title, "A Computer’s owner changed");
+    assert.equal(notice!.body, "Admin made themselves the owner of connector-box.");
+  }
+  assert.deepEqual(await changeNotices(admin.id), []);
+  assert.deepEqual(await ownerNotices(admin.id), []);
+
+  // The same owner again: nobody is told.
+  assert.equal((await put(admin.id)).status, 200);
+  assert.equal((await changeNotices(connector.id)).length, 1);
+
+  // To someone else, then Public: the new owner gets only their own notice; the actor, as previous owner, none.
+  assert.equal((await put(member.id)).status, 200);
+  assert.equal((await changeNotices(connector.id)).some((n) => n.body === "Admin made Member the owner of connector-box."), true);
+  assert.equal((await changeNotices(member.id)).length, 1);
+  assert.equal((await ownerNotices(member.id)).length, 1);
+  assert.equal((await put(null)).status, 200);
+  for (const person of [member, connector]) {
+    assert.equal((await changeNotices(person.id)).some((n) => n.body === "Admin made connector-box Public. It has no owner now."), true);
+  }
+  assert.deepEqual(await changeNotices(admin.id), []);
+});
+
+test("one notice for an owner who is also the connector; none for their own claim, a Guest, or someone who left", async ({ app, seed }) => {
+  const { admin, connector, member, server, box, token } = await seedServer(seed);
+  const put = async (actorId: string, ownerUserId: string | null) => {
+    const res = await call(app.baseUrl, await token(actorId), "PUT", ownerPath(server.id, box.id), { ownerUserId });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  };
+
+  await put(connector.id, connector.id);
+  assert.deepEqual(await changeNotices(connector.id), [], "nobody is told about their own claim");
+  await put(admin.id, admin.id);
+  assert.equal((await changeNotices(connector.id)).length, 1, "previous owner and connector at once: one notice");
+
+  // The connector became a Guest; the previous owner's membership is gone while the row still names them.
+  const channel = await seed.channel({ server, members: [admin] });
+  await setRole(server.id, connector.id, "guest", channel.id);
+  await getDb().update(machines).set({ ownerUserId: member.id }).where(eq(machines.id, box.id));
+  await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, member.id)));
+  await put(admin.id, admin.id);
+  assert.equal((await changeNotices(connector.id)).length, 1);
+  assert.deepEqual(await changeNotices(member.id), []);
+});
+
+test("a notice that cannot be sent never fails the owner change", async ({ app, seed }) => {
+  const { admin, connector, server, box, token } = await seedServer(seed);
+  await getDb().execute(sql`ALTER TABLE notification_outbox RENAME TO notification_outbox_away`);
+  try {
+    const res = await call(app.baseUrl, await token(admin.id), "PUT", ownerPath(server.id, box.id), { ownerUserId: admin.id });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  } finally {
+    await getDb().execute(sql`ALTER TABLE notification_outbox_away RENAME TO notification_outbox`);
+  }
+  assert.equal(await ownerOf(box.id), admin.id);
+  assert.equal((await ownerAudits(server.id)).length, 1);
+  assert.deepEqual(await changeNotices(connector.id), []);
 });
 
 test("the connector may only claim a Public Computer they connected; a plain member may do nothing", async ({ app, seed }) => {

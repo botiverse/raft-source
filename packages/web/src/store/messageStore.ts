@@ -34,6 +34,7 @@ import { resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
 import { isOlderCardRevision, isRegressingActionCardState, messageCardRevision } from "./messageCardRevision";
 import { isOlderBodyRevision } from "../components/message/messageMutation";
 import { shadowMessageMerge } from "./messageMergeShadow";
+import { keepLocalAttachmentPreviews } from "./attachmentPreviewCarry";
 import { flushPendingDraftSnapshot, loadDrafts, loadDraftTimes, onDraftsForgotten, persistDraftSnapshotImmediately, scheduleDraftSnapshot } from "./draftStorage";
 import api from "../api/client";
 import { bootWindowRead } from "../boot/bootTiming";
@@ -61,6 +62,8 @@ import {
 } from "./receiverPrivateIngress";
 import type { ReceiverPrivateIngressContext } from "./receiverPrivateIngress";
 import { hydrateThreadRepliesSnapshotWithSyncCore } from "./threadRepliesSyncDomain";
+import { keepOptimisticRows, mergeServerRows } from "./failedSendRows";
+import type { FailedSendState } from "./failedSendRows";
 import { latestPageRequest, messageWindowRequest, takeInFlightMessagePage, takeMessagePage, wasOnlyHistoryRead, withLiveRowsAfter } from "./messagePagePrefetch";
 import { LATEST_PAGE_LIMIT, latestPagePath, olderPagePath } from "./channelPageQuery";
 import type { ThreadRepliesScope } from "./threadRepliesReadModel";
@@ -74,6 +77,7 @@ import {
   getReadStateLedgerGeneration,
   hasAcceptedReadStateChangedAfter,
   notifyChannelReadLocally,
+  NO_READ_SENT,
   rememberAcceptedReadStateProjection,
 } from "./readStateSync";
 import { clearAckedReads, forgetAckedRead, readAlreadyAcked, rememberAckedRead } from "./readAckLedger";
@@ -273,6 +277,8 @@ export interface Message {
     amendedByName: string | null;
     source: "tasks_current_projection";
   } | null;
+  /** Client-only: this optimistic row's send failed, "Not sent" (store/failedSendRows.ts). */
+  sendFailure?: FailedSendState | null;
 }
 
 export {
@@ -513,7 +519,7 @@ export interface MessageState {
   consumeTransientFocusRequest: (nonce: number) => void;
   exitContextWindow: (channelId: string) => void;
   applyReadStateProjection: (channelId: string) => ReadStateProjection;
-  clearUnread: (channelId: string) => void;
+  clearUnread: (channelId: string, throughSeq?: number) => void;
   markRead: (channelId: string) => Promise<void>;
   markConversationRead: (channelId: string) => Promise<void>;
   markUnread: (channelId: string) => Promise<void>;
@@ -1352,7 +1358,7 @@ function settleTailAutoReadForChannel(
       : queueAutoReadSync(channelId, newestSeq);
     if (mainQueued) {
       forgetSkippedSeenRead(channelId);
-      store.clearUnread(channelId);
+      store.clearUnread(channelId, newestSeq);
       return;
     }
   }
@@ -1364,7 +1370,7 @@ function settleTailAutoReadForChannel(
     if (companionOwner) {
       forgetSkippedSeenRead(channelId);
       queueReadSync(channelId, newestSeq);
-      store.clearUnread(channelId);
+      store.clearUnread(channelId, newestSeq);
       return;
     }
   }
@@ -1468,8 +1474,15 @@ export function mergeIncomingMessage(
   if (existing.commentRef && incoming.commentRef == null) {
     merged.commentRef = existing.commentRef;
   }
-  if (existing.resolvedQuotes && incoming.resolvedQuotes == null && !contentChanged) {
-    merged.resolvedQuotes = existing.resolvedQuotes;
+  if (existing.resolvedQuotes && incoming.resolvedQuotes == null) {
+    // New words: the old map (keyed by quote block) is for the old quotes, and
+    // it would win over the fresh answer the edit asks for (QuoteReplyBlocks),
+    // so it goes even when the copy just leaves the key out (#raft-architecture:#61).
+    if (contentChanged) delete merged.resolvedQuotes;
+    else merged.resolvedQuotes = existing.resolvedQuotes;
+  }
+  if (existing.attachments && incoming.attachments) {
+    merged.attachments = keepLocalAttachmentPreviews(existing.attachments, incoming.attachments);
   }
   return shadowMessageMerge(existing, incoming, keepStickyMessageFacts(merged, existing)); // Sync Core 1B (messageMergeShadow.ts)
 }
@@ -1759,8 +1772,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     }
   },
 
-  clearUnread: (channelId) => {
-    notifyChannelReadLocally(channelId);
+  clearUnread: (channelId, throughSeq) => {
+    notifyChannelReadLocally(channelId, throughSeq);
     set((state) => {
       // Stryker disable all: local clearUnread no-op/mention branches predate this read-state sync slice and are covered by local mark-read tests.
       const hasUnread = Boolean(state.unreadCounts[channelId]);
@@ -1837,7 +1850,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         maxReadSeq: update.maxReadSeq,
         ...(knownNewerMessage ? { latestActivitySeq: getMaxSeq(state.channelMessages[channelId] ?? []) } : {}),
       });
-      if (!projection.complete && !knownNewerMessage) state.clearUnread(channelId);
+      // The receipt says how far the read reached: an @ past it stays, as the server keeps it.
+      if (!projection.complete && !knownNewerMessage) state.clearUnread(channelId, update.maxReadSeq > 0 ? update.maxReadSeq : NO_READ_SENT);
     }
     await Promise.all([get().loadUnreadCounts(), useThreadStore.getState().loadFollowedThreads("manual")]);
   },
@@ -1984,7 +1998,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     clearPendingGapMessages(channelId);
     const previousChannelId = get().currentChannelId;
     if (takeCurrent && previousChannelId && previousChannelId !== channelId) forgetManualUnread(previousChannelId);
-    if (!isAutoReadHeld(channelId) && canAutoMarkDocumentRead(ownerDocument, "channel")) get().clearUnread(channelId);
+    // No read has gone out yet: the count clears at once, an @ waits for the read below to cover it.
+    if (!isAutoReadHeld(channelId) && canAutoMarkDocumentRead(ownerDocument, "channel")) get().clearUnread(channelId, NO_READ_SENT);
 
     const opening = get();
     const cached = opening.channelMessages[channelId];
@@ -2004,6 +2019,11 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     }
 
     const prefetched = (canReuseCachedTail ? takeInFlightMessagePage : takeMessagePage)(latestPageRequest(channelId), get().currentUserId);
+    // Live rows (message:new) that land while the read is in flight are newer
+    // than what the bucket held when it went out: they stay after the page,
+    // as for a read sent at the click. The sync:resume after rooms:joined
+    // sends them as held, so nothing else would bring them back (#triage:#851).
+    const seqAtSend = prefetched?.seqAtSend ?? Math.max(0, ...(get().channelMessages[channelId] ?? []).map((m) => m.seq || 0));
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(get().currentUserId);
     const stillOwned = () => (takeCurrent ? get().currentChannelId === channelId && requestMatches() : requestMatches());
     try {
@@ -2022,7 +2042,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const hasMore = coerced.length >= LATEST_PAGE_LIMIT;
       if (takeCurrent) noteCachedFirstPaintPage(channelId, coerced, hasMore, historyLimited); // Raft Desktop's cached first paint: the server's rows, before the store
       recordHiddenHistory(channelId, data);
-      const msgs = reuseUnchangedMessages(get().channelMessages[channelId], prefetched ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced);
+      const msgs = keepOptimisticRows(reuseUnchangedMessages(get().channelMessages[channelId], withLiveRowsAfter(coerced, get().channelMessages[channelId], seqAtSend)), get().channelMessages[channelId], sortBySeq);
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
 
       set((state) => withAcceptedReadStateProjection(state, {
@@ -2037,7 +2057,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const autoReadQueued = maxSeq > 0 ? queueAutoReadSync(channelId, maxSeq, ownerDocument) : false;
       if (autoReadQueued) {
         forgetSkippedSeenRead(channelId);
-        get().clearUnread(channelId);
+        get().clearUnread(channelId, maxSeq);
       } else if (!takeCurrent && maxSeq > 0 && !isAutoReadHeld(channelId)) {
         noteSkippedSeenRead(channelId, readCurrentChannelLater(channelId));
       }
@@ -2398,7 +2418,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         ...unreadUpdate,
       });
     });
-    if (clearedUnreadByAutoRead) notifyChannelReadLocally(message.channelId);
+    if (clearedUnreadByAutoRead) notifyChannelReadLocally(message.channelId, message.seq ?? NO_READ_SENT);
     if (source === "channel-room") {
       const stored = get().channelMessages[message.channelId]?.find((m) => m.id === message.id);
       // Held for the next resume only if the page keeps it (not the
@@ -2513,18 +2533,9 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
       for (const [channelId, msgs] of byChannel) {
         const existing = newChannelMessages[channelId] ?? [];
-        // Known ids include the ones earlier in this batch: a catch-up page can
-        // carry the same message twice, and each copy must count once.
-        const knownIds = new Set(existing.map((m) => m.id));
-        const deduped = msgs.filter((m) => {
-          if (knownIds.has(m.id)) return false;
-          knownIds.add(m.id);
-          return true;
-        });
-        if (deduped.length > 0) {
-          addedCount += deduped.length;
-          newChannelMessages[channelId] = sortBySeq([...existing, ...deduped]);
-        }
+        const { rows, added: deduped } = mergeServerRows(existing, msgs, sortBySeq);
+        addedCount += deduped.length;
+        if (deduped.length > 0) newChannelMessages[channelId] = rows;
         if (channelId !== state.currentChannelId
           && liveRowsLeaveHole(state.channelWindowMeta[channelId], existing, deduped)) {
           historyFetchedChannels = forgetHistoryFetched(historyFetchedChannels, channelId);
@@ -2579,7 +2590,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     for (const { channelId, seq } of autoReadTargets) {
       forgetSkippedSeenRead(channelId);
       queueReadSync(channelId, seq);
-      notifyChannelReadLocally(channelId);
+      notifyChannelReadLocally(channelId, seq);
     }
     for (const channelId of skippedCatchUpTargets) {
       noteSkippedSeenRead(channelId, readCurrentChannelLater(channelId));
@@ -2726,7 +2737,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       }
       const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? [], ingressContext);
       if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageContext(channelId, messageId, options));
-      const msgs = prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced;
+      const msgs = keepOptimisticRows(prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced, get().channelMessages[channelId], sortBySeq);
       hydrateBundledThreadSummaries(data, ingressContext);
       const targetMessageId = data.targetMessageId ?? messageId;
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
@@ -2807,7 +2818,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       if (!stillOwned()) return;
       const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? [], ingressContext);
       if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageWindowSilent(channelId, messageId, options));
-      const msgs = reuseUnchangedMessages(get().channelMessages[channelId], prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced);
+      const msgs = keepOptimisticRows(reuseUnchangedMessages(get().channelMessages[channelId], prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced), get().channelMessages[channelId], sortBySeq);
       hydrateBundledThreadSummaries(data, ingressContext);
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
       const historyLimited = !data.hasOlder && data.historyLimited === true;
@@ -2844,8 +2855,9 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const limit = 50;
       const { data } = await api.get(`/messages/channel/${channelId}?limit=${limit}&after=${targetSeq}`);
       if (!stillOwned()) return;
-      const msgs = coerceCurrentReceiverPrivateMessages(data.messages ?? data, ingressContext);
-      if (!msgs) return settleStaleWindowRead(channelId, ingressContext, () => get().loadWindowAfterHiddenTarget(channelId, targetSeq, requestGeneration, options));
+      const page = coerceCurrentReceiverPrivateMessages(data.messages ?? data, ingressContext);
+      if (!page) return settleStaleWindowRead(channelId, ingressContext, () => get().loadWindowAfterHiddenTarget(channelId, targetSeq, requestGeneration, options));
+      const msgs = keepOptimisticRows(page, get().channelMessages[channelId], sortBySeq);
       hydrateBundledThreadSummaries(data, ingressContext);
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
       // An after page always reports hasNewer; a short page is the end.
@@ -2969,17 +2981,9 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         // shown: merge by id and order by seq.
         const newChannelMessages = { ...state.channelMessages };
         for (const [chId, msgs] of byChannel) {
-          const existing = newChannelMessages[chId] ?? [];
-          const knownIds = new Set(existing.map((m) => m.id));
-          const deduped = msgs.filter((m) => {
-            if (knownIds.has(m.id)) return false;
-            knownIds.add(m.id);
-            return true;
-          });
-          if (deduped.length > 0) {
-            syncedNewCount += deduped.length;
-            newChannelMessages[chId] = sortBySeq([...existing, ...deduped]);
-          }
+          const { rows, added } = mergeServerRows(newChannelMessages[chId] ?? [], msgs, sortBySeq);
+          syncedNewCount += added.length;
+          if (added.length > 0) newChannelMessages[chId] = rows;
         }
 
         if (targetChannelId) {
@@ -3063,7 +3067,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     forgetSkippedSeenRead(currentChannelId);
     const maxSeq = Math.max(...messages.map((m) => m.seq || 0), 0);
     if (maxSeq > 0) queueReadSync(currentChannelId, maxSeq);
-    get().clearUnread(currentChannelId);
+    get().clearUnread(currentChannelId, maxSeq);
   },
 
   markChannelReadIfFocused: (channelId, doc) => {
@@ -3074,7 +3078,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     forgetSkippedSeenRead(channelId);
     const maxSeq = getMaxSeq(getBucket(state.channelMessages, channelId));
     if (maxSeq > 0) queueReadSync(channelId, maxSeq);
-    state.clearUnread(channelId);
+    state.clearUnread(channelId, maxSeq);
   },
 
   setCurrentChannelId: (channelId) => {

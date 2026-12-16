@@ -423,61 +423,37 @@ test("#5690 T5: after a confirmed Done, items and both counts agree with the aut
  * A thread Done used to fire TWO /channels/inbox GETs: markDone's own awaited,
  * generation-fenced refresh, plus an unawaited background refresh triggered by
  * clearThreadUnread's read-all persisted notification. Only the former can own
- * the "refresh while suppression is armed → retire" boundary, so markDone scopes
- * the notification out. Read-all persistence and the local unread clear are
- * untouched, and the default notify behaviour for every other caller stands.
+ * the "refresh while suppression is armed → retire" boundary. Since
+ * #triage:#823 the Done posts no read-all at all (the Done reads the thread
+ * through its frontier on the server); the local unread clear stands, and the
+ * default notify behaviour for every other caller stands (T11).
  * ------------------------------------------------------------------------- */
 
-/** Count /channels/inbox GETs while driving a thread Done to completion. */
-async function inboxGetsDuringThreadDone(opts: { readAllFails?: boolean; readAllFirst?: boolean } = {}) {
+test("#5690 T8 / #triage:#823: a thread Done issues one canonical /channels/inbox refresh and no read-all", async () => {
   const item = makeThreadItem({ threadChannelId: "thread-single-refresh" });
-  const urls: string[] = [];
-  const readAll = deferred<{ data: unknown }>();
+  const gets: string[] = [];
+  const posts: string[] = [];
   const donePost = deferred<{ data: unknown }>();
-
-  api.post = ((url: string) => (url.includes("read-all") ? readAll.promise : donePost.promise)) as typeof api.post;
+  api.post = ((url: string) => {
+    posts.push(url);
+    return donePost.promise;
+  }) as typeof api.post;
   api.get = (async (url: string) => {
-    urls.push(url);
+    gets.push(url);
     return { data: { items: [], totalCount: 0, totalUnreadCount: 0, hasMore: false } };
   }) as typeof api.get;
-
-  resetInbox([item]);
-  const done = useInboxStore.getState().markDone(item);
-  await flushPromises();
-
-  const settleReadAll = () =>
-    opts.readAllFails ? readAll.reject(new Error("read-all failed")) : readAll.resolve({ data: {} });
-
-  if (opts.readAllFirst) {
-    settleReadAll();
+  try {
+    resetInbox([item]);
+    const done = useInboxStore.getState().markDone(item);
     await flushPromises();
     donePost.resolve({ data: {} });
-  } else {
-    donePost.resolve({ data: {} });
+    await done;
     await flushPromises();
-    settleReadAll();
-  }
-  await done;
-  await flushPromises();
-  return urls.filter((u) => u === "/channels/inbox").length;
-}
-
-test("#5690 T8: a thread Done issues exactly one canonical /channels/inbox refresh", async () => {
-  try {
-    assert.equal(await inboxGetsDuringThreadDone(), 1, "markDone must own the single canonical refresh");
-  } finally { restoreApi(); resetInbox(); }
-});
-
-test("#5690 T9: the single refresh holds whichever of read-all / done settles first", async () => {
-  try {
-    assert.equal(await inboxGetsDuringThreadDone({ readAllFirst: true }), 1, "read-all landing first must not add a refresh");
-    assert.equal(await inboxGetsDuringThreadDone({ readAllFirst: false }), 1, "read-all landing last must not add a refresh");
-  } finally { restoreApi(); resetInbox(); }
-});
-
-test("#5690 T10: a failed read-all cannot produce a second refresh", async () => {
-  try {
-    assert.equal(await inboxGetsDuringThreadDone({ readAllFails: true }), 1, "read-all failure must not add a refresh");
+    assert.deepEqual(
+      { posts, refreshes: gets.filter((u) => u === "/channels/inbox").length },
+      { posts: ["/channels/threads/done"], refreshes: 1 },
+      "markDone owns the single canonical refresh, and the Done is the only write",
+    );
   } finally { restoreApi(); resetInbox(); }
 });
 

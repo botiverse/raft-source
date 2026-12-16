@@ -1,4 +1,5 @@
 import { useCallback, useRef } from "react";
+import type { FocusEvent } from "react";
 import { Button, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Spinner } from "@botiverse/raft-ui";
 import { computerPlatformName } from "../../utils/computerDevice";
 import { useIntl } from "react-intl";
@@ -21,6 +22,12 @@ import { ComputerHandoverNotice } from "./ComputerHandoverNotice";
 import { useComputerHandover } from "./useComputerHandover";
 
 type UpgradeCard = ReturnType<typeof useComputerUpgradeCard>;
+
+/** Where a press left focus: on the detection line, or nowhere (its button unmounted). */
+function focusLeftByPress(line: HTMLElement | null): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body || (line !== null && active === line);
+}
 
 /** The Computer page's Info section: OS, version, runtime detection,
  *  detected runtimes, created date, who it is attached by and owner. */
@@ -60,20 +67,45 @@ export function MachineInfoSection({
   const runtimeCatalog = useServerRuntimeCatalog(serverId);
   // Hand over (#599 PR B): read for managed Computers only; a raw daemon has no Attached by.
   const handover = useComputerHandover(serverId, machine.id, machine.isComputer === true);
-  // A pressed Retry unmounts as the line turns to "detecting": focus moves to
-  // the line (which stays), and to Retry when it comes back (failure, or an
-  // incomplete answer). Where no Retry comes back, focus stays on the line.
-  const detectionLineRef = useRef<HTMLDivElement>(null);
+  const detectionIncomplete = runtimeDetection !== null && runtimeDetection.status !== "complete";
+  const detecting = runtimeDetection?.status === "pending" || rescanState.status === "running";
+  const failure = !detecting && rescanState.status === "failed" ? rescanState.error : null;
+  // The detection line: while detecting, incomplete, or a rescan failed. While
+  // it shows, its Retry (or whom to ask) is the one control; Rescan in
+  // Detected runtimes stands only while it does not.
+  const detectionLineShown = machine.status === "online" && (detectionIncomplete || detecting || failure !== null);
+  const canRetry = canRescanRuntimes && failure !== "forbidden" && failure !== "offline";
+  const rescanShown = machine.status === "online" && canRescanRuntimes && !detectionLineShown;
+  // A pressed Retry or Rescan unmounts as the line turns to "detecting": focus
+  // moves to the line (which stays, or appears), and to Retry or Rescan when
+  // one comes back (failure, an incomplete answer, a complete one). Where
+  // none comes back, focus stays on the line. Focus only follows from where
+  // the press left it (the line, or nowhere once the button unmounted): never
+  // from a field the person moved on to, and never after the press ended
+  // with no control to come back to (403, offline).
+  const detectionLine = useRef<HTMLDivElement | null>(null);
   const focusFollowsPress = useRef(false);
+  const detectionLineRef = useCallback((line: HTMLDivElement | null) => {
+    detectionLine.current = line;
+    if (line && focusFollowsPress.current && focusLeftByPress(null)) line.focus();
+  }, []);
+  const leaveLine = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) focusFollowsPress.current = false;
+  }, []);
   const retry = useCallback(() => {
     focusFollowsPress.current = true;
-    detectionLineRef.current?.focus();
+    detectionLine.current?.focus();
     onRescanRuntimes();
   }, [onRescanRuntimes]);
   const retryRef = useCallback((button: HTMLButtonElement | null) => {
     if (!button || !focusFollowsPress.current) return;
     focusFollowsPress.current = false;
-    button.focus();
+    if (focusLeftByPress(detectionLine.current)) button.focus();
+  }, []);
+  // A press that ends with no control to come back to (offline, 403): its
+  // reason mounting ends the press, so a later Rescan does not take focus.
+  const pressEndedRef = useCallback((reason: HTMLSpanElement | null) => {
+    if (reason) focusFollowsPress.current = false;
   }, []);
   return (
     <div className="px-(--surface-inset) py-4">
@@ -173,33 +205,31 @@ export function MachineInfoSection({
             line as a pending push, until the Computer's answer is pushed (or
             the request fails, or no answer comes: useRuntimeRescan). One
             button, at the end of the line, only where the line can be fixed
-            by pressing it again. */}
-        {machine.status === "online" && runtimeDetection && runtimeDetection.status !== "complete" && (() => {
-          const detecting = runtimeDetection.status === "pending" || rescanState.status === "running";
-          const failure = !detecting && rescanState.status === "failed" ? rescanState.error : null;
-          const canRetry = canRescanRuntimes && failure !== "forbidden" && failure !== "offline";
+            by pressing it again. After a complete detection, the line of a
+            Rescan pressed in Detected runtimes. */}
+        {detectionLineShown && (() => {
           return (
-            <div className={`flex flex-wrap items-center gap-2 outline-none ${DETAIL_HELP_CLASS_NAME}`} data-testid="machine-runtime-detection" aria-live="polite" ref={detectionLineRef} tabIndex={-1}>
+            <div className={`flex flex-wrap items-center gap-2 outline-none ${DETAIL_HELP_CLASS_NAME}`} data-testid="machine-runtime-detection" aria-live="polite" ref={detectionLineRef} onBlur={leaveLine} tabIndex={-1}>
               {detecting && <Spinner size="sm" aria-hidden="true" />}
-              <span>
+              {(detecting || detectionIncomplete) && <span>
                 {detecting
                   ? formatMessage({ id: "machine.detail.runtimeDetection.pending" })
-                  : (runtimeDetection.unfinishedRuntimes ?? []).length > 0
+                  : (runtimeDetection?.unfinishedRuntimes ?? []).length > 0
                     ? formatMessage(
                         { id: "machine.detail.runtimeDetection.incomplete" },
-                        { runtimes: (runtimeDetection.unfinishedRuntimes ?? []).map((id) => formatRuntimeLabelWithStatus(id, formatMessage, isRuntimeDeprecatedOnServer(id, runtimeCatalog))).join(", ") },
+                        { runtimes: (runtimeDetection?.unfinishedRuntimes ?? []).map((id) => formatRuntimeLabelWithStatus(id, formatMessage, isRuntimeDeprecatedOnServer(id, runtimeCatalog))).join(", ") },
                       )
                     : formatMessage({ id: "machine.detail.runtimeDetection.incompleteNone" })}
-              </span>
+              </span>}
               {failure && failure !== "forbidden" && (
-                <span className="text-warning-strong" data-testid="machine-runtime-detection-rescan-error">
+                <span className="text-warning-strong" data-testid="machine-runtime-detection-rescan-error" ref={failure === "offline" ? pressEndedRef : undefined}>
                   {formatMessage({ id: failure === "offline" ? "machine.detail.runtimeDetection.rescanFailed.offline"
                     : "machine.detail.runtimeDetection.rescanFailed.generic" })}
                 </span>
               )}
               {/* No permission, or the server said so (403): whom to ask instead of a button. */}
-              {!detecting && (!canRescanRuntimes || failure === "forbidden") && (
-                <span className={failure === "forbidden" ? "text-warning-strong" : undefined} data-testid={failure === "forbidden" ? "machine-runtime-detection-rescan-error" : "machine-runtime-detection-rescan-hint"}>
+              {!detecting && ((detectionIncomplete && !canRescanRuntimes) || failure === "forbidden") && (
+                <span className={failure === "forbidden" ? "text-warning-strong" : undefined} ref={failure === "forbidden" ? pressEndedRef : undefined} data-testid={failure === "forbidden" ? "machine-runtime-detection-rescan-error" : "machine-runtime-detection-rescan-hint"}>
                   {formatMessage({ id: "machine.detail.runtimeDetection.rescanNotAllowed" })}
                 </span>
               )}
@@ -218,7 +248,22 @@ export function MachineInfoSection({
             not installed. */}
         <DescriptionList>
           <DescriptionItem>
-            <DescriptionTerm>{formatMessage({ id: "machine.detail.detectedRuntimes" })}</DescriptionTerm>
+            <DescriptionTerm>
+              {formatMessage({ id: "machine.detail.detectedRuntimes" })}
+              {/* Rescan stands here whenever it can be pressed and the
+                  detection line above is not showing its own control (a CLI
+                  upgraded outside Raft): a status-line action, as Retry on
+                  that line, 8px after the label. The span keeps the term's
+                  pull for an icon help button (-5px) off this outlined one. */}
+              {rescanShown && (
+                <span className="ms-0.5 inline-flex">
+                  <Button size="compact" variant="outline" type="button" onClick={retry} ref={retryRef}
+                    data-testid="machine-runtime-rescan">
+                    {formatMessage({ id: "machine.detail.runtimeDetection.rescan" })}
+                  </Button>
+                </span>
+              )}
+            </DescriptionTerm>
             <DescriptionDetails>
               <MachineRuntimeChips
                 // A Show All choice belongs to the Computer it was made on.

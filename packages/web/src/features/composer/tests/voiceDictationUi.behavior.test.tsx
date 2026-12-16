@@ -25,7 +25,7 @@ import { useAuthStore } from "../../../store/authStore";
 import { useChannelStore } from "../../../store/channelStore";
 import { useMessageStore } from "../../../store/messageStore";
 import type { Message, SendMessageResult } from "../../../store/messageStore";
-import type { VoiceDictationDictionaryEntry, VoiceDictationFeedbackRequest } from "@botiverse/raft-shared";
+import type { VoiceDictationDictionaryEntry } from "@botiverse/raft-shared";
 import { VOICE_DICTATION_DICTIONARY_LIMITS } from "@botiverse/raft-shared/src/voiceDictationDictionary";
 import { VOICE_DICTATION_CLIENT_POLICY_DEFAULTS } from "@botiverse/raft-shared/src/voiceDictationPolicy";
 import type { ResolvedVoiceDictationClientPolicy } from "@botiverse/raft-shared/src/voiceDictationPolicy";
@@ -33,10 +33,8 @@ import {
   resetServerFeatureFlagsForTests,
   resolveServerFeatureFlagsForTests,
   setServerFeatureFlagForTests,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_FEATURE_FLAG_KEY,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
 } from "../../../store/serverFeatureFlags";
 import { resetPrivacyModeForTests, setPrivacyMode } from "../../../store/privacyMode";
 import { useServerStore } from "../../../store/serverStore";
@@ -57,13 +55,6 @@ import { ComposerVoiceDictationControls } from "../ComposerVoiceDictationControl
 import { ComposerVoiceDictationNotice } from "../ComposerVoiceDictationNotice";
 import { DeferredComposerVoiceDictationNotice } from "../DeferredComposerExtras";
 import {
-  DICTATION_FEEDBACK_AUTO_DISMISS_MS,
-  DICTATION_FEEDBACK_EXPLICIT_COOLDOWN_MS,
-  DICTATION_FEEDBACK_IDLE_COOLDOWN_MS,
-  DICTATION_FEEDBACK_THANK_YOU_MS,
-  resetVoiceDictationFeedbackPolicyForTest,
-} from "../voiceDictationFeedbackPolicy";
-import {
   hasSeenVoiceDictationAutoLearnNotice,
   markVoiceDictationAutoLearnNoticeSeen,
   resetVoiceDictationAutoLearnNoticeSeenForTests,
@@ -83,7 +74,6 @@ import {
   useVoiceDictationDictionaryStore,
 } from "../voiceDictationDictionaryStore";
 import type { VoiceDictationDictionaryAddResult } from "../voiceDictationDictionaryStore";
-import type { VoiceDictationFeedbackDismissReason } from "../voiceDictationFeedbackPolicy";
 import { createDictationReusablePool, DictationMicError, releasePrewarmedDictationMic } from "@holtjs/live/dictation";
 import type {
   DictationPermit,
@@ -299,13 +289,9 @@ function createFakeMicFactory(failWith?: DictationMicError) {
 
 function seedStores({
   flagEnabled,
-  sampleFlagEnabled = false,
-  dictionaryFlagEnabled = false,
   role = "member",
 }: {
   flagEnabled: boolean;
-  sampleFlagEnabled?: boolean;
-  dictionaryFlagEnabled?: boolean;
   role?: "owner" | "admin" | "member" | "guest";
 }) {
   api.get = withUploadCapability((async () => ({ data: { agents: [], humans: [] } })) as typeof api.get);
@@ -316,13 +302,7 @@ function seedStores({
         data: {
           evaluations: keys.map((key) => ({
             key,
-            enabled: key === VOICE_DICTATION_FEATURE_FLAG_KEY
-              ? flagEnabled
-              : key === VOICE_FEEDBACK_SAMPLE_FLAG_KEY
-                ? sampleFlagEnabled
-                : key === VOICE_DICTATION_DICTIONARY_FLAG_KEY
-                  ? dictionaryFlagEnabled
-                  : false,
+            enabled: key === VOICE_DICTATION_FEATURE_FLAG_KEY ? flagEnabled : false,
           })),
         },
       };
@@ -374,7 +354,6 @@ function HookHarness({
   minRecordingMs = 0,
   durationWarningThresholdSeconds,
   parallelConnect,
-  onSubmitFeedback,
   onAddDictionaryTerm,
   onOpenVoiceDictationSettings,
   dictionaryLearningStorage,
@@ -399,7 +378,6 @@ function HookHarness({
   minRecordingMs?: number;
   durationWarningThresholdSeconds?: number;
   parallelConnect?: boolean | "auto";
-  onSubmitFeedback?: (serverId: string, payload: VoiceDictationFeedbackRequest) => Promise<void>;
   onAddDictionaryTerm?: (term: string) => Promise<VoiceDictationDictionaryAddResult>;
   onOpenVoiceDictationSettings?: () => void;
   dictionaryLearningStorage?: DictionaryLearningStorageLike | null;
@@ -437,7 +415,6 @@ function HookHarness({
     minRecordingMs,
     durationWarningThresholdSeconds,
     parallelConnect,
-    onSubmitFeedback,
     onAddDictionaryTerm,
     onOpenVoiceDictationSettings,
     dictionaryLearningStorage,
@@ -496,7 +473,6 @@ afterEach(() => {
   document.hasFocus = originalHasFocus;
   releasePrewarmedDictationMic();
   resetSharedVoiceDictationReusablePoolForTests();
-  resetVoiceDictationFeedbackPolicyForTest();
   purgeVoiceDictationDictionaryLearning();
   resetVoiceDictationAutoLearnNoticeSeenForTests();
   clearVoiceDictationUsedForTests();
@@ -1800,452 +1776,6 @@ test("pointer click (detail > 0) arriving past the suppression window never stop
   });
 });
 
-test("post-dictation floating feedback stays hidden until send/abandon, respects flag/privacy gates, defaults consent unchecked, and includes sample only on opt-in", async () => {
-  installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: false, role: "member" });
-  const fakeTransportOff = createFakeTransport();
-  const fakeMicOff = createFakeMicFactory();
-
-  // 1. Flag off -> overlay never appears after dictation completes or submits.
-  const firstRender = render(
-    <HookHarness channelId={CHANNEL_ID} transport={fakeTransportOff.transport} startMic={fakeMicOff.startMic} />,
-    { wrapper: TestIntlProvider },
-  );
-  const btnOff = await screen.findByTestId("composer-voice-dictation-button");
-  fireEvent.click(btnOff);
-  await waitFor(() => assert.ok(fakeTransportOff.callbacks !== null));
-  act(() => {
-    fakeTransportOff.emitSessionMeta({ sessionId: "jti_hidden" });
-    fakeTransportOff.emitReady();
-    fakeTransportOff.emitFinal("hello raft", 1);
-    fakeTransportOff.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  fireEvent.click(screen.getByTestId("harness-submit"));
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "feedback overlay must stay hidden when sample flag is off");
-  firstRender.unmount();
-
-  // 2. Flag on, privacy mode on -> hidden even after send. Once privacy mode is off, floating overlay appears with unchecked consent.
-  resetServerFeatureFlagsForTests();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: true, role: "member" });
-  setPrivacyMode(true);
-  const fakeTransport = createFakeTransport();
-  const fakeMic = createFakeMicFactory();
-  const submitted: Array<{ serverId: string; payload: VoiceDictationFeedbackRequest }> = [];
-  let nowMs = 1_000_000;
-
-  render(
-    <HookHarness
-      channelId={CHANNEL_ID}
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async (serverId, payload) => {
-        submitted.push({ serverId, payload });
-      }}
-    />,
-    { wrapper: TestIntlProvider },
-  );
-
-  const btn = await screen.findByTestId("composer-voice-dictation-button");
-  fireEvent.click(btn);
-  await waitFor(() => assert.ok(fakeTransport.callbacks !== null));
-  act(() => {
-    fakeTransport.emitSessionMeta({ sessionId: "jti_internal_1" });
-    fakeTransport.emitReady();
-    fakeTransport.emitFinal("open rafted", 1);
-    fakeTransport.emitRefined({ scope: "session", raw: "open rafted", text: "Open rafted." });
-    fakeTransport.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  // Before send/abandon, prompt stays hidden so post-dictation editing is never interrupted.
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "feedback overlay must wait until send or abandon");
-  fireEvent.click(screen.getByTestId("harness-submit"));
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "feedback overlay must stay hidden under privacy mode");
-
-  act(() => {
-    resetPrivacyModeForTests();
-    setPrivacyMode(false);
-  });
-
-  const feedbackOverlay = await screen.findByTestId("composer-voice-dictation-feedback");
-  assert.equal(feedbackOverlay.getAttribute("data-feedback-overlay"), "floating");
-  const anchor = screen.getByTestId("composer-voice-dictation-feedback-anchor");
-  const popover = screen.getByTestId("composer-voice-dictation-feedback-popover");
-  assert.equal(popover.getAttribute("data-slot"), "popover-content", "feedback overlay must render in a portaled raft-ui PopoverContent");
-  assert.ok(!anchor.contains(popover), "portaled popover must not sit inside the composer flex column");
-
-  const openBtn = screen.getByTestId("composer-voice-dictation-feedback-open");
-  fireEvent.click(openBtn);
-  const consentBox = screen.getByTestId("composer-voice-dictation-feedback-consent");
-  assert.equal(consentBox.getAttribute("aria-checked"), "false", "sample consent must default to unchecked");
-
-  fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-tag-wrong_word"));
-  fireEvent.change(screen.getByTestId("composer-voice-dictation-feedback-note"), { target: { value: "  heard rafted  " } });
-  fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-submit"));
-
-  await waitFor(() => assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-saved") !== null));
-  assert.deepEqual(submitted[0], {
-    serverId: "server-1",
-    payload: {
-      sessionId: "jti_internal_1",
-      rating: "bad",
-      tags: ["wrong_word"],
-      note: "heard rafted",
-    },
-  });
-
-  // 3. Second dictation after the 15-min explicit cooldown -> checking consent sends sample with raw + refined + sent text.
-  nowMs += DICTATION_FEEDBACK_EXPLICIT_COOLDOWN_MS;
-  fireEvent.click(btn);
-  await waitFor(() => assert.equal(fakeTransport.connectCount, 2));
-  act(() => {
-    fakeTransport.emitSessionMeta({ sessionId: "jti_internal_2" });
-    fakeTransport.emitReady();
-    fakeTransport.emitFinal("second raw", 1);
-    fakeTransport.emitRefined({ scope: "session", raw: "second raw", text: "Second refined." });
-    fakeTransport.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  fireEvent.click(screen.getByTestId("harness-submit"));
-
-  fireEvent.click(await screen.findByTestId("composer-voice-dictation-feedback-open"));
-  const consent2 = screen.getByTestId("composer-voice-dictation-feedback-consent");
-  assert.equal(consent2.getAttribute("aria-checked"), "false", "consent resets per session");
-  fireEvent.click(consent2);
-  assert.equal(consent2.getAttribute("aria-checked"), "true");
-  fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-submit"));
-
-  await waitFor(() => assert.equal(submitted.length, 2));
-  assert.deepEqual(submitted[1], {
-    serverId: "server-1",
-    payload: {
-      sessionId: "jti_internal_2",
-      rating: "bad",
-      sample: {
-        consent: true,
-        raw: "second raw",
-        refined: "Second refined.",
-        sent: "Second refined.",
-      },
-    },
-  });
-});
-
-test("floating feedback supports one-click 👍 good, enforces 15-min hard cooldown, and samples 1-in-3 or priority edit/abandon after auto-fade", async () => {
-  installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: true, role: "member" });
-  setPrivacyMode(false);
-  const fakeTransport = createFakeTransport();
-  const fakeMic = createFakeMicFactory();
-  const submitted: Array<{ serverId: string; payload: VoiceDictationFeedbackRequest }> = [];
-  let nowMs = 10_000_000;
-
-  render(
-    <HookHarness
-      channelId={CHANNEL_ID}
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async (serverId, payload) => {
-        submitted.push({ serverId, payload });
-      }}
-    />,
-    { wrapper: TestIntlProvider },
-  );
-
-  const btn = await screen.findByTestId("composer-voice-dictation-button");
-  const textarea = screen.getByTestId("harness-textarea") as HTMLTextAreaElement;
-  const submitBtn = screen.getByTestId("harness-submit");
-  let expectedConnects = 0;
-
-  async function runDictation(sessionId: string, text: string) {
-    expectedConnects += 1;
-    fireEvent.click(btn);
-    await waitFor(() => assert.equal(fakeTransport.connectCount, expectedConnects));
-    act(() => {
-      fakeTransport.emitSessionMeta({ sessionId });
-      fakeTransport.emitReady();
-      fakeTransport.emitFinal(text, 1);
-      fakeTransport.emitFinished();
-    });
-    await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  }
-
-  // 1. Dictate + send -> click 👍 Good -> sends { sessionId, rating: "good" } with no tags/sample.
-  await runDictation("jti_good_1", "ship this now");
-  fireEvent.click(submitBtn);
-  const goodBtn = await screen.findByTestId("composer-voice-dictation-feedback-good");
-  fireEvent.click(goodBtn);
-  await waitFor(() => assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-saved") !== null));
-  assert.deepEqual(submitted, [
-    { serverId: "server-1", payload: { sessionId: "jti_good_1", rating: "good" } },
-  ]);
-
-  // 2. Inside 15-min explicit cooldown, even clearing/abandoning dictation stays suppressed.
-  nowMs += 60_000;
-  await runDictation("jti_blocked_1", "wrong draft");
-  fireEvent.change(textarea, { target: { value: "w" } });
-  fireEvent.change(textarea, { target: { value: "" } });
-  fireEvent(textarea, new window.Event("input", { bubbles: true }));
-  await waitFor(() => assert.equal(textarea.value, ""));
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "15-min hard cooldown must suppress abandoned dictation");
-
-  // 3. After 15-min cooldown expires, abandoning a dictation triggers the floating feedback overlay.
-  nowMs += DICTATION_FEEDBACK_EXPLICIT_COOLDOWN_MS;
-  await runDictation("jti_abandon_1", "bad transcript");
-  fireEvent.change(textarea, { target: { value: "b" } });
-  fireEvent.change(textarea, { target: { value: "" } });
-  fireEvent(textarea, new window.Event("input", { bubbles: true }));
-  await screen.findByTestId("composer-voice-dictation-feedback");
-
-  // 4. Starting another dictation without interacting records auto-fade -> next 2 normal dictations skip, heavy edit > 0.15 triggers early once.
-  nowMs += 3_000;
-  await runDictation("jti_skip_1", "normal one");
-  fireEvent.click(submitBtn);
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "1st normal dictation after auto-fade must be skipped");
-
-  nowMs += 3_000;
-  await runDictation("jti_priority_edit", "hello world");
-  fireEvent.change(textarea, { target: { value: "completely different text" } });
-  fireEvent.click(submitBtn);
-  await screen.findByTestId("composer-voice-dictation-feedback");
-
-  // Manual dismiss (✕) activates a fresh 15-min hard cooldown.
-  fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-dismiss"));
-  await waitFor(() => assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null));
-  nowMs += DICTATION_FEEDBACK_IDLE_COOLDOWN_MS;
-  await runDictation("jti_after_manual_dismiss", "still in 15 min window");
-  fireEvent.click(submitBtn);
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "manual dismiss must hold full 15-min hard cooldown");
-});
-
-test("DictationFeedbackOverlay auto-dismisses after 10 s when idle, pauses on hover/focus/expand, ignores touch hover, recovers from Cancel after failure, and auto-closes 1.5 s after submit", async () => {
-  vi.useFakeTimers();
-  try {
-    const dismissReasons: Array<VoiceDictationFeedbackDismissReason | undefined> = [];
-    let shouldReject = true;
-    const target = {
-      serverId: "server-1",
-      sessionId: "jti_timer_1",
-      raw: "raw text",
-      refined: "Refined text.",
-      sent: "Refined text.",
-      editRatio: 0,
-      abandoned: false,
-      reRecorded: false,
-    };
-
-    const view = render(
-      <ComposerVoiceDictationNotice
-        error={null}
-        lowQuota={null}
-        onDismissError={() => undefined}
-        onDismissLowQuota={() => undefined}
-        feedbackTarget={target}
-        onDismissFeedback={(reason) => dismissReasons.push(reason)}
-        onSubmitFeedback={async () => {
-          if (shouldReject) throw new Error("network error");
-        }}
-      />,
-      { wrapper: TestIntlProvider },
-    );
-
-    const card = screen.getByTestId("composer-voice-dictation-feedback");
-
-    // Touch pointerEnter must NOT stick auto-dismiss paused on mobile Safari.
-    fireEvent.pointerEnter(card, { pointerType: "touch" });
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_FEEDBACK_AUTO_DISMISS_MS - 1_000);
-    });
-    assert.deepEqual(dismissReasons, []);
-
-    // Mouse hover pauses the 10 s auto-dismiss timer.
-    fireEvent.pointerEnter(card, { pointerType: "mouse" });
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_FEEDBACK_AUTO_DISMISS_MS + 1_000);
-    });
-    assert.deepEqual(dismissReasons, [], "mouse hover must pause auto-dismiss");
-
-    // Leaving resumes a fresh 10 s countdown; focusing a button inside also pauses it.
-    fireEvent.pointerLeave(card, { pointerType: "mouse" });
-    const goodBtn = screen.getByTestId("composer-voice-dictation-feedback-good");
-    fireEvent.focus(goodBtn);
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_FEEDBACK_AUTO_DISMISS_MS + 1_000);
-    });
-    assert.deepEqual(dismissReasons, [], "keyboard focus inside overlay must pause auto-dismiss");
-    fireEvent.blur(goodBtn);
-
-    // Expanding 👎 cancels auto-dismiss; focusing note + failed submit + Cancel must clear
-    // both the failed state AND focusPaused so 10 s auto-dismiss fires cleanly afterwards.
-    fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-open"));
-    const noteInput = screen.getByTestId("composer-voice-dictation-feedback-note");
-    fireEvent.focus(noteInput);
-    fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-submit"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-error") !== null, "failed bad submit must surface retryable error");
-
-    fireEvent.click(screen.getByText("Cancel"));
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-error") === null, "Cancel must clear failed error from collapsed bar");
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_FEEDBACK_AUTO_DISMISS_MS);
-    });
-    assert.deepEqual(dismissReasons, ["auto"], "10 s auto-dismiss must fire after Cancel even when note input was focused");
-    view.unmount();
-
-    // Failed 👍 shows retryable error without auto-closing; retry succeeds and closes after 1.5 s.
-    dismissReasons.length = 0;
-    render(
-      <ComposerVoiceDictationNotice
-        error={null}
-        lowQuota={null}
-        onDismissError={() => undefined}
-        onDismissLowQuota={() => undefined}
-        feedbackTarget={{ ...target, sessionId: "jti_timer_2" }}
-        onDismissFeedback={(reason) => dismissReasons.push(reason)}
-        onSubmitFeedback={async () => {
-          if (shouldReject) throw new Error("transient error");
-        }}
-      />,
-      { wrapper: TestIntlProvider },
-    );
-    fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-good"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-error") !== null);
-    assert.deepEqual(dismissReasons, []);
-
-    shouldReject = false;
-    fireEvent.click(screen.getByTestId("composer-voice-dictation-feedback-good"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback-saved") !== null);
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_FEEDBACK_THANK_YOU_MS - 1);
-    });
-    assert.deepEqual(dismissReasons, []);
-    act(() => {
-      vi.advanceTimersByTime(1);
-    });
-    assert.deepEqual(dismissReasons, ["submitted"]);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-test("lowQuota suppresses feedback without burning cooldown, and pending-thread adoption preserves a just-triggered prompt", async () => {
-  installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: true, role: "member" });
-  setPrivacyMode(false);
-  const fakeTransport = createFakeTransport();
-  const fakeMic = createFakeMicFactory();
-  let nowMs = 20_000_000;
-
-  const view = render(
-    <HookHarness
-      channelId="pending-thread:msg-root-1"
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async () => undefined}
-    />,
-    { wrapper: TestIntlProvider },
-  );
-
-  const btn = await screen.findByTestId("composer-voice-dictation-button");
-  const submitBtn = screen.getByTestId("harness-submit");
-
-  // 1. Low quota active during submit -> banner takes precedence and coordinator does NOT burn cooldown.
-  fireEvent.click(btn);
-  await waitFor(() => assert.equal(fakeTransport.connectCount, 1));
-  act(() => {
-    fakeTransport.emitSessionMeta({ sessionId: "jti_low_quota_1" });
-    fakeTransport.emitQuota({ used: 56, limit: 60, remaining: 4, resetsAt: "2026-11-29T00:00:00Z", unit: "permits" });
-    fakeTransport.emitClientPolicy({ quotaWarning: "low" });
-    fakeTransport.emitReady();
-    fakeTransport.emitFinal("low quota test", 1);
-    fakeTransport.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  fireEvent.click(submitBtn);
-  assert.ok(screen.queryByTestId("composer-voice-dictation-quota") !== null);
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null);
-
-  // Starting a fresh dictation when quota recovers must still immediately show feedback (cooldown was NOT burned).
-  nowMs += 5_000;
-  fireEvent.click(btn);
-  await waitFor(() => assert.equal(fakeTransport.connectCount, 2));
-  act(() => {
-    fakeTransport.emitSessionMeta({ sessionId: "jti_pending_thread_2" });
-    fakeTransport.emitQuota({ used: 10, limit: 60, remaining: 50, resetsAt: "2026-11-29T00:00:00Z", unit: "permits" });
-    fakeTransport.emitClientPolicy({ quotaWarning: "none" });
-    fakeTransport.emitReady();
-    fakeTransport.emitFinal("first thread reply", 1);
-    fakeTransport.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  fireEvent.click(submitBtn);
-  await screen.findByTestId("composer-voice-dictation-feedback");
-
-  // 2. True pending-thread -> durable-thread adoption (matching adoptedFromChannelId) keeps feedback visible.
-  view.rerender(
-    <HookHarness
-      channelId="22222222-2222-4222-8222-222222222222"
-      adoptedFromChannelId="pending-thread:msg-root-1"
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async () => undefined}
-    />,
-  );
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") !== null, "true pending-thread -> durable-thread adoption must preserve feedback");
-
-  // 3. Switching from a pending thread to an UNRELATED existing thread (non-matching adoptedFromChannelId)
-  //    MUST reset the session so neither feedback nor pending dictation leaks across threads.
-  view.rerender(
-    <HookHarness
-      channelId="pending-thread:msg-root-2"
-      adoptedFromChannelId="pending-thread:msg-root-2"
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async () => undefined}
-    />,
-  );
-  await waitFor(() => assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null));
-  nowMs += DICTATION_FEEDBACK_IDLE_COOLDOWN_MS;
-  fireEvent.click(btn);
-  await waitFor(() => assert.equal(fakeTransport.connectCount, 3));
-  act(() => {
-    fakeTransport.emitSessionMeta({ sessionId: "jti_pending_switch_3" });
-    fakeTransport.emitQuota({ used: 11, limit: 60, remaining: 49, resetsAt: "2026-11-29T00:00:00Z", unit: "permits" });
-    fakeTransport.emitReady();
-    fakeTransport.emitFinal("thread A text", 1);
-    fakeTransport.emitFinished();
-  });
-  await waitFor(() => assert.equal(screen.getByTestId("composer-voice-dictation-controls").getAttribute("data-dictation-phase"), "idle"));
-  fireEvent.click(submitBtn);
-  await screen.findByTestId("composer-voice-dictation-feedback");
-
-  // Switch directly from pending-thread:msg-root-2 to existing thread B (adoptedFromChannelId is for thread B, NOT msg-root-2).
-  view.rerender(
-    <HookHarness
-      channelId="33333333-3333-4333-8333-333333333333"
-      adoptedFromChannelId="pending-thread:msg-root-other"
-      transport={fakeTransport.transport}
-      startMic={fakeMic.startMic}
-      now={() => nowMs}
-      onSubmitFeedback={async () => undefined}
-    />,
-  );
-  await waitFor(() => assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "switching to an unrelated thread must reset dictation and clear feedback"));
-});
-
 test("Option A end-to-end UI: hold vs tap vs keyboard vs deferred lazy press send exact v2 start.mode and retain composing underline after release until final refine settles", async () => {
   installFakeMicApis();
   seedStores({ flagEnabled: true, role: "member" });
@@ -3388,8 +2918,12 @@ test("Settings › Voice dictation enforces pre-permission restraint, stops prob
     assert.match(screen.getByTestId("voice-dictation-mic-pregrant-hint").textContent ?? "", /正在使用系统默认麦克风/);
     assert.equal(screen.getByTestId("voice-dictation-check-mics-button").textContent, "检测麦克风");
     assert.ok(screen.queryByTestId("voice-dictation-mic-select") === null);
-    assert.ok(screen.queryByRole("switch") === null, "desktop system-audio mute toggle must remain hidden");
-    assert.equal(screen.getByTestId("voice-dictation-settings-section").children.length, 1);
+    assert.ok(
+      screen.getByTestId("voice-dictation-device-card").querySelector("[role='switch']") === null,
+      "desktop system-audio mute toggle must remain hidden",
+    );
+    // Card 1 ("This device") + Card 2 ("Personal dictionary", always shown).
+    assert.equal(screen.getByTestId("voice-dictation-settings-section").children.length, 2);
     // "本机" section header omits repeated sidebar Mic icon.
     const sectionHeaderRow = screen.getByText("本机").closest("div");
     assert.equal(sectionHeaderRow?.querySelectorAll("svg").length ?? 0, 0);
@@ -3948,84 +3482,9 @@ function makeDictionaryApiError(status: number, data: unknown): AxiosError {
   );
 }
 
-test("Settings › Voice dictation Card 2 hides when flag OFF & empty, and renders read-only cleanup mode when flag OFF with saved terms (#wg-live:#47)", async () => {
-  const storage = createMicSettingsMemoryStorage();
-  const fake = createFakeSettingsMediaDevices([{ kind: "audioinput", deviceId: "", groupId: "", label: "" }]);
-
-  useAuthStore.setState({ user: { id: "user-dict-1", name: "alice" } as never });
-  seedVoiceSettingsServer("member", true);
-  setServerFeatureFlagForTests("srv-voice-settings-test", VOICE_DICTATION_DICTIONARY_FLAG_KEY, false);
-
-  // Flag OFF + empty -> Card 2 completely hidden
-  api.get = (async () => ({
-    data: {
-      settings: { enabled: true, autoLearnEnabled: false },
-      entries: [],
-      limits: { ...VOICE_DICTATION_DICTIONARY_LIMITS },
-    },
-  })) as typeof api.get;
-
-  const view = render(wrapVoiceSettings(<VoiceDictationTabContent mediaDevices={fake.mediaDevices} storage={storage} />, "zh-CN"));
-  await waitFor(() => {
-    assert.equal(useVoiceDictationDictionaryStore.getState().status, "ready");
-  });
-  assert.ok(screen.queryByTestId("voice-dictation-dictionary-section") === null);
-  assert.equal(screen.getByTestId("voice-dictation-settings-section").children.length, 1);
-  view.unmount();
-
-  // Flag OFF + existing entries -> read-only cleanup mode (no switches, no add input; delete & clear work)
-  const deletedIds: string[] = [];
-  let clearCalls = 0;
-  api.get = (async () => ({
-    data: {
-      settings: { enabled: true, autoLearnEnabled: false },
-      entries: [
-        makeDictionaryEntry("e-1", "ScopeDB"),
-        makeDictionaryEntry("e-2", "holt-live"),
-      ],
-      limits: { ...VOICE_DICTATION_DICTIONARY_LIMITS },
-    },
-  })) as typeof api.get;
-  api.delete = (async (url: string) => {
-    if (url === "/voice/dictation/dictionary") {
-      clearCalls += 1;
-      return { data: { deletedCount: 1 } };
-    }
-    deletedIds.push(url);
-    return { data: "" };
-  }) as typeof api.delete;
-  resetVoiceDictationDictionaryStoreForTests();
-
-  render(wrapVoiceSettings(<VoiceDictationTabContent mediaDevices={fake.mediaDevices} storage={storage} />, "zh-CN"));
-  const desc = await screen.findByTestId("voice-dictation-dictionary-description");
-  assert.equal(desc.textContent, "个人词典暂时停用。你可以删除已保存的词条。");
-  assert.ok(screen.queryByTestId("voice-dictation-dictionary-enabled-switch") === null);
-  assert.ok(screen.queryByTestId("voice-dictation-dictionary-autolearn-switch") === null);
-  assert.ok(screen.queryByTestId("voice-dictation-dictionary-input") === null);
-  assert.equal(screen.getByTestId("voice-dictation-dictionary-count").textContent, "2 / 200");
-
-  // Delete single entry by aria-label
-  fireEvent.click(screen.getByRole("button", { name: "删除「ScopeDB」" }));
-  await waitFor(() => {
-    assert.equal(screen.getByTestId("voice-dictation-dictionary-count").textContent, "1 / 200");
-  });
-  assert.deepEqual(deletedIds, ["/voice/dictation/dictionary/e-1"]);
-
-  // Clear all via ConfirmDialog removes remaining term and hides Card 2
-  fireEvent.click(screen.getByTestId("voice-dictation-dictionary-clear-button"));
-  const confirmBtn = await screen.findByTestId("voice-dictation-dictionary-clear-confirm");
-  assert.equal(confirmBtn.textContent, "清空");
-  fireEvent.click(confirmBtn);
-  await waitFor(() => {
-    assert.ok(screen.queryByTestId("voice-dictation-dictionary-section") === null);
-  });
-  assert.equal(clearCalls, 1);
-});
-
 test("Settings › Voice dictation Card 2 supports add (Enter + button), enabled OFF without locking terms, 200-term full error with input enabled, invalid_term errors, and clear all purge (#wg-live:#47)", async () => {
   useAuthStore.setState({ user: { id: "user-dict-2", name: "alice" } as never });
   seedVoiceSettingsServer("member", true);
-  setServerFeatureFlagForTests("srv-voice-settings-test", VOICE_DICTATION_DICTIONARY_FLAG_KEY, true);
 
   let nextId = 1;
   const posted: Array<{ term: string; source: string }> = [];
@@ -4200,11 +3659,11 @@ test("Settings › Voice dictation Card 2 supports add (Enter + button), enabled
 
 test("Composer silent auto-learning gates on settings/privacy, POSTs silently on 2nd correction without prompt/toast, respects 90d cross-server delete cooldown, and handles 409 auto_learn_disabled & silent drops (#wg-live:#53)", async () => {
   installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: true, dictionaryFlagEnabled: true, role: "member" });
+  seedStores({ flagEnabled: true, role: "member" });
 
   let nowMs = 1_700_000_000_000;
   const storage = createMicSettingsMemoryStorage();
-  // Mark first-time notice already seen here so this test focuses on silent post-send learning & feedback interaction.
+  // Mark first-time notice already seen here so this test focuses on silent post-send learning.
   markVoiceDictationAutoLearnNoticeSeen({ userId: "user-1", storage });
   const fakeTransport = createFakeTransport();
   const fakeMic = createFakeMicFactory();
@@ -4225,9 +3684,7 @@ test("Composer silent auto-learning gates on settings/privacy, POSTs silently on
         data: {
           evaluations: keys.map((key) => ({
             key,
-            enabled: key === VOICE_DICTATION_FEATURE_FLAG_KEY
-              || key === VOICE_FEEDBACK_SAMPLE_FLAG_KEY
-              || key === VOICE_DICTATION_DICTIONARY_FLAG_KEY,
+            enabled: key === VOICE_DICTATION_FEATURE_FLAG_KEY,
           })),
         },
       };
@@ -4327,7 +3784,6 @@ test("Composer silent auto-learning gates on settings/privacy, POSTs silently on
   assert.equal(addedTerms.length, 0);
 
   // 4. PrivacyMode OFF + settings.enabled & autoLearnEnabled ON -> 1st edit records count=1 (no POST), 2nd edit silently POSTs!
-  resetVoiceDictationFeedbackPolicyForTest();
   act(() => {
     resetPrivacyModeForTests();
     setPrivacyMode(false);
@@ -4338,11 +3794,6 @@ test("Composer silent auto-learning gates on settings/privacy, POSTs silently on
     assert.equal(readVoiceDictationDictionaryLearningBucket({ userId: "user-1", serverId: "server-1", nowMs, storage }).length, 1);
   }, { timeout: 5_000 });
   assert.equal(addedTerms.length, 0);
-
-  // Dismiss feedback from s-learn-1 & reset cooldown to prove silent auto-learn does NOT suppress feedback
-  const s1Dismiss = await screen.findByTestId("composer-voice-dictation-feedback-dismiss");
-  fireEvent.click(s1Dismiss);
-  resetVoiceDictationFeedbackPolicyForTest();
 
   nowMs += 1_000;
   await runDictationAndSend("s-learn-2", "please deploy scope db now", "please deploy ScopeDB now");
@@ -4362,8 +3813,6 @@ test("Composer silent auto-learning gates on settings/privacy, POSTs silently on
   });
   assert.ok(screen.queryByTestId("composer-voice-dictation-dictionary-suggestion") === null, "no confirmation overlay");
   assert.ok(screen.queryByTestId("composer-voice-dictation-error") === null, "no error banner");
-  // Feedback strip still renders normally (silent learning does not block it)
-  await screen.findByTestId("composer-voice-dictation-feedback");
 
   // 5. 90-day local cooldown after manual delete blocks silent re-learning across servers
   recordVoiceDictationDictionaryDeleteCooldown({ userId: "user-1", term: "holt-live", nowMs, storage });
@@ -4439,7 +3888,7 @@ test("Composer silent auto-learning gates on settings/privacy, POSTs silently on
 
 test("First-time voice dictation auto-learn notice triggers non-blockingly on pointer/click/shortcut, stays across idle, navigates to Voice dictation settings, persists seen only on × or Open settings, and respects priority (#wg-live:#53)", async () => {
   installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: true, dictionaryFlagEnabled: true, role: "member" });
+  seedStores({ flagEnabled: true, role: "member" });
   setPrivacyMode(false);
   useServerStore.setState({
     current: { id: "server-1", name: "Acme", slug: "acme", role: "member" } as never,
@@ -4456,17 +3905,7 @@ test("First-time voice dictation auto-learn notice triggers non-blockingly on po
   });
 
   // 1. Direct ComposerVoiceDictationNotice priority checks:
-  //    error / fallbackNotice > durationWarning > infoNotice / lowQuota > autoLearnFirstUseNotice > feedbackTarget
-  const sampleFeedback = {
-    sessionId: "sess-fb",
-    serverId: "server-1",
-    raw: "hello",
-    refined: "hello",
-    sent: "hello",
-    abandoned: false,
-    startedAtMs: Date.now(),
-    endedAtMs: Date.now(),
-  };
+  //    error / fallbackNotice > durationWarning > infoNotice / lowQuota > autoLearnFirstUseNotice
   const priorityView = render(wrapVoiceSettings(
     <DeferredComposerVoiceDictationNotice
       error={null}
@@ -4476,9 +3915,6 @@ test("First-time voice dictation auto-learn notice triggers non-blockingly on po
       autoLearnFirstUseNotice
       onDismissAutoLearnFirstUseNotice={() => {}}
       onOpenAutoLearnSettings={() => {}}
-      feedbackTarget={sampleFeedback}
-      onDismissFeedback={() => {}}
-      onSubmitFeedback={async () => {}}
     />,
     "zh-CN",
   ));
@@ -4494,7 +3930,6 @@ test("First-time voice dictation auto-learn notice triggers non-blockingly on po
   assert.equal(zhButtons[0]?.textContent, "关闭");
   assert.equal(zhButtons[1]?.getAttribute("data-testid"), "composer-voice-dictation-autolearn-open-settings");
   assert.equal(zhButtons[1]?.textContent, "打开设置");
-  assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "first-time notice beats feedback strip");
 
   // infoNotice suppresses autoLearnFirstUseNotice
   priorityView.rerender(wrapVoiceSettings(
@@ -4699,9 +4134,9 @@ test("First-time voice dictation auto-learn notice triggers non-blockingly on po
   view.unmount();
 });
 
-test("Composer prunes >14d expired localStorage learning buckets even when dictionary flag or privacy mode is off (#17802)", async () => {
+test("Composer prunes >14d expired localStorage learning buckets even when privacy mode is on (#17802)", async () => {
   installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: false, dictionaryFlagEnabled: false, role: "member" });
+  seedStores({ flagEnabled: true, role: "member" });
   const nowMs = 1_700_000_000_000;
   const storage = createMicSettingsMemoryStorage();
   recordVoiceDictationDictionaryCandidates({
@@ -4729,14 +4164,14 @@ test("Composer prunes >14d expired localStorage learning buckets even when dicti
   );
 
   await waitFor(() => {
-    assert.equal(storage.length, 0, ">14d expired learning bucket must be pruned even with flag OFF and privacyMode ON");
+    assert.equal(storage.length, 0, ">14d expired learning bucket must be pruned even with privacyMode ON");
   });
   view.unmount();
 });
 
 test("Silent auto-learn re-checks user identity, privacy mode, and autoLearnEnabled before each candidate and deduplicates in-flight terms (#wg-live:#53)", async () => {
   installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: false, dictionaryFlagEnabled: true, role: "member" });
+  seedStores({ flagEnabled: true, role: "member" });
   setPrivacyMode(false);
   const storage = createMicSettingsMemoryStorage();
   const nowMs = 1_700_000_000_000;
@@ -4976,7 +4411,7 @@ test("Silent auto-learn re-checks user identity, privacy mode, and autoLearnEnab
 
 test("First-time auto-learn notice shows immediately on cold-start lazy engine load before the chunk resolves (#wg-live:#53)", async () => {
   installFakeMicApis();
-  seedStores({ flagEnabled: true, sampleFlagEnabled: false, dictionaryFlagEnabled: true, role: "member" });
+  seedStores({ flagEnabled: true, role: "member" });
   setPrivacyMode(false);
   useServerStore.setState({
     current: { id: "server-1", name: "Acme", slug: "acme", role: "member" } as never,
@@ -5581,7 +5016,7 @@ test("MessageInput Option A conditional submit tail flush: micro-interaction, se
     await waitFor(() => assert.deepEqual(sent, ["你可以拿一下我的日志。", "Already settled", "Draft tail", "Before drop"]));
     assert.ok(screen.queryByTestId("composer-voice-dictation-error") === null);
 
-    // 5. Empty-box batched tail + done resets contentRef.current so failed send restores straight into empty composer (no FailedSendAsideBanner).
+    // 5. Batched tail + done: the flushed text is what is sent; a failure leaves it on its Not-sent row and the box empty (#customer-support:#276).
     await startDictationOn(textarea);
     await act(async () => { fakeMic.emitRms(0.05); });
     failNextSend = true;
@@ -5591,9 +5026,11 @@ test("MessageInput Option A conditional submit tail flush: micro-interaction, se
       fakeTransport.emitFinal("Batched word", 2);
       fakeTransport.emitFinished();
     });
-    await waitFor(() => assert.equal(textarea.value, "Batched word"));
-    assert.ok(screen.queryByTestId("failed-send-aside-banner") === null, "failed send restores directly into empty composer");
-    fireEvent.change(textarea, { target: { value: "" } });
+    await waitFor(() => assert.ok(
+      Object.values(useMessageStore.getState().channelMessages).flat().some((row) => row.content === "Batched word" && row.sendFailure),
+      "the failed send stays in the list, Not sent",
+    ));
+    assert.equal(textarea.value, "", "the failed send does not come back into the composer");
 
     // 6. Cancellations: Esc, Mic click, manual edit, channel switch, and unmount keep text safe and never send.
     await startDictationOn(textarea);
@@ -5811,6 +5248,7 @@ function PrewarmHarness({
   createWebSocket,
   parallelConnect,
   usageStorage,
+  now,
 }: {
   requestPermit?: VoiceDictationControllerDeps["requestPermit"];
   startMic?: (opts: StartVoiceDictationMicOptions) => Promise<VoiceDictationMicCapture>;
@@ -5818,6 +5256,7 @@ function PrewarmHarness({
   createWebSocket?: VoiceDictationControllerDeps["createWebSocket"];
   parallelConnect?: boolean | "auto";
   usageStorage?: VoiceDictationUsageStorageLike | null;
+  now?: () => number;
 }) {
   const [value, setValue] = useState("");
   const valueRef = useRef("");
@@ -5842,6 +5281,7 @@ function PrewarmHarness({
     minRecordingMs: 0,
     parallelConnect,
     usageStorage,
+    now,
   });
 
   return (
@@ -6523,4 +5963,191 @@ test("quota-exhausted disabled mic button ignores hover and focus prewarm (#wg-l
   assert.equal(hoverCalls, 0);
   assert.equal(focusCalls, 0);
   view.unmount();
+});
+
+test("composer focus, visibility return, and window focus re-warm Raft WS (never Soniox) for returning users with cooldown and offline guards (#wg-live:#78)", async () => {
+  installFakeMicApis();
+  seedPrewarmStores(true);
+  __setVoiceDictationEngineLoaderForTest(null);
+
+  let clockNow = Date.now();
+  const sockets: PrewarmFakeWs[] = [];
+  const permitRequests: DictationPermitRequestParams[] = [];
+  const pool = createDictationReusablePool({
+    now: () => clockNow,
+    createWebSocket: (url, protocols) => {
+      const ws = new PrewarmFakeWs(url, protocols);
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const requestPermit = async (params: DictationPermitRequestParams): Promise<DictationPermit> => {
+    permitRequests.push(params);
+    return makePrewarmReusablePermit("hv2.k1.focus_prewarm_tok.sig");
+  };
+  const fakeMic = async (): Promise<VoiceDictationMicCapture> => ({
+    flushAndStop: async () => undefined,
+    stopImmediately: () => undefined,
+  });
+
+  const usageStorage = createMemoryUsageStorage();
+  markVoiceDictationUsed(usageStorage);
+
+  const origVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  const origOnLine = Object.getOwnPropertyDescriptor(window.navigator, "onLine");
+  let visState: DocumentVisibilityState = "visible";
+  let onLineState = true;
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visState });
+  Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => onLineState });
+
+  try {
+    const view = render(
+      <div>
+        <input data-testid="unrelated-input" />
+        <PrewarmHarness
+          requestPermit={requestPermit}
+          startMic={fakeMic}
+          reusablePool={pool}
+          usageStorage={usageStorage}
+          now={() => clockNow}
+        />
+      </div>,
+      { wrapper: TestIntlProvider },
+    );
+
+    await waitFor(() => {
+      assert.equal(permitRequests.length, 1);
+      assert.equal(sockets.length, 1);
+    });
+    sockets[0]!.open();
+    assert.equal(sockets[0]!.sent.length, 0, "warm WS must never send start/open Soniox before press");
+
+    // Simulate idle 50s warm WS recycle while cursor is inactive.
+    clockNow += 55_000;
+    pool.closeWarmStreams("warm_recycle");
+    assert.equal(pool.hasWarmStream(PREWARM_SCOPE_KEY), false);
+
+    // Focusing an unrelated input outside the composer must NOT prewarm.
+    const unrelated = screen.getByTestId("unrelated-input");
+    unrelated.focus();
+    fireEvent.focusIn(unrelated);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockets.length, 1);
+
+    // Focusing the composer textarea re-warms Raft WS reusing cached 1h permit (0 extra /permits, 0 start frames).
+    const textarea = screen.getByTestId("prewarm-textarea");
+    textarea.focus();
+    fireEvent.focusIn(textarea);
+    await waitFor(() => {
+      assert.equal(sockets.length, 2);
+    });
+    assert.equal(permitRequests.length, 1, "must reuse cached 1h permit");
+    assert.equal(sockets[1]!.sent.length, 0, "focus warm WS must never send start frame");
+
+    // Rapid focus re-entry within 10s cooldown (even if WS closed) is throttled.
+    pool.closeWarmStreams("warm_error");
+    clockNow += 3_000;
+    fireEvent.focusIn(textarea);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockets.length, 2, "must honor 10s focus prewarm cooldown");
+
+    // Tab hidden -> visible return (>= 2s later) re-warms Raft WS immediately.
+    visState = "hidden";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    clockNow += 2_500;
+    visState = "visible";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await waitFor(() => {
+      assert.equal(sockets.length, 3);
+    });
+    assert.equal(permitRequests.length, 1);
+    assert.equal(sockets[2]!.sent.length, 0);
+
+    // Desktop window focus return after idle expiry (>10s later) re-warms Raft WS.
+    clockNow += 55_000;
+    pool.closeWarmStreams("warm_recycle");
+    window.dispatchEvent(new window.Event("focus"));
+    await waitFor(() => {
+      assert.equal(sockets.length, 4);
+    });
+    assert.equal(permitRequests.length, 1);
+    assert.equal(sockets[3]!.sent.length, 0);
+
+    // Offline guard skips prewarm cleanly.
+    clockNow += 55_000;
+    pool.closeWarmStreams("warm_recycle");
+    onLineState = false;
+    fireEvent.focusIn(textarea);
+    window.dispatchEvent(new window.Event("focus"));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockets.length, 4, "must skip prewarm when offline");
+
+    view.unmount();
+    pool.clearAll();
+  } finally {
+    if (origVisibility) Object.defineProperty(document, "visibilityState", origVisibility);
+    else Reflect.deleteProperty(document, "visibilityState");
+    if (origOnLine) Object.defineProperty(window.navigator, "onLine", origOnLine);
+    else Reflect.deleteProperty(window.navigator, "onLine");
+  }
+});
+
+test("never-used browsers stay at 0 /permits and 0 warm WS on composer focus, visibility return, and window focus (#wg-live:#69, #wg-live:#78)", async () => {
+  installFakeMicApis();
+  seedPrewarmStores(true);
+  __setVoiceDictationEngineLoaderForTest(null);
+
+  const sockets: PrewarmFakeWs[] = [];
+  const permitRequests: DictationPermitRequestParams[] = [];
+  const pool = createDictationReusablePool({
+    createWebSocket: (url, protocols) => {
+      const ws = new PrewarmFakeWs(url, protocols);
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const requestPermit = async (params: DictationPermitRequestParams): Promise<DictationPermit> => {
+    permitRequests.push(params);
+    return makePrewarmReusablePermit();
+  };
+  const fakeMic = async (): Promise<VoiceDictationMicCapture> => ({
+    flushAndStop: async () => undefined,
+    stopImmediately: () => undefined,
+  });
+
+  const unusedStorage = createMemoryUsageStorage();
+  const origVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  let visState: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visState });
+
+  try {
+    const view = render(
+      <PrewarmHarness
+        requestPermit={requestPermit}
+        startMic={fakeMic}
+        reusablePool={pool}
+        usageStorage={unusedStorage}
+      />,
+      { wrapper: TestIntlProvider },
+    );
+    await screen.findByTestId("composer-voice-dictation-button");
+    const textarea = screen.getByTestId("prewarm-textarea");
+    textarea.focus();
+    fireEvent.focusIn(textarea);
+    visState = "hidden";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    visState = "visible";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    window.dispatchEvent(new window.Event("focus"));
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(permitRequests.length, 0, "never-used browser must stay at 0 /permits");
+    assert.equal(sockets.length, 0, "never-used browser must stay at 0 warm WS");
+
+    view.unmount();
+    pool.clearAll();
+  } finally {
+    if (origVisibility) Object.defineProperty(document, "visibilityState", origVisibility);
+    else Reflect.deleteProperty(document, "visibilityState");
+  }
 });

@@ -47,8 +47,10 @@ import {
   speedOptionSource,
   withCodexSpeedVisibility,
   withoutUncheckedServiceTier,
+  withPassthroughReasoningEffortCopy,
   type RuntimeFormOptionSourceContext,
 } from "./runtimeFormV2Registry";
+import { resolveRuntimeFormV3OptionSource } from "./runtimeFormV3";
 import {
   optionSourceReasonForOutcome,
   optionSourceReasonForProbeError,
@@ -180,7 +182,11 @@ test("status per probe outcome: live has no reason; every non-live outcome falls
         (RUNTIME_MODELS[runtime] ?? []).map((model) => model.id),
         `${runtime} ${label}: the bundled list, as legacy offers`,
       );
-      assert.equal(source.defaultValue, RUNTIME_MODELS[runtime]![0]!.id, `${runtime} ${label}`);
+      // With no live list the Computer's Codex version is unknown: preselect the
+      // no-model default (GPT-6.2 Sol), not the first entry (GPT-6.3 Astra needs
+      // Codex >= 0.177.3, #oar-raft:#112). Other runtimes: the first entry.
+      assert.equal(source.defaultValue, runtime === "codex" ? "gpt-6.2-sol" : RUNTIME_MODELS[runtime]![0]!.id, `${runtime} ${label}`);
+      if (runtime === "codex") assert.equal(RUNTIME_MODELS.codex![0]!.id, "gpt-6.3-astra", "6.3 stays first in the list");
     }
     const replayed = await runtimeFormV2Entry(runtime)!.resolveOptionSource(sourceContext(async () => { throw new Error("no"); }, "handled").context);
     assert.deepEqual(replayed, { kind: "handled" });
@@ -230,8 +236,9 @@ test("every model option carries its efforts, resolved exactly like the legacy w
       ...LIVE,
       // A live entry without efforts for a bundled model: the bundled declaration applies.
       { id: RUNTIME_MODELS[runtime]![0]!.id, label: "Bundled first, live" },
-      // Unknown effort ids are not offered (the picker filters the catalog).
-      { id: "odd", label: "Odd", supportedReasoningEfforts: ["turbo", "high"], defaultReasoningEffort: "turbo" },
+      // Unknown effort ids: only Codex passes a well-formed one through (#oar-raft:#117); an
+      // id outside the bound is never offered.
+      { id: "odd", label: "Odd", supportedReasoningEfforts: ["turbo", "Turbo Mode", "high"], defaultReasoningEffort: "turbo" },
     ];
     const lists = [
       await resolvedSource(runtime, async () => ({ kind: "live", value: { models: liveModels } })),
@@ -253,7 +260,14 @@ test("every model option carries its efforts, resolved exactly like the legacy w
     const undeclared = liveOptions.find((option) => option.value === "gpt-5.5");
     assert.deepEqual(undeclared?.supportedReasoningEfforts, [...BASE_REASONING_EFFORTS], runtime);
     assert.equal(undeclared && "defaultReasoningEffort" in undeclared, false, runtime);
-    assert.equal(liveOptions.find((option) => option.value === "odd")?.defaultReasoningEffort, undefined, "a default outside the set is dropped");
+    const odd = liveOptions.find((option) => option.value === "odd");
+    if (runtime === "codex") {
+      assert.deepEqual(odd?.supportedReasoningEfforts, ["turbo", "high"], "codex: the live list's declared order, the unknown level under its id");
+      assert.equal(odd?.defaultReasoningEffort, "turbo");
+    } else {
+      assert.deepEqual(odd?.supportedReasoningEfforts, ["high"], runtime);
+      assert.equal(odd?.defaultReasoningEffort, undefined, "a default outside the set is dropped");
+    }
   }
   // Codex GPT-5.6 Luna declares no ultra; Sol does.
   const codexFallback = (await resolvedSource("codex", async () => ({ kind: "unsupported" }))).options as Array<{ value: string; supportedReasoningEfforts: string[]; defaultReasoningEffort?: string }>;
@@ -419,8 +433,8 @@ test("codex/grok submit errors point at the field", () => {
     assert.deepEqual(buildRuntimeConfigFromFormValues(runtime, { model: "m", reasoningEffort: 3 }), { ok: false, issue: { code: "invalid_reasoning_effort", pointer: "/formValues/reasoningEffort" } });
   }
   assert.deepEqual(buildRuntimeConfigFromFormValues("codex", { model: "m", fastMode: "yes" }), { ok: false, issue: { code: "invalid_boolean", pointer: "/formValues/fastMode" } });
-  // An effort outside the vocabulary fails the ordinary validation (a 400 the route points at /formValues/reasoningEffort).
-  const parsed = parseRuntimeConfig({ runtimeConfig: submitted("codex", { model: "gpt-5.5", reasoningEffort: "turbo" }) });
+  // An effort outside the vocabulary (and, for Codex, outside the pass-through bound) fails the ordinary validation (a 400 the route points at /formValues/reasoningEffort).
+  const parsed = parseRuntimeConfig({ runtimeConfig: submitted("codex", { model: "gpt-5.5", reasoningEffort: "Turbo Mode" }) });
   assert.equal(parsed.ok, false);
 });
 
@@ -470,6 +484,173 @@ test("an effort the live list offers for a live-only model is kept (the static r
   assert.deepEqual(codexConfig.model, { kind: "preset", id: "gpt-7-live" });
   assert.equal(codexConfig.reasoningEffort, "ultra");
   assert.ok(parseRuntimeConfig({ runtimeConfig: codexConfig }).ok, "the reconciled config is still a valid config");
+});
+
+test("Codex `persistent` is offered after ultra where the live list declares it, stored in runtimeConfig only (#oar-raft:#114)", async () => {
+  // Codex 0.177.3 lists it for GPT-6.3 Astra only, after ultra.
+  const liveModels: RuntimeModelInfo[] = [
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], defaultReasoningEffort: "low" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultReasoningEffort: "low" },
+  ];
+  assert.equal(reasoningEffortOptionsForModel("codex", "gpt-6.3-astra", liveModels).at(-1)?.value, "persistent");
+  assert.equal(reasoningEffortOptionsForModel("codex", "gpt-6.2-sol", liveModels).some((effort) => effort.value === "persistent"), false);
+
+  const astra = await reconcile("codex", { model: "gpt-6.3-astra", reasoningEffort: "persistent" }, liveList(liveModels));
+  assert.equal(astra.result.kind, "updated");
+  const astraConfig = (astra.result as { runtimeConfig: RuntimeConfig }).runtimeConfig;
+  assert.equal(astraConfig.reasoningEffort, "persistent");
+  assert.ok(parseRuntimeConfig({ runtimeConfig: astraConfig }).ok, "the reconciled config is still a valid config");
+
+  const sol = await reconcile("codex", { model: "gpt-6.2-sol", reasoningEffort: "persistent" }, liveList(liveModels));
+  assert.deepEqual(sol.result, { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } });
+});
+
+test("Codex passes through a level the live list declares that Raft has no copy for, under its own id (#oar-raft:#117)", async () => {
+  const liveModels: RuntimeModelInfo[] = [{
+    id: "gpt-6.3-astra",
+    label: "GPT-6.3 Astra",
+    // `turbo` is new to Raft; the rest are not ids a Computer may hand the form.
+    supportedReasoningEfforts: ["low", "high", "turbo", "Turbo", "<b>x</b>", "a".repeat(33), "turbo"],
+    defaultReasoningEffort: "turbo",
+  }];
+  const source = await resolvedSource("codex", liveList(liveModels));
+  const option = (source.options as Array<Record<string, unknown>>).find((candidate) => candidate.value === "gpt-6.3-astra")!;
+  // Known levels in catalog order, then the unknown one once, bounded like a live applied effort.
+  assert.deepEqual(option.supportedReasoningEfforts, ["low", "high", "turbo"]);
+  assert.equal(option.defaultReasoningEffort, "turbo");
+  // The web's bulk picker shows it under its own id.
+  assert.deepEqual(reasoningEffortOptionsForModel("codex", "gpt-6.3-astra", liveModels).at(-1), { value: "turbo", label: "turbo" });
+
+  const chosen = await reconcile("codex", { model: "gpt-6.3-astra", reasoningEffort: "turbo" }, liveList(liveModels));
+  assert.equal(chosen.result.kind, "updated");
+  const config = (chosen.result as { runtimeConfig: RuntimeConfig }).runtimeConfig;
+  assert.equal(config.reasoningEffort, "turbo");
+  assert.ok(parseRuntimeConfig({ runtimeConfig: config }).ok, "the reconciled config is still a valid config");
+
+  // Declared for another model only: refused for this one.
+  const other = await reconcile("codex", { model: "gpt-6.2-sol", reasoningEffort: "turbo" }, liveList([
+    ...liveModels,
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportedReasoningEfforts: ["low", "high"] },
+  ]));
+  assert.deepEqual(other.result, { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } });
+
+  // Only Codex passes levels through; an id outside the bound never parses.
+  assert.equal(parseRuntimeConfig({ runtimeConfig: submitted("grok", { model: "grok-live-only", reasoningEffort: "turbo" }) }).ok, false);
+  assert.equal(parseRuntimeConfig({ runtimeConfig: submitted("codex", { model: "gpt-6.3-astra", reasoningEffort: "Turbo" }) }).ok, false);
+});
+
+test("Codex offers a live model's levels in its declared order, with the runtime's copy for the ones Raft has none for (#oar-raft:#117)", async () => {
+  const liveModels: RuntimeModelInfo[] = [{
+    id: "gpt-6.3-astra",
+    label: "GPT-6.3 Astra",
+    supportedReasoningEfforts: ["high", "persistent", "turbo", "low", "zoom", "calm"],
+    defaultReasoningEffort: "low",
+    reasoningEffortDetails: [
+      // A known level keeps Raft's copy whatever the runtime says.
+      { id: "high", label: "Codex High", description: "Codex's own high" },
+      { id: "turbo", label: "Turbo", description: "Fast and shallow" },
+      // No name: the id is the label.
+      { id: "zoom", description: `Zooms ${"z".repeat(400)}` },
+      // Untrusted wire: a malformed id and a level the model does not declare are ignored.
+      { id: "Bad Id", label: "Bad" },
+      { id: "warp", label: "Warp" },
+    ],
+  }, {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
+    supportedReasoningEfforts: ["warp", "turbo"],
+    // Per field, so the first model's copy for turbo wins; warp comes from this one.
+    reasoningEffortDetails: [{ id: "turbo", label: "Second turbo", description: "second" }, { id: "warp", label: "Warp" }],
+  }, {
+    // A well-formed id that names an Object.prototype member is just a level.
+    id: "gpt-odd",
+    label: "Odd",
+    supportedReasoningEfforts: ["constructor"],
+    reasoningEffortDetails: [{ id: "constructor", label: "Build" }],
+  }];
+
+  const source = await resolvedSource("codex", liveList(liveModels));
+  const astra = (source.options as Array<Record<string, unknown>>).find((option) => option.value === "gpt-6.3-astra")!;
+  assert.deepEqual(astra.supportedReasoningEfforts, ["high", "persistent", "turbo", "low", "zoom", "calm"], "declared order, known and unknown alike");
+  assert.equal(astra.defaultReasoningEffort, "low");
+
+  // v3 (what clients read): the dependent effort source follows the same order.
+  const form = buildRuntimeFormV2("codex");
+  const v3 = await resolveRuntimeFormV3OptionSource(form, { ...sourceContext(liveList(liveModels)).context, sourceId: "reasoningEffort" });
+  const v3Options = (v3 as { source: { optionsByValue: Record<string, Array<{ value: string }>> } }).source.optionsByValue["gpt-6.3-astra"]!;
+  assert.deepEqual(v3Options.map((option) => option.value), ["", "high", "persistent", "turbo", "low", "zoom", "calm"]);
+
+  // The served definition's copy: Raft's for known levels, the runtime's for the others.
+  const served = withPassthroughReasoningEffortCopy(form, "codex", liveModels);
+  const choices = served.uiSchema!.localization!.reasoningEffort!.choices!;
+  assert.deepEqual(choices.high, reasoningEffortChoices().high);
+  assert.deepEqual(choices.persistent, reasoningEffortChoices().persistent);
+  assert.deepEqual(choices.turbo, { label: "Turbo", description: "Fast and shallow" });
+  assert.equal(choices.zoom!.label, "zoom");
+  assert.ok(choices.zoom!.description!.startsWith("Zooms z") && choices.zoom!.description!.length <= 200);
+  assert.deepEqual(choices.warp, { label: "Warp" });
+  assert.deepEqual(Object.getOwnPropertyDescriptor(choices, "constructor")?.value, { label: "Build" });
+  // No copy from the runtime: no key, so the client shows the option's own label (the id).
+  assert.equal(Object.hasOwn(choices, "calm"), false);
+  assert.equal(Object.hasOwn(choices, "Bad Id"), false);
+  // A client parses it and reads the runtime's copy (choice.labels: the label wins over the option's own).
+  assert.deepEqual(parseRuntimeFormV2(wire(served))?.fields.find((field) => field.key === "reasoningEffort")?.choices?.turbo, choices.turbo);
+  // The input form is untouched; other runtimes and no live list leave it as it is.
+  assert.equal(Object.hasOwn(form.uiSchema!.localization!.reasoningEffort!.choices!, "turbo"), false);
+  assert.equal(withPassthroughReasoningEffortCopy(form, "codex", []), form);
+  const grok = buildRuntimeFormV2("grok");
+  assert.equal(withPassthroughReasoningEffortCopy(grok, "grok", liveModels), grok);
+
+  // The web's bulk picker: the same order, Raft's copy for known levels, the runtime's name else the id.
+  assert.deepEqual(reasoningEffortOptionsForModel("codex", "gpt-6.3-astra", liveModels), [
+    { value: "high", labelId: "agent.reasoningEffort.high", descriptionId: "agent.reasoningEffort.highDescription" },
+    { value: "persistent", labelId: "agent.reasoningEffort.persistent", descriptionId: "agent.reasoningEffort.persistentDescription" },
+    { value: "turbo", label: "Turbo" },
+    { value: "low", labelId: "agent.reasoningEffort.low", descriptionId: "agent.reasoningEffort.lowDescription" },
+    { value: "zoom", label: "zoom" },
+    { value: "calm", label: "calm" },
+  ]);
+
+  // The bundled fallback keeps catalog order.
+  const fallback = await resolvedSource("codex", async () => ({ kind: "unsupported" }));
+  const catalog = REASONING_EFFORTS.map((effort) => effort.id as string);
+  for (const option of fallback.options as Array<{ value: string; supportedReasoningEfforts: string[] }>) {
+    const sorted = [...option.supportedReasoningEfforts].sort((a, b) => catalog.indexOf(a) - catalog.indexOf(b));
+    assert.deepEqual(option.supportedReasoningEfforts, sorted, option.value);
+  }
+});
+
+test("a pass-through level comes only from the Computer's live list: an older daemon or Codex is unaffected (#oar-raft:#117)", async () => {
+  // The bundled catalog lists known levels only, so the fallback list never offers one.
+  const known = new Set<string>(REASONING_EFFORTS.map((effort) => effort.id));
+  for (const model of RUNTIME_MODELS.codex ?? []) {
+    for (const effort of model.supportedReasoningEfforts ?? []) assert.ok(known.has(effort), `${model.id}: bundled ${effort}`);
+  }
+  // A Computer whose list does not declare it (an older Codex) never offers it.
+  const older = await resolvedSource("codex", liveList([{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supportedReasoningEfforts: ["low", "ultra"] }]));
+  for (const option of older.options as Array<{ supportedReasoningEfforts?: string[] }>) {
+    assert.equal(option.supportedReasoningEfforts?.includes("turbo") ?? false, false);
+  }
+  // Nothing to check it against (an older daemon's failed probe, no Computer):
+  // newly chosen is refused, a resent saved one stays.
+  const values = { model: "gpt-6.3-astra", reasoningEffort: "turbo" };
+  const failed = async (): Promise<RuntimeModelSourceOutcome> => { throw new Error("probe failed"); };
+  for (const machineId of ["machine-1", null]) {
+    const fresh = await reconcile("codex", values, failed, machineId);
+    assert.deepEqual(fresh.result, { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } }, String(machineId));
+  }
+  const saved = normalized("codex", values);
+  const kept = await reconcileRuntimeFormV2SubmissionWithLiveModels({
+    runtimeConfig: saved,
+    submittedReasoningEffort: "turbo",
+    existing: saved,
+    machineId: "machine-1",
+    detect: failed,
+  });
+  assert.equal(kept.kind === "rejected", false);
+  // A live list that does not name the selected model cannot vouch for it either.
+  const unlisted = await reconcile("codex", values, liveList([{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportedReasoningEfforts: ["low", "turbo"] }]));
+  assert.deepEqual(unlisted.result, { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } });
 });
 
 test("an effort the live list does not offer for the selected model is refused at /formValues/reasoningEffort", async () => {

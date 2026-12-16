@@ -62,7 +62,7 @@ import { formatHint, RAFT_HINTS } from "../agentOps/hint";
 import { NAME_REGEX } from "../nameRegex";
 import { RAFT_FRAME_BREAKS, RAFT_FRAME_GUTTER, RAFT_LINE_UNSAFE_CLASS, raftLineIsUnsafe, raftLineTextIsUnsafe, raftTextHoldsBreak } from "./raftLineText";
 import { isRaftSystemPartKey, RAFT_SYSTEM_PART_FRAME_OF, type RaftSystemPartKey } from "./systemParts";
-import { parseAgentTaskRef } from "./taskRef";
+import { isRaftFrameTaskRef } from "./taskRefParse";
 
 /**
  * A received message's header exactly as the CLI and the daemon print it:
@@ -159,10 +159,11 @@ export function stripRaftFrameGutter(line: string): string | null {
 /**
  * The kinds a writer prints, in the order it prints them under a message.
  * Every one is read for what it says (RAFT_FRAME_READERS, one reader per
- * kind): the first four for what they name, the rest (a card's text, an
- * edited task's current title and description, a Worker's note, the
- * reactions, an action card's state; #wg-ax:#101) for a person reading the
- * context in View Context. `card-status` is last because its `View:` sentence
+ * kind): the first four for what they name, the rest (a card's text, that the
+ * message has a generated view (`ui`: a header alone, never the view's
+ * source; #proj-chat:#74), an edited task's current title and description, a
+ * Worker's note, the reactions, an action card's state; #wg-ax:#101) for a
+ * person reading the context in View Context. `card-status` is last because its `View:` sentence
  * ends the run for a reader from before that sentence was one.
  */
 export const RAFT_FRAME_KINDS = {
@@ -171,6 +172,7 @@ export const RAFT_FRAME_KINDS = {
   task: "task",
   value: "value",
   card: "card",
+  ui: "ui",
   taskEdit: "task-edit",
   title: "title",
   description: "description",
@@ -217,6 +219,10 @@ export function formatRaftFrameContentLine(line: string): string {
 export const RAFT_FRAME_ATTACHMENT_ID_RE = /^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 /** A task's status in a header: a bare lowercase word, so a status newer than this build still reads. */
 export const RAFT_FRAME_TASK_STATUS_RE = /^[a-z][a-z_]*$/;
+/** A value of a `ui` frame (`view=`, `shown=`): a bare lowercase word, so a value newer than this build still reads. */
+export const RAFT_FRAME_UI_WORD_RE = /^[a-z][a-z0-9_-]*$/;
+/** The one value of a `ui` frame's `own=`: the reader sent the view. */
+export const RAFT_FRAME_UI_OWN_VALUE = "1";
 export const RAFT_FRAME_DOWNLOAD_LABEL = "Download: ";
 export const RAFT_FRAME_REPLY_LABEL = "Reply: ";
 /** The sentence right under a `card-status` frame: the command that shows the reader's own card. */
@@ -280,10 +286,7 @@ export function isRaftFrameEmoji(value: string): boolean {
   return NAMED_EMOJI_RE.test(value) || (RGI_EMOJI_RE !== null && RGI_EMOJI_RE.test(value));
 }
 
-/** A task ref as a frame or the reply sentence names one: what parseAgentTaskRef reads, written the canonical way. */
-export function isRaftFrameTaskRef(value: string): boolean {
-  return parseAgentTaskRef(value)?.ref === value;
-}
+export { isRaftFrameTaskRef };
 
 /** A task under the message: `ref` a task ref, `assignee` a handle or null (isRaftFrameTaskRef, isRaftFrameHandle). */
 export type RaftAttachedTask = { ref: string; status: string; assignee: string | null };
@@ -338,6 +341,14 @@ export type RaftAttached = {
   quoted: Array<{ key: RaftSystemPartKey; n: number | null; text: string }>;
   /** `[raft card revision=<int>]`: a card message's own text, its lines joined. */
   card: { revision: number | null; text: string } | null;
+  /**
+   * `[raft ui view=<word> shown=<word> own=1]`: the message has a generated
+   * view (messageUi.ts). `view`: how it keeps what readers do in it (`local`);
+   * `shown`: where people see it (`web`), null when the frame does not say;
+   * `own`: the reader sent it. A header alone: the view's source is never
+   * printed.
+   */
+  ui: { view: string; shown: string | null; own: boolean } | null;
   taskEdit: RaftAttachedTaskEdit | null;
   /** `[raft note from=w<int> ended=<time>]`: what a Worker left when it ended. `worker` is null when the frame printed `?` for it. */
   note: { worker: string | null; ended: string | null; text: string } | null;
@@ -361,7 +372,7 @@ export type RaftAttached = {
 
 /** What the frames under a message say before any is read. */
 export function emptyRaftAttached(): RaftAttached {
-  return { about: null, attachments: [], tasks: [], replyRef: null, values: [], quoted: [], card: null, taskEdit: null, note: null, reactions: [], reactionsMore: null, cardStatus: null, skipped: [] };
+  return { about: null, attachments: [], tasks: [], replyRef: null, values: [], quoted: [], card: null, ui: null, taskEdit: null, note: null, reactions: [], reactionsMore: null, cardStatus: null, skipped: [] };
 }
 
 /** One frame or one sentence of a run: the lines `[start, end)` it takes. */
@@ -452,6 +463,17 @@ const RAFT_FRAME_READERS: Record<RaftFrameKind, (frame: RaftFrameRead) => boolea
     const read = revision === null ? null : readPositiveInteger(revision);
     if (attached.card !== null || (revision !== null && read === null)) return false;
     attached.card = { revision: read, text: content.join("\n") };
+    return true;
+  },
+  // A header alone: content lines under it are not the view's and are ignored.
+  ui({ field, attached }) {
+    const view = field("view");
+    const shown = field("shown");
+    const own = field("own");
+    if (attached.ui !== null || view === null || !RAFT_FRAME_UI_WORD_RE.test(view)) return false;
+    if (shown !== null && !RAFT_FRAME_UI_WORD_RE.test(shown)) return false;
+    if (own !== null && own !== RAFT_FRAME_UI_OWN_VALUE) return false;
+    attached.ui = { view, shown, own: own === RAFT_FRAME_UI_OWN_VALUE };
     return true;
   },
   "task-edit"({ field, attached }) {

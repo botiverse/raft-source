@@ -113,3 +113,37 @@ test("a reload is told how many requests it stands for, deferred ones included",
   pending.shift()!();
   assert.deepEqual(runs, [3, 1]);
 });
+
+test("coalescedRefresh: requestNow runs immediately when visible, cancels a pending timer, folds asks, and defers while hidden", () => {
+  const foldedRuns: number[] = [];
+  let visible = true;
+  const timers: Array<{ callback: () => void; cleared: boolean }> = [];
+  const refresh = createCoalescedRefresh({
+    run: (asks) => { foldedRuns.push(asks); },
+    delayMs: 1500,
+    isVisible: () => visible,
+    schedule: (callback) => {
+      const timer = { callback, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clear: (handle) => { (handle as { cleared: boolean }).cleared = true; },
+  });
+
+  refresh.request();
+  refresh.request();
+  assert.equal(timers.filter((t) => !t.cleared).length, 1);
+
+  refresh.requestNow();
+  assert.deepEqual(foldedRuns, [3], "runs immediately and folds the pending requests");
+  assert.equal(timers.filter((t) => !t.cleared).length, 0, "pending timer is cleared");
+
+  visible = false;
+  refresh.requestNow();
+  assert.deepEqual(foldedRuns, [3], "hidden page still defers");
+
+  visible = true;
+  refresh.flushIfPending();
+  for (const timer of timers.splice(0)) if (!timer.cleared) timer.callback();
+  assert.deepEqual(foldedRuns, [3, 1]);
+});

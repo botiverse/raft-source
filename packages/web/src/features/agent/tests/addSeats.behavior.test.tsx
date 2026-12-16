@@ -488,6 +488,36 @@ test("a failed price can be asked for again", async () => {
   assert.equal(previews, 2);
 });
 
+/** The Pro subscription, set to end at the period's close or not (Stripe's cancel_at_period_end). Midday, so the date is the same in any time zone. */
+function endingBilling(cancelAtPeriodEnd: boolean, currentPeriodEnd: string | null = "2027-11-04T12:00:00.000Z"): BillingInfo {
+  const billing = proBilling();
+  return { ...billing, subscription: { ...billing.subscription!, cancelAtPeriodEnd, currentPeriodEnd } };
+}
+
+test("a subscription set to end: before How many, the dialog says adding seats keeps Pro and it renews on that date (#proj-commercial:#43)", async () => {
+  seedServer("owner", endingBilling(true));
+  stubBilling();
+  renderDialog();
+
+  const notice = screen.getByTestId("add-seats-dialog-ending");
+  assert.equal(notice.textContent, "Pro is set to end on Nov 4, 2027. Adding seats keeps Pro: it will renew that day at the price below instead of ending.");
+  const howMany = screen.getByText("How many seats to add");
+  assert.equal(notice.compareDocumentPosition(howMany) === Node.DOCUMENT_POSITION_FOLLOWING, true, "the notice comes first");
+  await waitFor(() => assert.equal(commitButton().textContent, "Add 1 seat · $6.45"));
+});
+
+test("a subscription that renews, or one set to end without a period end, has no such notice", async () => {
+  for (const billing of [endingBilling(false), endingBilling(true, null)]) {
+    seedServer("owner", billing);
+    stubBilling();
+    renderDialog();
+    await waitFor(() => assert.equal(commitButton().textContent, "Add 1 seat · $6.45"));
+    assert.equal(screen.queryByTestId("add-seats-dialog-ending") === null, true);
+    assert.equal(screen.queryByText(/set to end/) === null, true);
+    cleanup();
+  }
+});
+
 test("the dialog can't be closed while the update is on its way to Stripe", async () => {
   seedServer("owner");
   let release: (value: unknown) => void = () => undefined;

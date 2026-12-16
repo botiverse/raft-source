@@ -692,3 +692,28 @@ test("Agent Lounge: thread keys, parsed targets, attachment kinds and delegation
     object: { kind: "task", target: "lounge:@ops:#7", sourceThread: "lounge:@ops:deadbeef" },
   });
 });
+
+// A held task write's span is kept like a held send's draft: for that write's
+// own rerun, whatever the model context, for ten minutes.
+test("AgentVisibleDeliveryLedger keeps a held write span for its own rerun for ten minutes", () => {
+  let nowMs = 5_000;
+  const ledger = new AgentVisibleDeliveryLedger({ now: () => nowMs });
+  ledger.recordHeldWriteSpan("agent-1", { target: "#proj:#35", writeKey: "assign:35:@grace", seenUpToSeq: 140 });
+
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "assign:35:@grace"), 140);
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "claim:35"), undefined, "another write does not read it");
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#36", "assign:35:@grace"), undefined, "another landing does not read it");
+  assert.equal(ledger.getHeldWriteSpan("agent-2", "#proj:#35", "assign:35:@grace"), undefined);
+  assert.equal(ledger.freshnessView("agent-1", undefined).getBoundary("#proj:#35"), undefined, "never freshness evidence for a send");
+
+  nowMs += 10 * 60 * 1000;
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "assign:35:@grace"), 140);
+  nowMs += 1;
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "assign:35:@grace"), undefined, "expired");
+
+  // A later hold of the same write books it again; clearing the agent drops it.
+  ledger.recordHeldWriteSpan("agent-1", { target: "#proj:#35", writeKey: "assign:35:@grace", seenUpToSeq: 150 });
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "assign:35:@grace"), 150);
+  ledger.clearAgent("agent-1");
+  assert.equal(ledger.getHeldWriteSpan("agent-1", "#proj:#35", "assign:35:@grace"), undefined);
+});

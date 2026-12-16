@@ -4,11 +4,10 @@ import {
   AGENT_FOCUS_FEATURE_FLAG_KEY,
   APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY,
   SYSTEM_MESSAGES_HISTORY_ONLY_FEATURE_FLAG_KEY,
-  AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY,
   APP_ACCESS_NOTICES_FEATURE_FLAG_KEY,
-  LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY,
   CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
+  MESSAGE_GEN_UI_FEATURE_FLAG_KEY,
   INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
   isSlackBridgeProductFeatureFlagKey,
   MOBILE_FCM_PROBE_FEATURE_FLAG_KEY,
@@ -41,6 +40,11 @@ test("Slack Bridge exposes product flags without hidden per-direction fuses", ()
   assert.deepEqual(internal, []);
 });
 
+test("inline generative UI (#proj-chat:#74) has its own server flag key", () => {
+  // FFA rules are stored by key: renaming it would silently orphan a rollout.
+  assert.equal(MESSAGE_GEN_UI_FEATURE_FLAG_KEY, "message_gen_ui_v0");
+});
+
 test("the continuation pilot has its own server flag key", () => {
   // FFA rules are stored by key: renaming it would silently orphan a rollout.
   assert.equal(CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, "continuations_pilot_v0");
@@ -49,11 +53,6 @@ test("the continuation pilot has its own server flag key", () => {
 test("the wake-up notice with the Server's numbers has its own server flag key", () => {
   // FFA rules are stored by key: renaming it would silently orphan a rollout.
   assert.equal(INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY, "inbox_notice_server_rows_v0");
-});
-
-test("link cards that update themselves have their own server flag key", () => {
-  // FFA rules are stored by key: renaming it would silently orphan a rollout.
-  assert.equal(LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY, "link_card_changed_hints");
 });
 
 test("Focus has its own server flag key", () => {
@@ -69,11 +68,6 @@ test("App notification wake rules have their own server flag key", () => {
 test("History-only system messages have their own server flag key", () => {
   // FFA rules are stored by key: renaming it would silently orphan a rollout.
   assert.equal(SYSTEM_MESSAGES_HISTORY_ONLY_FEATURE_FLAG_KEY, "system_messages_history_only");
-});
-
-test("RFC 081 inbox items have their own server flag key", () => {
-  // FFA rules are stored by key: renaming it would silently orphan a rollout.
-  assert.equal(AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, "agent_inbox_items_v0");
 });
 
 test("reaction notices for agents have their own server flag key", () => {

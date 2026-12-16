@@ -6,6 +6,7 @@ import { MessageMarkdownText } from "../../components/message/MessageMarkdownTex
 import type { MessageMarkdownTextPart } from "../../components/message/MessageMarkdownText";
 import type { ArtifactViewerActor } from "./artifactApi";
 import { actorKey, mentionToken } from "./artifactComments";
+import { useOpenArtifactActor } from "./useOpenArtifactActor";
 import { ArtifactSearchMarks } from "./ArtifactSearchMarks";
 
 const NO_TERMS: readonly string[] = [];
@@ -13,10 +14,17 @@ const NO_TERMS: readonly string[] = [];
 // Apart from ArtifactActorParts on purpose: the message renderer reaches the app's stores as it
 // loads, and that file's place names (anchorLabel, anchorQuote) are read where there is no browser.
 
-/** A mention in a comment: the mention chip, the viewer's own in the primary style, the words searched for marked in it. */
+/** A mention in a comment: the mention chip, the viewer's own in the primary style, clickable to open the profile card. */
 function ArtifactMention({ actor, own, terms }: { actor: ArtifactActor; own: boolean; terms: readonly string[] }) {
+  const open = useOpenArtifactActor(actor);
   return (
-    <MessageReferenceText variant={own ? "primary" : "secondary"} data-mention={actorKey(actor)}>
+    <MessageReferenceText
+      variant={own ? "primary" : "secondary"}
+      render={open ? <button type="button" /> : undefined}
+      onClick={open ?? undefined}
+      className={open ? (own ? "border-0" : "border-0 bg-transparent p-0") : "cursor-default hover:no-underline"}
+      data-mention={actorKey(actor)}
+    >
       <ArtifactSearchMarks text={mentionToken(actor)} terms={terms} />
     </MessageReferenceText>
   );

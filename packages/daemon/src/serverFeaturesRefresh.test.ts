@@ -184,6 +184,22 @@ test("notice: the DM reply placement rule is named as an instruction-only change
   assert.equal(formatServerFeaturesNotice({ dmReplyPlacement: true, enabledApps: [] }, { dmReplyPlacement: true, enabledApps: [] }), null);
 });
 
+// `message_gen_ui_v0` (#proj-chat:#74): the Inline views entry of the command list. Instructions only, so a change
+// restarts an idle agent's session onto the new prompt, and the notice names it.
+test("notice and restart: views in a message are named as an instruction change, both ways, and restart the session", () => {
+  expect(describeAgentServerFeatureChanges({}, { genUi: true })).toEqual([
+    "your instructions now cover attaching an interactive view to a message (`raft message send --ui`)",
+  ]);
+  expect(describeAgentServerFeatureChanges({ genUi: true }, {})).toEqual([
+    "your instructions no longer cover attaching an interactive view to a message (`raft message send --ui` is refused)",
+  ]);
+  assert.match(formatServerFeaturesNotice({ enabledApps: [] }, { genUi: true, enabledApps: [] }) ?? "", /your instructions now cover attaching an interactive view to a message/u);
+  assert.match(formatServerFeaturesNotice({ genUi: true, enabledApps: [] }, { enabledApps: [] }) ?? "", /`raft message send --ui` is refused/u);
+  assert.equal(formatServerFeaturesNotice({ genUi: true, enabledApps: [] }, { genUi: true, enabledApps: [] }), null);
+  assert.equal(serverFeatureChangeNeedsRestart(["genUi"]), true);
+  assert.deepEqual(readAgentServerFeatures({ genUi: true }), { genUi: true });
+});
+
 test("notice: nothing an agent would notice gives none", () => {
   assert.equal(formatServerFeaturesNotice({ subagentDelegation: true, passiveAx: true, piSessionRotation: true }, {}), null);
   assert.equal(formatServerFeaturesNotice({ enabledApps: ["artifacts", "future-app"] }, { enabledApps: ["artifacts"] }), null, "an app this build has no entry for");
@@ -231,6 +247,14 @@ test("restart: a key restarts only when it changes something for the live sessio
   // Read at each held response: a flip never restarts a session.
   assert.equal(serverFeatureChangeNeedsRestart(["heldCutPreviewUnseen"]), false);
   assert.deepEqual(readAgentServerFeatures({ heldCutPreviewUnseen: true }), { heldCutPreviewUnseen: true });
+  // OAR host task-write unread checks (#proj-raft-computer:#206): read per proxy request, never restarts a session.
+  assert.equal(serverFeatureChangeNeedsRestart(["oarTaskWriteFreshness"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { oarTaskWriteFreshness: true }).length, 0);
+  assert.deepEqual(readAgentServerFeatures({ oarTaskWriteFreshness: true }), { oarTaskWriteFreshness: true });
+  // The Antigravity list timeout trial (#proj-raft-computer:#151): read at each open, never restarts a session.
+  assert.equal(serverFeatureChangeNeedsRestart(["oarAntigravityListTimeoutTrial"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { oarAntigravityListTimeoutTrial: true }).length, 0);
+  assert.deepEqual(readAgentServerFeatures({ oarAntigravityListTimeoutTrial: true }), { oarAntigravityListTimeoutTrial: true });
   // Worker v1 is read when a Worker starts: a flip never restarts the agent's own session, nor is announced to it.
   assert.equal(serverFeatureChangeNeedsRestart(["openToolCap"]), false);
   assert.deepEqual(readAgentServerFeatures({ openToolCap: true }), { openToolCap: true });

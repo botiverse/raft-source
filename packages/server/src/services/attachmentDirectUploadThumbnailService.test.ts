@@ -39,14 +39,23 @@ import { createServer } from "./serverService";
 import { DurableAttachmentUploadSessionService } from "./attachmentUploadSessionService";
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import {
-  DIRECT_UPLOAD_THUMBNAIL_LEASE_MS,
-  DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS,
-  DIRECT_UPLOAD_THUMBNAIL_MAX_SOURCE_BYTES,
-  DIRECT_UPLOAD_THUMBNAIL_READ_TIMEOUT_MS,
-  claimNextDirectUploadThumbnailForTests,
-  processDirectUploadThumbnail,
-  processNextDirectUploadThumbnail,
-} from "./attachmentDirectUploadThumbnailService";
+  ATTACHMENT_THUMBNAIL_LEASE_MS,
+  ATTACHMENT_THUMBNAIL_MAX_ATTEMPTS,
+  ATTACHMENT_THUMBNAIL_MAX_SOURCE_BYTES,
+  ATTACHMENT_THUMBNAIL_PENDING_HORIZON_MS,
+  ATTACHMENT_THUMBNAIL_READ_TIMEOUT_MS,
+  ATTACHMENT_THUMBNAIL_RETRY_DELAY_MAX_MS,
+  processAttachmentThumbnail as processDirectUploadThumbnail,
+  processNextAttachmentThumbnail,
+  type AttachmentThumbnailDeps,
+} from "./attachmentThumbnailWorkerService";
+import { directUploadThumbnailSource } from "./attachmentDirectUploadThumbnailService";
+
+const processNextDirectUploadThumbnail = (deps: AttachmentThumbnailDeps) =>
+  processNextAttachmentThumbnail(deps, [directUploadThumbnailSource]);
+const claimNextDirectUploadThumbnailForTests = (now: Date) => directUploadThumbnailSource.claimNext(now);
+/** Past the longest jittered retry delay. */
+const PAST_RETRY_DELAY_MS = ATTACHMENT_THUMBNAIL_RETRY_DELAY_MAX_MS + 1_000;
 
 // Task #57: a direct upload gets its thumbnail from a worker after completion.
 
@@ -239,7 +248,7 @@ test("an original over the byte cap is skipped without being read", async () => 
   // Plans allow larger single files than the thumbnail reads; the verified
   // size is what the worker checks.
   await getDb().update(attachmentUploadSessions)
-    .set({ verifiedSizeBytes: DIRECT_UPLOAD_THUMBNAIL_MAX_SOURCE_BYTES + 1 })
+    .set({ verifiedSizeBytes: ATTACHMENT_THUMBNAIL_MAX_SOURCE_BYTES + 1 })
     .where(eq(attachmentUploadSessions.id, uploadId));
   assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }), "skipped");
   assert.equal((await session(uploadId)).thumbnailState, "skipped");
@@ -250,13 +259,13 @@ test("a failing read is retried after a delay and given up after the last attemp
   const { storage, upload, session, clock, advance } = await fixture();
   const cdn = new CdnStorage();
   const { uploadId } = await upload("image/png", await png());
-  storage.failGets = DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS;
+  storage.failGets = ATTACHMENT_THUMBNAIL_MAX_ATTEMPTS;
 
-  for (let attempt = 1; attempt < DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt < ATTACHMENT_THUMBNAIL_MAX_ATTEMPTS; attempt += 1) {
     assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "retry");
     assert.equal((await session(uploadId)).thumbnailAttempts, attempt);
     assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "idle", "waits out the retry delay");
-    advance(61_000);
+    advance(PAST_RETRY_DELAY_MS);
   }
   assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "failed");
   const final = await session(uploadId);
@@ -313,13 +322,21 @@ test("a row whose last attempt died with its worker is failed at the next claim,
   const { storage, upload, session, clock, advance } = await fixture();
   const { uploadId } = await upload("image/png", await png());
   // Each claim's worker dies before writing anything; the lease expires.
-  for (let attempt = 0; attempt < DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS; attempt += 1) {
+  for (let attempt = 0; attempt < ATTACHMENT_THUMBNAIL_MAX_ATTEMPTS; attempt += 1) {
     assert.ok(await claimNextDirectUploadThumbnailForTests(clock()));
     advance(6 * 60 * 1000);
   }
   assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }), "idle");
   assert.equal((await session(uploadId)).thumbnailState, "failed");
   assert.equal(storage.gets.length, 0);
+});
+
+test("a direct upload still pending after 24 hours is processed: the multipart pending horizon does not apply", async () => {
+  const { storage, upload, session, clock, advance } = await fixture();
+  const { uploadId } = await upload("image/png", await png());
+  advance(ATTACHMENT_THUMBNAIL_PENDING_HORIZON_MS + 60 * 60 * 1000);
+  assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }), "done");
+  assert.equal((await session(uploadId)).thumbnailState, "done");
 });
 
 test("an attachment deleted while its thumbnail was generated gets no thumbnail and leaves no CDN file", async () => {
@@ -434,7 +451,7 @@ test("a truncated HEIC declared as a PNG fails on its first attempt, is never re
   assert.equal(final.thumbnailState, "failed");
   assert.equal(final.thumbnailAttempts, 1);
   assert.equal((await objectOf(attachmentId)).mimeType, "image/heic");
-  advance(61_000);
+  advance(PAST_RETRY_DELAY_MS);
   assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "idle", "never retried");
   assert.equal(cdn.puts.size, 0);
 
@@ -499,18 +516,18 @@ test("a busy decoder costs a direct upload no attempt, and is not asked again un
   const image = await png();
   const { uploadId } = await upload("image/png", image);
   const deps = { storage, cdnStorage: new CdnStorage(), now: clock };
-  for (let round = 0; round <= DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS; round += 1) {
+  for (let round = 0; round <= ATTACHMENT_THUMBNAIL_MAX_ATTEMPTS; round += 1) {
     // A slow decode holds the only slot, and the queue has no room.
     await withFakeDecoderTools({ vipsheader: "exec sleep 30" }, async () => {
       const holder = renderAttachmentThumbnail(image, { svg: false }).catch(() => undefined);
       assert.equal(await processNextDirectUploadThumbnail(deps), "busy");
       await holder;
-    }, { queueLimit: 0, timeoutMs: 2_000, headerTimeoutMs: 2_000 });
+    }, { concurrency: 1, queueLimit: 0, timeoutMs: 2_000, headerTimeoutMs: 2_000 });
     const after = await session(uploadId);
     assert.equal(after.thumbnailState, "pending");
     assert.equal(after.thumbnailAttempts, 0);
     assert.equal(await processNextDirectUploadThumbnail(deps), "idle");
-    advance(61_000);
+    advance(PAST_RETRY_DELAY_MS);
   }
   assert.equal(await processNextDirectUploadThumbnail(deps), "done");
 });
@@ -529,5 +546,5 @@ test("a worker whose lease was taken over does not rewrite the stored type", asy
 test("the slowest run fits its lease, with a minute to write", async () => {
   const perDecode = NATIVE_IMAGE_DECODE_BACKGROUND_QUEUE_TIMEOUT_MS + NATIVE_IMAGE_DECODE_JOB_TIMEOUT_MS + NATIVE_IMAGE_DECODE_KILL_GRACE_MS + NATIVE_IMAGE_DECODE_CLEANUP_TIMEOUT_MS;
   // An SVG decodes twice: its thumbnail and its lightbox preview.
-  assert.ok(DIRECT_UPLOAD_THUMBNAIL_READ_TIMEOUT_MS + 2 * perDecode + 60_000 < DIRECT_UPLOAD_THUMBNAIL_LEASE_MS);
+  assert.ok(ATTACHMENT_THUMBNAIL_READ_TIMEOUT_MS + 2 * perDecode + 60_000 < ATTACHMENT_THUMBNAIL_LEASE_MS);
 });

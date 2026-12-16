@@ -49,7 +49,10 @@ const PI_COST_MAPPINGS = [
   ["cacheWrite", "cost_cache_write_usd"],
 ] as const;
 
-export function extractPiUsageAttrs(usage: unknown): Record<string, number> {
+export function extractPiUsageAttrs(
+  usage: unknown,
+  options?: { omitCost?: boolean },
+): Record<string, number> {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return {};
   const source = usage as Record<string, unknown>;
   const attrs: Record<string, number> = {};
@@ -57,12 +60,16 @@ export function extractPiUsageAttrs(usage: unknown): Record<string, number> {
     const candidate = finiteNumber(source[wireKey]);
     if (candidate !== undefined) attrs[attrKey] = candidate;
   }
-  const cost = source.cost;
-  if (cost && typeof cost === "object" && !Array.isArray(cost)) {
-    const costSource = cost as Record<string, unknown>;
-    for (const [wireKey, attrKey] of PI_COST_MAPPINGS) {
-      const candidate = finiteNumber(costSource[wireKey]);
-      if (candidate !== undefined) attrs[attrKey] = candidate;
+  // #proj-runtime:#165: synthetic unpriced models have zero placeholder pricing
+  // in pi-ai; omit cost attributes so usage reports cost as unknown, not $0.
+  if (options?.omitCost !== true) {
+    const cost = source.cost;
+    if (cost && typeof cost === "object" && !Array.isArray(cost)) {
+      const costSource = cost as Record<string, unknown>;
+      for (const [wireKey, attrKey] of PI_COST_MAPPINGS) {
+        const candidate = finiteNumber(costSource[wireKey]);
+        if (candidate !== undefined) attrs[attrKey] = candidate;
+      }
     }
   }
   return attrs;
@@ -76,9 +83,10 @@ export function extractPiUsageAttrs(usage: unknown): Record<string, number> {
 export function buildPiTokenUsageEvent(
   message: unknown,
   sessionId: string | null,
+  options?: { omitCost?: boolean },
 ): Extract<ParsedEvent, { kind: "telemetry" }> | null {
   if (!message || typeof message !== "object") return null;
-  const attrs = extractPiUsageAttrs((message as Record<string, unknown>).usage);
+  const attrs = extractPiUsageAttrs((message as Record<string, unknown>).usage, options);
   if (Object.keys(attrs).length === 0) return null;
   return {
     kind: "telemetry",

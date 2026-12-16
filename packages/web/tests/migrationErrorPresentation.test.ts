@@ -576,14 +576,14 @@ test("TARGET_RUNTIME_DETECTION_PENDING renders pending vs incomplete copy from d
     context: "start",
     details: { side: "target", runtime: "codex", detectionStatus: "incomplete", reason: "deadline", retryable: true },
   }, fm);
-  assert.equal(incomplete.message, "The target computer's last runtime detection did not finish for codex. Rescan its runtimes on the Computer page, then try again.");
+  assert.equal(incomplete.message, "The target computer's last runtime detection did not finish for codex. Choose Check again on its Computer page, then try again.");
 
   const zhIncomplete = migrationErrorPresentation({
     code: "TARGET_RUNTIME_DETECTION_PENDING",
     context: "start",
     details: { detectionStatus: "incomplete", runtime: "codex" },
   }, zhIntl.formatMessage);
-  assert.equal(zhIncomplete.message, "目标计算机上一次运行时检测没有完成 codex 的检测。请在该计算机页面重新检测运行时后重试。");
+  assert.equal(zhIncomplete.message, "目标计算机上一次运行时检测没有完成 codex 的检测。请在该计算机页面选择「重新检查」，然后再试一次。");
   const zhPending = migrationErrorPresentation({ code: "TARGET_RUNTIME_DETECTION_PENDING", context: "start" }, zhIntl.formatMessage);
   assert.equal(zhPending.message, "目标计算机正在检测运行时，请稍后重试。");
 });

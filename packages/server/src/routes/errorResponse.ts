@@ -12,6 +12,7 @@ import { RisingWaveNotConfiguredError, RisingWaveOverloadedError, RisingWaveRead
 import { setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { primaryUnavailableResponses, risingWaveUnavailableResponsesTotal } from "../metrics";
 import { refuse, RefusalError } from "../lib/refusal";
+import { IMAGE_DECODE_BUSY_RETRY_AFTER_SECONDS, ImageDecodeBusyError } from "../lib/imageDecodeBusy";
 
 /** Seconds a client should wait before retrying a RisingWave-overloaded read. */
 export const RISINGWAVE_OVERLOAD_RETRY_AFTER_SECONDS = 2;
@@ -44,6 +45,15 @@ export function respondToRisingWaveOverload(err: unknown, res: Response): boolea
     error: "Temporarily overloaded, retry shortly",
     errorClass: "RisingWaveOverloadedError",
   });
+  return true;
+}
+
+/** The image decoder was busy (lib/imageDecodeBusy.ts): 503 with Retry-After, the client tries again. */
+export function respondToImageDecodeBusy(err: unknown, res: Response): boolean {
+  if (!(err instanceof ImageDecodeBusyError)) return false;
+  setRequestTraceErrorCode(res, err.code);
+  res.setHeader("Retry-After", String(IMAGE_DECODE_BUSY_RETRY_AFTER_SECONDS));
+  res.status(503).json({ code: err.code, error: err.message });
   return true;
 }
 
@@ -231,6 +241,7 @@ export function sendJsonServerError(
     refuse(res, options.err.status, options.err.refusal);
     return;
   }
+  if (respondToImageDecodeBusy(options.err, res)) return;
   // A route that wraps channel resolution in a generic catch must still tell
   // the caller how to fix an ambiguous or malformed DM target.
   if (respondToDmTargetResolutionError(options.err, res)) return;
@@ -330,6 +341,7 @@ export const globalJsonServerErrorHandler: ErrorRequestHandler = (err, req, res,
     refuse(res, err.status, err.refusal);
     return;
   }
+  if (respondToImageDecodeBusy(err, res)) return;
   if (respondToBodyReadError(err, res)) return;
 
   const candidateStatus = Number((err as { status?: unknown; statusCode?: unknown } | null)?.status

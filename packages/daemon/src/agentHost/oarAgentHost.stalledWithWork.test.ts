@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { RawEvent, Session } from "@botiverse/oar";
+import type { Event, EventObserver, EventsOptions, RawEvent, Session } from "@botiverse/oar";
 import { createSessionKernel, sealSession } from "@botiverse/oar/kernel";
 import { scriptedRuntime, type ScriptedTurn } from "@botiverse/oar/testing";
 import { BasicTracer } from "@botiverse/raft-shared";
@@ -1099,5 +1099,163 @@ test("#183 step 3: openToolCap off or no queued messages never interrupts an ope
     assert.equal(h2.sessions.length, 1);
   } finally {
     await h2.cleanup();
+  }
+});
+
+// #proj-runtime:#162: provider reconnect retries (`retry`) and accepted steers
+// both bump OAR's `status.lastEventAt` without making real turn progress.
+// Steering a DM into a reconnecting/wedged turn swallowed the DM, emptied
+// `pending`, and kept `stalledWithWork` from ever firing.
+test("steering launch: repeated provider_reconnect retries do not reset the stall clock or swallow steers; a DM triggers stall replacement (#proj-runtime:#162)", async () => {
+  let emitRetry: ((attempt: number) => void) | undefined;
+  let bumpedLastEventAt = 0;
+  let turnIndex = 0;
+  const h = await harness({
+    turn: async (turn) => {
+      if (turnIndex++ === 0) {
+        await sleep(20);
+        turn.think("working");
+        await hang(turn);
+      } else {
+        turn.say("recovered");
+      }
+    },
+    deps: {
+      ...STEERING,
+      stalledWithWorkThresholds: { stallMs: 180, nonStdinAliveStallMs: 500 },
+    },
+    wrapSession: (wrapped) => {
+      if (emitRetry) return wrapped;
+      return new Proxy(wrapped, {
+        get(target, property) {
+          if (property === "events") {
+            return (observer: EventObserver, options?: EventsOptions) => {
+              emitRetry = (attempt: number) => {
+                const now = Date.now();
+                bumpedLastEventAt = now;
+                observer({ sessionId: wrapped.id, agentPath: [], seq: 1_000_000 + attempt, receivedAt: now, kind: "retry", attempt, reason: `Reconnecting... ${attempt}/5` } as unknown as Event);
+              };
+              return target.events(observer, options);
+            };
+          }
+          if (property === "status") {
+            return () => {
+              const current = target.status();
+              if (current.value.kind === "running" && bumpedLastEventAt > current.value.lastEventAt) {
+                return { ...current, value: { ...current.value, lastEventAt: bumpedLastEventAt } };
+              }
+              return current;
+            };
+          }
+          const value = Reflect.get(target, property) as unknown;
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      }) as Session;
+    },
+  });
+  try {
+    await h.host.start(request());
+    await firstTurnRunning(h);
+    await until(() => emitRetry !== undefined, "events observer attached");
+    // Repeated provider_reconnect retries past stallMs, bumping status.lastEventAt every 50 ms.
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await sleep(50);
+      emitRetry!(attempt);
+    }
+    // Now Wi-Fi comes back and the user sends a DM right after the last retry.
+    await h.host.deliverMessage("agent-1", message("m-wifi"), {});
+    await until(() => recoveries(h).length > 0, "stall replacement after wedged reconnect");
+    assert.ok(deliveryOutcomes(h).includes("held_while_reconnecting"), deliveryOutcomes(h).join(","));
+    assert.equal(deliveryOutcomes(h).includes("steered"), false, "never steered into reconnecting turn");
+    await until(() => h.inputs.length === 2, "resumed session receives the held DM");
+    assert.match(h.inputs[1]!, /m-wifi/);
+    assert.equal(h.opened[1]!.options.resume, h.sessions[0]!.id);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("steering launch: a delivery held while reconnecting steers as soon as real model output resumes (#proj-runtime:#162)", async () => {
+  const resumeOutput = deferredVoid();
+  const finishTurn = deferredVoid();
+  let emitRetry: ((attempt: number) => void) | undefined;
+  const h = await harness({
+    turn: async (turn) => {
+      await resumeOutput.promise;
+      turn.say("back online");
+      await finishTurn.promise;
+    },
+    deps: {
+      ...STEERING,
+      stalledWithWorkThresholds: { stallMs: 60_000, nonStdinAliveStallMs: 120_000 },
+    },
+    wrapSession: (wrapped) => new Proxy(wrapped, {
+      get(target, property) {
+        if (property === "events") {
+          return (observer: EventObserver, options?: EventsOptions) => {
+            emitRetry = (attempt: number) => {
+              observer({ sessionId: wrapped.id, agentPath: [], seq: 1_000_000 + attempt, receivedAt: Date.now(), kind: "retry", attempt, reason: "Reconnecting... 1/5" } as unknown as Event);
+            };
+            return target.events(observer, options);
+          };
+        }
+        const value = Reflect.get(target, property) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    }) as Session,
+  });
+  try {
+    await h.host.start(request());
+    await firstTurnRunning(h);
+    await until(() => emitRetry !== undefined, "events observer attached");
+    emitRetry!(1);
+    await h.host.deliverMessage("agent-1", message("m-during-blip"), {});
+    await until(() => deliveryOutcomes(h).includes("held_while_reconnecting"), "held during provider reconnect");
+    assert.equal(h.steered().length, 0);
+    // Upstream reconnects and produces real model output: held DM steers immediately without replacing the session.
+    resumeOutput.resolve();
+    await until(() => deliveryOutcomes(h).includes("steered"), "steered once real output resumed");
+    assert.deepEqual(recoveries(h), []);
+    assert.equal(h.sessions.length, 1);
+    finishTurn.resolve();
+    await until(() => h.steered().length === 1, "turn consumed steered DM");
+  } finally {
+    resumeOutput.resolve();
+    finishTurn.resolve();
+    await h.cleanup();
+  }
+});
+
+test("steering launch: an accepted steer into a quiet turn does not reset the stall clock (#proj-runtime:#162)", async () => {
+  const h = await stallHarness(
+    [
+      async (turn) => {
+        await sleep(20);
+        turn.think("quiet soon");
+        await hang(turn);
+      },
+      (turn) => { turn.say("recovered"); },
+    ],
+    {
+      ...STEERING,
+      stalledWithWorkThresholds: { stallMs: 180, nonStdinAliveStallMs: 500 },
+    },
+  );
+  try {
+    await h.host.start(request());
+    await firstTurnRunning(h);
+    await sleep(100);
+    // First DM arrives before stallMs (100 ms < 180 ms) -> steered, bumping OAR's status.lastEventAt.
+    await h.host.deliverMessage("agent-1", message("m-steer1"), {});
+    await until(() => deliveryOutcomes(h).includes("steered"), "first DM steered");
+    // Wait another 110 ms: total > 200 ms since real progress (> 180 ms stallMs), but only ~110 ms since the steer.
+    await sleep(110);
+    await h.host.deliverMessage("agent-1", message("m-quiet2"), {});
+    await until(() => recoveries(h).length > 0, "stall replacement fires despite earlier steer");
+    assert.ok(deliveryOutcomes(h).includes("held_while_silent"), deliveryOutcomes(h).join(","));
+    await until(() => h.inputs.length === 2, "resumed session receives second DM");
+    assert.match(h.inputs[1]!, /m-quiet2/);
+  } finally {
+    await h.cleanup();
   }
 });

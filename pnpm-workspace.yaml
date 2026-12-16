@@ -20,8 +20,8 @@ allowBuilds:
   electron-winstaller: false
 
 # pnpm 11+ refuses packages published less than a day ago. Packages we
-# publish ourselves are exempt, so a fresh raft-ui release can be installed
-# right away.
+# publish ourselves are exempt, so a fresh raft-ui (or Sprout, `@sprout-build/*`,
+# botiverse/sprout) release can be installed right away.
 #
 # Set explicitly so pnpm is strict: pnpm's built-in default is the same day but
 # not strict, and then `pnpm install` takes an immature third-party version and
@@ -34,6 +34,7 @@ minimumReleaseAgeExclude:
   - raft-ui
   - "@botiverse/*"
   - "@holtjs/*"
+  - "@sprout-build/*"
 
 overrides:
   # Keep the new renderer catalog on the same Zod ABI as our shared schemas.
@@ -140,13 +141,31 @@ overrides:
 # the quoted "/opt/Raft Desktop/raft-desktop": xdg-open's generic fallback cuts
 # a quoted Exec at the space, so raft:// links opened the browser.
 patchedDependencies:
+  # #proj-mobile:#624: Safari / iOS before 16.4 cannot parse a regex lookbehind,
+  # and one in the web bundle is a white page (docs/frontend/browser-support.md).
+  # Porthole's bridge/unseen.js built its emoji and joiner rules from lookbehinds
+  # at import (the public Artifact page); the patch decides the same code points
+  # by their neighbours, and reads UNSEEN one code point at a time (that
+  # WebKit's `u` search finds \p{Cs} in the second half of an emoji). Drop
+  # once botiverse/porthole ships both.
+  '@botiverse/porthole@0.24.1': patches/@botiverse__porthole@0.24.1.patch
   # #triage:#744: @earendil-works/pi-ai's parseMistralEvent discards upstream
   # error payloads when a Mistral SSE frame lacks `choices`, throwing a bare
   # "Invalid Mistral streaming event". Keep upstream error/message/code/type in
   # the thrown error (no retry behavior changes). Drop once upstream fixes:
   # https://github.com/earendil-works/pi/blob/cf9b1ba2afff889d676cfe76a87357bf5478f171/packages/ai/src/api/mistral-conversations.ts#L489-L497
-  '@earendil-works/pi-ai@1.8.0': patches/@earendil-works__pi-ai@1.8.0.patch
+  '@earendil-works/pi-ai@1.9.0': patches/@earendil-works__pi-ai@1.9.0.patch
   app-builder-lib@26.18.0: patches/app-builder-lib@26.18.0.patch
+  # #proj-deploy:#85: PgDatabase built a RelationalQueryBuilder per schema table
+  # in its constructor, which every db.transaction() runs (1.87% of prod
+  # server CPU). The patch builds `query` on first read instead. Re-apply or
+  # drop on a drizzle-orm upgrade (pnpm fails on an unused patch).
+  drizzle-orm@0.45.2: patches/drizzle-orm@0.45.2.patch
+  # #proj-mobile:#624: its email autolink regex is a lookbehind literal (every
+  # message's Markdown). The patch compiles it only where the engine supports
+  # lookbehind; findEmail's own check gives the same links without it. 2.1.x
+  # adds more lookbehinds, so an upgrade needs this patch reworked.
+  mdast-util-gfm-autolink-literal@2.0.1: patches/mdast-util-gfm-autolink-literal@2.0.1.patch
 
 # raft-ui ships agent skills. pnpm 10 never installed them; keep that
 # behaviour explicit until someone decides to adopt them.

@@ -17,6 +17,7 @@ import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import {
   pendingDeferredReadAdvanceCount,
+  runPendingDeferredReadAdvanceForTests,
   scheduleDeferredReadAdvance,
   setReadPositionSettleMsForTests,
   settledReadThroughSeq,
@@ -233,7 +234,8 @@ test("--unread: a full page followed only by own messages has no more unread", a
 test("the deferred check moves over an own message the read did not print", async ({ onTestFinished }) => {
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   onTestFinished(() => app.close());
-  onTestFinished(setReadPositionSettleMsForTests(300));
+  // The check runs when the test runs it, not on a timer it would race.
+  onTestFinished(setReadPositionSettleMsForTests(60_000));
   const fx = await seedFixture();
   await fx.post("settled");
   await fx.post("my reply", { own: true, fresh: true });
@@ -242,7 +244,7 @@ test("the deferred check moves over an own message the read did not print", asyn
   const first = await read(app.baseUrl, fx.apiKey, "unread=true");
   assert.deepEqual(first.contents, ["settled", "just committed"]);
 
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(await runPendingDeferredReadAdvanceForTests(fx.agentId, fx.channelId), true, "the read scheduled a deferred check");
   const after = await read(app.baseUrl, fx.apiKey, "unread=true");
   assert.deepEqual(after.contents, [], "the hidden own message counts as returned, not as a late commit");
   assert.equal(after.body.unread_after_seq, Number(fresh.seq));
@@ -277,7 +279,8 @@ test("settledReadThroughSeq stops at the first row that is too new, in seq order
 test("once the window passes, a deferred check moves the read position over what the read returned", async ({ onTestFinished }) => {
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   onTestFinished(() => app.close());
-  onTestFinished(setReadPositionSettleMsForTests(300));
+  // The check runs when the test runs it, not on a timer it would race.
+  onTestFinished(setReadPositionSettleMsForTests(60_000));
   const fx = await seedFixture();
   await fx.post("settled");
   const fresh = await fx.post("just committed", { fresh: true });
@@ -286,7 +289,7 @@ test("once the window passes, a deferred check moves the read position over what
   assert.deepEqual(first.contents, ["settled", "just committed"]);
   assert.notEqual(first.body.read_through_seq, Number(fresh.seq), "not settled yet");
 
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(await runPendingDeferredReadAdvanceForTests(fx.agentId, fx.channelId), true, "the read scheduled a deferred check");
   const after = await read(app.baseUrl, fx.apiKey, "unread=true");
   assert.deepEqual(after.contents, [], "the deferred check marked it read; the agent is not stuck on it");
   assert.equal(after.body.unread_after_seq, Number(fresh.seq));
@@ -471,14 +474,16 @@ test("resolve books a message read only when nothing unread from others is befor
 test("resolve of a message too recent to have settled moves the read position once it settles", async ({ onTestFinished }) => {
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   onTestFinished(() => app.close());
-  onTestFinished(setReadPositionSettleMsForTests(300));
+  // A long window: the deferred check runs only when the test runs it, so
+  // "not moved yet" holds however slow the runner is.
+  onTestFinished(setReadPositionSettleMsForTests(60_000));
   const fx = await seedFixture();
   const fresh = await fx.post("just now", { fresh: true });
   const res = await fetch(`${app.baseUrl}/internal/agent-api/messages/${fresh.id}/resolve?from=0`, { headers: capable(fx.apiKey) });
   assert.equal(res.status, 200);
   const position = async () => (await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq;
   assert.equal(await position(), 0, "not settled yet: not moved at once");
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(await runPendingDeferredReadAdvanceForTests(fx.agentId, fx.channelId), true, "resolve scheduled a deferred check");
   assert.equal(await position(), Number(fresh.seq), "the deferred check moved it");
 });
 

@@ -1239,7 +1239,7 @@ export function createPublishOperations() {
       const quiet = quietOf(publisher);
       const except = quiet.length > 0 ? { except: quiet } : {};
       const noticed = await noticeVersion({ executor: tx, outbox: input.outbox, item: updated!, version: version!, previous: evaluation.previous, now: currentDate(), following, ...except });
-      // A channel's announcement (channel_announcement_v0): its channel's other agents hear of the version, queued only.
+      // A channel's announcement: its channel's other agents hear of the version, queued only.
       await noticeChannelAnnouncement({ executor: tx, outbox: input.outbox, item: updated!, version: version!, now: currentDate(), told: noticed.queued.map((notice) => notice.agentId), ...except });
       return { kind: "published", item: updated!, version: version!, evaluation, newlySubscribed, eventId: event.id, check, wasSettled, ...noticed };
     });
@@ -1261,7 +1261,7 @@ export function createPublishOperations() {
     let target: PublishTarget;
     if ("existing" in located) {
       const { existing } = located;
-      // A channel's announcement: only who may set it pushes to it (channel_announcement_v0).
+      // A channel's announcement: only who may set it pushes to it.
       const announcementRefusal = await channelAnnouncementPushRefused({ ...publisher.actor, serverId: publisher.serverId }, existing);
       if (announcementRefusal) return fail(403, announcementRefusal);
       if (request.base === undefined) {

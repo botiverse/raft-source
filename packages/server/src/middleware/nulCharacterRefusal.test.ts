@@ -3,7 +3,7 @@ import { test } from "vitest";
 
 import { refusalSentenceProblem } from "@botiverse/raft-shared";
 
-import { findNulCharacter, nulCharacterRefusalSentence, refuseNulCharacterInAgentApiBody, refuseNulCharacterInBody } from "./nulCharacterRefusal";
+import { findNulCharacter, nulCharacterRefusalSentence, refuseNulCharacters } from "./nulCharacterRefusal";
 
 test("finds the first NUL character and names its field", () => {
   assert.equal(findNulCharacter({ content: "fine", mentions: ["a"] }), null);
@@ -30,40 +30,48 @@ test("the refusal sentence is a valid refusal sentence for any path", () => {
   assert.equal(nulCharacterRefusalSentence(""), "The request contains a NUL character (U+0000), which cannot be stored: remove it and send again.");
 });
 
-function run(handler: typeof refuseNulCharacterInBody, method: string, path: string, body: unknown): number | "next" {
-  let status: number | "next" = "next";
-  const res = { status(code: number) { status = code; return this; }, json() { return this; }, setHeader() {}, getHeader() {}, locals: {} };
-  handler({ method, path, body } as never, res as never, () => {});
-  return status;
+function run(method: string, path: string, body: unknown, query: unknown = {}): number | "next" {
+  return runRequest({ method, path, body, query }).status;
 }
 
-test("the agent API leaves out only the listed requests and fields", () => {
+test("the listed requests and fields are left out, in the body and the query; everything else is checked", () => {
   const N = "\u0000";
-  const agentApi = (method: string, path: string, body: unknown) => run(refuseNulCharacterInAgentApiBody, method, path, body);
-  assert.equal(agentApi("POST", "/activity", { events: [{ toolOutput: N }] }), "next");
-  assert.equal(agentApi("POST", "/artifacts/push", { title: "t", files: [{ path: "a.md", content: N }] }), "next");
-  assert.equal(agentApi("POST", "/artifacts/push", { title: N, files: [] }), 400, "the title still goes to Postgres");
-  assert.equal(agentApi("POST", "/assistant/owner-artifact/as-owner", { files: [{ path: "a", content: N }] }), "next");
-  assert.equal(agentApi("POST", "/mcp/call", { arguments: { q: N } }), "next");
-  assert.equal(agentApi("POST", "/send", { content: N }), 400);
-  assert.equal(agentApi("GET", "/activity", { content: N }), 400, "the method is part of the match");
-  assert.equal(run(refuseNulCharacterInBody, "POST", "/activity", { content: N }), 400, "the person's surfaces leave nothing out");
+  assert.equal(run("POST", "/internal/agent-api/activity", { events: [{ toolOutput: N }] }), "next");
+  assert.equal(run("POST", "/internal/agent-api/artifacts/push", { title: "t", files: [{ path: "a.md", content: N }] }), "next");
+  assert.equal(run("POST", "/internal/agent-api/artifacts/push", { title: N, files: [] }), 400, "the title still goes to Postgres");
+  assert.equal(run("POST", "/internal/agent-api/assistant/owner-artifact/as-owner", { files: [{ path: "a", content: N }] }), "next");
+  assert.equal(run("POST", "/internal/agent-api/mcp/call", { arguments: { q: N } }), "next");
+  assert.equal(run("POST", "/internal/agent-api/send", { content: N }), 400);
+  assert.equal(run("GET", "/internal/agent-api/activity", { content: N }), 400, "the method is part of the match");
+  assert.equal(run("POST", "/api/activity", { content: N }), 400, "the path is matched in full");
+  assert.equal(run("POST", "/api/actions/m1/execute", { form: { values: { note: N } } }), "next", "the form answers its own field");
+  assert.equal(run("POST", "/api/actions/m1/execute", { form: { values: {} }, buttonId: N }), 400);
+  assert.equal(run("GET", "/api/auth/google/start", {}, { returnTo: `/a${N}` }), "next", "a field is left out of the query too");
+  assert.equal(run("GET", "/api/auth/google/start", {}, { other: N }), 400);
+  assert.equal(run("POST", "/api/oauth/token", { client_id: N }, { x: N }), "next", "OAuth answers in its own RFC shape");
+  assert.equal(run("POST", "/api/attachments/upload-sessions", { filename: N }), "next", "upload sessions answer in their contract");
 });
 
-function runRequest(handler: typeof refuseNulCharacterInBody, req: { method: string; path: string; query?: unknown; body?: unknown }) {
+test("raw and not-yet-parsed bodies are not read", () => {
+  assert.equal(run("POST", "/api/webhooks/stripe", Buffer.from("a\u0000b")), "next", "a raw body (webhook signature) is a Buffer");
+  assert.equal(run("POST", "/api/attachments/upload", {}), "next", "a multipart body is parsed later, in its router");
+  assert.equal(run("POST", "/api/x", "a\u0000b"), "next", "only a parsed JSON object or array is walked");
+});
+
+function runRequest(req: { method: string; path: string; query?: unknown; body?: unknown }) {
   const answer: { status: number | "next"; body?: { code?: string; error?: string } } = { status: "next" };
   const res = {
     status(code: number) { answer.status = code; return this; },
     json(body: { code?: string; error?: string }) { answer.body = body; return this; },
     setHeader() {}, getHeader() {}, locals: {},
   };
-  handler(req as never, res as never, () => {});
+  refuseNulCharacters(req as never, res as never, () => {});
   return answer;
 }
 
-test("the query string and an encoded path NUL are refused on every mount, with the same code", () => {
+test("the query string and an encoded path NUL are refused on every surface, with the same code", () => {
   const N = "\u0000";
-  for (const handler of [refuseNulCharacterInBody, refuseNulCharacterInAgentApiBody]) {
+  for (const prefix of ["/api/messages", "/internal/agent-api", "/internal/agent/a1"]) {
     // GET /api/tasks/server?q=, GET /api/messages/search?q=&senderId=, reactions ?emoji=
     for (const [query, field] of [
       [{ q: `a${N}b` }, "Query parameter q"],
@@ -71,17 +79,17 @@ test("the query string and an encoded path NUL are refused on every mount, with 
       [{ emoji: [":ok:", `x${N}`] }, "Query parameter emoji[1]"],
       [{ [`k${N}`]: "v" }, "The query string"],
     ] as const) {
-      const answer = runRequest(handler, { method: "GET", path: "/search", query });
+      const answer = runRequest({ method: "GET", path: `${prefix}/search`, query });
       assert.equal(answer.status, 400, field);
       assert.equal(answer.body?.code, "content_contains_nul", field);
       assert.equal(answer.body?.error, nulCharacterRefusalSentence(field), field);
     }
     for (const path of ["/abc%00/reactions", "/x/%00"]) {
-      const answer = runRequest(handler, { method: "GET", path, query: {} });
+      const answer = runRequest({ method: "GET", path: `${prefix}${path}`, query: {} });
       assert.equal(answer.status, 400, path);
       assert.equal(answer.body?.code, "content_contains_nul", path);
     }
-    assert.equal(runRequest(handler, { method: "GET", path: "/search", query: { q: "%00 as text", emoji: "\u{1F44D}" } }).status, "next");
-    assert.equal(runRequest(handler, { method: "GET", path: "/a%2500b", query: {} }).status, "next", "an encoded percent sign is not a NUL");
+    assert.equal(runRequest({ method: "GET", path: `${prefix}/search`, query: { q: "%00 as text", emoji: "\u{1F44D}" } }).status, "next");
+    assert.equal(runRequest({ method: "GET", path: `${prefix}/a%2500b`, query: {} }).status, "next", "an encoded percent sign is not a NUL");
   }
 });

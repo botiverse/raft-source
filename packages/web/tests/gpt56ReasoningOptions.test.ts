@@ -10,7 +10,7 @@ import {
 // rather than hardcoding per-variant level lists. These assertions pin the
 // picker behavior against that shared data.
 
-test("codex default model is GPT-6.2 Sol", () => {
+test("codex no-model default is GPT-6.2 Sol (GPT-6.3 Astra needs Codex >= 0.177.3)", () => {
   assert.equal(getDefaultModel("codex"), "gpt-6.2-sol");
 });
 

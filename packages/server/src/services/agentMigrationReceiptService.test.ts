@@ -74,6 +74,8 @@ import {
   formatHostedMigrationCompletedReceipt,
   formatReceiptBytes,
   formatAgentMigrationTerminalReceipt,
+  RECEIPT_PATH_MAX_CHARS,
+  receiptPath,
 } from "./agentMigrationReceiptService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { withChannelDelivery } from "../test/orchestratorStub";
@@ -436,7 +438,6 @@ async function completeWithIncludedBytes(includedBytes: number) {
 test("a move completed at 97% of the size limit warns the agent in its receipt and the starter once", async ({ db }) => {
   const { fixture, receipt, notices } = await completeWithIncludedBytes(Math.ceil(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.97));
   assert.match(receipt.content, /Near the migration limit: this move was 9\.7 GB before compression, against a 10 GB limit \(97%\)\./);
-  assert.match(receipt.content, /接近迁移上限：这次迁移的内容压缩前有 9\.7 GB，上限是 10 GB（97%）。/);
   assert.match(receipt.content, /\.raftbackupignore/);
   assert.equal(notices.length, 1);
   assert.equal(notices[0]!.receiverId, fixture.owner.id);
@@ -478,7 +479,7 @@ test("a completed receipt written without the warning gets no near-limit notice 
 test("a move completed at 79% of the size limit has no near-limit warning", async ({ db }) => {
   const { receipt, notices } = await completeWithIncludedBytes(Math.floor(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.79));
   assert.match(receipt.content, /Migration completed\./);
-  assert.doesNotMatch(receipt.content, /Near the migration limit|接近迁移上限/);
+  assert.doesNotMatch(receipt.content, /Near the migration limit/);
   assert.equal(notices.length, 0);
 });
 
@@ -550,7 +551,6 @@ test("a two-pass move's receipt: copied ahead, sent after the stop, downtime; to
   });
   assert.match(receipt, /Moved 454000 files \(10 GB\)\./);
   assert.match(receipt, /Copied ahead while the agent kept working: 453688 files \(9\.8 GB\), in about 16 minutes\. After it stopped, only 312 changed or new files \(180 MB\) were sent, and 41 paths that no longer existed were removed\. The agent was stopped for about 1 minute\./);
-  assert.match(receipt, /agent 运行期间已预先复制：453688 个文件（9\.8 GB），用时约 16 分钟。停下后只补传了 312 个变化或新增的文件（180 MB），删除了 41 个已不存在的路径。agent 停了约 1 分钟。/);
   assert.match(receipt, /Largest sent after the agent stopped: /, "pass 2's largest are what was sent after the stop");
 
   // Times unknown, one file, nothing deleted: those parts are left out.
@@ -580,7 +580,7 @@ test("a two-pass move's receipt: copied ahead, sent after the stop, downtime; to
       summary: { ...twoPass, precopy },
       times: { pass1Ms: 60_000, downtimeMs: 60_000 },
     });
-    assert.doesNotMatch(single, /Copied ahead|预先复制/, JSON.stringify(precopy));
+    assert.doesNotMatch(single, /Copied ahead/, JSON.stringify(precopy));
     if (!precopy.used) assert.match(single, /Largest that moved: /);
     assert.match(single, /Moved 315 files \(180 MB\)\./);
   }
@@ -625,7 +625,6 @@ test("near-limit receipt and notice name files and links for the entry limit", (
     nearCap: use,
   });
   assert.match(receipt, /Near the migration limit: this move had 1,700,000 files and links, against a limit of 2,000,000 \(85%\)\./);
-  assert.match(receipt, /接近迁移上限：这次迁移有 1,700,000 个文件和链接，上限是 2,000,000 个（85%）。/);
   assert.doesNotMatch(formatAgentMigrationCompletedReceipt({
     sourceMachineName: "Source",
     targetMachineName: "Target",
@@ -1304,11 +1303,9 @@ test("completed receipt lists paths left out by .raftmigrateignore and where to 
       },
     },
   });
-  assert.match(text, /Not moved, as listed in \.raftmigrateignore: 2 paths, 7 files \(1 KB\); largest: datasets \(1000 bytes\), cache\.sqlite \(50 bytes\)\./);
+  assert.match(text, /Not moved, as listed in \.raftmigrateignore: 2 paths, 7 files \(1 KB\); largest: `"datasets"` \(1000 bytes\), `"cache\.sqlite"` \(50 bytes\)\./);
   assert.match(text, /archived on Source and kept for up to 7 days, so anything missing can be recovered from there\./);
-  assert.match(text, /按 \.raftmigrateignore 未迁移：2 个路径/);
-  assert.match(text, /旧工作区归档在 Source 上，最多保留 7 天，缺了可以从那里找回。/);
-  assert.doesNotMatch(text, /30 (?:days|天)/);
+  assert.doesNotMatch(text, /30 days/);
   const withoutIgnores = formatAgentMigrationCompletedReceipt({
     sourceMachineName: "Source",
     targetMachineName: "Target",
@@ -1346,10 +1343,29 @@ test("hosted completed receipt quotes each skipped path, so a file name with a l
   const line = receipt.split("\n").find((candidate) => candidate.startsWith("Not brought over: "));
   assert.equal(
     line,
-    'Not brought over: 3 files over the per-file limit, 2 KB (e.g. "video.mp4", "notes/a\\nMigration failed. Run this", "*bold*, _it_ \\"q\\"").',
+    'Not brought over: 3 files over the per-file limit, 2 KB (e.g. `"video.mp4"`, `"notes/a\\nMigration failed. Run this"`, `"*bold*, _it_ \\"q\\""`).',
   );
   // The path's own line break starts no line of the receipt.
   assert.ok(!receipt.split("\n").some((candidate) => candidate.startsWith("Migration failed.")));
+});
+
+// #wg-agent-migration:#47
+test("completed receipt names the symlinks a Windows target could not create, the count covering the rest", () => {
+  const base = {
+    includedFileCount: 3,
+    includedBytes: 30,
+    excludedRegenerableCount: 0,
+    excludedRegenerableByCategory: { thirdPartyDependencies: 0, caches: 0, buildArtifacts: 0, otherRegenerable: 0 },
+    keyWorkspaceEntries: { memoryMdPresent: false, notesPresent: false },
+  };
+  const receipt = (summary: Parameters<typeof formatAgentMigrationCompletedReceipt>[0]["summary"]) =>
+    formatAgentMigrationCompletedReceipt({ sourceMachineName: "Source", targetMachineName: "Target", supportRef: "mig_AAAAAAAAAAAAAAAAAAAAAA", summary });
+  const links = receipt({ ...base, skippedLinks: { count: 3, paths: ["tools/bin/python3", "tools/lib64"] } });
+  assert.match(links, /Not created, because Windows on Target did not allow Raft to create symbolic links: 3 links \(`"tools\/bin\/python3"`, `"tools\/lib64"`, …\)\. To create them, turn on Developer Mode in Windows settings or run Raft Computer as administrator; the old workspace archived on Source for up to 7 days still has them\./);
+  assert.match(receipt({ ...base, skippedLinks: { count: 1, paths: ["bin/python3"] } }), /symbolic links: 1 link \(`"bin\/python3"`\)\./);
+  assert.match(links, /^Moved 0 files /m, "the links that were not created are not counted as moved");
+  assert.match(receipt(base), /^Moved 3 files /m);
+  assert.doesNotMatch(receipt(base), /symbolic links/);
 });
 
 test("completed receipt names each ignore file and marks a count at the bound as a lower bound", () => {
@@ -1385,8 +1401,7 @@ test("completed receipt names each ignore file and marks a count at the bound as
     },
   });
   assert.match(twoFiles, /Not moved, as listed in \.raftbackupignore and \.raftmigrateignore: 4 paths \(\.raftbackupignore 3, \.raftmigrateignore 1; of which 2 through pattern lines\), 9 files \(2 KB\)\./);
-  assert.match(twoFiles, /按 \.raftbackupignore 和 \.raftmigrateignore 未迁移：4 个路径（\.raftbackupignore 3，\.raftmigrateignore 1；其中 2 个来自通配行），9 个文件（2 KB）。/);
-  assert.doesNotMatch(twoFiles, /at least|至少/);
+  assert.doesNotMatch(twoFiles, /at least/);
 
   const oneFile = receipt({
     ...base,
@@ -1412,7 +1427,6 @@ test("completed receipt names each ignore file and marks a count at the bound as
     },
   });
   assert.match(allFiles, /as listed in \.raftbackupignore\.user, \.raftbackupignore and \.raftmigrateignore: 3 paths \(\.raftbackupignore\.user 1, \.raftbackupignore 1, \.raftmigrateignore 1\), 1 file \(1 bytes\)\./);
-  assert.match(allFiles, /按 \.raftbackupignore\.user、\.raftbackupignore 和 \.raftmigrateignore 未迁移/);
 
   const wildcardOnly = receipt({
     ...base,
@@ -1425,14 +1439,12 @@ test("completed receipt names each ignore file and marks a count at the bound as
     },
   });
   assert.match(wildcardOnly, /as listed in \.raftbackupignore: 4 paths \(2 through pattern lines\), 4 files/);
-  assert.match(wildcardOnly, /4 个路径（其中 2 个来自通配行），4 个文件/);
 
   const atBound = receipt({
     ...base,
     excludedIgnored: { count: 1, fileCount: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT, bytes: 3 * 1024 ** 3, largest: [] },
   });
   assert.match(atBound, new RegExp(`as listed in \\.raftmigrateignore: 1 path, at least ${MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT} files \\(3 GB or more\\)\\.`));
-  assert.match(atBound, new RegExp(`至少 ${MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT} 个文件（3 GB 以上）`));
 
   // The source stopped sizing early (out of time): the totals are a lower bound too.
   const partial = receipt({
@@ -1441,18 +1453,16 @@ test("completed receipt names each ignore file and marks a count at the bound as
     excludedIgnoredPartial: true,
   });
   assert.match(partial, /as listed in \.raftmigrateignore: 1 path, at least 1200 files \(5 GB or more\)\./);
-  assert.match(partial, /至少 1200 个文件（5 GB 以上）/);
 
   // Paths the source could not read were left behind; the receipt names them.
   const unreadable = receipt({
     ...base,
     skippedUnreadable: { count: 3, paths: ["docker-data/", "gradle/daemon.out.log"] },
   });
-  assert.match(unreadable, /Not moved, because the source had no permission to read them: 3 paths \(docker-data\/, gradle\/daemon\.out\.log, …\)\./);
-  assert.match(unreadable, /没有读取权限、未迁移：3 个路径（docker-data\/, gradle\/daemon\.out\.log, …）。/);
+  assert.match(unreadable, /Not moved, because the source had no permission to read them: 3 paths \(`"docker-data\/"`, `"gradle\/daemon\.out\.log"`, …\)\./);
   const allNamed = receipt({ ...base, skippedUnreadable: { count: 1, paths: ["a.log"] } });
-  assert.match(allNamed, /no permission to read them: 1 path \(a\.log\)\./);
-  assert.doesNotMatch(receipt(base), /no permission|读取权限/);
+  assert.match(allNamed, /no permission to read them: 1 path \(`"a\.log"`\)\./);
+  assert.doesNotMatch(receipt(base), /no permission/);
 
   // Ignore-file lines that were not applied: named with their file and why, the count covers the rest.
   const notApplied = receipt({
@@ -1467,12 +1477,10 @@ test("completed receipt names each ignore file and marks a count at the bound as
   });
   // Each line says what would work instead, so the agent can fix it (#wg-agent-migration:#32).
   // Only an older Computer reports a whole class or a .raftmigrateignore pattern: the fix says to update it.
-  assert.match(notApplied, /3 ignore-file lines were not applied, so what they name moved anyway: "data\/\[ab\]\*" in \.raftbackupignore \(unsupported pattern: \[\.\.\.\] needs an up-to-date Raft Computer \(update it\) and a complete class within one name, such as shots\[0-9\]\*\/; or list each path\); "\*\*\/drizzle" in \.raftmigrateignore \(unsupported pattern: older Raft Computers read only exact paths from \.raftmigrateignore: update Raft Computer, or move the line to \.raftbackupignore\); …\./);
-  assert.match(notApplied, /有 3 行忽略规则没有生效，它们指向的内容照常迁移了：\.raftbackupignore 中的 "data\/\[ab\]\*"（不支持的写法：\[\.\.\.\] 需要较新的 Raft Computer（请更新），且须是一段内完整的写法，如 shots\[0-9\]\*\/；或逐条写路径）；/);
+  assert.match(notApplied, /3 ignore-file lines were not applied, so what they name moved anyway: `"data\/\[ab\]\*"` in \.raftbackupignore \(unsupported pattern: \[\.\.\.\] needs an up-to-date Raft Computer \(update it\) and a complete class within one name, such as shots\[0-9\]\*\/; or list each path\); `"\*\*\/drizzle"` in \.raftmigrateignore \(unsupported pattern: older Raft Computers read only exact paths from \.raftmigrateignore: update Raft Computer, or move the line to \.raftbackupignore\); …\./);
   assert.doesNotMatch(notApplied, /is not supported: list each path|reads exact paths only/);
   const oneNotApplied = receipt({ ...base, ignoreLinesNotApplied: { count: 1, lines: [{ source: "userFile", line: "*", reason: "too_broad" }] } });
-  assert.match(oneNotApplied, /1 ignore-file line was not applied, so what it names moved anyway: "\*" in \.raftbackupignore\.user \(would match nearly everything: name the folders to leave out\)\./);
-  assert.match(oneNotApplied, /有 1 行忽略规则没有生效，它指向的内容照常迁移了：\.raftbackupignore\.user 中的 "\*"（范围过大：写出具体要留下的目录）。/);
+  assert.match(oneNotApplied, /1 ignore-file line was not applied, so what it names moved anyway: `"\*"` in \.raftbackupignore\.user \(would match nearly everything: name the folders to leave out\)\./);
   const fixes = receipt({
     ...base,
     ignoreLinesNotApplied: {
@@ -1490,14 +1498,14 @@ test("completed receipt names each ignore file and marks a count at the bound as
     },
   });
   // A line a current Computer also refuses gets its own fix, from either file.
-  assert.match(fixes, /"logs\/\*\*\/x" in \.raftmigrateignore \(unsupported pattern: \*\* works only at the start/);
-  assert.match(fixes, /"shots\[0-9\]\*" in \.raftmigrateignore \(unsupported pattern: \[\.\.\.\] needs an up-to-date Raft Computer/);
-  assert.match(fixes, /"work\/\*\*\/dist" in \.raftbackupignore \(unsupported pattern: \*\* works only at the start \(\*\*\/<name>, \*\*\/a\/b\)/);
-  assert.match(fixes, /"!keep\.txt" in \.raftbackupignore \(unsupported pattern: ! is not supported/);
+  assert.match(fixes, /`"logs\/\*\*\/x"` in \.raftmigrateignore \(unsupported pattern: \*\* works only at the start/);
+  assert.match(fixes, /`"shots\[0-9\]\*"` in \.raftmigrateignore \(unsupported pattern: \[\.\.\.\] needs an up-to-date Raft Computer/);
+  assert.match(fixes, /`"work\/\*\*\/dist"` in \.raftbackupignore \(unsupported pattern: \*\* works only at the start \(\*\*\/<name>, \*\*\/a\/b\)/);
+  assert.match(fixes, /`"!keep\.txt"` in \.raftbackupignore \(unsupported pattern: ! is not supported/);
   assert.match(fixes, /\(unsupported pattern: write \/ between folders, no backslashes\)/);
-  assert.match(fixes, /"\.\.\/outside" in \.raftbackupignore \(not a path in the workspace: write a path relative to the workspace\)/);
-  assert.match(fixes, /"MEMORY\.m\?" in \.raftbackupignore \(names what always moves: MEMORY\.md, notes\/, the ignore files and \.raft\/activity always move; delete the line\)/);
-  assert.match(fixes, /"a\*" in \.raftbackupignore \(too many pattern lines: a file applies at most 256 pattern lines: merge lines with \*\)/);
+  assert.match(fixes, /`"\.\.\/outside"` in \.raftbackupignore \(not a path in the workspace: write a path relative to the workspace\)/);
+  assert.match(fixes, /`"MEMORY\.m\?"` in \.raftbackupignore \(names what always moves: MEMORY\.md, notes\/, the ignore files and \.raft\/activity always move; delete the line\)/);
+  assert.match(fixes, /`"a\*"` in \.raftbackupignore \(too many pattern lines: a file applies at most 256 pattern lines: merge lines with \*\)/);
 
   // The largest paths that moved, and inside the largest one (#wg-agent-migration:#32: Kirby carried 10 GB for days, unnamed).
   const largest = receipt({
@@ -1509,15 +1517,14 @@ test("completed receipt names each ignore file and marks a count at the bound as
       { path: "work/notes.txt", bytes: 1024, fileCount: 1 },
     ],
   });
-  assert.match(largest, /Largest that moved: "work\/" \(8 GB, 120000 files\), "downloads\/" \(1 GB, 1 file\); inside "work\/": "work\/repo-a\/" \(5 GB, 90000 files\), "work\/notes\.txt" \(1 KB, 1 file\)\. What can be regenerated or re-downloaded can go in \.raftbackupignore; never keys, notes, drafts or unpushed work\./);
-  assert.match(largest, /迁移内容中最大的："work\/"（8 GB，120000 个文件）、"downloads\/"（1 GB，1 个文件）；"work\/" 里："work\/repo-a\/"（5 GB，90000 个文件）、"work\/notes\.txt"（1 KB，1 个文件）。/);
+  assert.match(largest, /Largest that moved: `"work\/"` \(8 GB, 120000 files\), `"downloads\/"` \(1 GB, 1 file\); inside `"work\/"`: `"work\/repo-a\/"` \(5 GB, 90000 files\), `"work\/notes\.txt"` \(1 KB, 1 file\)\. What can be regenerated or re-downloaded can go in \.raftbackupignore; never keys, notes, drafts or unpushed work\./);
   const fileFirst = receipt({ ...base, includedLargest: [{ path: "dump.sql", bytes: 2048, fileCount: 1 }, { path: "work/", bytes: 1024, fileCount: 3 }] });
-  assert.match(fileFirst, /Largest that moved: "dump\.sql" \(2 KB, 1 file\), "work\/" \(1 KB, 3 files\)\. /);
+  assert.match(fileFirst, /Largest that moved: `"dump\.sql"` \(2 KB, 1 file\), `"work\/"` \(1 KB, 3 files\)\. /);
   // A name with a newline or markdown characters stays one quoted line.
   const odd = receipt({ ...base, includedLargest: [{ path: "work/a\nb/", bytes: 2048, fileCount: 1 }, { path: "__x__/", bytes: 1024, fileCount: 1 }] });
-  assert.match(odd, /Largest that moved: "work\/a\\nb\/" \(2 KB, 1 file\), "__x__\/" \(1 KB, 1 file\)\. /);
-  assert.doesNotMatch(receipt(base), /Largest that moved|迁移内容中最大的/, "an old daemon's summary has none");
-  assert.doesNotMatch(receipt(base), /not applied|没有生效/);
+  assert.match(odd, /Largest that moved: `"work\/a\\nb\/"` \(2 KB, 1 file\), `"__x__\/"` \(1 KB, 1 file\)\. /);
+  assert.doesNotMatch(receipt(base), /Largest that moved/, "an old daemon's summary has none");
+  assert.doesNotMatch(receipt(base), /not applied/);
 
   // #wg-agent-migration:#32 Phase 0: the measures are for the trace and the stored summary; the receipt reads the same.
   const measured = receipt({
@@ -1595,7 +1602,6 @@ test("failed receipt for a target without room names its free space and what the
   });
   assert.match(text, /You are still on KopiC; your workspace there was not changed\./);
   assert.match(text, /Amidadada has 2\.1 GB free; this move needs at least 14\.0 GB/);
-  assert.match(text, /Amidadada 只有 2\.1 GB 可用空间/);
   const other = formatAgentMigrationTerminalReceipt({
     kind: "failed",
     sourceMachineName: "KopiC",
@@ -1725,8 +1731,39 @@ test("a failed receipt names the key path the source could not read", () => {
   });
   const notes = failed(`MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE:path=${encodeURIComponent("notes/a b.md")}`);
   assert.match(notes, /The source had no permission to read notes\/a b\.md\. MEMORY\.md and notes\/ always move with the agent/);
-  assert.match(notes, /源电脑没有权限读取 notes\/a b\.md。/);
   assert.match(failed("MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE:path=."), /no permission to read the workspace folder\./);
   assert.doesNotMatch(failed("MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE:path=%E0%A4%A"), /no permission/, "a malformed path adds nothing");
   assert.doesNotMatch(failed("NODE_EACCES"), /no permission/);
+});
+
+// #wg-agent-migration:#50: a Computer-reported path stays one plain-text code span of bounded length.
+test("receipt paths are code spans a path cannot break out of, cut at RECEIPT_PATH_MAX_CHARS", () => {
+  assert.equal(receiptPath("tools/bin/python3"), '`"tools/bin/python3"`');
+  // Markdown and links render as text inside the span; a newline stays escaped.
+  assert.equal(receiptPath("[x](https://evil.example)\n**y**"), '`"[x](https://evil.example)\\n**y**"`');
+  // A backtick run inside gets a longer fence, so it cannot close the span.
+  assert.equal(receiptPath("a`b``c"), '```"a`b``c"```');
+  // A right-to-left override cannot make the path read backwards.
+  assert.equal(receiptPath("evil\u202Etxt.exe\u2066"), '`"evil\\u202Etxt.exe\\u2066"`');
+  const long = receiptPath("d/".repeat(10_000));
+  assert.equal(long, `\`"${"d/".repeat(RECEIPT_PATH_MAX_CHARS / 2)}…"\``);
+  // A multi-unit character is not split by the cut.
+  assert.ok(!receiptPath("😀".repeat(RECEIPT_PATH_MAX_CHARS + 5)).includes("\\ud"), "no lone surrogate");
+
+  const receipt = formatAgentMigrationCompletedReceipt({
+    sourceMachineName: "Source",
+    targetMachineName: "Target",
+    supportRef: "mig_AAAAAAAAAAAAAAAAAAAAAA",
+    summary: {
+      includedFileCount: 1,
+      includedBytes: 1,
+      excludedRegenerableCount: 0,
+      excludedRegenerableByCategory: { thirdPartyDependencies: 0, caches: 0, buildArtifacts: 0, otherRegenerable: 0 },
+      keyWorkspaceEntries: { memoryMdPresent: false, notesPresent: false },
+      skippedLinks: { count: 20, paths: Array.from({ length: 20 }, (_, i) => `${"L".repeat(4_000)}${i}`) },
+      skippedUnreadable: { count: 20, paths: Array.from({ length: 20 }, (_, i) => `[u${i}](https://evil.example)`) },
+    },
+  });
+  assert.ok(receipt.length < 10_000, `receipt is ${receipt.length} chars`);
+  assert.match(receipt, /\(`"\[u0\]\(https:\/\/evil\.example\)"`, /);
 });

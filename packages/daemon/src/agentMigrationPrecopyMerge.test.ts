@@ -22,9 +22,12 @@ import {
 } from "./agentMigrationPrecopyTarget";
 import {
   agentMigrationGenerationRootPath,
+  commitAgentMigrationStagedWorkspace,
+  readAgentMigrationSkippedLinks,
   streamAgentMigrationPathListBundle,
   streamAgentMigrationResumableBundle,
   type AgentMigrationControlManifest,
+  type AgentMigrationCreateSymlink,
 } from "./agentMigrationResumableBundle";
 
 const identity = {
@@ -110,7 +113,12 @@ async function snapshot(root: string, relative = ""): Promise<Map<string, TreeEn
  * the workspace changed, pass 2 packed as a delta of it. Returns what the
  * merge needs and a retransmit that packs the asked entries from `workspace`.
  */
-async function twoPasses(root: string, options: { afterStaged?: (staging: string) => Promise<void> } = {}) {
+async function twoPasses(root: string, options: {
+  afterStaged?: (staging: string) => Promise<void>;
+  stageOnWindows?: AgentMigrationCreateSymlink;
+  /** More source changes while the agent ran, after changeWorkspace. */
+  alsoChange?: (workspace: string) => Promise<void>;
+} = {}) {
   const workspace = path.join(root, "source");
   await seedWorkspace(workspace);
   const manifestPath = path.join(root, "source-state", "precopy-manifest.ndjson");
@@ -123,9 +131,10 @@ async function twoPasses(root: string, options: { afterStaged?: (staging: string
   await manifest.finish(pass1.controlSha256);
 
   const generationRoot = agentMigrationGenerationRootPath(path.join(root, "target-home"), identity.migrationId, identity.migrationGeneration);
-  const staged = await stageAgentMigrationPrecopy({
+  const stage = () => stageAgentMigrationPrecopy({
     ...identity,
     generationRoot,
+    ...(options.stageOnWindows ? { createSymlink: options.stageOnWindows } : {}),
     deadlineAtMs: Date.now() + 60_000,
     readControl: async () => ({ kind: "ready", control: pass1.control, controlSha256: pass1.controlSha256 }),
     downloadChunks: async (control, chunksDirectory) => {
@@ -138,11 +147,13 @@ async function twoPasses(root: string, options: { afterStaged?: (staging: string
     trace: () => undefined,
     wait: async () => undefined,
   }, new AbortController().signal);
+  const staged = options.stageOnWindows ? await onPlatform("win32", stage) : await stage();
   assert.equal(staged.outcome, "staged");
   const staging = agentMigrationPrecopyStagingPath(generationRoot);
   await options.afterStaged?.(staging);
 
   await changeWorkspace(workspace);
+  await options.alsoChange?.(workspace);
   const planner = await AgentMigrationPrecopyDeltaPlanner.open({
     manifestPath,
     pass1ControlSha256: pass1.controlSha256,
@@ -408,5 +419,142 @@ test("a mismatch inside .git is counted as git metadata; an entry the source no 
     assert.ok(failure instanceof AgentMigrationPrecopyVerifyError, String(failure));
     assert.deepEqual(asked, [{ round: 1, entries: [run.finalIndex(".git/config")] }]);
     assert.deepEqual(failure.classes, { onlyLocalGit: 1, onlyLocalPlain: 0 });
+  });
+});
+
+/** Runs `work` as if on `platform` (process.platform), restoring it after. */
+async function onPlatform<T>(platform: NodeJS.Platform, work: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+/** symlink() as Windows answers it without Developer Mode or an administrator. */
+const windowsRefusesSymlinks: AgentMigrationCreateSymlink = async (_linkTarget, linkPath) => {
+  throw Object.assign(new Error(`EPERM: operation not permitted, symlink -> '${linkPath}'`), { code: "EPERM" });
+};
+
+/** Files only (a Windows target applies no directory modes): path → sha256 and mode. */
+async function filesOf(root: string): Promise<Map<string, TreeEntry>> {
+  return new Map([...await snapshot(root)].filter(([, entry]) => entry.type === "file"));
+}
+
+// #wg-agent-migration:#47. RED proof: without the skipped mark the pass-1
+// link is not extracted, so the staging fails (or, merged, mismatches).
+test("a Windows target that may not create symlinks: pass 1 and pass 2 leave them out, the final check accepts exactly those, and the merge names them", async () => {
+  await withRoot(async (root) => {
+    // `link` comes in pass 1 (unchanged after), `notes/retype` turns into a link in pass 2.
+    const run = await twoPasses(root, { stageOnWindows: windowsRefusesSymlinks });
+    const received = await readFile(path.join(run.staging, AGENT_MIGRATION_PRECOPY_RECEIVED_FILE), "utf8");
+    assert.ok(received.includes(`${JSON.stringify(["link", "l", "notes/same.md", "skipped"])}\n`), "pass 1 marks the link it left out");
+    assert.equal(existsSync(path.join(run.staging, "workspace", "link")), false);
+
+    const asked: Array<{ round: number; entries: number[] }> = [];
+    const traces: string[] = [];
+    const merged = await onPlatform("win32", () => mergeAgentMigrationPrecopyStaging({
+      control: run.pass2.control,
+      chunksDirectory: run.pass2Chunks,
+      generationRoot: run.generationRoot,
+      retransmit: run.retransmitFrom(run.workspace, asked),
+      trace: (outcome) => traces.push(outcome),
+      createSymlink: windowsRefusesSymlinks,
+    }));
+    assert.deepEqual(asked, [], "a skipped link is not asked for again");
+    assert.equal(merged.rounds, 0);
+    assert.deepEqual(merged.skippedLinks, ["link", "notes/retype"]);
+    assert.deepEqual(traces, ["merged", "compared", "links_skipped"]);
+    assert.deepEqual(await filesOf(merged.stagingWorkspacePath), await filesOf(run.workspace), "every file arrived");
+    assert.equal(existsSync(path.join(merged.stagingWorkspacePath, "notes", "retype")), false, "pass 1's file went, the link that replaced it was left out");
+
+    // The commit records them before the rename, for /arrived (also after a restart past it).
+    const committed = await commitAgentMigrationStagedWorkspace({
+      control: run.pass2.control,
+      controlSha256: run.pass2.controlSha256,
+      stagingWorkspacePath: merged.stagingWorkspacePath,
+      finalWorkspacePath: path.join(root, "target-home", "agents", identity.agentId),
+      extraction: { entries: merged.entries, bytes: merged.bytes },
+      precopyControlSha256: merged.pass1ControlSha256,
+      skippedLinks: { generationRootPath: run.generationRoot, paths: merged.skippedLinks },
+    });
+    assert.equal(committed.outcome, "committed");
+    assert.deepEqual(await readAgentMigrationSkippedLinks(run.generationRoot), { count: 2, paths: ["link", "notes/retype"] });
+  });
+});
+
+test("a Windows target: a skipped link the source deletes or turns into a directory drops out; one it points elsewhere is sent again and stays skipped", async () => {
+  for (const [label, change, expected] of [
+    ["deleted", (workspace: string) => unlink(path.join(workspace, "link")), ["notes/retype"]],
+    ["now a directory", async (workspace: string) => {
+      await unlink(path.join(workspace, "link"));
+      await mkdir(path.join(workspace, "link"));
+      await writeFile(path.join(workspace, "link", "inside.txt"), "inside\n");
+    }, ["notes/retype"]],
+    ["retargeted", async (workspace: string) => {
+      await unlink(path.join(workspace, "link"));
+      await symlink("MEMORY.md", path.join(workspace, "link"));
+    }, ["link", "notes/retype"]],
+  ] as const) {
+    await withRoot(async (root) => {
+      const run = await twoPasses(root, { stageOnWindows: windowsRefusesSymlinks, alsoChange: change });
+      const asked: Array<{ round: number; entries: number[] }> = [];
+      const merged = await onPlatform("win32", () => mergeAgentMigrationPrecopyStaging({
+        control: run.pass2.control,
+        chunksDirectory: run.pass2Chunks,
+        generationRoot: run.generationRoot,
+        retransmit: run.retransmitFrom(run.workspace, asked),
+        createSymlink: windowsRefusesSymlinks,
+      }));
+      assert.deepEqual(asked, [], label);
+      assert.deepEqual(merged.skippedLinks, expected, label);
+      assert.deepEqual(await filesOf(merged.stagingWorkspacePath), await filesOf(run.workspace), label);
+    });
+  }
+});
+
+test("a Windows target: a link the staging lacks without the skipped mark is still asked for, and still fails when it never arrives", async () => {
+  await withRoot(async (root) => {
+    const run = await twoPasses(root, {
+      stageOnWindows: windowsRefusesSymlinks,
+      // As if pass 1 had never received `link` (not skipped: missing).
+      afterStaged: (staging) => tamperReceived(staging, "link", null),
+    });
+    // The source's answers never carry it (the copy has no `link`).
+    const without = path.join(root, "without-link");
+    await mkdir(without, { recursive: true });
+    const asked: Array<{ round: number; entries: number[] }> = [];
+    const failure = await onPlatform("win32", () => mergeAgentMigrationPrecopyStaging({
+      control: run.pass2.control,
+      chunksDirectory: run.pass2Chunks,
+      generationRoot: run.generationRoot,
+      retransmit: run.retransmitFrom(without, asked),
+      createSymlink: windowsRefusesSymlinks,
+    })).then(() => null, (error: unknown) => error);
+    assert.ok(failure instanceof AgentMigrationPrecopyVerifyError, String(failure));
+    assert.deepEqual(asked, [{ round: 1, entries: [run.finalIndex("link")] }, { round: 2, entries: [run.finalIndex("link")] }]);
+    assert.equal(failure.mismatched, 1);
+  });
+});
+
+test("a Windows target: a link that is missing is resent, and a resent link Windows refuses again is accepted as skipped", async () => {
+  await withRoot(async (root) => {
+    const run = await twoPasses(root, {
+      stageOnWindows: windowsRefusesSymlinks,
+      afterStaged: (staging) => tamperReceived(staging, "link", null),
+    });
+    const asked: Array<{ round: number; entries: number[] }> = [];
+    const merged = await onPlatform("win32", () => mergeAgentMigrationPrecopyStaging({
+      control: run.pass2.control,
+      chunksDirectory: run.pass2Chunks,
+      generationRoot: run.generationRoot,
+      retransmit: run.retransmitFrom(run.workspace, asked),
+      createSymlink: windowsRefusesSymlinks,
+    }));
+    assert.deepEqual(asked, [{ round: 1, entries: [run.finalIndex("link")] }]);
+    assert.equal(merged.rounds, 1);
+    assert.deepEqual(merged.skippedLinks, ["link", "notes/retype"]);
   });
 });

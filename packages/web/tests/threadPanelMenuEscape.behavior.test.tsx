@@ -456,3 +456,67 @@ test("closing the task conversation ends its select", () => {
   view.unmount();
   assert.equal(useSelectionStore.getState().isActive, false);
 });
+
+// #customer-support:#276: the first reply in a thread nobody has replied to creates the thread's channel, then
+// sends. When that send fails, its row is in the new channel's bucket: the panel must show it, Not sent, with
+// Retry, rather than nothing (the panel was still on the pending thread). Retry that lands counts the reply.
+test("a failed first reply in a new thread shows in the panel as Not sent; Retry sends it there", async () => {
+  setupStores();
+  const { __resetFailedSendsForTest } = await import("../src/features/composer/failedSendRetry");
+  const realConsoleError = console.error;
+  console.error = () => {};
+  const sends: Array<{ channelId: string; content: string; randomId?: string }> = [];
+  let sendAnswers: Array<"fail" | "ok"> = ["fail", "ok"];
+  Object.assign(api, {
+    get: async (url: string) => {
+      if (url.startsWith("/messages/channel/")) return { data: { messages: url.includes("thread-new") ? [] : [PARENT], historyLimited: false }, headers: {} };
+      if (url.includes("/members")) return { data: { agents: [], humans: [], externalMembers: [] }, headers: {} };
+      return { data: {}, headers: {} };
+    },
+    post: async (url: string, body: { channelId: string; content: string; randomId?: string }) => {
+      if (url === "/channels/ch-1/threads") return { data: { threadChannelId: "thread-new" }, headers: {} };
+      if (url !== "/v2/messages") return { data: {}, headers: {} };
+      sends.push(body);
+      if (sendAnswers.shift() === "fail") throw Object.assign(new Error("Network Error"), { code: "ERR_NETWORK" });
+      const message = makeMessage({ id: "reply-sent", seq: 7, channelId: body.channelId, content: body.content, randomId: body.randomId, senderId: "user-me", senderName: "me" });
+      return { data: { message, pendingMentionActions: [], unresolvedMentionHandles: [] }, headers: {} };
+    },
+  });
+  useThreadStore.setState({ openThreadChannelId: null, summaries: {} } as never);
+  try {
+    await act(async () => {
+      render(
+        <MemoryRouter initialEntries={["/s/server-1/channel/ch-1"]}>
+          <AuthenticatedThreadPanel presentation="side" />
+        </MemoryRouter>,
+        { wrapper: TestIntlProvider },
+      );
+    });
+    const textarea = await screen.findByPlaceholderText("Message thread") as HTMLTextAreaElement;
+    const panel = textarea.closest<HTMLElement>("[data-shortcut-scope='thread']");
+    assert.ok(panel !== null, "the composer is in the thread panel");
+    fireEvent.change(textarea, { target: { value: "first reply, lost" } });
+    await act(async () => {
+      textarea.closest("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    await waitFor(() => assert.equal(within(panel).queryAllByText("Not sent").length, 1, "the panel shows the failed reply"));
+    assert.equal(within(panel).queryAllByText("first reply, lost").length, 1);
+    assert.equal(useThreadStore.getState().openThreadChannelId, "thread-new", "the panel is on the thread it created");
+    assert.equal(useThreadStore.getState().summaries["msg-1"]?.replyCount, 0, "a failed reply is not counted");
+
+    await act(async () => {
+      fireEvent.click(within(panel).getByRole("button", { name: "Retry" }));
+    });
+    await waitFor(() => assert.equal(within(panel).queryAllByText("Not sent").length, 0));
+    assert.equal(sends.length, 2);
+    assert.equal(sends[1]!.channelId, "thread-new");
+    assert.equal(sends[1]!.randomId, sends[0]!.randomId, "Retry reuses the send's idempotency key");
+    assert.equal(within(panel).queryAllByText("first reply, lost").length, 1, "one row: the sent reply");
+    assert.equal(useThreadStore.getState().summaries["msg-1"]?.replyCount, 1, "Retry that landed counts the reply");
+  } finally {
+    sendAnswers = [];
+    console.error = realConsoleError;
+    __resetFailedSendsForTest();
+  }
+});

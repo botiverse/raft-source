@@ -800,6 +800,42 @@ test("agent migration target import API drives read/start/flip/arrive with gener
   assert.equal(agentAfterArrival.sessionId, null, "target import arrival must not resume a source-native session");
 });
 
+// #wg-agent-migration:#47: a Windows target reports the symlinks it could not create.
+test("/arrived keeps a Windows target's skipped links in the transfer summary; an unreadable report is left out, the arrival goes on", async ({ app }) => {
+  for (const [skippedLinks, expected] of [
+    [{ count: 3, paths: ["tools/venv/bin/python3", "memory-link"] }, { count: 3, paths: ["tools/venv/bin/python3", "memory-link"] }],
+    [{ count: 1, paths: ["a", "b"] }, undefined],
+    [{ count: 0, paths: [] }, undefined],
+    ["not an object", undefined],
+  ] as const) {
+    const f = await seedMigrationApiFixture();
+    const orchestrator = app.app.get("agentOrchestrator") as Record<string, unknown>;
+    app.app.set("agentOrchestrator", {
+      ...orchestrator,
+      startAgent: async () => ({ outcome: "dispatched" as const }),
+      archiveAgentMigrationSourceWorkspace: async () => "archived" as const,
+    });
+    const ready = await readMigration(app.baseUrl, f.targetComputerApiKey, f.migrationId);
+    const started = await postMigrationStep(app.baseUrl, f.targetComputerApiKey, f.migrationId, "start-transfer", {
+      migrationGeneration: ready.migrationGeneration,
+    });
+    const flipped = await postMigrationStep(app.baseUrl, f.targetComputerApiKey, f.migrationId, "flip-machine", {
+      migrationGeneration: (started.json.migration as AgentMigrationTargetImportView).migrationGeneration,
+    });
+    const arrived = await postMigrationStep(app.baseUrl, f.targetComputerApiKey, f.migrationId, "arrived", {
+      migrationGeneration: (flipped.json.migration as AgentMigrationTargetImportView).migrationGeneration,
+      skippedLinks,
+    });
+    assert.equal(arrived.status, 200, JSON.stringify(skippedLinks));
+    const [row] = await getDb().select({ transferSummary: agentMigrations.transferSummary })
+      .from(agentMigrations)
+      .where(eq(agentMigrations.id, f.migrationId));
+    assert.deepEqual(row.transferSummary?.skippedLinks, expected, JSON.stringify(skippedLinks));
+    assert.equal(row.transferSummary?.includedFileCount, TEST_TRANSFER_SUMMARY.includedFileCount, "the control's summary stays as it was");
+    app.app.set("agentOrchestrator", orchestrator);
+  }
+});
+
 test("arrival observation rechecks the idempotent source archive while target auto-start is in progress", async ({ app }) => {
 
   const startEntered = deferred<void>();
@@ -1479,6 +1515,11 @@ test("pass-1 routes: the source registers and completes pass 1, the target reads
   };
 
   assert.equal((await get("control?role=target", targetHeaders)).json.code, "migration_control_manifest_missing");
+  // #wg-agent-migration:#47: only the target reports skipped links, on /arrived.
+  const withSkippedLinks = await post("control", sourceHeaders, {
+    control: { ...control, transferSummary: { ...control.transferSummary, skippedLinks: { count: 1, paths: ["bin/python3"] } } },
+  });
+  assert.deepEqual([withSkippedLinks.status, withSkippedLinks.json.code], [400, "migration_control_manifest_invalid"]);
   const registered = await post("control", sourceHeaders, { control });
   assert.equal(registered.status, 200, JSON.stringify(registered.json));
   assert.deepEqual(registered.json.missingChunkIndexes, [0]);

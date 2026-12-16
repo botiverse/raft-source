@@ -23,6 +23,8 @@ import { useProfileStore } from "../src/store/profileStore";
 import { resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
+import { useUIStore } from "../src/store/uiStore";
+import { resetRailPlacesForTests, showUnavailableRailApp } from "../src/store/railPlacesStore";
 import type { Server } from "../src/store/serverStore";
 import { getServerSwitcherTarget } from "../src/utils/serverSwitcherNavigation";
 import { stubDesktopWidth } from "./helpers/desktopWidth";
@@ -85,6 +87,7 @@ const initialServerState = useServerStore.getState();
 const initialProfileState = useProfileStore.getState();
 const initialAuthState = useAuthStore.getState();
 const initialThreadState = useThreadStore.getState();
+const initialUIState = useUIStore.getState();
 let teardown: Array<() => void> = [];
 
 afterEach(() => {
@@ -100,6 +103,10 @@ afterEach(() => {
   forgetBesideMemory("user-1");
   useAuthStore.setState(initialAuthState, true);
   useThreadStore.setState(initialThreadState, true);
+  useUIStore.getState().setSidebarHidden(false);
+  useUIStore.getState().setActivityListHidden(false);
+  useUIStore.setState(initialUIState, true);
+  resetRailPlacesForTests();
 });
 
 function LocationProbe() {
@@ -382,6 +389,59 @@ for (const [list, panel, rail] of [
     await waitFor(() => assert.equal(useProfileStore.getState().profileId, null));
   });
 }
+
+// #proj-mobile:#630 (artin): with the column collapsed, someone tapping the tab
+// they are on wants its list, not to lose what they are reading.
+test("collapsed: re-clicking Activity with its list collapsed brings the list back and keeps the open item", async () => {
+  const open = `${BASE}/activity?open=channel%3Ac1&msg=m1`;
+  useUIStore.getState().setActivityListHidden(true);
+  await mount(open);
+  await settle();
+  fireEvent.click(screen.getByTestId("rail-activity"));
+  await settle();
+  assert.equal(useUIStore.getState().activityListHidden, false, "the list is back");
+  assert.equal(location(), open, "the item open beside it stays");
+  // With the list shown, the click lands on the clean list as before.
+  fireEvent.click(screen.getByTestId("rail-activity"));
+  await waitFor(() => assert.equal(location(), `${BASE}/activity`));
+});
+
+test("collapsed: re-clicking Chat with the sidebar collapsed brings it back and keeps the conversation and its thread", async () => {
+  const thread = `${CHANNEL}?msg=jump&thread=c1%3Ap1`;
+  useUIStore.getState().setSidebarHidden(true);
+  await mount(thread);
+  await settle();
+  fireEvent.click(screen.getByTestId("rail-chat"));
+  await settle();
+  assert.equal(useUIStore.getState().sidebarHidden, false);
+  assert.equal(location(), thread);
+});
+
+test("collapsed: under an App place's empty state, re-clicking Activity with its list collapsed still navigates, which takes the cover away", async () => {
+  const open = `${BASE}/activity?open=channel%3Ac1&msg=m1`;
+  useUIStore.getState().setActivityListHidden(true);
+  await mount(open);
+  await settle();
+  act(() => showUnavailableRailApp({ serverId: server.id, clientId: "app-1", name: "Stamp" }));
+  fireEvent.click(screen.getByTestId("rail-activity"));
+  await waitFor(() => assert.equal(location(), `${BASE}/activity`));
+  assert.equal(useUIStore.getState().activityListHidden, false);
+});
+
+test("collapsed: clicking another tab whose column is collapsed brings that column back and lands on its place", async () => {
+  useUIStore.getState().setActivityListHidden(true);
+  useUIStore.getState().setSidebarHidden(true);
+  await mount(CHANNEL);
+  await settle();
+  fireEvent.click(screen.getByTestId("rail-activity"));
+  await waitFor(() => assert.equal(location(), `${BASE}/activity`));
+  assert.equal(useUIStore.getState().activityListHidden, false, "Activity's list is back");
+  assert.equal(useUIStore.getState().sidebarHidden, true, "the chat sidebar keeps its own state");
+  // A tab with no column beside it leaves the remembered state alone.
+  fireEvent.click(screen.getByTestId("rail-members"));
+  await waitFor(() => assert.equal(location(), `${BASE}/members`));
+  assert.equal(useUIStore.getState().sidebarHidden, true);
+});
 
 test("place: from This device, the Computers rail lands on the list, from elsewhere and from This device itself (#customer-support:#15)", async () => {
   const thisDevice = `${BASE}/computers/this-device`;

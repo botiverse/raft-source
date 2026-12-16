@@ -25,7 +25,7 @@ type Step =
   | { kind: "remove" };
 
 /**
- * Channel details › Pinned content (the channel announcement, #proj-chat:#29, flag channel_announcement_v0; named
+ * Channel details › Pinned content (the channel announcement, #proj-chat:#29; named
  * "Pinned content" / 「置顶内容」 in the UI since cindyz's review, #proj-chat:#35; raft-design channel.md "Setting,
  * replacing and removing"), under the members. A section heading with the pin, as Channel settings has, over one box:
  * - with pinned content: the Artifact as one row (PinnedArtifactRow) that opens it beside the channel; for who may

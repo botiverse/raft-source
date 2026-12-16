@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
-import { RUNTIME_UPGRADE_FEATURE_FLAG_KEY, type RuntimeAuthRuntime, type RuntimeUpgradeResult } from "@botiverse/raft-shared";
+import { type RuntimeAuthRuntime, type RuntimeUpgradeResult } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { computers, featureFlagRules, featureFlags, machines, serverMembers, servers as serversTable, users } from "../db/schema";
+import { computers, machines, serverMembers, servers as serversTable, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import * as channelService from "../services/channelService";
 import { runtimeAuthService } from "../services/runtimeAuthService";
@@ -13,15 +13,15 @@ import { RouteFailureError } from "../tracing/routeFailure";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 
-// Upgrade on the web (docs/contracts/runtime-auth.md, "Upgrade"): behind
-// runtime_upgrade_button, the same people as a sign-in (the attaching human or
+// Upgrade on the web (docs/contracts/runtime-auth.md, "Upgrade"): the same
+// people as a sign-in (the attaching human or
 // a server owner/admin), only on a Computer whose daemon runs a runtime's
 // updater; the outcome comes back as the Computer answered it, and the card's
 // view says when Upgrade is offered.
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
-async function seedComputer(slug: string, options: { flag?: boolean } = {}) {
+async function seedComputer(slug: string) {
   const db = getDb();
   const seed = async (email: string) => {
     const [row] = await db.insert(users).values({
@@ -63,19 +63,6 @@ async function seedComputer(slug: string, options: { flag?: boolean } = {}) {
     apiKeyPrefix: `sk_computer_${slug.slice(0, 8)}`,
     attachedByUserId: attacher.id,
   });
-  if (options.flag !== false) {
-    await db.insert(featureFlags)
-      .values({ key: RUNTIME_UPGRADE_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-      .onConflictDoNothing();
-    await db.insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: RUNTIME_UPGRADE_FEATURE_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [server.id],
-    });
-  }
   const tokens = {
     owner: await tokenForHuman(owner.email),
     admin: await tokenForHuman(admin.email),
@@ -119,20 +106,6 @@ function routes(baseUrl: string, serverId: string, machineId: string) {
 async function codeOf(response: Response): Promise<string> {
   return ((await response.json()) as { code: string }).code;
 }
-
-test("runtime_upgrade_button off: no Upgrade in the view, and the route refuses before reaching the Computer", async ({ app }) => {
-  const { server, machine, tokens } = await seedComputer("rtu-off", { flag: false });
-  const fake = fakeOrchestrator();
-  app.app.set("agentOrchestrator", fake.orchestrator);
-  const api = routes(app.baseUrl, server.id, machine.id);
-
-  const view = await (await api.view(tokens.attacher)).json() as Record<string, unknown>;
-  assert.equal("runtimeUpgrade" in view, false);
-  const refused = await api.upgrade(tokens.attacher);
-  assert.equal(refused.status, 404);
-  assert.equal(await codeOf(refused), "runtime_upgrade_disabled");
-  assert.equal(fake.upgrades.length, 0);
-});
 
 test("the attaching human, an owner and an admin may upgrade; a plain member and a guest are refused; the outcome is the Computer's", async ({ app }) => {
   const { server, machine, tokens } = await seedComputer("rtu-who");
@@ -279,4 +252,30 @@ test("a broken outcome passes through when the caller opts in (brokenOutcome: tr
   const legacy = await api.upgrade(tokens.attacher, "claude", {});
   assert.equal(legacy.status, 200);
   assert.deepEqual(await legacy.json(), { result: { kind: "failed", exitCode: null } });
+});
+
+test("a failed outcome's reason passes through when the caller opts in (failedReason: true) and is left out for older tabs", async ({ app }) => {
+  const { server, machine, tokens } = await seedComputer("rtu-failed-reason");
+  let reason: string | undefined = "permission_denied";
+  const fake = fakeOrchestrator({ upgrade: async () => ({ kind: "failed", exitCode: 1, ...(reason === undefined ? {} : { reason }) }) });
+  app.app.set("agentOrchestrator", fake.orchestrator);
+  const api = routes(app.baseUrl, server.id, machine.id);
+
+  const optedIn = await api.upgrade(tokens.attacher, "claude", { brokenOutcome: true, failedReason: true });
+  assert.equal(optedIn.status, 200);
+  assert.deepEqual(await optedIn.json(), { result: { kind: "failed", exitCode: 1, reason: "permission_denied" } });
+
+  const legacy = await api.upgrade(tokens.attacher, "claude", { brokenOutcome: true });
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(await legacy.json(), { result: { kind: "failed", exitCode: 1 } });
+
+  // A word this server does not know (a newer Computer's) reads as unknown.
+  reason = "some_future_reason";
+  const future = await api.upgrade(tokens.attacher, "claude", { failedReason: true });
+  assert.deepEqual(await future.json(), { result: { kind: "failed", exitCode: 1, reason: "unknown" } });
+
+  // None from the Computer: none to the page.
+  reason = undefined;
+  const none = await api.upgrade(tokens.attacher, "claude", { failedReason: true });
+  assert.deepEqual(await none.json(), { result: { kind: "failed", exitCode: 1 } });
 });

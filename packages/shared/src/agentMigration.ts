@@ -148,6 +148,19 @@ export const agentMigrationIgnoredBySourceSchema = lazySchema("agentMigrationIgn
 
 const IGNORED_SOURCE_TOTAL_KEYS = ["count", "fileCount", "bytes"] as const;
 
+/**
+ * The symlinks a Windows target left out (`transferSummary.skippedLinks`, and
+ * the `/arrived` body's `skippedLinks`): how many, and the first few
+ * workspace-relative paths.
+ */
+export const agentMigrationSkippedLinksSchema = lazySchema("agentMigrationSkippedLinksSchema", () => z.object({
+  count: z.number().int().min(1).max(MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT),
+  paths: z.array(z.string().min(1).max(4096)).min(1).max(MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS),
+}).strict().refine((links) => links.paths.length <= links.count, {
+  message: "skippedLinks.paths must not exceed skippedLinks.count",
+  path: ["paths"],
+}));
+
 export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTransferSummarySchema", () => z.object({
   includedFileCount: boundedTransferCountSchema,
   includedBytes: z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_TRANSFER_BYTES),
@@ -191,6 +204,14 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
     count: z.number().int().min(1).max(MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT),
     paths: z.array(z.string().min(1).max(4096)).min(1).max(MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS),
   }).strict().optional(),
+  // Symlinks a Windows target could not create (EPERM: Developer Mode off and
+  // Raft Computer not run as administrator), so they were left out of the
+  // moved workspace; `paths` names the first few (workspace-relative, in
+  // order), capped like `skippedUnreadable`. Never in a control manifest: the
+  // target reports it on `/arrived` (agentMigrationSkippedLinksSchema), only
+  // when the Server advertises SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1,
+  // and the Server adds it to the stored summary.
+  skippedLinks: agentMigrationSkippedLinksSchema.optional(),
   // Lines of the ignore files that were not applied (blank lines and comments
   // aside), so a path they meant to leave out moved anyway; `lines` names the
   // first few, in file order (userFile, agentFile, legacyFile). Only a

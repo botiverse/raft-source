@@ -17,6 +17,7 @@
 //   server reads it all, history and comments, and writes nothing.
 // - Times are ISO 8601 strings; display text is the client's to format.
 
+import { hasLoneSurrogate } from "./loneSurrogates";
 import type { ChannelLoungeAgent } from "./agentLoungeSlug";
 import type { ArtifactCommentImageType } from "./artifactCommentLimits";
 import type { ArtifactExcerptBlock } from "./artifactExcerptBlocks";
@@ -519,13 +520,16 @@ export const ARTIFACT_PAGE_DRAFT_MAX = 2_000;
  * may not hold (P108): lone surrogates, controls but tab and new lines,
  * format and private-use characters (zero-width, bidi, tags): what a person
  * would be shown as nothing and an agent would read. The server refuses an
- * anchor with them; the viewer refuses a page's request with them.
+ * anchor with them; the viewer refuses a page's request with them. This
+ * pattern names all but the lone surrogates: hasLoneSurrogate reads those
+ * (isArtifactPageText checks both), as `/[\uD800-\uDFFF]/u` cuts emoji in
+ * two in Safari < 16.4 (loneSurrogates.ts).
  */
-export const ARTIFACT_PAGE_TEXT_UNSEEN = /[\p{Cf}\p{Co}]|[^\P{Cc}\n\t\r]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+export const ARTIFACT_PAGE_TEXT_UNSEEN = /[\p{Cf}\p{Co}]|[^\P{Cc}\n\t\r]/u;
 
 /** Text a page gave that a person can be shown whole as plain text: at most `max` characters, not blank, nothing unseen. */
 export function isArtifactPageText(text: unknown, max: number): text is string {
-  return typeof text === "string" && text.length <= max && text.trim() !== "" && !ARTIFACT_PAGE_TEXT_UNSEEN.test(text);
+  return typeof text === "string" && text.length <= max && text.trim() !== "" && !ARTIFACT_PAGE_TEXT_UNSEEN.test(text) && !hasLoneSurrogate(text);
 }
 
 /**

@@ -117,8 +117,13 @@ export const AGENT_SERVER_FEATURE_KEYS = [
   "dmReplyPlacement",
   "continuationTool",
   "agentFocus",
+  // Inline views (#proj-chat:#74): the prompt's command list gains the Inline views entry.
+  "genUi",
   "inboxNoticeServerRows",
   "heldCutPreviewUnseen",
+  "oarTaskWriteFreshness",
+  // The OAR host's Antigravity list timeout trial: read at each open.
+  "oarAntigravityListTimeoutTrial",
   // The legacy host's open tool cap (stalledWithWork.ts openToolCapVerdict): read at each reconcile.
   "openToolCap",
   "workerV1",

@@ -35,8 +35,11 @@ import {
   AGENT_MIGRATION_MIN_CHUNK_BYTES,
   AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
+  MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   MAX_AGENT_MIGRATION_INCLUDED_LARGEST,
+  MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
+  agentMigrationSkippedLinksSchema,
   agentMigrationTransferSummarySchema,
   currentDate,
   type AgentMigrationTransferSummary,
@@ -196,6 +199,27 @@ export type AgentMigrationPlacementStep = "verify" | "unpack" | "commit";
 export interface StageAgentMigrationResumableBundleDependencies {
   renameWorkspace?: (sourcePath: string, targetPath: string) => Promise<void>;
   traceStep?: <T>(step: AgentMigrationPlacementStep, work: () => Promise<T>) => Promise<T>;
+  /** Test seam: creates each extracted symlink (fs `symlink` by default). */
+  createSymlink?: AgentMigrationCreateSymlink;
+}
+
+/** Creates one extracted symlink at `linkPath` (fs `symlink`; a test seam). */
+export type AgentMigrationCreateSymlink = (linkTarget: string, linkPath: string) => Promise<void>;
+
+/**
+ * In the generation root, written once the workspace is extracted and before
+ * it is committed: the symlinks this target could not create because Windows
+ * refused them (EPERM: Developer Mode off and not run as administrator), so
+ * they were left out. Read at arrival (`/arrived` `skippedLinks`), also after a
+ * restart that finds the workspace already committed.
+ */
+export const AGENT_MIGRATION_SKIPPED_LINKS_FILE = "skipped-links.json";
+const AGENT_MIGRATION_SKIPPED_LINKS_SCHEMA_VERSION = "agent-migration-skipped-links/v1";
+
+/** The symlinks left out on this target: how many, and the first few workspace-relative paths in order. */
+export interface AgentMigrationSkippedLinks {
+  count: number;
+  paths: string[];
 }
 
 export class AgentMigrationControlManifestError extends Error {
@@ -1655,6 +1679,7 @@ export async function stageAndCommitAgentMigrationResumableBundle(
       chunksDirectory: input.chunksDirectory,
       stagingWorkspacePath,
       bundleOpener: input.bundleOpener,
+      ...(dependencies.createSymlink ? { createSymlink: dependencies.createSymlink } : {}),
     });
     return { stagingWorkspacePath, extraction };
   });
@@ -1665,6 +1690,7 @@ export async function stageAndCommitAgentMigrationResumableBundle(
     stagingWorkspacePath,
     finalWorkspacePath: residue.finalWorkspacePath,
     extraction,
+    skippedLinks: { generationRootPath: residue.generationRootPath, paths: extraction.skippedLinks },
     renameWorkspace: dependencies.renameWorkspace ?? rename,
   }));
 }
@@ -1682,9 +1708,17 @@ export async function commitAgentMigrationStagedWorkspace(input: {
   finalWorkspacePath: string;
   extraction: { entries: number; bytes: number };
   precopyControlSha256: string;
+  /** The links the merged staging left out (Windows EPERM), recorded in `generationRootPath` before the commit. */
+  skippedLinks: SkippedLinksRecord;
   renameWorkspace?: (sourcePath: string, targetPath: string) => Promise<void>;
 }): Promise<StageAgentMigrationResumableBundleResult> {
   return await commitStagedWorkspace({ ...input, renameWorkspace: input.renameWorkspace ?? rename });
+}
+
+/** Where and which links a placement left out, for writeAgentMigrationSkippedLinks. */
+interface SkippedLinksRecord {
+  generationRootPath: string;
+  paths: readonly string[];
 }
 
 async function commitStagedWorkspace(input: {
@@ -1695,9 +1729,13 @@ async function commitStagedWorkspace(input: {
   finalWorkspacePath: string;
   extraction: { entries: number; bytes: number };
   precopyControlSha256?: string;
+  skippedLinks: SkippedLinksRecord;
   renameWorkspace: (sourcePath: string, targetPath: string) => Promise<void>;
 }): Promise<StageAgentMigrationResumableBundleResult> {
   const { controlSha256, stagingWorkspacePath, finalWorkspacePath, extraction } = input;
+  // Before the marker and the rename, so a restart that finds the workspace
+  // committed (already-committed) still reports them at arrival.
+  await writeAgentMigrationSkippedLinks(input.skippedLinks.generationRootPath, input.skippedLinks.paths);
   const marker: AgentMigrationCommitMarker = {
     schemaVersion: "agent-migration-commit/v1",
     ...input.control.identity,
@@ -1739,10 +1777,73 @@ async function commitStagedWorkspace(input: {
   };
 }
 
-/** One workspace entry as the target wrote it (two-pass move, pass 1's received manifest). */
+/**
+ * One workspace entry as the target wrote it (two-pass move, pass 1's
+ * received manifest). A symlink with `skipped` was not created: Windows
+ * refused it (EPERM), and the move goes on without it
+ * (createExtractedSymlink).
+ */
 export type AgentMigrationExtractedEntry =
   | { type: "file"; relativePath: string; sizeBytes: number; mode: number; sha256: string }
-  | { type: "symlink"; relativePath: string; linkTarget: string };
+  | { type: "symlink"; relativePath: string; linkTarget: string; skipped?: true };
+
+/**
+ * Creates one extracted symlink. On a Windows target, creating a symlink
+ * needs Developer Mode or an administrator, and is otherwise refused with
+ * EPERM; that link is left out (returns false) instead of failing the whole
+ * move, and is reported as skipped. Any other error, and EPERM on any other
+ * platform, still throws.
+ */
+async function createExtractedSymlink(create: AgentMigrationCreateSymlink, linkTarget: string, linkPath: string): Promise<boolean> {
+  try {
+    await create(linkTarget, linkPath);
+    return true;
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException | null)?.code === "EPERM") return false;
+    throw error;
+  }
+}
+
+/** Counts and caps the skipped links as the transfer summary carries them (sorted, like skippedUnreadable). */
+export function summarizeAgentMigrationSkippedLinks(paths: readonly string[]): AgentMigrationSkippedLinks {
+  // Code-unit order: the same on every Computer, whatever its locale.
+  const sorted = [...paths].sort(compareCodeUnits);
+  return {
+    count: Math.min(sorted.length, MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT),
+    paths: sorted.slice(0, MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS),
+  };
+}
+
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Records the links this placement left out (AGENT_MIGRATION_SKIPPED_LINKS_FILE), replacing an earlier attempt's. */
+export async function writeAgentMigrationSkippedLinks(generationRoot: string, paths: readonly string[]): Promise<void> {
+  const filePath = path.join(generationRoot, AGENT_MIGRATION_SKIPPED_LINKS_FILE);
+  const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  await mkdir(generationRoot, { recursive: true });
+  await writeFile(temporaryPath, `${JSON.stringify({
+    schemaVersion: AGENT_MIGRATION_SKIPPED_LINKS_SCHEMA_VERSION,
+    ...summarizeAgentMigrationSkippedLinks(paths),
+  })}\n`, { mode: 0o600 });
+  await rename(temporaryPath, filePath);
+}
+
+/** The links a placement in this generation left out; none when it left none out, or the record is missing or unreadable. */
+export async function readAgentMigrationSkippedLinks(generationRoot: string): Promise<AgentMigrationSkippedLinks> {
+  const none = { count: 0, paths: [] };
+  let parsed: { schemaVersion?: unknown; count?: unknown; paths?: unknown };
+  try {
+    parsed = JSON.parse(await readFile(path.join(generationRoot, AGENT_MIGRATION_SKIPPED_LINKS_FILE), "utf8")) as typeof parsed;
+  } catch {
+    return none;
+  }
+  if (parsed?.schemaVersion !== AGENT_MIGRATION_SKIPPED_LINKS_SCHEMA_VERSION) return none;
+  // count 0 (none left out) is recorded too; anything else is what /arrived carries.
+  const skipped = agentMigrationSkippedLinksSchema.safeParse({ count: parsed.count, paths: parsed.paths });
+  return skipped.success ? skipped.data : none;
+}
 
 /**
  * Two-pass move, target (#wg-agent-migration:#32 §C4, PLAN-twopass PR 4):
@@ -1765,7 +1866,9 @@ export async function extractAgentMigrationBundleInto(input: {
    * applies it to the staging it merges into.
    */
   onDirectoryModes?: (directories: AgentMigrationDirectoryMode[] | null) => void;
-}): Promise<{ entries: number; bytes: number }> {
+  /** Test seam: creates each symlink (fs `symlink` by default). */
+  createSymlink?: AgentMigrationCreateSymlink;
+}): Promise<{ entries: number; bytes: number; skippedLinks: string[] }> {
   validateAgentMigrationControlManifest(input.control);
   if (input.control.encryption !== undefined && !input.bundleOpener) {
     throw new Error("MIGRATION_BUNDLE_DECRYPT_REQUIRED");
@@ -1779,6 +1882,7 @@ export async function extractAgentMigrationBundleInto(input: {
     bundleOpener: input.bundleOpener,
     onExtracted: input.onEntry,
     ...(input.onDirectoryModes ? { onDirectoryModes: input.onDirectoryModes } : {}),
+    ...(input.createSymlink ? { createSymlink: input.createSymlink } : {}),
   });
 }
 
@@ -1791,8 +1895,13 @@ async function extractVerifiedArchive(input: {
   onExtracted?: (entry: AgentMigrationExtractedEntry) => Promise<void> | void;
   /** Set: the directory list goes here, not onto `stagingWorkspacePath`. */
   onDirectoryModes?: (directories: AgentMigrationDirectoryMode[] | null) => void;
-}): Promise<{ entries: number; bytes: number }> {
+  createSymlink?: AgentMigrationCreateSymlink;
+}): Promise<{ entries: number; bytes: number; skippedLinks: string[] }> {
   const chunksDirectory = path.resolve(input.chunksDirectory);
+  const createSymlink = input.createSymlink ?? symlink;
+  // Archive entries a Windows target refused to create as symlinks (EPERM):
+  // still counted as extracted, so the archive's commit condition holds.
+  const skippedLinks: string[] = [];
   let directoryModes: Buffer | null = null;
   const openChunkFile = (chunk: AgentMigrationControlChunk) => createReadStream(path.join(chunksDirectory, `${chunk.index}.chunk`));
   const extracted = await readAgentMigrationBundle({
@@ -1814,8 +1923,14 @@ async function extractVerifiedArchive(input: {
       const targetPath = path.join(input.stagingWorkspacePath, ...entry.relativePath.split("/"));
       await mkdir(path.dirname(targetPath), { recursive: true });
       if (entry.type === "symlink") {
-        await symlink(entry.linkTarget, targetPath);
-        await input.onExtracted?.({ type: "symlink", relativePath: entry.relativePath, linkTarget: entry.linkTarget });
+        const created = await createExtractedSymlink(createSymlink, entry.linkTarget, targetPath);
+        if (!created) skippedLinks.push(entry.relativePath);
+        await input.onExtracted?.({
+          type: "symlink",
+          relativePath: entry.relativePath,
+          linkTarget: entry.linkTarget,
+          ...(created ? {} : { skipped: true as const }),
+        });
         return;
       }
       if (!input.onExtracted) {
@@ -1850,7 +1965,7 @@ async function extractVerifiedArchive(input: {
     // Another migration's list (stale, carried by an older daemon): as if absent.
     if (directories) await restoreAgentMigrationDirectoryModes(input.stagingWorkspacePath, directories);
   }
-  return extracted;
+  return { ...extracted, skippedLinks };
 }
 
 function parseDirectoryModes(bytes: Buffer, migrationId: string): AgentMigrationDirectoryMode[] | null {

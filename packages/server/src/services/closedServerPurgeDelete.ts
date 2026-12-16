@@ -14,8 +14,10 @@
 // servers; SKIP LOCKED, so two runs never wait on each other), and every
 // batch transaction first takes the server row FOR NO KEY UPDATE and checks
 // that the lease is still this run's, that the server is still eligible
-// (a server reopened since the claim is not touched, and its purge_state is
-// cleared so a later close starts again from the apps) and not purged. Each
+// (defensive: a closed server is never reopened, close_server is the only
+// writer of servers.deleted_at and the runtime role cannot clear it; one no
+// longer eligible is not touched, and its purge_state is cleared) and not
+// purged. Each
 // batch is one short transaction under SET LOCAL lock_timeout 2s and
 // statement_timeout 10s; the run's guards (budget, quiet times, message cap,
 // CDC slot, RisingWave) are checked before every batch.
@@ -34,15 +36,37 @@
 // at the step and simply finds less. Kept throughout (keptChannelsOf):
 // joint projections, migration receipt channels, `joint` channels, a channel
 // a joint channel names as canonical, and every channel under one of those:
-// other servers still see what is in them. The steps, in order:
+// other servers still see what is in them. Except a joint no other server
+// keeps alive (jointKeptAliveSql: another open server with an active
+// projection, or one closed less than 30 days ago with any projection; the 30
+// days are the window for disputes and manual fixes, a closed server is never
+// reopened): this server's purge deletes it, whole (step 2). The steps, in order:
 //  1. apps: each first-party app's purgeServer(`delete`) until nothing is
 //     left, told the kept channels (keepChannelIds: KeptChannels.apps, the
 //     above without its copies of the joints it has left, and the storage
 //     channels of every joint the server is still in, where its joint
-//     messages stay): an app object homed in one stays
+//     messages stay, and the channels of an orphaned joint step 2 leaves
+//     whole: one an open server still sees, or one a closed member the flag
+//     holds, heldJointChannels): an app object homed in one stays
 //     (Artifacts: its items and, by cascade, all their parts; bytes are left
 //     to the app's own jobs).
-//  2. channels: channel by channel, children (threads, task conversations)
+//  2. channels: first the joints no other server keeps alive
+//     (purgeOrphanedJoints): every channel of each, wherever it is (the
+//     canonical channel on the joint storage server, every member's copies),
+//     cleared as below; the other purged members' Artifacts homed in it go
+//     first, through their apps. Planned under the joint's lifecycle lock:
+//     a joint with a channel an open server still sees
+//     (JointDeletion.liveCopies: not soft-deleted, on an open server; a
+//     closed server's copy never blocks), or with a member closed 30 days or
+//     more, not purged, that the flag does not give `delete`
+//     (JointDeletion.closedPeers: the per-server flag is a hold, v1.64.0
+//     static review L7), is not touched at all and blocks the server
+//     (joints_blocked_live_copy, joints_blocked_closed_peer; the
+//     closed_server_purge.delete.joint_blocked and .held events), and the
+//     server's own app objects homed in it stay (step 1 kept them); else its
+//     open invites end first (cancelJointInvites) and the server's own app
+//     objects homed in it go, with the purged members'. Then the server's own channels: channel by
+//     channel, children (threads, task conversations)
 //     before their parent, the kept ones skipped. For each channel:
 //     messages in batches by (created_at, id), each batch one transaction
 //     that removes the batch's attachments' holds
@@ -72,8 +96,9 @@
 //     thread or task conversation of one: the conversion owns it, and the
 //     job would go with it by cascade), refused by any other foreign key
 //     (23503: the batch rolls back), or with a child left.
-//     Then the server goes to `blocked` and is retried a day later; the
-//     steps after the channels wait for it.
+//     Then the server goes to `blocked` and is retried a day later from
+//     step 1 (what it kept for a blocked joint may be the purge's by then);
+//     the steps after the channels wait for it.
 //  3. object_events: the server's object events by server_id in batches,
 //     each with the object_inbox_states of the same objects.
 //  4. agents: the server's agents' agent_activity_summary_v2 rows.
@@ -91,7 +116,7 @@
 //     PURGE_FINISH_RETRY_MS (lease, no token), so a server an earlier
 //     version left there is picked up the same way.
 // Never deleted: the servers row, billing and audit rows, migration receipt
-// channels, joint channels.
+// channels, joint channels another server keeps alive.
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import type { ServerId } from "@botiverse/raft-shared";
@@ -115,15 +140,19 @@ import {
   resolveAttachmentLifecycleDatabaseNow,
 } from "./attachmentLifecycleService";
 import { removeAttachmentObjectHoldsWithExecutor } from "./attachmentObjectHoldService";
-import { keptChannelsOf, type KeptChannels } from "./closedServerKeptChannels";
+import { CLOSED_SERVER_PURGE_AFTER_MS, closedPeersOf, closedServerPurgeCutoff, jointDeletionOf, orphanedJointChannelsOf, keptChannelsOf, stillOrphaned, type JointDeletion, type KeptChannels } from "./closedServerKeptChannels";
+import { OPEN_EXTERNAL_INVITE_STATUSES } from "./externalChannelLimitService";
+import { lockJointLifecycle } from "./jointLifecycleLock";
+import { uuidArray } from "./visibilityService";
 import { errorClassOf } from "../tracing/semanticTrace";
 import { channelHasBridgeRows, clearChannelBridgeRows } from "./closedServerPurgeBridgeBlockers";
 import { CLOSED_SERVER_PURGE_FINISH_STEPS, finishClosedServerPurge, type ClosedServerPurgeFinishStep } from "./closedServerPurgeFinish";
 import type { ClosedServerPurgeRevokers } from "./closedServerPurgeRevoke";
+import { announceJointInvitesChanged } from "./listChangedRealtime";
 
 const DAY_MS = 24 * 3_600_000;
-/** A server is purged this long after it was closed. */
-export const CLOSED_SERVER_PURGE_AFTER_MS = 30 * DAY_MS;
+// A server is purged this long after it was closed: one constant with the joint keep rule's (jointKeptAliveSql).
+export { CLOSED_SERVER_PURGE_AFTER_MS, closedServerPurgeCutoff } from "./closedServerKeptChannels";
 
 /**
  * The servers a purge is for, count and delete alike: `kind = 'normal'`,
@@ -133,7 +162,6 @@ export function closedServerPurgeEligibleSql(cutoff: Date): SQL {
   return and(eq(servers.kind, "normal"), isNotNull(servers.deletedAt), lt(servers.deletedAt, cutoff))!;
 }
 
-export const closedServerPurgeCutoff = (now: Date) => new Date(now.getTime() - CLOSED_SERVER_PURGE_AFTER_MS);
 
 export const STATEMENT_TIMEOUT = "10s";
 export const LOCK_TIMEOUT = "2s";
@@ -342,6 +370,27 @@ export interface ClosedServerPurgeServerResult {
   /** `failed`: the step it failed in: purge_state, or `rows_deleted.<finish step>`. */
   errorStep?: string;
   counts: Record<string, number>;
+  /**
+   * The joints this run left untouched because an open server
+   * still sees one of their channels (JointDeletion.liveCopies), or a closed
+   * member not yet purged is not given `delete` by the flag
+   * (JointDeletion.closedPeers): the joint, and each such server with how
+   * many of its channels (one closed_server_purge.delete.joint_blocked event
+   * each).
+   */
+  blockedJoints?: Array<{
+    jointId: string;
+    /** `live_copy`: an open server still sees a channel of it; `closed_peer_held`: a closed member the flag doesn't give `delete` (`channels` 0). */
+    reason: "live_copy" | "closed_peer_held";
+    servers: Array<{ serverId: ServerId; channels: number }>;
+  }>;
+  /**
+   * With blockedJoints: whole days since the server's 30-day cutoff
+   * (servers.deleted_at + CLOSED_SERVER_PURGE_AFTER_MS) at this run, how long
+   * the joints have held its purge past when it was due (Tenny, #55 01b73f2c:
+   * a blocked joint holds the server's whole purge, retried daily).
+   */
+  heldDaysPastCutoff?: number;
 }
 
 const rowsOf = <T>(result: unknown) => (result as { rows: T[] }).rows;
@@ -416,13 +465,15 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
   try {
     await ctx.hooks?.afterClaim?.(serverId);
     // What other servers still see, kept by every step (header).
-    const kept = await batch((tx) => keptChannelsOf(tx, serverId));
+    const kept = await batch((tx) => keptChannelsOf(tx, serverId, ctx.clock()));
 
     if (state === "apps") {
+      // Also every channel of a joint a closed member the flag holds (heldJointChannels): the joint step leaves it whole.
+      const keepForApps = [...new Set([...kept.apps, ...await heldJointChannels(serverId, kept, ctx.clock(), (peer) => ctx.stillDelete(peer), batch)])];
       for (const app of ctx.apps) {
         if (!app.purgeServer) continue;
         for (;;) {
-          const answer = await batch((executor) => app.purgeServer!(serverId, { executor, limit: APP_BATCH, mode: "delete", keepChannelIds: kept.apps }));
+          const answer = await batch((executor) => app.purgeServer!(serverId, { executor, limit: APP_BATCH, mode: "delete", keepChannelIds: keepForApps }));
           for (const [key, n] of Object.entries(answer.counts)) add(`app_${snake(app.id)}_${snake(key)}`, n);
           if (!answer.remaining) break;
         }
@@ -432,7 +483,16 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
     }
 
     if (state === "channels") {
-      const blocked = await purgeChannels(ctx, serverId, kept, batch, add);
+      // The joints no one else keeps alive first, while the server's own copy still finds them (purgeOrphanedJoints).
+      const blockedJoints: NonNullable<ClosedServerPurgeServerResult["blockedJoints"]> = [];
+      const jointsBlocked = await purgeOrphanedJoints(ctx, serverId, kept, batch, add, blockedJoints);
+      if (blockedJoints.length > 0) {
+        result.blockedJoints = blockedJoints;
+        const [closed] = await batch((tx) => tx.select({ deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, serverId)));
+        const due = (closed?.deletedAt?.getTime() ?? ctx.clock().getTime()) + CLOSED_SERVER_PURGE_AFTER_MS;
+        result.heldDaysPastCutoff = Math.max(0, Math.floor((ctx.clock().getTime() - due) / DAY_MS));
+      }
+      const blocked = await purgeChannels(ctx, serverId, kept, batch, add) || jointsBlocked;
       if (blocked) {
         state = "blocked";
         await batch((tx) => tx.update(servers).set({
@@ -547,7 +607,8 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
     if (error instanceof LeaseCheckFailed) {
       result.outcome = error.outcome;
       if (error.outcome === "not_eligible") {
-        // Reopened (or closed again less than 30 days ago): its progress goes, so a later close starts again from the apps.
+        // No longer eligible (defensive: a closed server is never reopened, close_server being the only writer of
+        // servers.deleted_at): its progress goes, so a later purge starts again from the apps.
         result.state = null;
         await settle("clear the progress of", () => ctx.writer.update(servers)
           .set({ purgeState: null, purgeLeaseUntil: null, purgeLeaseToken: null })
@@ -603,8 +664,9 @@ async function claim(ctx: ClosedServerPurgeRunContext, serverId: ServerId, token
       ))
       .for("no key update", { skipLocked: true });
     if (!free) return null;
-    // A new purge starts with the apps; a blocked one goes back to its channels.
-    const state: ClosedServerPurgeState = free.state === null ? "apps" : free.state === "blocked" ? "channels" : free.state;
+    // A new purge starts with the apps, and so does a blocked one: what step 1 kept for a joint that blocked it may
+    // be the purge's now (another member's purge deleted the joint meanwhile; the apps step is idempotent).
+    const state: ClosedServerPurgeState = free.state === null || free.state === "blocked" ? "apps" : free.state;
     await tx.update(servers).set({
       purgeState: state,
       purgeLeaseUntil: new Date(now.getTime() + PURGE_LEASE_MS),
@@ -672,6 +734,205 @@ async function purgeChannels(ctx: ClosedServerPurgeRunContext, serverId: ServerI
 
 type ChannelOutcome = "deleted" | "guest" | "conversion" | "fk" | "child";
 
+/** A joint's last transaction found a channel it could not delete: rolled back, the joint is left (blocked). */
+class JointNotFinished extends Error {
+  constructor(readonly outcome: ChannelOutcome | "more" | "drained") {
+    super(`joint not finished: ${outcome}`);
+  }
+}
+
+/**
+ * Step 2, before the server's own channels: the joints no other server keeps
+ * alive (KeptChannels.orphanedJoints, jointKeptAliveSql), each deleted as a
+ * whole wherever its channels are (the canonical channel and its threads and
+ * task conversations on the joint storage server, every member's copies),
+ * channel by channel with purgeChannel, under this server's lease, batches
+ * and message cap. Read again before each joint's deletes (stillOrphaned)
+ * and under the joint row's lock in its last transaction. Resumable: the
+ * server's own projection row, by which orphanedJointsOf finds the joint, goes
+ * last, in the same transaction as the canonical channel (JointDeletion's
+ * order). The other members already purged first lose their Artifacts homed
+ * in the joint (their apps' purgeServer, told everything they keep but the
+ * joint), as this server's apps step did with its own. True when a joint was
+ * left (blocked).
+ */
+async function purgeOrphanedJoints(
+  ctx: ClosedServerPurgeRunContext,
+  serverId: ServerId,
+  kept: KeptChannels,
+  batch: Batch,
+  add: Add,
+  blockedJoints: NonNullable<ClosedServerPurgeServerResult["blockedJoints"]>,
+): Promise<boolean> {
+  let blocked = false;
+  for (const joint of kept.orphanedJoints) {
+    // The closed members not yet purged, and which of them the flag gives `delete` (ctx.stillDelete), read before
+    // the plan's transaction; one that turned up since (closed past its 30 days meanwhile) holds the joint.
+    const peers = await batch((tx) => closedPeersOf(tx, joint.jointId, serverId, ctx.clock()));
+    const peersDeleting = new Set<ServerId>();
+    for (const peer of peers) if (await ctx.stillDelete(peer)) peersDeleting.add(peer);
+    const plan = await batch(async (tx) => {
+      // Serialized with an invite's accept and an external connect, which take it before adding a projection (jointLifecycleLock.ts).
+      await lockJointLifecycle(tx, joint.jointId);
+      if (!(await stillOrphaned(tx, joint.jointId, serverId, ctx.clock()))) return null;
+      const planned = await jointDeletionOf(tx, joint, serverId, ctx.clock());
+      const heldPeers = planned.closedPeers.filter((peer) => !peersDeleting.has(peer));
+      // A channel an open server still sees, or a closed member the flag holds: nothing of the joint is touched, invites included.
+      if (planned.liveCopies.length === 0 && heldPeers.length === 0) await cancelJointInvites(tx, planned, add);
+      return { ...planned, heldPeers };
+    });
+    if (!plan) {
+      add("joints_kept", 1);
+      continue;
+    }
+    if (plan.liveCopies.length > 0) {
+      const byServer = new Map<ServerId, number>();
+      for (const copy of plan.liveCopies) byServer.set(copy.serverId, (byServer.get(copy.serverId) ?? 0) + 1);
+      blockedJoints.push({ jointId: joint.jointId, reason: "live_copy", servers: [...byServer].map(([blocker, channels]) => ({ serverId: blocker, channels })) });
+      blocked = true;
+      add("joints_blocked", 1);
+      add("joints_blocked_live_copy", 1);
+      add("joint_live_copies", plan.liveCopies.length);
+      continue;
+    }
+    if (plan.heldPeers.length > 0) {
+      blockedJoints.push({ jointId: joint.jointId, reason: "closed_peer_held", servers: plan.heldPeers.map((peer) => ({ serverId: peer, channels: 0 })) });
+      blocked = true;
+      add("joints_blocked", 1);
+      add("joints_blocked_closed_peer", 1);
+      continue;
+    }
+    // This server's own app objects homed in the joint first (its apps step kept them while the joint was blocked,
+    // keptChannelsOf), then the other members' already purged, whose purge will not visit them again. Each told
+    // what it keeps by the apps step's own rule, the joints a held closed member blocks included (heldJointChannels;
+    // Tenny, #55 f6b428d6: else deleting J1 would take what of the server is homed in a still-held J2), less this
+    // joint. Accepted residue: a peer's flag turned from `delete` between the apps step and the joint step's plan
+    // leaves the joint whole with the objects already gone; only a person changing the flag opens that window.
+    for (const peer of [serverId, ...plan.purgedPeers]) {
+      const peerKept = await batch((tx) => keptChannelsOf(tx, peer, ctx.clock()));
+      const peerHeld = await heldJointChannels(peer, peerKept, ctx.clock(), (other) => ctx.stillDelete(other), batch);
+      for (const app of ctx.apps) {
+        if (!app.purgeServer) continue;
+        for (;;) {
+          const answer = await batch(async (executor) => {
+            const keep = [...new Set([...(await keptChannelsOf(executor, peer, ctx.clock())).apps, ...peerHeld])].filter((id) => !plan.all.has(id));
+            return app.purgeServer!(peer, { executor, limit: APP_BATCH, mode: "delete", keepChannelIds: keep });
+          });
+          for (const [key, n] of Object.entries(answer.counts)) add(`joint_peer_app_${snake(app.id)}_${snake(key)}`, n);
+          if (!answer.remaining) break;
+        }
+      }
+    }
+    let left = false;
+    for (const channelId of [...plan.children, ...plan.peerCopies]) {
+      const outcome = await purgeChannel(ctx, channelId, batch, add);
+      if (outcome !== "deleted") {
+        left = true;
+        add(`joint_channels_blocked_${outcome}`, 1);
+      }
+    }
+    const last = [...(plan.ownCopy ? [plan.ownCopy] : []), plan.canonicalChannelId];
+    if (!left) {
+      for (const channelId of last) {
+        const outcome = await purgeChannel(ctx, channelId, batch, add, { keepRow: true });
+        if (outcome !== "drained") {
+          left = true;
+          add(`joint_channels_blocked_${outcome}`, 1);
+        }
+      }
+    }
+    if (!left) {
+      try {
+        const finished = await batch(async (tx) => {
+          await tx.execute(sql`SELECT id FROM joint_channels WHERE id = ${joint.jointId}::uuid FOR UPDATE`);
+          if (!(await stillOrphaned(tx, joint.jointId, serverId, ctx.clock()))) return false;
+          for (const channelId of last) {
+            const outcome = await finishChannel(tx, channelId, add);
+            if (outcome !== "deleted") throw new JointNotFinished(outcome);
+          }
+          return true;
+        });
+        add(finished ? "joints_deleted" : "joints_kept", 1);
+      } catch (error) {
+        if (error instanceof JointNotFinished) add(`joint_channels_blocked_${error.outcome}`, 1);
+        else if (sqlstateOf(error) === FOREIGN_KEY_VIOLATION) add("joint_channels_blocked_fk", 1);
+        else throw error;
+        left = true;
+      }
+    }
+    if (left) {
+      blocked = true;
+      add("joints_blocked", 1);
+    }
+  }
+  return blocked;
+}
+
+/**
+ * The channels of each orphaned joint (KeptChannels.orphanedJoints) a closed
+ * member not yet purged holds: one the flag (`isDelete`) does not give
+ * `delete` (JointDeletion.closedPeers; v1.64.0 static review L7). The joint
+ * step leaves such a joint whole, so the apps step and the count keep what
+ * of the server is homed in it, as keptChannelsOf keeps a joint an open
+ * server still sees (L6). Here, not in keptChannelsOf, which reads no flag.
+ * `read`: the caller's batch or read-only transaction.
+ */
+export async function heldJointChannels(
+  serverId: ServerId,
+  kept: KeptChannels,
+  now: Date,
+  isDelete: (peer: ServerId) => Promise<boolean>,
+  read: <T>(work: (tx: DatabaseExecutor) => Promise<T>) => Promise<T>,
+): Promise<string[]> {
+  if (kept.orphanedJoints.length === 0) return [];
+  const appsKept = new Set(kept.apps);
+  const joints = await read((tx) => orphanedJointChannelsOf(tx, kept.orphanedJoints, serverId));
+  const held: string[] = [];
+  for (const joint of joints) {
+    // A joint an open server still sees is in kept.apps already.
+    if ([...joint.all].every((id) => appsKept.has(id))) continue;
+    const peers = await read((tx) => closedPeersOf(tx, joint.jointId, serverId, now));
+    for (const peer of peers) {
+      if (await isDelete(peer)) continue;
+      held.push(...joint.all);
+      break;
+    }
+  }
+  return held;
+}
+
+/**
+ * The plan step of an orphaned joint, before anything of it is drained: its
+ * open invites end, so no live server accepts an old one into a joint being
+ * emptied (Archer, #55 review 1). The joint's own invites
+ * (joint_channel_invites, of it and of its threads and task conversations)
+ * go `revoked`, as nothing else would end them (acceptJointChannelInvite only
+ * expires one on use); each of its channels' external invites
+ * (channel_external_invites: emailed, server-connect and self_connect ones)
+ * as an archive ends them (revokeOpenInvitesForArchivedChannel: their pending
+ * approval requests cancelled; one whose conversion is still running is left,
+ * and its channel then blocks as `conversion`). Under the joint's lifecycle
+ * lock, which an accept takes too. Nobody revoked them: no actor recorded.
+ * Each revoked invite's invitee is pinged (joint-invites list) after commit.
+ */
+async function cancelJointInvites(tx: DatabaseExecutor, plan: JointDeletion, add: Add): Promise<void> {
+  const channelIds = [...plan.all];
+  const revoked = rowsOf<{ toServerId: string; invitedUserId: string }>(await tx.execute(sql`
+    UPDATE joint_channel_invites SET status = 'revoked'
+     WHERE status = 'pending'
+       AND joint_channel_id IN (SELECT id FROM joint_channels WHERE id = ${plan.jointId}::uuid OR canonical_channel_id = ANY(${uuidArray(channelIds)}))
+    RETURNING to_server_id::text AS "toServerId", invited_user_id::text AS "invitedUserId"`));
+  add("joint_invites_revoked", revoked.length);
+  // The invitees' servers are live ones: their open invite lists drop the revoked invites (sent after the commit).
+  announceJointInvitesChanged(revoked);
+  const withOpen = await tx.selectDistinct({ id: channelExternalInvites.channelId }).from(channelExternalInvites)
+    .where(and(inArray(channelExternalInvites.channelId, channelIds), inArray(channelExternalInvites.status, [...OPEN_EXTERNAL_INVITE_STATUSES])))
+    .orderBy(channelExternalInvites.channelId);
+  // As channelService's archive does: a dynamic import (externalInviteService reaches back into the channel services).
+  const { revokeOpenInvitesForArchivedChannel } = await import("./externalInviteService");
+  for (const channel of withOpen) add("joint_external_invites_revoked", await revokeOpenInvitesForArchivedChannel(tx, channel.id, null));
+}
+
 /** A conversion job not yet done or canceled: the start's and the connect's active set (failed is still the channel's, to retry or cancel). */
 const CONVERSION_UNDER_WAY = ["pending", "running", "failed"] as const;
 
@@ -707,7 +968,11 @@ async function conversionUnderWay(tx: DatabaseExecutor, channelId: string): Prom
   return Boolean(job);
 }
 
-async function purgeChannel(ctx: ClosedServerPurgeRunContext, channelId: string, batch: Batch, add: Add): Promise<ChannelOutcome> {
+/**
+ * `keepRow`: everything but the channel row itself ("drained"); the joint
+ * step deletes the row in its last transaction (purgeOrphanedJoints).
+ */
+async function purgeChannel(ctx: ClosedServerPurgeRunContext, channelId: string, batch: Batch, add: Add, options: { keepRow?: boolean } = {}): Promise<ChannelOutcome | "drained"> {
   // A Guest's channel: not cleared by this version (header).
   const blocker = await batch(async (tx) => {
     const [guest] = await tx.select({ userId: serverMembers.userId }).from(serverMembers)
@@ -743,7 +1008,7 @@ async function purgeChannel(ctx: ClosedServerPurgeRunContext, channelId: string,
         if (n < size) break;
       }
       // "more": attachments (or a late message) are left; every pass goes through the run's guards.
-      const done = await batch((tx) => finishChannel(tx, channelId, add));
+      const done = await batch((tx) => finishChannel(tx, channelId, add, options));
       if (done !== "more") return done;
     }
   } catch (error) {
@@ -798,7 +1063,7 @@ async function deleteMessageBatch(tx: DatabaseExecutor, channelId: string, size:
 }
 
 /** Once a channel's messages are gone: its other rows, then the row itself. "more" when attachments are left for another batch. */
-async function finishChannel(tx: DatabaseExecutor, channelId: string, add: Add): Promise<ChannelOutcome | "more"> {
+async function finishChannel(tx: DatabaseExecutor, channelId: string, add: Add, options: { keepRow?: boolean } = {}): Promise<ChannelOutcome | "more" | "drained"> {
   if (await conversionUnderWay(tx, channelId)) return "conversion";
   const rest = await tx.select({ id: attachments.id, objectId: attachments.objectId }).from(attachments)
     .where(or(eq(attachments.channelId, channelId), eq(attachments.pendingChannelId, channelId)))
@@ -825,6 +1090,7 @@ async function finishChannel(tx: DatabaseExecutor, channelId: string, add: Add):
   await tx.delete(agentLounges).where(eq(agentLounges.channelId, channelId));
   await tx.delete(channelServerConnectRequests).where(eq(channelServerConnectRequests.channelId, channelId));
   await tx.delete(channelExternalInvites).where(eq(channelExternalInvites.channelId, channelId));
+  if (options.keepRow) return "drained";
   const deleted = await tx.delete(channels).where(eq(channels.id, channelId)).returning({ id: channels.id });
   add("channels_deleted", deleted.length);
   return "deleted";

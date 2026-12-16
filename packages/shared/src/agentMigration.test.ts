@@ -11,6 +11,7 @@ import {
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT,
   agentMigrationTransferSummarySchema,
+  agentMigrationSkippedLinksSchema,
   agentMigrationMovedTotals,
 } from "./agentMigration";
 
@@ -134,6 +135,24 @@ test("migration transfer summary: skippedUnreadable is bounded and names no more
     { count: 1, paths: ["a"], extra: true },
   ]) {
     assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, skippedUnreadable }).success, false, JSON.stringify(skippedUnreadable));
+  }
+});
+
+test("migration transfer summary: skippedLinks (a Windows target's, from /arrived) is bounded like skippedUnreadable", () => {
+  const skippedLinks = { count: 3, paths: ["tools/venv/bin/python3", "memory-link"] };
+  assert.deepEqual(agentMigrationSkippedLinksSchema.parse(skippedLinks), skippedLinks);
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse({ ...VALID_SUMMARY, skippedLinks }), { ...VALID_SUMMARY, skippedLinks });
+  for (const invalid of [
+    { count: 0, paths: [] },
+    { count: 1, paths: [] },
+    { count: 1, paths: ["a", "b"] },
+    { count: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT + 1, paths: ["a"] },
+    { count: 30, paths: Array.from({ length: MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS + 1 }, (_, i) => `f${i}`) },
+    { count: 1, paths: [""] },
+    { count: 1, paths: ["a"], extra: true },
+  ]) {
+    assert.equal(agentMigrationSkippedLinksSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, skippedLinks: invalid }).success, false, JSON.stringify(invalid));
   }
 });
 

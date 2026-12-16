@@ -28,7 +28,7 @@ import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql } f
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents } from "../db/schema";
 import { agentCliInboxItemsState, agentCliInboxItemsStates } from "./agentCliInboxItems";
-import { appEventInboxItemTarget, inboxItemsEnabled, inboxItemsLaunch } from "./inboxItemsLaunch";
+import { appEventInboxItemTarget, inboxItemsLaunch } from "./inboxItemsLaunch";
 import { claimQueuedThirdPartyAgentEventForDelivery, listPendingThirdPartyAgentEventMessages, releaseThirdPartyAgentEventDeliveryClaim } from "./oauthService";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
@@ -41,7 +41,7 @@ type CoalescibleEvent = Pick<typeof thirdPartyAgentEvents.$inferSelect,
 
 /** Why an App's `delivery: "inbox"` event can't be held without a wake. */
 export type InboxOnlyDeliveryUnavailable =
-  /** The server has no app inbox items (flag off, or before the launch). */
+  /** The server has no app inbox items (no launch time, or before the launch). */
   | "server"
   /** The agent's CLI said it can't list app inbox items (#proj-apps:#88). */
   | "agent_cli_old"
@@ -51,20 +51,17 @@ export type InboxOnlyDeliveryUnavailable =
 /**
  * Whether an App's `delivery: "inbox"` event (dm:@Remy:#1) can be held in the
  * agent's inbox without a wake: only where it becomes an inbox item the agent
- * lists with `raft inbox check` (inbox items on for the server, an event from
+ * lists with `raft inbox check` (inbox items launched, an event from
  * the launch's app-events start on) and the agent's CLI shows such items
  * (agentCliListsAppInboxItems). Elsewhere one never pushed would never be
  * seen: the caller wakes as usual and says why. Null: it can.
  */
 export async function inboxOnlyDeliveryUnavailable(
-  serverId: string,
   agentId: string,
   appKey: string,
   objectRef: string | null,
   now: Date = new Date(),
 ): Promise<InboxOnlyDeliveryUnavailable | null> {
-  // Decides whether an agent is woken: the flag uncached (an executor), as before the flag cache.
-  if (!await inboxItemsEnabled(serverId, getDb())) return "server";
   const launch = inboxItemsLaunch();
   if (!launch || appEventInboxItemTarget({ createdAt: now, systemApp: null, objectRef }, appKey, launch) === null) return "server";
   const cli = await agentCliInboxItemsState(agentId);
@@ -74,7 +71,7 @@ export async function inboxOnlyDeliveryUnavailable(
 /**
  * inboxOnlyDeliveryUnavailable for many notices of one app at once, read
  * through `executor` (inside the caller's transaction): one inbox-items
- * answer per server and one read of the agents' CLI answers for the batch.
+ * answer and one read of the agents' CLI answers for the batch.
  * One answer per entry, in order.
  */
 export async function inboxOnlyDeliveryUnavailableFor(
@@ -84,10 +81,8 @@ export async function inboxOnlyDeliveryUnavailableFor(
   now: Date = new Date(),
 ): Promise<Array<InboxOnlyDeliveryUnavailable | null>> {
   if (entries.length === 0) return [];
-  const itemsOn = new Map<string, boolean>();
-  for (const serverId of new Set(entries.map((entry) => entry.serverId))) itemsOn.set(serverId, await inboxItemsEnabled(serverId, executor));
   const launch = inboxItemsLaunch();
-  const listed = (entry: (typeof entries)[number]) => itemsOn.get(entry.serverId) === true && launch !== null
+  const listed = (entry: (typeof entries)[number]) => launch !== null
     && appEventInboxItemTarget({ createdAt: now, systemApp: null, objectRef: entry.objectRef }, appKey, launch) !== null;
   const cli = await agentCliInboxItemsStates(entries.filter(listed).map((entry) => entry.agentId), { now, executor });
   return entries.map((entry) => {
@@ -111,8 +106,6 @@ export async function coalesceWakeIntoUnreadItem(
   appKey: string,
   options: { now?: Date; executor?: DatabaseExecutor } = {},
 ): Promise<boolean> {
-  // Decides whether a wake is swallowed (and writes so): the flag uncached, in the caller's transaction when it has one.
-  if (!await inboxItemsEnabled(event.serverId, options.executor ?? getDb())) return false;
   const launch = inboxItemsLaunch();
   if (!launch || appEventInboxItemTarget(event, appKey, launch) === null) return false;
   const db = options.executor ?? getDb();

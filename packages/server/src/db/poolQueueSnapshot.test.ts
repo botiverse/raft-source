@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import pg from "pg";
 import { afterEach, test } from "vitest";
-import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { BasicTracer, MemoryTraceSink, noopTracer } from "@botiverse/raft-shared";
 import type { Request } from "express";
-import { dbPoolCheckoutQueuedTotal } from "../metrics";
+import { dbPoolCheckoutQueuedTotal, dbPoolCheckoutWait } from "../metrics";
 import { requestPoolHolderLabel } from "../middleware/requestObservability";
 import { machineWsPoolHolder } from "../routes/daemon";
 import { trackActiveSpans } from "../tracing/eventLoopStall";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
-import { createPool, instrumentPool, withDbTraceAttributes } from "./index";
+import { createPool, instrumentPool, setDbTracer, withDbTraceAttributes } from "./index";
 import {
   DEFAULT_PG_POOL_QUEUE_SNAPSHOT_INTERVAL_MS,
   fixedPoolHolder,
@@ -330,4 +330,68 @@ test("a dropped checked-out connection is logged under the pool's own name, not 
   const line = errors.find((e) => e.includes("pg client error on a checked-out connection"));
   assert.ok(line, errors.join("\n"));
   assert.ok(line.startsWith("[search] "), line);
+});
+
+
+test("queued primary wait follows the waiter across callback and promise checkout, independent of hold time", async () => {
+  Date.now = () => now;
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  const { pool } = fakePool("primary", 1, 0);
+  dbPoolCheckoutWait.reset();
+  setDbTracer(tracer);
+  try {
+    const holder = await pool.connect();
+    const first = runWithTraceSpan(span, () => pool.query("SELECT 1"), tracer);
+    now += 100;
+    holder.release();
+    await first;
+
+    const other = await pool.connect();
+    const second = runWithTraceSpan(span, () => new Promise<void>((resolve, reject) => {
+      pool.connect((err, _client, release) => {
+        if (err) return reject(err);
+        release();
+        resolve();
+      });
+    }), tracer);
+    now += 101;
+    other.release();
+    await second;
+    const { values } = await dbPoolCheckoutWait.get();
+    assert.equal(values.find(v => v.metricName?.endsWith("_count"))?.value, 2);
+    assert.equal(values.find(v => "le" in v.labels && v.labels.le === 0.1)?.value, 1);
+    const events = sink.getAllLogEvents().filter(e => e.name === "server.db.pool.checkout_wait");
+    assert.equal(events.length, 1);
+    assert.equal(events[0]!.context?.spanId, span.context.spanId);
+    assert.deepEqual(events[0]!.attrs, { pool: "primary", wait_ms: 101, outcome: "acquired" });
+  } finally {
+    setDbTracer(noopTracer);
+    dbPoolCheckoutWait.reset();
+  }
+});
+
+test("failed queued primary acquisition is counted once, other pools are excluded", async () => {
+  const { pool } = fakePool("primary", 1, 0);
+  const { pool: search } = fakePool("search", 1, 0);
+  dbPoolCheckoutWait.reset();
+  try {
+    const client = await search.connect();
+    const pending = search.connect();
+    client.release();
+    (await pending).release();
+    const holder = await pool.connect();
+    pool.options.connectionTimeoutMillis = 10;
+    try {
+      await assert.rejects(pool.connect(), /timeout/i);
+    } finally {
+      holder.release();
+    }
+    const { values } = await dbPoolCheckoutWait.get();
+    const counts = values.filter(v => v.metricName?.endsWith("_count"));
+    assert.deepEqual(counts.map(v => [v.labels.pool, v.value]), [["primary", 1]]);
+  } finally {
+    dbPoolCheckoutWait.reset();
+  }
 });

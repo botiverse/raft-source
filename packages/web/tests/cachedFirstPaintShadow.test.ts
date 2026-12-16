@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import type { DesktopCachedFirstPaintBridge, DesktopCachedFirstPaintKey } from "@botiverse/raft-shared";
 import { createCachedFirstPaint, CACHED_FIRST_PAINT_MAX_AUTH_AGE_MS } from "../src/boot/cachedFirstPaint/shadow";
-import type { CachedBootTarget, CachedFirstPaintDeps, LandedPage } from "../src/boot/cachedFirstPaint/shadow";
+import type { CachedBootTarget, CachedFirstPaintDeps, CachedPaintLateAttrs, LandedPage } from "../src/boot/cachedFirstPaint/shadow";
 import type { CachedFirstPaintStore, CachedMessageRecord, CachedPrincipalRecord, CachedSegmentRecord } from "../src/boot/cachedFirstPaint/store";
 import { useMessageStore } from "../src/store/messageStore";
 
@@ -170,7 +170,18 @@ test("encrypted at rest: rows hold no plaintext body, and the next boot decrypts
   const reader = createCachedFirstPaint(deps(store, bridge, world));
   await reader.boot("conversation", target());
   reader.pageLanded(landed([message(1), message(2, { bodyRevision: "2" }), message(3)]));
-  assert.deepEqual(reader.bootAttrs("latest"), { cached_paint: "shadow_ready", cached_paint_ms: 420, cached_age_bucket: "<1d", cached_diff: "appended" });
+  assert.deepEqual(reader.bootAttrs("latest"), {
+    cached_paint: "shadow_ready",
+    cached_paint_ms: 420,
+    cached_age_bucket: "<1d",
+    cached_diff: "appended",
+    cached_start_ms: 420,
+    cached_key_ms: 0,
+    cached_read_ms: 0,
+    cached_decrypt_ms: 0,
+    cached_build_ms: 0,
+    cached_rows: 2,
+  });
 });
 
 test("the key is imported non-extractable and the bytes main handed over are zeroed", async () => {
@@ -408,4 +419,123 @@ test("flag off (Stable): nothing is read or written, and the database is not eve
   assert.equal(shadow.bootAttrs("latest").cached_paint, "skipped_flag");
   assert.deepEqual(calls, []);
   assert.equal(listed, 0);
+});
+
+/** A clock in ms since navigation start that the test moves, and a store whose page read waits until released. */
+function slowRead(store: CachedFirstPaintStore, clock: { nav: number }) {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const slow: CachedFirstPaintStore = {
+    ...store,
+    async readPage(e, s, p) {
+      await gate;
+      clock.nav += 900;
+      return store.readPage(e, s, p);
+    },
+  };
+  return { slow, release };
+}
+
+test("each read step's duration is on boot timing's fields: key, IndexedDB read, decrypt, build", async () => {
+  const { store } = memoryStore();
+  const { bridge } = fakeBridge();
+  const world = newWorld();
+  await writePage(store, bridge, world, [message(1), message(2)]);
+  const clock = { nav: 100 };
+  const timed: CachedFirstPaintStore = {
+    ...store,
+    async readPage(e, s, p) {
+      clock.nav += 30;
+      return store.readPage(e, s, p);
+    },
+    async authCheckedAt(e, p) {
+      clock.nav += 5;
+      return store.authCheckedAt(e, p);
+    },
+  };
+  const timedBridge: DesktopCachedFirstPaintBridge = {
+    ...bridge,
+    async key(...args) {
+      clock.nav += 70;
+      return bridge.key(...args);
+    },
+  };
+  const reader = createCachedFirstPaint({ ...deps(timed, timedBridge, world), sinceNavigation: () => clock.nav });
+  await reader.boot("conversation", target());
+  const attrs = reader.bootAttrs("latest");
+  assert.equal(attrs.cached_paint, "shadow_ready");
+  assert.deepEqual(
+    [attrs.cached_start_ms, attrs.cached_key_ms, attrs.cached_read_ms, attrs.cached_decrypt_ms, attrs.cached_build_ms, attrs.cached_rows, attrs.cached_paint_ms],
+    [100, 70, 35, 0, 0, 2, 205],
+  );
+});
+
+test("a read still running at the report (shadow_late) is reported once when it settles: when, how late, each step", async () => {
+  const { store } = memoryStore();
+  const { bridge } = fakeBridge();
+  const world = newWorld();
+  await writePage(store, bridge, world, [message(1), message(2)]);
+  const clock = { nav: 100 };
+  const { slow, release } = slowRead(store, clock);
+  const late: CachedPaintLateAttrs[] = [];
+  const reader = createCachedFirstPaint({ ...deps(slow, bridge, world), sinceNavigation: () => clock.nav, reportLate: (attrs) => late.push(attrs) });
+  const booting = reader.boot("conversation", target());
+  reader.pageLanded(landed([message(1), message(2)]));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  clock.nav = 700;
+  const attrs = reader.bootAttrs("latest");
+  assert.equal(attrs.cached_paint, "shadow_late");
+  assert.equal(attrs.cached_paint_ms, null);
+  assert.deepEqual([attrs.cached_start_ms, attrs.cached_key_ms, attrs.cached_read_ms], [100, 0, null], "at the report, the page read was still running");
+  assert.deepEqual(late, [], "nothing until it settles");
+  release();
+  await booting;
+  assert.deepEqual(late, [
+    {
+      cached_paint: "shadow_ready",
+      cached_paint_ms: 1_600,
+      boot_reported_ms: 700,
+      cached_age_bucket: "<1h",
+      cached_start_ms: 100,
+      cached_key_ms: 0,
+      cached_read_ms: 1_500,
+      cached_decrypt_ms: 0,
+      cached_build_ms: 0,
+      cached_rows: 2,
+    },
+  ]);
+  // Still shadow only: nothing is shown, and the late read is reported once.
+  assert.equal(reader.bootAttrs("latest").cached_paint, "shadow_ready");
+  assert.equal(late.length, 1, "once");
+});
+
+test("a late read that settles as a miss says so; an in-time read, a link boot or no report sends no late event", async () => {
+  const world = newWorld();
+  const run = async (options: { kind?: "latest" | "remembered"; corrupt?: boolean; report?: boolean; inTime?: boolean }) => {
+    const { store, messages } = memoryStore();
+    const { bridge } = fakeBridge();
+    await writePage(store, bridge, world, [message(1)]);
+    if (options.corrupt) messages[0]!.seq = 7;
+    const clock = { nav: 100 };
+    const { slow, release } = slowRead(store, clock);
+    const late: CachedPaintLateAttrs[] = [];
+    const reader = createCachedFirstPaint({ ...deps(slow, bridge, world), sinceNavigation: () => clock.nav, reportLate: (attrs) => late.push(attrs) });
+    const booting = reader.boot("conversation", target());
+    if (options.inTime) {
+      release();
+      await booting;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (options.report !== false) reader.bootAttrs(options.kind ?? "latest");
+    release();
+    await booting;
+    return late;
+  };
+  const missed = await run({ corrupt: true });
+  assert.deepEqual(missed.map((attrs) => [attrs.cached_paint, attrs.cached_paint_ms, attrs.boot_reported_ms, attrs.cached_decrypt_ms, attrs.cached_rows]), [["miss_decrypt", 1_000, 100, null, null]]);
+  assert.deepEqual(await run({ inTime: true }), []);
+  assert.deepEqual(await run({ kind: "remembered" }), [], "skipped_link: not a latest-page boot");
+  assert.deepEqual(await run({ report: false }), []);
 });

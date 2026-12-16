@@ -43,12 +43,12 @@ function Panel() {
   return <MachineDetailPanel machine={machine} hideHeader deploymentEnv="production" />;
 }
 
-function renderAs(role: Server["role"]) {
+function renderAs(role: Server["role"], overrides: Partial<Machine> = {}) {
   useAuthStore.setState({ user: { id: "user-viewer" } } as never);
   useServerStore.setState({ current: { ...server, role }, members: [] });
   useAgentStore.setState({ agents: [] });
   useMachineStore.setState({
-    machines: [computer], loading: false, loadStatus: "loaded", loadError: false,
+    machines: [{ ...computer, ...overrides }], loading: false, loadStatus: "loaded", loadError: false,
     computerOperationProgress: {}, loadMachines: async () => {},
   });
   return renderWithIntl(
@@ -221,4 +221,121 @@ test("leaving the page during the wait: the 10 s timer writes nothing", async ()
   await tick(20_000);
   assert.equal(vi.getTimerCount(), 0);
   assert.equal(error.mock.calls.filter((call) => /unmounted|act\(/.test(String(call[0]))).length, 0);
+});
+
+// A CLI upgraded outside Raft (#triage, mobile web): after a complete
+// detection the page still offers Check again in Detected runtimes, to whoever the
+// rescan route lets ask, while the Computer is online. While the detection
+// line shows, its own control is the only one.
+const COMPLETE = { runtimeDetection: { status: "complete" as const, updatedAtMs: 1 } };
+const rescanButton = () => screen.queryByTestId("machine-runtime-rescan");
+
+test("complete detection: Check again stands in Detected runtimes; pressed, the detection line takes over until detection completes", async () => {
+  const post = vi.spyOn(api, "post").mockResolvedValue({ data: { requested: true } } as never);
+  renderAs("admin", COMPLETE);
+  assert.ok(screen.queryByTestId("machine-runtime-detection") === null, "no detection line after a complete detection");
+  assert.equal(rescanButton()!.textContent, "Check again");
+  rescanButton()!.focus();
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(rescans(post), 1);
+  assert.equal(row().textContent, DETECTING);
+  assert.ok(rescanButton() === null, "one control at a time");
+  assert.ok(document.activeElement === row(), "focus follows to the line");
+  push({ status: "pending" });
+  assert.equal(row().textContent, DETECTING);
+  push({ status: "complete" });
+  assert.ok(screen.queryByTestId("machine-runtime-detection") === null);
+  assert.ok(rescanButton() !== null, "pressable again");
+  assert.ok(document.activeElement === rescanButton(), "focus back on Check again");
+});
+
+test("incomplete detection: the line's Retry is the only control, no Check again beside it", () => {
+  renderAs("admin");
+  assert.ok(retry() !== null);
+  assert.ok(rescanButton() === null);
+});
+
+test("complete detection: a failed Check again says why on the detection line; Retry there only where it can help", async () => {
+  const post = vi.spyOn(api, "post").mockRejectedValue(httpError(409));
+  renderAs("admin", COMPLETE);
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(row().textContent, "The Computer is offline, so it can't detect runtimes.");
+  assert.ok(retry() === null);
+  assert.ok(rescanButton() === null);
+  post.mockRejectedValue(httpError(500));
+  push({ status: "complete" });
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(row().textContent, "Checking again didn't work. Try again.Retry");
+  assert.ok(rescanButton() === null, "the line's Retry, not a second control");
+});
+
+test("complete detection: no Check again for a viewer the route refuses, nor on an offline Computer", () => {
+  renderAs("member", COMPLETE);
+  assert.ok(rescanButton() === null);
+  assert.ok(screen.queryByTestId("machine-runtime-detection") === null, "no whom-to-ask line with nothing to fix");
+  cleanup();
+  renderAs("admin", { ...COMPLETE, status: "offline" });
+  assert.ok(rescanButton() === null);
+});
+
+test("a Computer that reports no detection state: the wait running out is done, not a failure", async () => {
+  vi.spyOn(api, "post").mockResolvedValue({ data: { requested: true } } as never);
+  renderAs("admin", { runtimeDetection: undefined });
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(row().textContent, DETECTING);
+  await tick(10_100);
+  assert.ok(screen.queryByTestId("machine-runtime-detection") === null, "no \"Checking again didn't work\"");
+  assert.ok(rescanButton() !== null, "Check again is back, not busy");
+});
+
+test("a Computer that reports no detection state: a refused request still says why", async () => {
+  vi.spyOn(api, "post").mockRejectedValue(httpError(403));
+  renderAs("admin", { runtimeDetection: undefined });
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Ask the Computer's creator, or a server owner or admin, to retry.");
+});
+
+function setStatus(status: "online" | "offline", statusVersion: number) {
+  act(() => { useMachineStore.getState().updateMachineStatus("m1", status, statusVersion); });
+}
+
+test("focus never follows into Check again once the person moved on to another field", async () => {
+  vi.spyOn(api, "post").mockResolvedValue({ data: { requested: true } } as never);
+  renderAs("admin", COMPLETE);
+  const field = document.body.appendChild(document.createElement("input"));
+  try {
+    rescanButton()!.focus();
+    fireEvent.click(rescanButton()!);
+    await tick();
+    assert.ok(document.activeElement === row());
+    field.focus();
+    fireEvent.blur(row(), { relatedTarget: field });
+    push({ status: "pending" });
+    push({ status: "complete" });
+    assert.ok(rescanButton() !== null);
+    assert.ok(document.activeElement === field, "typing is not interrupted");
+  } finally {
+    field.remove();
+  }
+});
+
+test("an older Computer's refused Check again (409) ends once its online status changes: Check again is back, without taking focus", async () => {
+  vi.spyOn(api, "post").mockRejectedValue(httpError(409));
+  renderAs("admin", { runtimeDetection: undefined });
+  rescanButton()!.focus();
+  fireEvent.click(rescanButton()!);
+  await tick();
+  assert.equal(row().textContent, "The Computer is offline, so it can't detect runtimes.");
+  assert.ok(rescanButton() === null);
+  (document.activeElement as HTMLElement | null)?.blur();
+  setStatus("offline", 2);
+  setStatus("online", 3);
+  assert.ok(screen.queryByTestId("machine-runtime-detection") === null, "the failure is over");
+  assert.ok(rescanButton() !== null, "Check again is back");
+  assert.ok(document.activeElement !== rescanButton(), "a press that ended with no control does not take focus later");
 });

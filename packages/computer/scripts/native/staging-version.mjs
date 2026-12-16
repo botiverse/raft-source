@@ -45,11 +45,11 @@
 // together or that tooth goes red.
 
 // Highest official stable Computer release at the time this floor was frozen
-// (source tag computer-v1.61.0, published stable 2026-12-08). Raising the floor is a deliberate release decision; it must
+// (source tag computer-v1.67.0, published stable 2026-12-14). Raising the floor is a deliberate release decision; it must
 // move with the stable line, never ahead of it. The publish workflow's
 // carrier-version closure gate fails closed (STABLE_FLOOR_DRIFT) when this
 // constant lags the highest published stable tag.
-export const STABLE_FLOOR = "1.61.0";
+export const STABLE_FLOOR = "1.67.0";
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 

@@ -34,6 +34,7 @@ const SAME_IN_ZH_CN = new Set([
   "Extra high",
   "Max",
   "Ultra",
+  "Persistent",
 ]);
 
 function copyStrings(form: RuntimeFormV2Definition): string[] {

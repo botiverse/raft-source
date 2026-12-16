@@ -953,6 +953,8 @@ test("Connected Apps gives members the full read surface without management acti
     if (url === "/mcp/apps") return { data: { apps: [] } };
     // The person's own link-preview answers: an installed App's details read them for its switch.
     if (url === "/integrations/link-preview-consents") return { data: { allowed: [], declined: [] } };
+    // Yours' "Needs confirmation" mark reads a self-built App's prompt-text state.
+    if (url === "/integrations/clients/member-visible-client/prompt-text") return { data: { current: null, pending: null, rejected: null, local_confirmed_revision_id: null } };
     throw new Error(`unexpected GET ${url}`);
   }) as typeof api.get;
 
@@ -974,6 +976,7 @@ test("Connected Apps gives members the full read surface without management acti
     "/integrations/clients",
     "/integrations/marketplace",
     "/mcp/apps",
+    "/integrations/clients/member-visible-client/prompt-text",
   ])));
   assert.ok(screen.queryByTestId("connected-apps-built-in-band") === null);
 

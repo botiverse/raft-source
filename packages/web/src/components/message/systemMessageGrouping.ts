@@ -1,4 +1,4 @@
-import { DELEGATED_RECEIPT_KIND } from "@botiverse/raft-shared";
+import { DELEGATED_RECEIPT_KIND, readTaskStatusNotice } from "@botiverse/raft-shared";
 import type { IntlShape } from "react-intl";
 
 import { readTaskAmendFold, taskAmendFoldSummary } from "../task/taskAmendNotice";
@@ -100,6 +100,9 @@ function classifySystemMessage(message: MessageSlice): SystemMessageCategory | n
   if (message.actionMetadata?.kind === DELEGATED_RECEIPT_KIND) return null;
   // Nor does a task handed to someone: its actor's message, with a card.
   if (readTaskHandoffNotice(message)) return null;
+  // A status line is a task update by its structure (shared taskStatusNotice.ts), whatever the
+  // language it reads in; the English patterns below are for lines written without one.
+  if (readTaskStatusNotice(message.actionMetadata)) return "taskUpdate";
   const content = stripLeadingStatusGlyph(message.content);
 
   if (parseTaskSystemEvent(message) || readTaskAmendFold(message)) return "taskUpdate";

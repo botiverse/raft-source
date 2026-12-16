@@ -16,6 +16,7 @@ import type { BrowserTab } from "../src/features/webPreview/browserTabsStore";
 import { attachBrowserViews } from "../src/features/webPreview/browserViews";
 import { resetInstalledApps, useInstalledAppsStore } from "../src/features/webPreview/installedApps";
 import { answerWebLinkChoice, useWebLinkChoiceStore } from "../src/features/webPreview/pageLinkOpener";
+import { openWebPreviewBeside } from "../src/features/webPreview/webPreviewStore";
 import { readWebLinkOpenPreference, writeWebLinkOpenPreference } from "../src/store/webLinkOpenPreference";
 
 const conversation = "c1";
@@ -131,7 +132,8 @@ describe("a link out of a Raft App's tab", () => {
     writeWebLinkOpenPreference("browser");
     const { intents, ask } = await shell();
     ask("https://notes.example.com/n/1");
-    expect(intents).toEqual([{ type: "open", owner: conversation, url: "https://notes.example.com/n/1", app: { origin: "https://notes.example.com" } }]);
+    // The page asked for it (byPage): a tab already on that address loads it again (#proj-workspace:#518).
+    expect(intents).toEqual([{ type: "open", owner: conversation, url: "https://notes.example.com/n/1", app: { origin: "https://notes.example.com" }, byPage: true }]);
     expect(opened).toEqual([]);
   });
 
@@ -152,6 +154,32 @@ describe("a link out of a Raft App's tab", () => {
     ask(OTHER, { outsideApp: false });
     expect(intents).toEqual([{ type: "open-tab", owner: conversation, url: OTHER, background: false, afterTabId: "m1" }]);
     expect(opened).toEqual([]);
+  });
+});
+
+// cs98 (#proj-workspace:#518, Scout's repro): an App's page opened its sign-in page (another installed App's address)
+// twice; the second time the tab already on it came to the front with its old page. An open a tab's page asked for
+// says so (`byPage`), and the shell loads the address again in that tab; an open from Raft's own UI does not.
+describe("cs98: an open a page asked for, of an address a tab already shows", () => {
+  const SIGNIN = "https://dev.hachi.im/signin/raft";
+
+  it("a page's window.open of an installed App's address, twice: both opens say the page asked (byPage), so the shell loads it again", async () => {
+    useInstalledAppsStore.setState({ origins: ["https://app.example.com", "https://dev.hachi.im"] });
+    writeWebLinkOpenPreference("beside");
+    const { intents, ask } = await shell();
+    ask(SIGNIN);
+    ask(SIGNIN);
+    const signIn = { type: "open", owner: conversation, url: SIGNIN, app: { origin: "https://dev.hachi.im" }, byPage: true };
+    expect(intents).toEqual([signIn, signIn]);
+    // One load, the shell's: no navigate sent beside the open.
+    expect(intents.some((intent) => intent.type === "navigate")).toBe(false);
+  });
+
+  it("an open from Raft's own UI (a link in a message to the same address) does not say byPage: the tab only comes to the front", async () => {
+    useInstalledAppsStore.setState({ origins: ["https://app.example.com", "https://dev.hachi.im"] });
+    const { intents } = await shell();
+    expect(openWebPreviewBeside(SIGNIN, null, null, [], true, { app: { origin: "https://dev.hachi.im" }, conversationId: conversation })).toBe(true);
+    expect(intents).toEqual([{ type: "open", owner: conversation, url: SIGNIN, app: { origin: "https://dev.hachi.im" } }]);
   });
 });
 

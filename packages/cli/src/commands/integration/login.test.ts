@@ -12,6 +12,11 @@ import { CliError } from "../../core/errors";
 import type { CliIo } from "../../core/io";
 import { integrationLoginCommand } from "./login";
 import type { RegisteredIntegrationService } from "./_format";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
+
+// Every request to an App's host is checked and pinned: the test hosts resolve to a public address.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 function memoryIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];

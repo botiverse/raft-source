@@ -19,6 +19,7 @@ import { createServer } from "../services/serverService";
 import { PRODUCT_EVENT_SINK_APP_KEY } from "../services/productEventIngest";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
 import { computerConnectElapsedBucket, computerConnectVia } from "../services/computerConnectProgressEvents";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -207,10 +208,16 @@ test("computer_connect_progress: only computer_attach grants; a plain device log
     const person = await seedUser();
     await ticketFor(app, person.bearer, migrate.userCode);
     await events.next(0, "a computer_migrate request described");
-    const login = await startGrant(app, "raft-computer", null);
-    const approved = await resolve(app, person.bearer, login.userCode, true);
-    assert.equal(approved.status, 200, JSON.stringify(approved.body));
-    assert.equal((await post(app, "/api/auth/device/token", { deviceCode: login.deviceCode })).status, 200);
+    // The legacy grantless login, as the rollout switch can turn it back on.
+    __setGrantlessDeviceLoginRefusedForTests(false);
+    try {
+      const login = await startGrant(app, "raft-computer", null);
+      const approved = await resolve(app, person.bearer, login.userCode, true);
+      assert.equal(approved.status, 200, JSON.stringify(approved.body));
+      assert.equal((await post(app, "/api/auth/device/token", { deviceCode: login.deviceCode })).status, 200);
+    } finally {
+      __setGrantlessDeviceLoginRefusedForTests(null);
+    }
     await events.next(0, "a device session login");
   });
 });

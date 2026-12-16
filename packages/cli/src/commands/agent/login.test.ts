@@ -707,7 +707,7 @@ test("login start without --agent asks for an agent_key grant with no agent, and
   const grant = (requests[0]!.body as { grant: Record<string, unknown> }).grant;
   assert.equal(grant.kind, "agent_key");
   assert.equal("agentId" in grant, false);
-  assert.match(result.stdout, /^state: pending_human_action\nLogin started for the profile named after the agent the user picks\./);
+  assert.match(result.stdout, /^state: pending_human_action\nLogin started for the profile saved under the id of the agent the user picks\./);
   assert.match(result.stdout, /Enter code GRNT-CODE, choose the agent the key is for, and approve\./);
   assert.match(result.stdout, new RegExp(`Next: after the user approves, run \`raft agent login wait --server ${serverUrl.replace(/[.]/g, "\\.")} --device-code dev-grant --profile-dir ${profileDir}\` to finish\\.\\n$`));
   // An explicit --profile-slug names the profile and is carried to wait.
@@ -786,7 +786,10 @@ test("a token login and login status still need --agent, and say how to pick it 
     const result = await runLogin(args);
     assert.ok(result.error);
     assert.match(result.stderr, /--agent <agentId> is required here\./);
-    assert.match(result.stderr, /raft agent login start --server https:\/\/raft\.example`: the user picks the agent on the approval page/);
+    // `status` checks a login that exists: its next step names the id, not a new login.
+    assert.match(result.stderr, args[0] === "status"
+      ? /Next action: Pass the agent's id: `raft agent login status --server https:\/\/raft\.example --agent <id>` \(the id is on the agent's External setup card in Raft\)\./
+      : /raft agent login start --server https:\/\/raft\.example`: the user picks the agent on the approval page/);
     assert.doesNotMatch(result.stderr, /raft agent list/);
   }
 });

@@ -20,6 +20,8 @@ import {
   STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION,
   runtimeConfigToLaunchFields,
   sanitizeRuntimeModelUnavailable,
+  sanitizeRuntimeReasoningEffortDetails,
+  declaredOrderReasoningEfforts,
 } from "./index";
 
 test("only declared closed catalogs are static model sources", () => {
@@ -59,13 +61,20 @@ test("declared static model sources carry their daemon verification contract", (
   assert.equal(getStaticRuntimeModelSourceSet("opencode"), undefined);
 });
 
-test("Codex bundled fallback tracks upstream picker order and default (GPT-6.2 Sol first)", () => {
-  // Upstream codex-rs/models-manager/models.json (rust-v0.169.1) priorities:
-  // gpt-6.2-sol 1, gpt-6.2-astra 2, gpt-6.1-terra 3, gpt-6.1-sol 4, gpt-6-astra 5, ...
+test("Codex bundled fallback tracks upstream picker order (GPT-6.3 Astra first); the no-model default stays GPT-6.2 Sol", () => {
+  // Upstream codex-rs/models-manager/models.json (rust-v0.177.3) priorities:
+  // gpt-6.3-astra 1, gpt-6.2-sol 2, gpt-6.2-astra 3, gpt-6.1-terra 4, gpt-6.1-sol 5, ...
+  // GPT-6.3 Astra (listed from Codex CLI 0.177.3) leads now that OAR 0.149.0 suggests
+  // Codex 0.177.3: a Computer with an older CLI gets the upgrade hint (#oar-raft:#112).
+  // An agent created with no model (API, CLI) knows no Computer, so it gets
+  // GPT-6.2 Sol, which every supported Codex runs, not the first entry.
   assert.equal(getDefaultModel("codex"), "gpt-6.2-sol");
-  assert.deepEqual(RUNTIME_MODELS.codex.slice(0, 9).map((model) => model.id), [
+  assert.equal(RUNTIME_MODELS.codex.find((model) => model.id === getDefaultModel("codex"))?.verified, "launchable");
+  assert.deepEqual(RUNTIME_MODELS.codex.slice(0, 11).map((model) => model.id), [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.1-terra",
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-sol",
@@ -78,6 +87,20 @@ test("Codex bundled fallback tracks upstream picker order and default (GPT-6.2 S
   assert.deepEqual(byId("gpt-6.2-sol"), {
     id: "gpt-6.2-sol",
     label: "GPT-6.2 Sol",
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultReasoningEffort: "low",
+    verified: "launchable",
+  });
+  assert.deepEqual(byId("gpt-6.3-astra"), {
+    id: "gpt-6.3-astra",
+    label: "GPT-6.3 Astra",
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    defaultReasoningEffort: "low",
+    verified: "launchable",
+  });
+  assert.deepEqual(byId("gpt-6.1-terra"), {
+    id: "gpt-6.1-terra",
+    label: "GPT-6.1 Terra",
     supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     defaultReasoningEffort: "low",
     verified: "launchable",
@@ -277,6 +300,27 @@ test("runtime-reported unavailable models are validated, de-duplicated and lengt
   assert.ok(entries[0]!.reason.startsWith("why x") && entries[0]!.reason.length <= 200);
   assert.equal(entries[1]!.reason, "");
   assert.equal(sanitizeRuntimeModelUnavailable(Array.from({ length: 80 }, (_, i) => ({ id: `m${i}`, label: "", reason: "" })))!.length, 50);
+});
+
+test("runtime-reported reasoning level copy is validated, filtered to the levels, de-duplicated and bounded (#oar-raft:#117)", () => {
+  assert.equal(sanitizeRuntimeReasoningEffortDetails(undefined), undefined);
+  assert.equal(sanitizeRuntimeReasoningEffortDetails([{ id: "low" }, null, "x", { id: "Bad Id", label: "Bad" }]), undefined);
+  const details = sanitizeRuntimeReasoningEffortDetails([
+    { id: "turbo", label: " Turbo\u202e\n mode ", description: `Fast ${"x".repeat(500)}` },
+    { id: "turbo", label: "dup" },
+    { id: "high", description: "Deeper", label: 7 },
+    { id: "ghost", label: "Not listed" },
+  ], ["high", "turbo"])!;
+  assert.deepEqual(details.map((detail) => detail.id), ["turbo", "high"]);
+  assert.equal(details[0]!.label, "Turbo mode");
+  assert.ok(details[0]!.description!.startsWith("Fast x") && details[0]!.description!.length <= 200);
+  assert.deepEqual(details[1], { id: "high", description: "Deeper" });
+  assert.equal(sanitizeRuntimeReasoningEffortDetails(Array.from({ length: 80 }, (_, i) => ({ id: `l${i}`, label: "L" })))!.length, 32);
+});
+
+test("a live Codex list's levels keep their declared order; unknown ids only where they pass through (#oar-raft:#117)", () => {
+  assert.deepEqual(declaredOrderReasoningEfforts("codex", ["high", "persistent", "turbo", "low", "high", "off", "Bad Id", 7]), ["high", "persistent", "turbo", "low"]);
+  assert.deepEqual(declaredOrderReasoningEfforts("grok", ["high", "turbo", "low"]), ["high", "low"]);
 });
 
 test("Antigravity has no bundled models: a model only the Computer lists is left to its live list", () => {

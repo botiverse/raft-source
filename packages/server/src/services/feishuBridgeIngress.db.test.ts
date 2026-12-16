@@ -285,8 +285,10 @@ test("signed path refusals in 2.2 order: bad timestamp or signature 401, then de
   const s = await paired(seed, db);
   const event = () => message(s.sender);
   const now = Math.floor(Date.now() / 1000);
+  // The handler's clock stays at `now`: on the real one, a second passing before the check makes now + 301 valid.
+  const handler = s.build({ nowMs: () => now * 1000 });
   const expect = async (label: string, request: FeishuCallbackRequest, status: number, outcome: string) => {
-    const result = await s.handler(request);
+    const result = await handler(request);
     assert.deepEqual([result.status, result.outcome], [status, outcome], label);
   };
   await expect("old timestamp", s.sender.request(event(), { timestamp: now - 301 }), 401, "timestamp_invalid");

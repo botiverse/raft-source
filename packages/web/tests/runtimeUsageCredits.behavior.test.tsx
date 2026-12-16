@@ -72,14 +72,23 @@ test("the runtime chip's warning: none for a full window on credits; still for n
   assert.equal(usageAccountNeedsAttention({ ...unreadable, windows: [...unreadable.windows, { id: "w_x", label: "Other", status: "parse_unavailable" }] }), true);
 });
 
-test("the credits beside the account: a formatted balance, unlimited, none; nothing when unknown", () => {
-  const text = (credits: Account["credits"]) => usageCreditsText(credits, intl.formatMessage);
+test("the credits beside the account: a balance rounded to a whole number and grouped, a fraction to two digits, unlimited, none; nothing when unknown", () => {
+  const text = (credits: Account["credits"], locale = "en") => usageCreditsText(credits, intl.formatMessage, locale);
   assert.equal(text(ON_CREDITS), "30,784 credits");
   assert.equal(text({ available: true, balance: "1" }), "1 credit");
-  assert.equal(text({ available: true, balance: "12.5" }), "12.5 credits");
-  assert.equal(text({ available: true, balance: "0.0004" }), "0.0004 credits", "a fraction is never rounded away");
+  assert.equal(text({ available: true, balance: "62495.5163125000" }), "62,496 credits", "rounded as the Codex CLI rounds it (#triage:#829)");
+  assert.equal(text({ available: true, balance: "12.4999" }), "12 credits");
+  assert.equal(text({ available: true, balance: "1.49" }), "1 credit");
+  assert.equal(text({ available: true, balance: "1.5" }), "2 credits");
+  assert.equal(text({ available: true, balance: "0.5163" }), "0.51 credits");
+  assert.equal(text({ available: true, balance: "0.599" }), "0.59 credits", "the second digit is cut, not rounded");
+  assert.equal(text({ available: true, balance: "0.5" }), "0.5 credits");
+  assert.equal(text({ available: true, balance: "0.000409" }), "0.0004 credits", "a fraction is never rounded away");
+  assert.equal(text({ available: true, balance: "0.0000" }), "0 credits");
+  assert.equal(text({ available: true, balance: "0.5163" }, "de"), "0,51 credits", "the decimal mark follows the interface language");
   assert.equal(text({ available: true, balance: "12345678901234567890" }), "12345678901234567890 credits", "past 15 digits a whole balance is shown as written");
   assert.equal(text({ available: true, balance: "1,234.5" }), "1,234.5 credits", "a balance that is not a plain number is shown as written");
+  assert.equal(text({ available: true, balance: "-30784" }), "-30784 credits", "a negative balance is shown as written");
   assert.equal(text({ available: true, unlimited: true }), "Unlimited credits");
   assert.equal(text({ available: true }), "Credits available");
   assert.equal(text({ available: false, balance: "0" }), "No credits left");

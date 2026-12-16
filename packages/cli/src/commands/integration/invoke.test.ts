@@ -487,7 +487,7 @@ function writeStoredV1Session(profileDir: string, cookiePath = "/"): void {
   );
 }
 
-function writeStoredV0Session(profileDir: string, host: string): void {
+function writeStoredV0Session(profileDir: string, host: string, returnUrl = "https://pr-diff-viewer.botiverse.workers.dev/login/raft/callback"): void {
   const integrationsDir = path.join(profileDir, "integrations");
   fs.mkdirSync(integrationsDir, { recursive: true });
   fs.writeFileSync(
@@ -495,7 +495,7 @@ function writeStoredV0Session(profileDir: string, host: string): void {
     JSON.stringify({
       serviceId: "svc-1",
       clientId: "pr-diff-viewer-3c05bd",
-      returnUrl: "https://pr-diff-viewer.botiverse.workers.dev/login/raft/callback",
+      returnUrl,
       cookies: [{
         pair: "legacy-session=proxy-secret",
         host,
@@ -712,6 +712,39 @@ test("integration invoke sends feedback-admin id in URL and param content in POS
     },
   ]);
   assert.match(stdout.join(""), /Action invoked: add_feedback_note/);
+});
+
+test("integration invoke on an origin with a private-network grant: manifest, login callback and action all go to a checked, pinned address", async () => {
+  const granted = {
+    ...feedbackAdminService(),
+    privateNetworkAccess: { origin: "https://feedback-admin.botiverse.workers.dev", addressRanges: ["100.64.0.0/10"] },
+  };
+  const args = [
+    "integration", "invoke", "--service", "slock-feedback-admin-58bdf6", "--action", "add_feedback_note",
+    "--param", "id=d3d2c6e1-b355-4bb5-aed2-a565bc775d2f", "--param", "content=test note",
+  ];
+  setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+  const { io, stdout } = memoryIo();
+  await withFeedbackAdminFetch(async (fetchCalls) => {
+    await parseCommand(args, { io, requests: [], service: granted });
+    assert.equal(fetchCalls.length, 3);
+    for (const call of fetchCalls) {
+      assert.ok((call.init as { dispatcher?: unknown } | undefined)?.dispatcher, `pinned: ${call.url}`);
+      assert.equal(call.init?.redirect, "manual", call.url);
+    }
+  });
+  assert.match(stdout.join(""), /Action invoked: add_feedback_note/);
+
+  // An answer outside the granted ranges: refused before any request, with the grant's next step.
+  setManifestAddressLookupForTests(async () => [{ address: "10.0.0.5", family: 4 }]);
+  const refused = memoryIo();
+  await withFeedbackAdminFetch(async (fetchCalls) => {
+    await assert.rejects(() => parseCommand(args, { io: refused.io, requests: [], service: granted }), /CliExit\(1\)/);
+    assert.equal(fetchCalls.length, 0);
+    const stderr = refused.stderr.join("");
+    assert.match(stderr, /resolves to 10\.0\.0\.5, which is neither public nor inside the private address ranges/);
+    assert.match(stderr, /server owner or admin to check the address ranges/);
+  });
 });
 
 test("integration invoke sends feedback-admin id in URL and data-json content in POST body", async () => {
@@ -4004,15 +4037,20 @@ test("legacy action execution reaches a proxy-only target and preserves a direct
     baseUrl: string;
     cookieHost: string;
     env: NodeJS.ProcessEnv;
+    /**
+     * The return URL set in Raft, for a listing that allows a local demo (an App never published, a
+     * self-hosted Computer); a local-demo action base must be on its origin (or the manifest URL's).
+     */
+    returnUrl?: string;
   }) => {
     const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "raft-integration-action-proxy-"));
-    writeStoredV0Session(profileDir, input.cookieHost);
+    writeStoredV0Session(profileDir, input.cookieHost, input.returnUrl);
     currentManifest = manifest();
     currentManifest.execution = { mode: "http_api", base_url: input.baseUrl };
     currentManifest.app_origin = input.baseUrl;
     const { io, stdout } = memoryIo();
     await integrationInvokeCommand.handler(
-      commandContext({ io, profileDir, env: input.env }),
+      commandContext({ io, profileDir, env: input.env, ...(input.returnUrl ? { service: service({ returnUrl: input.returnUrl, localDemoAllowed: true }) } : {}) }),
       undefined,
       undefined,
       {
@@ -4037,6 +4075,7 @@ test("legacy action execution reaches a proxy-only target and preserves a direct
       baseUrl: `http://127.0.0.1:${originPort}`,
       cookieHost: "127.0.0.1",
       env: {},
+      returnUrl: `http://127.0.0.1:${originPort}/login/raft/callback`,
     });
     assert.equal(proxyConnects, proxyConnectsBeforeDirect, "the direct action must not use the proxy");
   } finally {

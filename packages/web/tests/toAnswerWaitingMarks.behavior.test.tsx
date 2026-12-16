@@ -1,14 +1,11 @@
 /**
- * "Waiting on you" outside the To answer filter (#raft-architecture:#65, artin's v13), behind
- * to_answer_list:
- * - Activity's head: "x unread · x to answer" whatever the filter (no "x in progress" count, flag
- *   or not: artin), the last part
- *   gone at 0; "x unread" and "x to answer" choose those filters. Flag off: the line as before,
- *   nothing to press.
+ * "Waiting on you" outside the To answer filter (#raft-architecture:#65, artin's v13):
+ * - Activity's head: "x unread · x to answer" whatever the filter (no "x in progress" count:
+ *   artin), the last part gone at 0; "x unread" and "x to answer" choose those filters.
  * - A row whose conversation has cards waiting carries the tag ("Needs your answer", "2 need your
  *   answer"); it goes the moment the card ends.
- * - The same counts mark a thread's summary in the channel, a task's card, and the sidebar channel
- *   (a square light, named for screen readers).
+ * - The same counts mark a thread's summary in the channel and a task's card. The sidebar channel
+ *   row shows no mark (#triage:#834).
  */
 // DOM nodes never go to node:assert as values (tests/assertionNullCompareGuard.test.ts).
 import "./helpers/domSetup";
@@ -17,7 +14,6 @@ import assert from "node:assert/strict";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { vi } from "vitest";
-import { TO_ANSWER_LIST_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { ToAnswerItem } from "@botiverse/raft-shared";
 
 vi.mock("../src/api/socket", async (importOriginal) => {
@@ -39,7 +35,7 @@ const { DEFAULT_SIDEBAR_ORDER } = await import("../src/store/events/serverEvents
 const { cancelInboxBackgroundRefresh, useInboxStore } = await import("../src/store/inboxStore");
 import type { InboxItem } from "../src/store/inboxStore";
 const { useServerStore } = await import("../src/store/serverStore");
-const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { TO_ANSWER_ENDED_LINGER_MS, applyToAnswerChanged, resetToAnswerStore, useToAnswerStore } = await import("../src/store/toAnswerStore");
 import type { Task } from "../src/store/taskStore";
 const { TestIntlProvider } = await import("./helpers/intl");
@@ -167,8 +163,7 @@ const rowOf = (channel: Channel) => {
 };
 const tagIn = (root: ParentNode, testId: string) => root.querySelector(`[data-testid="${testId}"]`)?.textContent ?? null;
 
-test("flag on: the head goes on with the cards to answer; the row with a card carries the tag", async () => {
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, true);
+test("the head goes on with the cards to answer; the row with a card carries the tag", async () => {
   toAnswerItems = [card("q1", IN_DESIGN), card("q2", IN_THREAD), card("q3", IN_TASK)];
   await renderInbox();
   assert.equal(headText().includes("4 unread · 3 to answer"), true, headText());
@@ -182,7 +177,6 @@ test("flag on: the head goes on with the cards to answer; the row with a card ca
 });
 
 test("the card ending takes the tag away at once, and the head's count down; at 0 the part goes", async () => {
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, true);
   toAnswerItems = [card("q1", IN_DESIGN)];
   await renderInbox();
   assert.equal(tagIn(rowOf(CHANNEL), "conversation-card-waiting-on-you"), "Needs your answer");
@@ -197,7 +191,6 @@ test("the card ending takes the tag away at once, and the head's count down; at 
 });
 
 test("x unread and x to answer choose their filters; the press is theirs", async () => {
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, true);
   toAnswerItems = [card("q1", IN_DESIGN), card("q2", IN_THREAD)];
   await renderInbox();
   const toAnswer = screen.getByTestId("inbox-header-count-toAnswer");
@@ -212,17 +205,6 @@ test("x unread and x to answer choose their filters; the press is theirs", async
   await act(async () => fireEvent.click(unread));
   assert.equal(useInboxStore.getState().filter, "unread");
   assert.equal(useToAnswerStore.getState().chosen, false);
-});
-
-test("flag off: the head is as before, with nothing to press, and no tag, though a list was once read", async () => {
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, false);
-  useToAnswerStore.setState({ serverId: SERVER_ID, items: [card("q1", IN_DESIGN)], count: 1, status: "loaded", ended: {} });
-  await renderInbox();
-  assert.equal(headText().includes("4 unread"), true, headText());
-  assert.equal(headText().includes("in progress"), false, "the in-progress count is gone with the flag off too");
-  assert.equal(headText().includes("to answer"), false);
-  assert.ok(screen.queryByTestId("inbox-header-count-unread") === null);
-  assert.equal(tagIn(rowOf(CHANNEL), "conversation-card-waiting-on-you"), null);
 });
 
 function seedList(items: ToAnswerItem[]) {
@@ -280,47 +262,42 @@ test("a task's card (list, board, channel) carries the tag of its own conversati
   assert.ok(screen.queryByTestId("message-task-chip-waiting-on-you") === null);
 });
 
-test("a Joint channel (#triage:#800): the task's card matches by the canonical id the item names, the sidebar by the thread's local parent", () => {
+test("a Joint channel (#triage:#800): the task's card matches by the canonical id the item names", () => {
   // As a participant Server sends them: the local face's id, its canonical id, and (a thread) its local parent and parent message.
   const jointTask = { id: "task-conv-local", type: "task", name: "task-7", parent: IN_DESIGN, canonicalId: "task-conv-canonical" };
   const jointThread = { id: "joint-thread-local", type: "thread", name: "thread-abc", parent: IN_DESIGN, parentMessageId: "msg-joint-root", canonicalId: "joint-thread-canonical" };
   seedList([card("q7", jointTask), card("q8", jointThread)]);
-  const props = { selected: false, menuOpen: false, onSelect: () => {}, onContextMenu: () => {}, makeLongPress: () => ({}) as never };
   render(
     <TestIntlProvider>
       <TaskReplyCount count={0} task={{ ...TASK, conversationChannelId: "task-conv-canonical" }} />
-      <ChannelRow channel={CHANNEL} {...props} />
     </TestIntlProvider>,
   );
   assert.equal(screen.getByTestId("message-task-chip-waiting-on-you").textContent, "Needs your answer");
-  assert.equal(screen.getByTestId("sidebar-to-answer-marker").getAttribute("aria-label"), "2 need your answer");
 });
 
-test("the app shell reads the list only while the flag is on, and drops it when the flag goes off", async () => {
+test("the app shell reads the list for the current server, and drops it when there is none", async () => {
   const reads: string[] = [];
   Object.assign(api, { get: async (url: string) => {
     reads.push(url);
     return url === "/actions/to-answer" ? { data: { items: [card("q1", IN_DESIGN)], count: 1 }, headers: {} } : { data: {}, headers: {} };
   } });
-  function Shell() {
-    useToAnswerListLive(SERVER_ID);
+  function Shell({ serverId }: { serverId: string | null }) {
+    useToAnswerListLive(serverId);
     return null;
   }
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, false);
+  let view!: ReturnType<typeof render>;
   await act(async () => {
-    render(<Shell />);
+    view = render(<Shell serverId={SERVER_ID} />);
   });
-  assert.equal(reads.includes("/actions/to-answer"), false, "off: nothing read");
-  await act(async () => setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, true));
   assert.equal(reads.filter((url) => url === "/actions/to-answer").length, 1);
   assert.equal(useToAnswerStore.getState().items.length, 1);
-  await act(async () => setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, false));
-  assert.equal(useToAnswerStore.getState().status, "idle", "turned off: the list goes");
+  await act(async () => view.rerender(<Shell serverId={null} />));
+  assert.equal(useToAnswerStore.getState().status, "idle", "no server: the list goes");
   assert.equal(useToAnswerStore.getState().items.length, 0);
 });
 
-test("the sidebar marks a channel with cards waiting in it or its threads and tasks: a square light, named", () => {
-  seedList([card("q2", IN_THREAD), card("q4", IN_THREAD)]);
+test("the sidebar channel row shows no mark for cards waiting in the channel, its threads or its tasks (#triage:#834)", () => {
+  seedList([card("q1", IN_DESIGN), card("q2", IN_THREAD), card("q4", IN_THREAD)]);
   const props = { selected: false, menuOpen: false, onSelect: () => {}, onContextMenu: () => {}, makeLongPress: () => ({}) as never };
   render(
     <TestIntlProvider>
@@ -328,10 +305,7 @@ test("the sidebar marks a channel with cards waiting in it or its threads and ta
       <ChannelRow channel={OTHER_CHANNEL} {...props} />
     </TestIntlProvider>,
   );
-  const markers = screen.getAllByTestId("sidebar-to-answer-marker");
-  assert.equal(markers.length, 1, "only design");
-  assert.equal(markers[0]?.getAttribute("aria-label"), "2 need your answer");
-  assert.equal(markers[0]?.getAttribute("role"), "img");
-  act(() => resetToAnswerStore());
-  assert.ok(screen.queryByTestId("sidebar-to-answer-marker") === null, "no list, no mark");
+  assert.ok(screen.getByText("design"), "the row is there");
+  assert.ok(screen.queryByTestId("sidebar-to-answer-marker") === null, "no square light");
+  assert.ok(screen.queryByLabelText(/needs? your answer/i) === null, "nothing by that name either");
 });

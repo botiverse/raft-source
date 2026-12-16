@@ -314,16 +314,18 @@ const openapiPaths = openapi.paths ?? {};
 const EXPECTED_OPERATIONS = {
   // Derived from all THREE layers, not just the handler body: the handler's own
   // res.status calls, the auth middleware (401/403 on every route), and the
-  // shared sendCompatibilityReadPending helper (202 on all four writes). Two
+  // shared sendCompatibilityReadPending helper (202 on all four writes), and the
+  // per-person in-flight cap middleware (routes/readMutationInFlightCap.ts: 429
+  // on all four writes, #triage:#824). Two
   // earlier attempts read only the handler and shipped a table that was still
   // wrong.
   // requireServer returns 400 when X-Server-Id is absent, on EVERY route under
   // /api/channels — a second middleware I missed while enumerating the first.
   "/api/channels/inbox": { get: { statuses: ["200", "400", "401", "403", "500"], requestBody: false } },
-  "/api/channels/inbox/read-all": { post: { statuses: ["200", "202", "400", "401", "403", "500"], requestBody: false } },
-  "/api/channels/{channelId}/read-all": { post: { statuses: ["200", "202", "400", "401", "403", "404", "500"], requestBody: false } },
-  "/api/channels/inbox/done": { post: { statuses: ["200", "202", "400", "401", "403", "404", "409", "412", "500"], requestBody: true } },
-  "/api/channels/threads/done": { post: { statuses: ["200", "202", "400", "401", "403", "404", "409", "412", "500"], requestBody: true } },
+  "/api/channels/inbox/read-all": { post: { statuses: ["200", "202", "400", "401", "403", "429", "500"], requestBody: false } },
+  "/api/channels/{channelId}/read-all": { post: { statuses: ["200", "202", "400", "401", "403", "404", "429", "500"], requestBody: false } },
+  "/api/channels/inbox/done": { post: { statuses: ["200", "202", "400", "401", "403", "404", "409", "412", "429", "500"], requestBody: true } },
+  "/api/channels/threads/done": { post: { statuses: ["200", "202", "400", "401", "403", "404", "409", "412", "429", "500"], requestBody: true } },
 };
 assert.deepEqual(
   Object.keys(openapiPaths).sort(),
@@ -356,6 +358,8 @@ for (const [path, verbs] of Object.entries(openapiPaths)) {
       const expectedBody =
         status === "401"
           ? "V1AuthErrorBody"
+          : status === "429"
+            ? "V1ReadMutationBusyBody"
           : path.endsWith("/done") && status === "400"
             ? "V1DoneBadRequestBody"
             : path.endsWith("/done") && (status === "409" || status === "412")
@@ -391,6 +395,13 @@ const doneConflictBody = schemas.get("V1DoneConflictBody.json");
 assert(doneConflictBody, "V1DoneConflictBody must exist");
 assert.deepEqual(Object.keys(doneConflictBody.properties ?? {}).sort(), ["code", "error"]);
 assert.deepEqual(doneConflictBody.required.sort(), ["code", "error"]);
+// The 429 is refuse()'s envelope (packages/server/src/lib/refusal.ts), all of it.
+const busyBody = schemas.get("V1ReadMutationBusyBody.json");
+assert(busyBody, "V1ReadMutationBusyBody must exist");
+assert.deepEqual(Object.keys(busyBody.properties ?? {}).sort(), ["code", "error", "errorCode", "retryAfterSeconds"]);
+assert.deepEqual([...busyBody.required].sort(), ["code", "error", "errorCode", "retryAfterSeconds"]);
+assert.equal(busyBody.properties.code.const, "read_mutation_busy");
+assert.equal(busyBody.properties.errorCode.const, "read_mutation_busy");
 
 for (const [modelName, idField] of [
   ["V1MarkInboxDoneRequest", "channelId"],

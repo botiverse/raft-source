@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 const { default: api } = await import("../src/api/client");
 const { useServerStore } = await import("../src/store/serverStore");
@@ -96,7 +96,7 @@ beforeEach(() => {
   visibility = "visible";
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
   useServerStore.setState({ current: { id: "server-1" } as never });
-  setServerFeatureFlagForTests("server-1", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, true);
+  setServerFeatureFlagForTests("server-1", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
   useChannelStore.setState({ channels: [listRow()] as never, dmChannels: [], loungeChannels: [] } as never);
   vi.spyOn(api, "get").mockImplementation(async (path: string) => {
     assert.equal(path, `/channels/${CHANNEL}/announcement`);
@@ -421,8 +421,8 @@ test("useChannelAnnouncementPending reserves space only for pinned channels/DMs 
   assert.equal(failing.result.current.announcement?.artifactId, ARTIFACT);
   failing.unmount();
 
-  // Feature flag off never reserves space.
-  setServerFeatureFlagForTests("server-1", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, false);
+  // Artifacts off never reserves space.
+  setServerFeatureFlagForTests("server-1", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, false);
   resetChannelAnnouncements();
   const flagOff = renderHook(() => useChannelAnnouncementPending(DM, "dm"));
   assert.equal(flagOff.result.current, false);

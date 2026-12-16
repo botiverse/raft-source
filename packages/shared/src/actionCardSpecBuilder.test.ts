@@ -45,7 +45,7 @@ const FIXTURES: Record<ActionCardActionType, { action: StoredActionCardAction; r
     result: { kind: "channel", id: ID.created, name: "launch-plan" },
   },
   "agent:create": {
-    action: { type: "agent:create", name: "scribe", description: "Takes meeting notes.", suggestedComputer: ID.mac, suggestedRuntime: "codex", draftHint: "You asked for a note taker." },
+    action: { type: "agent:create", name: "scribe", description: "Takes meeting notes.", suggestedComputer: ID.mac, suggestedRuntime: "codex", suggestedModel: "gpt-5.6-sol", suggestedEffort: "high", draftHint: "You asked for a note taker." },
     result: { kind: "agent", id: ID.created, name: "scribe" },
   },
   "agent:create_external": {
@@ -180,6 +180,13 @@ test("a plain card's Close (close.v1) is off in what the builder emits for now; 
     assert.ok(!Object.hasOwn(card.spec.elements, ACTION_CARD_SPEC_CLOSE_ID), `${type}: no Close while it is off`);
     if (!isPlainEndableCardType(type)) continue;
     const closed = withPlainCardClose(card);
+    if (Object.values(card.spec.elements).filter((node) => node.type === "Button").length >= 2) {
+      // Already the two buttons a spec may hold: no Close. Only agent:create_external (Create agent and Edit) may be
+      // such a plain card; another needs its own decision (Tenny) before it loses Close.
+      assert.equal(type, "agent:create_external", `${type}: a plain card with two buttons would get no Close`);
+      assert.equal(closed, card, `${type}: a full actions row stays as it is`);
+      continue;
+    }
     const row = closed.spec.elements[ACTION_CARD_SPEC_ACTIONS_ID];
     assert.ok(row?.type === "Stack", `${type}: an actions row`);
     assert.equal(row.children?.at(-1), ACTION_CARD_SPEC_CLOSE_ID, `${type}: Close ends it`);
@@ -189,6 +196,14 @@ test("a plain card's Close (close.v1) is off in what the builder emits for now; 
     assert.ok(!Object.hasOwn(card.spec.elements, ACTION_CARD_SPEC_CLOSE_ID), `${type}: the card passed in is unchanged`);
   }
   assert.equal(PLAIN_ENDABLE_CARD_TYPES.filter((type) => !Object.hasOwn(FIXTURES, type)).length, 0, "a fixture for every plain type");
+});
+
+test("withPlainCardClose emits a Button with action.kind close and the label Msg key actionCard.verb.closeCard: the pair clients draw as the header × (#triage:#838)", () => {
+  const { action, ctx } = FIXTURES["integration:register_app"];
+  const close = withPlainCardClose(built(action, ctx)).spec.elements[ACTION_CARD_SPEC_CLOSE_ID];
+  assert.ok(close?.type === "Button", "a Button");
+  assert.equal(close.props.action.kind, "close");
+  assert.equal(close.props.label.key, "actionCard.verb.closeCard", "web and App recognize it by this key; renaming it moves the button back to the row");
 });
 
 test("each type's header icon is the one the web shows for it (ActionCardSpecCard's SPEC_ICONS)", () => {
@@ -1753,12 +1768,23 @@ test("agent:create_external says who will run and control the agent and get its 
   const card = buildActionCardSpec(action, { names, requesterAgentId: ID.scout });
   const props = (element: unknown) => (element as { props: Record<string, unknown> } | undefined)?.props;
   assert.deepEqual(props(card.spec.elements.runBy), { label: actionCardMsg("actionCard.field.runBy"), value: actionCardMsg("actionCard.createExternalAgent.runByProposer", { agent: scout }) });
-  assert.deepEqual(props(card.spec.elements.createExternalAgent)?.action, { kind: "open", intent: "create_external_agent" });
-  assert.ok(card.spec.elements.seat, "the seat it takes");
+  // schemaVersion 15 (Tenny, #raft-architecture 50792a74): Create agent creates it as proposed (execute); the
+  // secondary button opens the dialog to edit it or sign it in oneself. No seat line on the card.
+  assert.deepEqual(props(card.spec.elements.createExternalAgent), { label: actionCardMsg("actionCard.verb.createAgent"), emphasis: "primary", action: { kind: "execute" } });
+  assert.deepEqual(props(card.spec.elements.editExternalAgent), { label: actionCardMsg("actionCard.createExternalAgent.editOrSignIn"), emphasis: "secondary", action: { kind: "open", intent: "create_external_agent" } });
+  assert.equal(card.spec.elements.seat, undefined, "no seat line");
+  // What the press hands over sits directly above it: who runs it and gets its login, then where the login is kept.
+  const root = card.spec.elements[card.spec.root];
+  assert.ok(root?.type === "Stack");
+  assert.deepEqual(root.children?.slice(-2), ["consent", "actions"]);
+  assert.deepEqual((card.spec.elements.consent as { children?: string[] }).children, ["runBy", "loginStoredOn"]);
+  assert.deepEqual((card.spec.elements.actions as { children?: string[] }).children, ["createExternalAgent", "editExternalAgent"]);
   assert.equal(parseActionCardSpec(card, { mode: "emit" }).ok, true);
   // A person signs it in: no login goes to the agent, and the card says to enter only one's own code.
   const human = buildActionCardSpec({ ...action, runBy: "human" } as StoredActionCardAction, { names, requesterAgentId: ID.scout });
   assert.deepEqual(props(human.spec.elements.runBy)?.value, actionCardMsg("actionCard.createExternalAgent.runByHuman"));
+  assert.deepEqual(props(human.spec.elements.createExternalAgent)?.action, { kind: "execute" });
+  assert.deepEqual(props(human.spec.elements.editExternalAgent)?.label, actionCardMsg("actionCard.createExternalAgent.edit"));
   // Where the handed-over login is kept (Warden, #64 ebd9838e item 1): server-built, so every client says the same; only when the proposer runs it.
   assert.deepEqual(props(card.spec.elements.loginStoredOn), { text: actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: scout }), tone: "muted", mono: false });
   assert.equal(renderActionCardMsg(actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: scout }), "en").map((segment) => ("text" in segment ? segment.text : `@${segment.ref.fallback}`)).join(""), "Its login will be stored on the machine where @scout runs");

@@ -15,7 +15,7 @@ import { LINK_PREVIEW_PROOF_HARD_TTL_MS, provenWithin } from "./appLinkPreviewSe
 import { createFixedWindowCounter, type FixedWindowGrant } from "./fixedWindowRateLimit";
 import type { LinkCardActionResponse } from "./linkCardActionService";
 import {
-  linkCardChangedHintsOn, linkCardObjectKeySha256, linkCardObjectReaders, linkCardReaderStore, trackLinkCardChangedWork, type LinkCardReader,
+  linkCardObjectKeySha256, linkCardObjectReaders, linkCardReaderStore, trackLinkCardChangedWork, type LinkCardReader,
 } from "./linkCardReaders";
 
 // An App tells Raft its objects changed (docs/development/app-link-previews.md,
@@ -70,8 +70,8 @@ export const LINK_CARD_CHANGED_ACCEPTED_EVENT = "server.link_card.changed";
  * `objects`, `trailing` (end-of-window or queued drain), `ineligible` (an App
  * no longer eligible: nothing sent and queued items cleared), `readers`
  * (reader-object pairs considered), `over_cap` (pairs deferred to or still
- * waiting in the shaping queue), `not_member` and `flag_off` (granted pairs
- * left out), `sent` (nudges emitted). Tells "nobody was watching" (readers 0)
+ * waiting in the shaping queue), `not_member` (granted pairs left out),
+ * `sent` (nudges emitted). Tells "nobody was watching" (readers 0)
  * from "watched but not sent".
  */
 export const LINK_CARD_CHANGED_SENT_EVENT = "server.link_card.changed_sent";
@@ -241,7 +241,7 @@ export async function linkCardReadersStillMembers(readers: readonly LinkCardRead
 
 /** One (reader, object) pair waiting for or receiving a nudge. */
 export type QueuedLinkCardNudge = { reader: LinkCardReader; objectKey: LinkCardObjectKeySha256 };
-export type LinkCardChangedDeliveryResult = { not_member: number; flag_off: number; sent: number };
+export type LinkCardChangedDeliveryResult = { not_member: number; sent: number };
 export type LinkCardChangedSentCounts = {
   objects: number;
   trailing: boolean;
@@ -249,7 +249,6 @@ export type LinkCardChangedSentCounts = {
   readers: number;
   over_cap: number;
   not_member: number;
-  flag_off: number;
   sent: number;
 };
 
@@ -258,17 +257,13 @@ async function deliverLinkCardChangedNudges(
   batch: readonly QueuedLinkCardNudge[],
   stillMembers: typeof linkCardReadersStillMembers,
 ): Promise<LinkCardChangedDeliveryResult> {
-  const counts: LinkCardChangedDeliveryResult = { not_member: 0, flag_off: 0, sent: 0 };
+  const counts: LinkCardChangedDeliveryResult = { not_member: 0, sent: 0 };
   if (!batch.length) return counts;
   const distinct = new Map<string, LinkCardReader>();
   for (const { reader } of batch) distinct.set(`${reader.viewerId}:${reader.serverId}`, reader);
   const members = await stillMembers([...distinct.values()]);
-  const serverIds = [...new Set([...distinct.values()].filter((reader) => members.has(`${reader.viewerId}:${reader.serverId}`)).map((reader) => reader.serverId))];
-  const on = serverIds.length ? await linkCardChangedHintsOn(serverIds) : [];
-  const hinted = new Set(serverIds.filter((_, index) => on[index]));
   for (const { reader, objectKey } of batch) {
     if (!members.has(`${reader.viewerId}:${reader.serverId}`)) counts.not_member += 1;
-    else if (!hinted.has(reader.serverId)) counts.flag_off += 1;
     else {
       app.hints(reader, { app: app.id, object_key_sha256: objectKey });
       counts.sent += 1;
@@ -298,8 +293,8 @@ type AppShaperState = {
  * Per-App fan-out budget shaper (exported for fake-timer tests): sends what
  * fits in the current minute immediately, queues any excess `(reader, object)`
  * pairs deduplicated in FIFO order, and drains them when the next minute's
- * budget refreshes. Eligibility, Server membership and the Server flag are
- * rechecked at drain time. Only a runaway flood past `maxQueuedPerApp` drops
+ * budget refreshes. Eligibility and Server membership are rechecked at drain
+ * time. Only a runaway flood past `maxQueuedPerApp` drops
  * brand-new pairs (already-queued pairs still merge without extra slots).
  */
 export function createLinkCardChangedShaper(deps: {
@@ -413,7 +408,7 @@ export function createLinkCardChangedShaper(deps: {
         const cleared = state.pending.size;
         const objects = distinctObjectCount(state.pending.values());
         state.pending.clear();
-        onSent(state.app, { objects, trailing: true, ineligible: true, readers: cleared, over_cap: 0, not_member: 0, flag_off: 0, sent: 0 });
+        onSent(state.app, { objects, trailing: true, ineligible: true, readers: cleared, over_cap: 0, not_member: 0, sent: 0 });
         return;
       }
       if (myGen !== generation) return;
@@ -433,7 +428,7 @@ export function createLinkCardChangedShaper(deps: {
       const objects = distinctObjectCount(batch, state.pending.values());
       const delivered = batch.length
         ? await deps.deliver(state.app, batch, state.stillMembers)
-        : { not_member: 0, flag_off: 0, sent: 0 };
+        : { not_member: 0, sent: 0 };
       const deliveredCount = batch.length;
       batch = [];
       if (myGen !== generation) return;
@@ -472,7 +467,7 @@ export function createLinkCardChangedShaper(deps: {
       stillMembers: typeof linkCardReadersStillMembers = linkCardReadersStillMembers,
     ): Promise<void> {
       if (!candidates.length) {
-        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: 0, over_cap: 0, not_member: 0, flag_off: 0, sent: 0 });
+        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: 0, over_cap: 0, not_member: 0, sent: 0 });
         return;
       }
       const myGen = generation;
@@ -485,7 +480,7 @@ export function createLinkCardChangedShaper(deps: {
           const waitMs = existing.budgetResetAtMs !== null ? Math.max(0, existing.budgetResetAtMs - now()) : 0;
           arm(app.id, existing, waitMs, myGen);
         }
-        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: candidates.length, over_cap: candidates.length, not_member: 0, flag_off: 0, sent: 0 });
+        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: candidates.length, over_cap: candidates.length, not_member: 0, sent: 0 });
         return;
       }
       const { granted, resetInMs } = await deps.grant(app.id, candidates.length);
@@ -501,7 +496,7 @@ export function createLinkCardChangedShaper(deps: {
       }
       const delivered = kept.length
         ? await deps.deliver(app, kept, stillMembers)
-        : { not_member: 0, flag_off: 0, sent: 0 };
+        : { not_member: 0, sent: 0 };
       if (myGen !== generation) return;
       onSent(app, { objects: objectCount, trailing, ineligible: false, readers: candidates.length, over_cap: deferred.length, ...delivered });
     },
@@ -539,16 +534,15 @@ const defaultShaper = createLinkCardChangedShaper({
 
 /**
  * Nudges each object's recent readers who are still members of the Server
- * they read on, where `link_card_changed_hints` is on for it, shaped to the
- * App's per-minute fan-out budget. A trailing send first checks the App is
+ * they read on, shaped to the App's per-minute fan-out budget. A trailing send first checks the App is
  * still eligible (it may have been suspended during the window).
  *
  * The budget is taken first, for every (reader, object) recorded, and only the
- * granted slice reaches the membership and flag lookup immediately: the cap
+ * granted slice reaches the membership lookup immediately: the cap
  * bounds the database work as well as the sends. Any remaining (reader, object)
  * pairs are queued per App (deduplicated) and drained once the budget refreshes.
- * A granted reader then left out (no longer a member, or the flag off for its
- * Server) has still spent its unit; that only makes the cap stricter, and is
+ * A granted reader then left out (no longer a member of its Server) has still
+ * spent its unit; that only makes the cap stricter, and is
  * accepted. `stillMembers` is replaceable for tests only.
  */
 export async function sendLinkCardChangedNudges(
@@ -556,7 +550,7 @@ export async function sendLinkCardChangedNudges(
 ): Promise<void> {
   const recordEmpty = (ineligible = false) =>
     recordTraceEvent(LINK_CARD_CHANGED_SENT_EVENT, {
-      app_id: app.id, app_key: app.key, objects: objectKeys.length, trailing, ineligible, readers: 0, over_cap: 0, not_member: 0, flag_off: 0, sent: 0,
+      app_id: app.id, app_key: app.key, objects: objectKeys.length, trailing, ineligible, readers: 0, over_cap: 0, not_member: 0, sent: 0,
     });
   if (trailing && await appHintState(app.id) !== "eligible") return recordEmpty(true);
   const readers = await linkCardObjectReaders(objectKeys, Date.now());

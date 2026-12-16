@@ -3,6 +3,7 @@ import "./helpers/domSetup";
 import api from "../src/api/client";
 import { useAuthStore } from "../src/store/authStore";
 import type { User } from "../src/store/authStore";
+import { SYNC_CURSOR_STORAGE_KEY } from "../src/store/syncPageLoadCursor";
 
 const initialAuthState = useAuthStore.getInitialState();
 
@@ -103,6 +104,17 @@ test("logout drops a stored campaign, so the next account in the tab is not attr
     assert.equal(sessionStorage.getItem("raft.signup-campaign"), null);
   } finally {
     sessionStorage.removeItem("raft.signup-campaign");
+  }
+});
+
+test("logout drops the sync cursor saved for a reload (#proj-deploy:#102)", () => {
+  sessionStorage.setItem(SYNC_CURSOR_STORAGE_KEY, JSON.stringify({ userId: "user-1", serverId: "server-1", cursor: "c0", savedAt: Date.now() }));
+  vi.spyOn(api, "post").mockImplementation(async () => ({ data: {} }));
+  try {
+    useAuthStore.getState().logout();
+    assert.equal(sessionStorage.getItem(SYNC_CURSOR_STORAGE_KEY), null);
+  } finally {
+    sessionStorage.removeItem(SYNC_CURSOR_STORAGE_KEY);
   }
 });
 

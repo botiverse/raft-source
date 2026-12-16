@@ -69,7 +69,7 @@ export const artifactsApp: FirstPartyApp = {
     markRead: (reader, targets, executor) => markArtifactsRead(reader, targets, executor),
     // Core's object files: a publish check's screenshots only while the deployment has a check Worker.
     fileReadable: async (_objectId, parent) => checkShotReadable(parent),
-    // A channel's announcement (channel_announcement_v0): one Artifact homed in the channel; core shows its title, version and last change.
+    // A channel's announcement: one Artifact homed in the channel; core shows its title, version and last change.
     channelAnnouncement: { headlines: (ids, reader) => artifactHeadlines(ids, reader) },
     // An open page's live pings (core's `object:watch`): the viewer's read rule, and the parts the reader reads (live.ts).
     watch: (reader, ref) => watchArtifact(reader, ref),

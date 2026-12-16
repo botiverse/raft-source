@@ -10,7 +10,7 @@ import {
   writeExtraReturnUrls,
 } from "./oauthClientReturnUrls";
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto";
-import { renderIntegrationLogo, renderMonochromeIcon } from "./integrationIconImage";
+import type { RenderedAppLogo, RenderedAppMonochromeIcon } from "./integrationIconImage";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   AGENT_INBOX_OBJECT_REF_MAX_CHARS,
@@ -138,8 +138,6 @@ import { appPermissionUpdateInstallRows } from "./appNotificationManagementServi
 import {
   currentTextConfirmation,
   ensureCurrentTextRevision,
-  promptTextConsentEnabled,
-  promptTextConsentForWrite,
   recordPromptTextEdit,
   resolveAgentFacingPromptText,
 } from "./appPromptTextService";
@@ -183,6 +181,7 @@ import {
   resolveOAuthClientByKey,
   tokenIssuedClientKey,
 } from "./oauthClientKeys";
+import { enforceOAuthClientNameChangeRate } from "./oauthClientNameChangeLimits";
 
 export const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 export const HUMAN_AUTHORIZATION_CODE_TTL_MS = 10 * 60 * 1000;
@@ -1920,13 +1919,12 @@ function integrationLogoUrl(clientId: string, contentHash: string, storageKey: s
 }
 
 /** Stores a processed App image (WebP) under `integration-logos/<appId>/<content hash>.webp`. */
-async function storeIntegrationImage(clientId: string, render: () => Promise<Buffer>): Promise<{ url: string; storageKey: string }> {
+async function storeIntegrationImage(clientId: string, processed: RenderedAppLogo | RenderedAppMonochromeIcon): Promise<{ url: string; storageKey: string }> {
   const storage = getCdnStorage() || getStorage();
   if (!storage) {
     throw new Error("Storage not configured");
   }
 
-  const processed = await render();
   const contentHash = createHash("sha256").update(processed).digest("hex").slice(0, 32);
   const storageKey = `integration-logos/${clientId}/${contentHash}.webp`;
   const cacheControl = publicImmutableAssetCacheControl();
@@ -1935,21 +1933,21 @@ async function storeIntegrationImage(clientId: string, render: () => Promise<Buf
 }
 
 /**
- * Resizes and stores an App logo under `integration-logos/<appId>/`. Shared by ordinary Apps and MCP
+ * Stores a rendered App logo (renderIntegrationLogo, called first and outside
+ * any transaction) under `integration-logos/<appId>/`. Shared by ordinary Apps and MCP
  * Apps (their ids are both UUIDs and never collide), so both are served by `/api/integration-logos`.
- * A raster image or an SVG (rasterised; renderIntegrationLogo); only the WebP is stored.
  */
-export async function storeIntegrationLogo(clientId: string, fileBuffer: Buffer): Promise<{ logoUrl: string; logoStorageKey: string }> {
-  const stored = await storeIntegrationImage(clientId, () => renderIntegrationLogo(fileBuffer));
+export async function storeIntegrationLogo(clientId: string, logo: RenderedAppLogo): Promise<{ logoUrl: string; logoStorageKey: string }> {
+  const stored = await storeIntegrationImage(clientId, logo);
   return { logoUrl: stored.url, logoStorageKey: stored.storageKey };
 }
 
 /**
- * Processes (renderMonochromeIcon) and stores an ordinary App's monochrome rail icon beside its
- * logo, so `/api/integration-logos` serves it with the same headers.
+ * Stores an ordinary App's rendered monochrome rail icon (renderMonochromeIcon, called first and
+ * outside any transaction) beside its logo, so `/api/integration-logos` serves it with the same headers.
  */
-export async function storeIntegrationMonochromeIcon(clientId: string, fileBuffer: Buffer): Promise<{ monochromeIconUrl: string; monochromeIconStorageKey: string }> {
-  const stored = await storeIntegrationImage(clientId, () => renderMonochromeIcon(fileBuffer));
+export async function storeIntegrationMonochromeIcon(clientId: string, icon: RenderedAppMonochromeIcon): Promise<{ monochromeIconUrl: string; monochromeIconStorageKey: string }> {
+  const stored = await storeIntegrationImage(clientId, icon);
   return { monochromeIconUrl: stored.url, monochromeIconStorageKey: stored.storageKey };
 }
 
@@ -3025,6 +3023,9 @@ export async function updateOAuthClientForAgent(input: {
       .where(eq(oauthClients.id, before.id))
       .returning(OAUTH_CLIENT_OWNER_COLUMNS);
     if (!updated) return { status: "not_found" };
+    // After the write, so an edit refused before it (validation, reserved name) doesn't use up one of the day's name
+    // changes; one that fails later in the transaction still has. Past the limit this undoes the edit.
+    if (updated.name !== before.name) await enforceOAuthClientNameChangeRate(updated.id);
     if (returnUrls) await applyReturnUrlListUpdate(tx, updated.id, returnUrls);
     if (updated.name !== before.name || updated.homepageUrl !== before.homepageUrl || updated.returnUrl !== before.returnUrl) {
       // What its place shows and opens (railPlaceApps): a homepage set or cleared, or a return URL that moves
@@ -3348,7 +3349,6 @@ export async function listMarketplaceOAuthClientEntries(serverId: string) {
     clients.map((client) => ({ clientId: client.id, sourceServerId: client.serverId, clientKey: client.clientId })),
     db,
   );
-  const textConsent = await promptTextConsentEnabled(serverId);
   // The notice count's rows and rule (countAppPermissionUpdates), so every
   // installation it counts is flagged here with a Review button.
   const permissionUpdates = new Map((await appPermissionUpdateInstallRows(serverId, { db }))
@@ -3367,8 +3367,7 @@ export async function listMarketplaceOAuthClientEntries(serverId: string) {
       permissionApprovalRequired: permissionUpdates.get(client.id) ?? false,
       // Task #4: this Server's agents read an older text than the app's current
       // one, and an admin here should confirm it. Installed apps only.
-      promptTextConfirmationRequired: textConsent
-        && Boolean(client.installationId)
+      promptTextConfirmationRequired: Boolean(client.installationId)
         && Boolean(client.promptTextRevisionId)
         && installConfirmedTextRevisionId !== client.promptTextRevisionId,
       marketplaceInstallBadge: isPublicMarketplaceLifecycle(client.publishStatus) && client.humanMarketplaceVisible
@@ -3402,23 +3401,20 @@ export function isMarketplaceTabClient(
 /**
  * Installed Apps (row ids) with something only this Server's admins can
  * handle (#proj-apps task #24, the Apps page dot): a permission update to
- * approve (the rows and rule countAppPermissionUpdates counts), or, while
- * app_prompt_text_consent is on here, a current prompt text this Server's
- * agents don't read because nobody here confirmed it (the revision
+ * approve (the rows and rule countAppPermissionUpdates counts), or a current
+ * prompt text this Server's agents don't read because nobody here confirmed it (the revision
  * listAgentAvailableOAuthClients resolves for them). Each clears only when
  * handled: Approve update, confirm the text, or uninstall. Marketplace
  * (platform) reviews are not this Server's to handle and are not included.
  */
 export async function appsNeedingAdminReview(serverId: string): Promise<Set<string>> {
-  const [permissionUpdates, textConsent] = await Promise.all([
+  const [permissionUpdates, clients] = await Promise.all([
     appPermissionUpdateInstallRows(serverId, { db: getDbForService() }),
-    promptTextConsentEnabled(serverId),
+    listAgentAvailableOAuthClients(serverId),
   ]);
   const ids = new Set(permissionUpdates.filter((row) => row.approvalRequired).map((row) => row.clientId));
-  if (textConsent) {
-    for (const client of await listAgentAvailableOAuthClients(serverId)) {
-      if (client.promptTextRevisionId && client.confirmedTextRevisionId !== client.promptTextRevisionId) ids.add(client.id);
-    }
+  for (const client of clients) {
+    if (client.promptTextRevisionId && client.confirmedTextRevisionId !== client.promptTextRevisionId) ids.add(client.id);
   }
   return ids;
 }
@@ -4331,7 +4327,7 @@ export async function installOAuthClientShareInvite(input: {
 
     const text = await ensureCurrentTextRevision(tx, invite.client.id);
     const current = { ...currentAppPermissionSet(notificationGrant), textRevisionId: text.revisionId, text: text.text };
-    assertAppPermissionsMatch(input.expected, current, { requireText: await promptTextConsentForWrite(input.serverId, tx) });
+    assertAppPermissionsMatch(input.expected, current, { requireText: true });
     const installed = await tx.insert(oauthClientInstalls).values({
       serverId: input.serverId,
       clientId: invite.client.id,
@@ -4499,7 +4495,7 @@ export async function installMarketplaceOAuthClient(input: {
       text: text.text,
     };
     assertAppPermissionsMatch(input.expected, current, {
-      requireText: await promptTextConsentForWrite(input.serverId, tx),
+      requireText: true,
       missingTextIsChange: input.cardBound,
     });
 
@@ -5365,8 +5361,7 @@ export async function listSuspendedThirdPartyOAuthClients(
 // inert-rendered here so the daemon never has to. The catalog is sent as part
 // of AgentConfig.installedApps; see that field's docstring for the contract.
 //
-// Task #4: the text is the revision this Server confirmed (or the app's
-// current text while app_prompt_text_consent is off for it). A suspended
+// Task #4: the text is the revision this Server confirmed. A suspended
 // installation contributes nothing: listAgentAvailableOAuthClients already
 // leaves it out, as its agents can't use the app.
 export async function listInstalledAppPromptCatalog(
@@ -5542,6 +5537,9 @@ export async function updateOAuthClient(input: {
       .where(eq(oauthClients.id, before.id))
       .returning(OAUTH_CLIENT_OWNER_COLUMNS);
 
+    // After the write, so an edit refused before it (validation, reserved name) doesn't use up one of the day's name
+    // changes; one that fails later in the transaction still has. Past the limit this undoes the edit.
+    if (updated && updated.name !== before.name) await enforceOAuthClientNameChangeRate(updated.id);
     if (updated && returnUrls) await applyReturnUrlListUpdate(tx, updated.id, returnUrls);
     if (updated) {
       const diff = auditClientDiff(before, updated);
@@ -5789,7 +5787,9 @@ export function deleteStaleIntegrationLogo(storageKey: string | null): void {
 }
 
 /**
- * Store a new logo for an App. The logo is also every bound bot's avatar: the
+ * Store a new logo for an App: `logo` is the finished render
+ * (renderIntegrationLogo), made before the caller's transaction, so no image
+ * is decoded while the row is locked. The logo is also every bound bot's avatar: the
  * route passes its transaction as `executor`, calls
  * `agentService.syncAppBotAvatarsToLogo` in it with the returned `logoUrl`, and
  * broadcasts `agent:updated` for those bots after commit. The App row stays
@@ -5799,7 +5799,7 @@ export function deleteStaleIntegrationLogo(storageKey: string | null): void {
 export async function updateOAuthClientLogo(input: {
   serverId: string;
   clientId: string;
-  fileBuffer: Buffer;
+  logo: RenderedAppLogo;
   appType?: OAuthClientAppType;
   actorUserId?: string;
   actorAgentId?: string;
@@ -5840,7 +5840,7 @@ export async function updateOAuthClientLogo(input: {
       if (!authority) return null;
     }
 
-    const nextLogo = await storeIntegrationLogo(client.id, input.fileBuffer);
+    const nextLogo = await storeIntegrationLogo(client.id, input.logo);
     const [updated] = await tx.update(oauthClients)
       .set({
         logoUrl: nextLogo.logoUrl,
@@ -5977,7 +5977,8 @@ export interface IntegrationMonochromeIconWrite<Client> {
 }
 
 /**
- * Set (`fileBuffer`) or clear (null) an ordinary App's monochrome rail icon
+ * Set (`icon`, the finished render from renderMonochromeIcon, made before
+ * this transaction) or clear (null) an ordinary App's monochrome rail icon
  * (#proj-apps:#152). Who may: exactly as updateOAuthClientLogo (same App
  * predicate, an agent needs its App authority), audited as `app.updated` with
  * `monochromeIconUrl` in changedFields. Unlike the logo it is no bot's avatar,
@@ -5986,7 +5987,7 @@ export interface IntegrationMonochromeIconWrite<Client> {
 async function writeOAuthClientMonochromeIcon(input: {
   serverId: string;
   clientId: string;
-  fileBuffer: Buffer | null;
+  icon: RenderedAppMonochromeIcon | null;
   actorUserId?: string;
   actorAgentId?: string;
 }, options: { executor?: DatabaseExecutor }) {
@@ -6020,8 +6021,8 @@ async function writeOAuthClientMonochromeIcon(input: {
       if (!authority) return null;
     }
 
-    const next = input.fileBuffer
-      ? await storeIntegrationMonochromeIcon(client.id, input.fileBuffer)
+    const next = input.icon
+      ? await storeIntegrationMonochromeIcon(client.id, input.icon)
       : { monochromeIconUrl: null, monochromeIconStorageKey: null };
     const [updated] = await tx.update(oauthClients)
       .set({
@@ -6062,11 +6063,11 @@ async function writeOAuthClientMonochromeIcon(input: {
   });
 }
 
-/** Store a new monochrome rail icon for an App (writeOAuthClientMonochromeIcon). */
+/** Store a new monochrome rail icon for an App (writeOAuthClientMonochromeIcon): `icon` is rendered first. */
 export async function updateOAuthClientMonochromeIcon(input: {
   serverId: string;
   clientId: string;
-  fileBuffer: Buffer;
+  icon: RenderedAppMonochromeIcon;
   actorUserId?: string;
   actorAgentId?: string;
 }, options: { executor?: DatabaseExecutor } = {}) {
@@ -6080,7 +6081,7 @@ export async function clearOAuthClientMonochromeIcon(input: {
   actorUserId?: string;
   actorAgentId?: string;
 }, options: { executor?: DatabaseExecutor } = {}) {
-  return writeOAuthClientMonochromeIcon({ ...input, fileBuffer: null }, options);
+  return writeOAuthClientMonochromeIcon({ ...input, icon: null }, options);
 }
 
 export async function getOAuthClientLogoStorageKey(input: {

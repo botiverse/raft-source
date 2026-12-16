@@ -1,7 +1,7 @@
 // Worker v1, through a WorkerHost (moved from workerHost.test.ts): a start's checks
 // (workerStartChecks.ts): another model or effort, another runtime, sign-in and quota.
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { harness, limitEvents, makeConfig, message, request, until, withFailure } from "../testing/oarAgentHostHarness";
@@ -13,7 +13,7 @@ import { RuntimePreflightHost } from "../runtimePreflight";
 import { ownProviderLimitCredentialKey, ProviderLimitLedger, providerLimitCredentialKey, providerLimitCredentialKeyKind, workerProviderLimitCredentialKey } from "../providerLimitLedger";
 import { hydrateRuntimeConfig, runtimeConfigCodexAccess, runtimeConfigModelValue, workerChoicePinnedRefusal, workerEffortUnknownRefusal, workerModelUnknownRefusal, type RuntimeModelSet, type WorkerRuntimesFeature } from "@botiverse/raft-shared";
 import { handleWorkerApiRequest } from "./workerApi";
-import { endItemOf, fixture, type Fixture, inTask, task7, worker } from "../testing/workerHost.fixture";
+import { endItemOf, fixture, type Fixture, inTask, inThread, task7, worker } from "../testing/workerHost.fixture";
 
 /** The model list this Computer last read for grok: two models and the levels each takes. */
 const GROK_MODELS: RuntimeModelSet = {
@@ -1052,8 +1052,8 @@ function codexHost(f: Fixture, extra: Partial<WorkerHostDeps> = {}) {
 test("S-8: a parent with a Codex access choice cannot start a Worker on another runtime: refused before any other check, with why and the command on its own runtime; nothing starts", async () => {
   const runAgain = "Send the brief again on stdin or --brief-file.\nNext, run it again without --runtime (the Worker then runs on codex with your Codex access): raft worker start --target \"#general:aaaa1111\" --rule \"threads with work go out\" --expires-in 1h30m";
   const why: Record<"auto" | "inherit", (runtime: string) => string> = {
-    auto: (runtime) => `Worker not started: you run in Codex Auto mode, which keeps Codex's writes inside its workspace; a Worker on ${runtime} would run without that limit, so this Computer won't start it. Workers on other runtimes need All Access, which only a person who manages you can set.\n${runAgain}`,
-    inherit: (runtime) => `Worker not started: you run with this Computer's Codex config; a Worker on ${runtime} would run outside it, so this Computer won't start it. Workers on other runtimes need All Access, which only a person who manages you can set.\n${runAgain}`,
+    auto: (runtime) => `Worker not started: you run in Codex Auto mode, which keeps Codex's writes inside its workspace; a Worker on ${runtime} would run without that limit, so this Computer won't start it. Workers on other runtimes need Full access: ask a person who manages you to set your Access to Full access.\n${runAgain}`,
+    inherit: (runtime) => `Worker not started: you run with this Computer's Codex config; a Worker on ${runtime} would run outside it, so this Computer won't start it. Workers on other runtimes need Full access: ask a person who manages you to set your Access to Full access.\n${runAgain}`,
   };
   for (const codexAccess of ["auto", "inherit"] as const) {
     const f = await fixture({ parentConfig: codexParent(codexAccess) });
@@ -1253,11 +1253,14 @@ test("S-8: a parent on another runtime that has taken a Codex config with an acc
 });
 
 test("#40 --cwd on Codex Auto (Tenny, bc8430d7): the answer and the frame say it can change files there but not commit; All Access says nothing", async () => {
-  const outside = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-codex-")));
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-codex-")));
   try {
     for (const codexAccess of ["auto", undefined] as const) {
       const f = await fixture({ parentConfig: codexParent(codexAccess) });
       const { workers } = codexHost(f);
+      // #45: an Auto parent's --cwd is inside its workspace; All Access keeps any directory.
+      const outside = codexAccess === "auto" ? path.join(realpathSync(f.h.dataDir), "agent-1", "code", "wt") : scratch;
+      mkdirSync(outside, { recursive: true });
       try {
         const answer = await apiStart(workers, { target: "#general:aaaa1111", cwd: outside });
         assert.equal(answer.status, 200, JSON.stringify(answer.body));
@@ -1271,6 +1274,159 @@ test("#40 --cwd on Codex Auto (Tenny, bc8430d7): the answer and the frame say it
       }
     }
   } finally {
-    rmSync(outside, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+// ── #45 (Tenny a24f12f1, Cato's audit): a parent whose own writes are limited gives its Worker no writable root it lacks ──
+
+/** Sage's text (a756e743): "Full access" is the label the owner sees, "a person who manages you" who can set it. */
+const outsideParentWritable = (workspace: string, shown: string) =>
+  `Without Full access, a Worker of yours can start only inside your workspace (${workspace}), and ${shown} is outside it. No Worker was started.\nNext: give a directory inside your workspace (for a git repository: clone it into your workspace and use the clone or a worktree of it), or ask a person who manages you to set your Access to Full access.`;
+
+test("#45 --cwd from a parent on Codex Auto or this Computer's Codex config: only inside its workspace, on the real path (a ~/.ssh-like directory, a link in the workspace pointing out); All Access keeps any directory; nothing starts when refused", async () => {
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-limit-")));
+  const ssh = path.join(scratch, "home", ".ssh");
+  mkdirSync(ssh, { recursive: true });
+  try {
+    for (const codexAccess of ["auto", "inherit", undefined] as const) {
+      const f = await fixture({ parentConfig: codexParent(codexAccess) });
+      const { workers } = codexHost(f);
+      const workspace = path.join(realpathSync(f.h.dataDir), "agent-1");
+      const inside = path.join(workspace, "code", "wt");
+      mkdirSync(inside, { recursive: true });
+      const link = path.join(workspace, "code", "keys");
+      symlinkSync(ssh, link);
+      try {
+        const start = (cwd: string, n: number) => apiStart(workers, { target: `#general:aaaa111${n}`, cwd });
+        if (codexAccess) {
+          for (const [given, n] of [[ssh, 1], [link, 2]] as const) {
+            const answer = await start(given, n);
+            // The real path is shown, so the link explains itself.
+            assert.deepEqual([answer.status, answer.body.error], [400, outsideParentWritable(workspace, ssh)], `${codexAccess} ${given}`);
+          }
+          assert.equal(f.workerLaunches.length, 0, "nothing started");
+          assert.equal(workers.listWorkers("agent-1").length, 0);
+        } else {
+          // All Access: unchanged (#40).
+          const answer = await start(ssh, 1);
+          assert.equal(answer.status, 200, JSON.stringify(answer.body));
+          assert.equal(answer.body.cwd, ssh);
+        }
+        const allowed = await start(inside, 3);
+        assert.equal(allowed.status, 200, `${codexAccess} ${JSON.stringify(allowed.body)}`);
+        assert.equal(allowed.body.cwd, inside);
+      } finally {
+        await workers.stopAll();
+        await f.cleanup();
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#45 --cwd with a Worker on another runtime than its parent's: the limit is the parent's; a parent on a runtime not known to run with full access is limited (fail closed), one with full access is not", async () => {
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-cross-")));
+  try {
+    for (const parentRuntime of ["grok", "qwen"] as const) {
+      const f = await fixture({ parentConfig: crossParent() });
+      const { workers } = crossHost(f, {
+        parent: (agentId) => {
+          const parent = f.h.host.workerParent(agentId);
+          return parent && { ...parent, runtimeId: parentRuntime };
+        },
+      });
+      const workspace = path.join(realpathSync(f.h.dataDir), "agent-1");
+      const inside = path.join(workspace, "code", "wt");
+      mkdirSync(inside, { recursive: true });
+      try {
+        const outside = await apiStart(workers, { target: "#general:aaaa1111", runtime: "codex", cwd: scratch });
+        if (parentRuntime === "qwen") {
+          assert.deepEqual([outside.status, outside.body.error], [400, outsideParentWritable(workspace, scratch)]);
+          assert.equal(f.workerLaunches.length, 0, "nothing started");
+        } else {
+          assert.equal(outside.status, 200, JSON.stringify(outside.body));
+          assert.equal(f.workerLaunches[0]!.ctx.sessionCwd, scratch);
+        }
+        const answer = await apiStart(workers, { target: "#general:aaaa1112", runtime: "codex", cwd: inside });
+        assert.equal(answer.status, 200, `${parentRuntime} ${JSON.stringify(answer.body)}`);
+        assert.equal(answer.body.cwd, inside);
+      } finally {
+        await workers.stopAll();
+        await f.cleanup();
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#45 (Tenny ecf3fa74) an Auto parent's Worker whose --cwd is swapped for a link pointing outside its workspace does not start there: before its next turn it ends cwd_moved, with Sage's words (a4ff5955)", async () => {
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-swap-")));
+  const ssh = path.join(scratch, "home", ".ssh");
+  mkdirSync(ssh, { recursive: true });
+  try {
+    // Before its next turn: started inside, running, then the directory becomes a link to ~/.ssh.
+    {
+      const f = await fixture({ parentConfig: codexParent("auto") });
+      const { workers } = codexHost(f);
+      const inside = path.join(realpathSync(f.h.dataDir), "agent-1", "code", "wt");
+      mkdirSync(inside, { recursive: true });
+      try {
+        const answer = await apiStart(workers, { target: "#general:aaaa1111", cwd: inside });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        await until(() => workers.listWorkers("agent-1")[0]?.state === "running" && f.workerInputs.length === 1, "the Worker runs");
+        rmSync(inside, { recursive: true, force: true });
+        symlinkSync(ssh, inside);
+        workers.deliverDelegated("agent-1", inThread("g-1", "aaaa1111"));
+        await until(() => f.ended.length > 0, "the Worker ended");
+        assert.equal(f.workerInputs.length, 1, "no turn in the swapped directory");
+        const [item] = endItemOf(workers);
+        assert.equal(item?.head, `w1 (#general:aaaa1111) ended: the directory it started in now leads somewhere else (${inside} is now ${ssh}). #general:aaaa1111 is yours again; 1 message it had not handled comes to you next, as a message.`);
+        assert.ok(item?.tail?.split("\n").includes("Next: its own notes are kept as for any ended Worker. Start another with --cwd on the directory you mean."), item?.tail ?? "");
+      } finally {
+        await workers.stopAll();
+        await f.cleanup();
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#45 (Tenny ecf3fa74) the gap between the start's --cwd check and its first launch: swapped for a link pointing outside meanwhile, no session opens and it ends cwd_moved", async () => {
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-swap-")));
+  const ssh = path.join(scratch, "home", ".ssh");
+  mkdirSync(ssh, { recursive: true });
+  try {
+    // The gap between the start's check and its first launch: swapped while the launch is prepared.
+    {
+      const f = await fixture({ parentConfig: codexParent("auto") });
+      const inside = path.join(realpathSync(f.h.dataDir), "agent-1", "code", "wt");
+      mkdirSync(inside, { recursive: true });
+      let opened = 0;
+      const { workers } = codexHost(f, {
+        prepareLaunch: async (ctx) => {
+          rmSync(inside, { recursive: true, force: true });
+          symlinkSync(ssh, inside);
+          return f.deps.prepareLaunch!(ctx);
+        },
+        openSession: (launch) => { opened += 1; return f.deps.openSession!(launch); },
+      });
+      try {
+        const answer = await apiStart(workers, { target: "#general:aaaa1111", cwd: inside });
+        assert.notEqual(answer.status, 200, JSON.stringify(answer.body));
+        assert.equal(opened, 0, "no session opened in the swapped directory");
+        assert.equal(f.workerInputs.length, 0);
+        const [item] = endItemOf(workers);
+        assert.ok(item?.head.includes(`ended: the directory it started in now leads somewhere else (${inside} is now ${ssh})`), item?.head ?? "no end item");
+      } finally {
+        await workers.stopAll();
+        await f.cleanup();
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });

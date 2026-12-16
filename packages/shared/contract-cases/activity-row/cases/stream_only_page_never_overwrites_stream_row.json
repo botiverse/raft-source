@@ -1,0 +1,144 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_page_never_overwrites_stream_row",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a page answer never overwrites a row received from the stream or the bootstrap since the last bootstrap, even one whose page copy is newer; a row the client never received is added",
+  "why": "Contract §6.2b, the stream wins over a page: a page read can be older than the stream, so the client compares by key, not by position. d came from the stream, b from the bootstrap: each keeps the client's version, even where the page's copy has a higher position (the stream will bring that change in order). f was never received: added. The page reaches the end of the list (hasMore false), so every row is shown.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:30:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:20:00.000Z",
+          "position": "90"
+        }
+      ],
+      "streamOnly": true,
+      "loadedThrough": "2026-12-01T10:20:00.000Z",
+      "received": [
+        "a",
+        "b"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "d",
+          "activityAt": "2026-12-01T10:10:00.000Z",
+          "position": "80",
+          "unreadCount": 2
+        }
+      ]
+    },
+    {
+      "act": "page",
+      "rows": [
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:20:00.000Z",
+          "position": "95",
+          "unreadCount": 1
+        },
+        {
+          "id": "d",
+          "activityAt": "2026-12-01T10:10:00.000Z",
+          "position": "85",
+          "unreadCount": 3
+        },
+        {
+          "id": "f",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "70"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "rows": [
+          {
+            "id": "a"
+          },
+          {
+            "id": "b"
+          },
+          {
+            "id": "d",
+            "position": "80",
+            "shown": false
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "loadedThrough": null,
+      "rows": [
+        {
+          "id": "a",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "position": "90",
+          "unreadCount": 0
+        },
+        {
+          "id": "d",
+          "position": "80",
+          "unreadCount": 2,
+          "shown": true
+        },
+        {
+          "id": "f",
+          "position": "70",
+          "shown": true
+        }
+      ]
+    }
+  }
+}

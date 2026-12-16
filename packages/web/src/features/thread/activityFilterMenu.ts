@@ -4,15 +4,14 @@ import type { ActivityFilterChoice } from "../../store/activityFilterPreference"
 import { ArtifactIcon } from "@botiverse/ricons";
 
 /**
- * The Filter menu: read filters and To answer (the cards waiting on you, shown
- * only where `to_answer_list` is on: `flagged`), personal scopes (Pinned,
- * Saved), then object types (Tasks, Artifacts).
+ * The Filter menu: read filters and To answer (the cards waiting on you),
+ * personal scopes (Pinned, Saved), then object types (Tasks, Artifacts).
  */
-export const ACTIVITY_FILTER_MENU: readonly { choice: ActivityFilterChoice; separated?: boolean; flagged?: true }[] = [
+export const ACTIVITY_FILTER_MENU: readonly { choice: ActivityFilterChoice; separated?: boolean }[] = [
   { choice: "all" },
   { choice: "unread" },
   { choice: "mentions" },
-  { choice: "toAnswer", flagged: true },
+  { choice: "toAnswer" },
   { choice: "pinned", separated: true },
   { choice: "saved" },
   // Object types (#proj-workspace:#444): Tasks and Artifacts.

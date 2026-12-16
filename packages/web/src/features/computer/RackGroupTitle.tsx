@@ -34,11 +34,13 @@ export function RackGroupTitle({ view, children, testId, counts, collapsed, grou
       className="group/rack-title flex w-full min-w-0 items-baseline gap-2 rounded-control text-left outline-none focus-visible:shadow-focus"
       data-testid={`${testId}-toggle`}
     >
-      <ChevronDown
-        size={14}
-        aria-hidden
-        className={`shrink-0 translate-y-0.5 self-start text-foreground-hint transition-transform group-hover/rack-title:text-foreground ${collapsed ? "-rotate-90" : ""}`}
-      />
+      {/* The chevron leads the name, so it centers on the name's line (design/foundations/alignment.md, "A mark that leads text"): a box one line of the title tall, not a nudge. */}
+      <span aria-hidden className="flex h-lh shrink-0 items-center self-start text-subhead">
+        <ChevronDown
+          size={14}
+          className={`text-foreground-hint transition-transform group-hover/rack-title:text-foreground ${collapsed ? "-rotate-90" : ""}`}
+        />
+      </span>
       <span className="min-w-0 truncate font-sans text-subhead font-bold text-foreground">{children}</span>
       {counts ? <span className="shrink-0 font-mono text-mono-meta text-foreground-hint" data-testid={`${testId}-counts`}>{counts}</span> : null}
     </button>

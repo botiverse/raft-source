@@ -34,7 +34,7 @@ const { options } = groupRuntimePickerRows([row("claude", "Claude Code"), row("c
 
 function Picker() {
   const [runtime, setRuntime] = useState("claude");
-  return <RuntimeConfigFields runtime={runtime} onRuntimeChange={setRuntime} runtimeOptions={options} />;
+  return <RuntimeConfigFields runtime={runtime} onRuntimeChange={setRuntime} runtimeOptions={options} machineId={null} />;
 }
 
 /** The trigger's accessible description, as the ids it names resolve. */

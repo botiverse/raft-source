@@ -16,7 +16,6 @@ import {
   useLinkPreviewConsentStore,
 } from "../../store/linkPreviewConsentStore";
 import type { LinkPreviewApp } from "../../store/linkPreviewConsentStore";
-import { INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useServerStore } from "../../store/serverStore";
 import { followedLinkCardUrls, registerLinkCardMessageView } from "./linkCardExecute";
 import type { LinkCardMessageView, LinkCardReread } from "./linkCardExecute";
@@ -427,16 +426,16 @@ const rereadsLeft = (views: MessageViews, scope: string) => views.current?.scope
  * read what this returns (through useMessageLinkCards' map); opening a hover
  * card never reads.
  *
- * With the Server's `interactive_link_cards` flag on, the read is the batched
- * v2 read (linkCardRead.ts): one per mounted message view, with its own view id
- * and tickets, taking only its latest request's answer. Links it answers
+ * The read is the batched v2 read (linkCardRead.ts): one per mounted message
+ * view, with its own view id and tickets, taking only its latest request's
+ * answer. Links it answers
  * `rate_limited` stay plain and are read again, just those, while the message
  * is on screen: never sooner than their `retry_after`, each wait double the
  * last (60 s at most), LINK_CARD_READ_RETRIES times per view, and never while a
  * read of the whole message is in flight (that read covers them, and a re-read
  * sent meanwhile would be the view's latest request). A batched read with no
  * answer within LINK_CARD_READ_TIMEOUT_MS fails, so nothing waits for it
- * forever. Off, or not known yet, it is the GET.
+ * forever.
  *
  * Nothing gives up for good while the message is on screen: a whole read that
  * failed or timed out is read again when the row comes back on screen
@@ -450,7 +449,7 @@ const rereadsLeft = (views: MessageViews, scope: string) => views.current?.scope
  * A v2 card comes back with `view`, the message view its hover card buttons act
  * through (linkCardExecute.tsx): read one link again with its ticket, or move the
  * view's request count on when an execute is sent (protocol §7.1). While the
- * message is mounted with the flag on it is registered there, which recovers
+ * message is mounted it is registered there, which recovers
  * and follows the viewer's operations on its links.
  *
  * No persistent or cross-viewer cache (in memory, keyed by viewer). Results
@@ -470,13 +469,11 @@ const rereadsLeft = (views: MessageViews, scope: string) => views.current?.scope
  * revision (a new revision is a new scope, so it is read again), and its
  * buttons act through the same message view, each fallback page a link of it.
  */
-export function useAppLinkPreviews({ messageId, content, conversationId, enabled, batchedOnly = false, target, seen, card = null }: {
+export function useAppLinkPreviews({ messageId, content, conversationId, enabled, target, seen, card = null }: {
   messageId: string;
   content: string;
   conversationId: string;
   enabled: boolean;
-  /** Only the batched read answers for this message (a card message): without it (the flag off or not loaded yet), nothing is asked. */
-  batchedOnly?: boolean;
   target: RefObject<Element | null>;
   /**
    * Whether `target` has been on screen for this viewer, Server, message and
@@ -491,14 +488,13 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
 }): { results: AppLinkResults; card: MessageCardActionsRead | null } {
   const viewer = useAuthStore((s) => s.user?.id);
   const server = useServerStore((s) => s.current?.id);
-  const batched = useServerFeatureFlag(INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY).enabled;
   const locale = htmlLangForLocale(useLocale().locale);
-  const active = enabled && (batched || !batchedOnly) && !!viewer && !!server && (!!card || /https:\/\//.test(content));
+  const active = enabled && !!viewer && !!server && (!!card || /https:\/\//.test(content));
   // The one host list the message's links are split on (with the Artifacts
   // it names, useMessageLinkCards): a new one when the server's arrives.
   const hosts = useArtifactAppHosts();
   const scope = `${viewer}:${server}:${messageId}:${content}${card ? `\ncard:${card.revision}` : ""}`;
-  const mode = batched ? `v2:${locale}` : "v1";
+  const mode = `v2:${locale}`;
   const views = useRef<MessageView | null>(null);
   const viewerKey = linkPreviewViewerKey(viewer, server);
   // Whose reads the page's hold is: the person's (Raft's read budget is one across their Servers).
@@ -513,8 +509,8 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   const cached = active && loaded?.scope !== scope ? cachedAnswer(scope) : undefined;
   const current = !active ? null : loaded?.scope === scope ? loaded : cached ?? null;
   // What the reads of some links read with, and the answer shown: the latest render's.
-  const latest = useRef({ scope, reader, messageId, locale, batched, hosts, shown: current?.scope === scope, answer: current, card });
-  latest.current = { scope, reader, messageId, locale, batched, hosts, shown: current?.scope === scope, answer: current, card };
+  const latest = useRef({ scope, reader, messageId, locale, hosts, shown: current?.scope === scope, answer: current, card });
+  latest.current = { scope, reader, messageId, locale, hosts, shown: current?.scope === scope, answer: current, card };
   // Reads of some links (a button's re-read, a rate-limited re-read), one at
   // a time and never while a whole read is in flight. They share the view's
   // request count with the whole message (§7.1), so two at once would make
@@ -585,8 +581,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
 
   // Read once the message is in view, and again when an App it was asked
   // about has been allowed since (a cached answer included), when it was
-  // read the other way: with the GET before the flag was known, or in another
-  // language, or when its whole read failed and the row came back on screen.
+  // read the other way (in another language), or when its whole read failed and the row came back on screen.
   // That answer stays until the new one comes.
   // A card message whose answer brought nothing usable is read again when its drawing asks (`retry`, bounded there).
   const [cardRetry, setCardRetry] = useState<{ scope: string; n: number } | null>(null);
@@ -617,10 +612,9 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
     // language change or a dropped answer that waits again included); a read
     // sent at once, with no hold, never starts one.
     const ask = () => {
-      // With the flag on, a read that doesn't answer in time fails (and with
-      // it what waits for it); with it off, the GET is as it was. Either
-      // waits while the page's reads are held (a first read too).
-      const read = readHeld(reader, { messageId, view: batched ? viewFor(views, scope) : null, locale }, controller.signal, { deadline: batched, sent, heldLong: markHeldPlain });
+      // A read that doesn't answer in time fails (and with it what waits for
+      // it). It waits while the page's reads are held (a first read too).
+      const read = readHeld(reader, { messageId, view: viewFor(views, scope), locale }, controller.signal, { deadline: true, sent, heldLong: markHeldPlain });
       // A later request of the view went out meanwhile (an execute: reads of
       // some links wait for this one), so this answer was dropped (protocol
       // §7.1). Nothing failed: the whole message is asked for again.
@@ -664,7 +658,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
         finish("failed");
         resultCache.delete(scope);
         const status = useLinkPreviewConsentStore.getState().status;
-        const links = readLinks(content, batched, latest.current.hosts);
+        const links = readLinks(content, true, latest.current.hosts);
         wholeReadFailures += 1;
         const failedRead = wholeReadFailures;
         setLoaded((previous) => {
@@ -672,7 +666,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
           // Nothing shown yet: every link is unread.
           // A card's last answer stays (its handles are read again before use); with none, it has none.
           const failedCard = card ? { card: { ...(base?.card ?? loadedMessageCard(null, 0)), attempt: cardTries } } : {};
-          if (!base) return { scope, mode, batched, results: new Map(), epochs: askedAt, generation, unread: new Set(links), failure: failedRead, ...failedCard };
+          if (!base) return { scope, mode, batched: true, results: new Map(), epochs: askedAt, generation, unread: new Set(links), failure: failedRead, ...failedCard };
           const results = new Map([...base.results].filter(([, result]) => result.kind !== "consent" || status[linkPreviewAppKey(viewerKey, result.app.id)] !== "allowed"));
           // The allowed App's prompts go: their links are unread now.
           const unread = new Set([...base.unread ?? [], ...[...base.results.keys()].filter((url) => !results.has(url))]);
@@ -685,7 +679,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
       // changed): what waits for it goes on. Not a failure.
       finish("cancelled");
     };
-  }, [wantsAnswer, reentries, cardTries, epochSignature, markHeldPlain, scope, mode, messageId, content, conversationKey, viewerKey, reader, batched, locale, card]);
+  }, [wantsAnswer, reentries, cardTries, epochSignature, markHeldPlain, scope, mode, messageId, content, conversationKey, viewerKey, reader, locale, card]);
 
   // A row whose whole read failed or timed out: read again when it comes back
   // on screen (it was off screen, then on; the IntersectionObserver's first
@@ -749,7 +743,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   const retry = current?.retry;
   useEffect(() => {
     const element = target.current;
-    if (!retry || !batched || !active || !element || typeof IntersectionObserver === "undefined") return;
+    if (!retry || !active || !element || typeof IntersectionObserver === "undefined") return;
     const controller = new AbortController();
     let observer: IntersectionObserver | null = null;
     // The next re-read of `urls`, or none once the view's are spent.
@@ -773,8 +767,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
               const at = currentTimeMs() + again.retry.backoffMs;
               for (const url of again.retry.urls) holdHoverRead(scope, url, at);
             }
-            // A later request of the view went out meanwhile (or the session
-            // fell back to the GET, which has no re-read): the next one, as
+            // A later request of the view went out meanwhile: the next one, as
             // another attempt, so this stays bounded.
             return { again, following: !again ? next(retry.urls, 0) : again.retry ? next(again.retry.urls, again.retry.backoffMs) : undefined };
           }, (error: unknown) => {
@@ -815,7 +808,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
       observer?.disconnect();
       controller.abort();
     };
-  }, [retry, batched, scope, reader, active, target, readSome]);
+  }, [retry, scope, reader, active, target, readSome]);
 
   // A hover over a link of the message that no read has answered yet
   // (`unread`: a failed or timed-out read, or rate_limited past the view's
@@ -823,11 +816,11 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   // LINK_CARD_HOVER_COOLDOWN_MS per link, never before the retry_after Raft
   // last gave it, not while a re-read of it is due or a whole read is in
   // flight. A link the App answered plain (`display: "link"`, or no App) is
-  // final and never read here. Batched read only: the GET can't read one link.
+  // final and never read here.
   const readOnHover = useRef(async (url: string, signal: AbortSignal) => {
     const asked = latest.current;
     const shown = asked.answer;
-    if (!asked.batched || !shown || shown.scope !== asked.scope || !shown.unread?.has(url) || shown.retry?.urls.includes(url) || wholeRead.current) return;
+    if (!shown || shown.scope !== asked.scope || !shown.unread?.has(url) || shown.retry?.urls.includes(url) || wholeRead.current) return;
     const now = currentTimeMs();
     if ((hoverNotBefore.get(hoverKey(asked.scope, url)) ?? 0) > now) return;
     holdHoverRead(asked.scope, url, now + LINK_CARD_HOVER_COOLDOWN_MS);
@@ -860,7 +853,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   }).current;
   useEffect(() => {
     const element = target.current;
-    if (!active || !batched || !element) return;
+    if (!active || !element) return;
     const controller = new AbortController();
     const over = (event: Event) => {
       const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
@@ -874,10 +867,12 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
       element.removeEventListener("mouseover", over);
       controller.abort();
     };
-  }, [active, batched, target, readOnHover]);
+  }, [active, target, readOnHover]);
 
   // Aborted when the message unmounts: a button's re-read still waiting (its
-  // turn in the view, or for the page's reads) is not sent after that.
+  // turn in the view, or for the page's reads) is not sent after that. Not a
+  // press's re-read of an old handle, which brings its own signal: the press
+  // goes on after the person leaves the channel (linkCardExecute.tsx bounds it).
   const mounted = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -894,15 +889,15 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   // own Refresh or reopening shows it gone), and `limited` says it was rate_limited.
   type Reread = LinkCardReread | { kind: "failed"; limited: true };
   const messageView = useMemo<LinkCardMessageView & { nudge(url: string): Promise<Reread> }>(() => {
-    const reread = async (url: string, nudged = false): Promise<Reread> => {
+    const reread = async (url: string, { nudged = false, signal }: { nudged?: boolean; signal?: AbortSignal } = {}): Promise<Reread> => {
       const asked = latest.current;
       // Nothing on screen yet: its first read comes once it is in view.
       if (!asked.shown) return { kind: "unshown" };
-      if (!asked.batched || !viewFor(views, asked.scope)) return { kind: "failed" };
+      if (!viewFor(views, asked.scope)) return { kind: "failed" };
       let read: MessageLinksRead | null;
       try {
         // A card message is read whole (Raft answers every acting button of it), with the ticket of each fallback page.
-        read = await readSome(asked.card ? messageCardActionUrls(asked.card) : [url], mounted.current?.signal ?? new AbortController().signal);
+        read = await readSome(asked.card ? messageCardActionUrls(asked.card) : [url], signal ?? mounted.current?.signal ?? new AbortController().signal);
       } catch {
         return { kind: "failed" };
       }
@@ -930,7 +925,9 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
       return { kind: "read", result };
     };
     return {
-      key: `${viewerKey}|${messageId}`, messageId, reread, nudge: (url: string) => reread(url, true),
+      key: `${viewerKey}|${messageId}`, messageId,
+      reread: (url: string, signal?: AbortSignal) => reread(url, { signal }),
+      nudge: (url: string) => reread(url, { nudged: true }),
       beginExecute: () => {
         const view = views.current?.scope === latest.current.scope ? views.current.view : null;
         if (view) bumpLinkCardViewSeq(view);
@@ -944,15 +941,15 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   // no card keeps it. Not the view's LINK_CARD_READ_RETRIES (the hook spaces
   // them per object); a rate_limited answer is followed up within them, as a
   // rate-limited link is. A card whose buttons are busy or have an operation
-  // open is left to that work, which reads it again when it ends. Not on the
-  // GET (no read of one link), nor for a card message (its re-read reads its buttons).
+  // open is left to that work, which reads it again when it ends. Not for a
+  // card message (its re-read reads its buttons).
   useLinkCardChangedRereads({
     enabled: active,
     target,
     view: messageView,
     keyedUrls: (key) => {
-      const { answer, scope: shownScope, batched: batchedNow, card: acting } = latest.current;
-      if (!batchedNow || acting || answer?.scope !== shownScope) return [];
+      const { answer, scope: shownScope, card: acting } = latest.current;
+      if (acting || answer?.scope !== shownScope) return [];
       return [...answer.results.values()].flatMap((result) => (result.kind === "card" && result.objectKey === key ? [result.url] : []));
     },
     afterHold: (delayMs, go) => afterReadHold(reader, delayMs, go),
@@ -966,7 +963,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
     },
   });
 
-  // While mounted with the batched read, the message is registered with the
+  // While mounted, the message is registered with the
   // card actions: they recover the viewer's operations on its links (local
   // records, then status) and follow them while it is on screen.
   // Status toasts that no press asked for speak the UI's language.
@@ -986,7 +983,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   const registered = useRef(readNow);
   if (registered.current !== readNow && !sameLinks(registered.current, readNow)) registered.current = readNow;
   const links = registered.current;
-  const registers = batched && (active || (keptCardUrls.length > 0 && !!viewer && !!server));
+  const registers = active || (keptCardUrls.length > 0 && !!viewer && !!server);
   useEffect(() => {
     if (!registers) return;
     return registerLinkCardMessageView({ viewerKey, messageId, urls: links, view: messageView, format: () => intl.current?.formatMessage ?? null });

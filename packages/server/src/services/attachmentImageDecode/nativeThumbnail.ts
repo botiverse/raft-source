@@ -37,21 +37,47 @@ import {
   attachmentImageDecodeDurationSeconds,
   attachmentImageDecodeFailuresTotal,
   attachmentImageDecodePeakRssBytes,
+  imageDecodeIconDurationSeconds,
+  imageDecodeIconPeakRssBytes,
 } from "../../metrics";
 import { SVG_RASTER_DENSITY, SVG_RASTER_MAX_PIXELS, sniffUploadedImageKind } from "../../lib/svgRaster";
-import { hasWebpMagic, stripWebpMetadata } from "./webpContainer";
+import {
+  ImageDecodeQueueRefusal,
+  ImageDecodeScheduler,
+  imageDecodeKey,
+  type ImageDecodeKey,
+  type ImageDecodeTicket,
+} from "./decodeScheduler";
+import { hasWebpMagic, stripWebpMetadata, webpCanvasSize, webpChunkIds } from "./webpContainer";
 
 // ---------------------------------------------------------------------------
 // What the thumbnails are (unchanged from the sharp pipeline they replace)
 // ---------------------------------------------------------------------------
 
-/** The encoded WebP's bounds: never enlarged, fit inside maxWidth × maxHeight (height unbounded when null). */
+/**
+ * The encoded WebP's bounds: by default fit inside maxWidth × maxHeight
+ * (height unbounded when null) and never enlarged; with `cover`, exactly
+ * maxWidth × maxHeight.
+ */
 export interface AttachmentImageTarget {
   maxWidth: number;
   maxHeight: number | null;
   quality: number;
   /** The largest WebP accepted; a bigger output is a failure (output_invalid). */
   maxOutputBytes: number;
+  /**
+   * Fill maxWidth × maxHeight exactly: centre-cropped, and a smaller image
+   * enlarged (sharp's `fit: "cover"`, App logos). Attachments leave it unset:
+   * fit inside, never enlarged. The WebP must then be exactly that size
+   * (output_invalid otherwise).
+   */
+  cover?: boolean;
+  /**
+   * Ignore the EXIF orientation (`vips thumbnail --no-rotate`), as sharp
+   * does without `.rotate()` (App logos). Attachments leave it unset: they
+   * are turned upright.
+   */
+  noRotate?: boolean;
 }
 
 /** A message thumbnail: 320 px wide, height by aspect ratio, WebP quality 75. */
@@ -154,6 +180,11 @@ export interface AttachmentImageDecodeContext {
   attachmentId?: string;
   /** Nobody waits for it (the direct-upload worker): it may queue longer than a decode a request waits for. */
   background?: boolean;
+  /**
+   * Whose job it is, for the fair scheduler: `uploaderType:uploaderId` of the
+   * acting uploader (imageDecodeKey). Jobs without one share one key.
+   */
+  key?: ImageDecodeKey;
 }
 
 // ---------------------------------------------------------------------------
@@ -161,10 +192,12 @@ export interface AttachmentImageDecodeContext {
 // ---------------------------------------------------------------------------
 
 export interface NativeImageDecodeConfig {
-  /** Decode jobs (each one native process at a time) running at once. */
+  /** Decode jobs (each one native process at a time) running at once (P of the fair scheduler, decodeScheduler.ts). */
   concurrency: number;
-  /** Jobs waiting for a slot; one more is refused (retryable). */
+  /** Jobs waiting for a slot, all keys together; one more is refused (retryable). */
   queueLimit: number;
+  /** Jobs one key (uploader) may have waiting; one more is refused (retryable). */
+  perKeyQueueLimit: number;
   /** How long a job a request waits for (multipart upload) waits for a slot before it is refused (retryable). */
   queueTimeoutMs: number;
   /** The same for a background job (direct upload). */
@@ -194,13 +227,35 @@ export interface NativeImageDecodeConfig {
   tmpRoot: string;
   /** The executables, looked up on CHILD_PATH. */
   binaries: Readonly<{ choom: string; prlimit: string; setpriv: string; time: string; vipsheader: string; vips: string }>;
+  /** The tighter limits of the App icon and MCP server icon recipes (squareWebp, alphaMask). */
+  iconLimits: NativeImageDecodeLimits;
+}
+
+/** The limits one job runs under: the attachment ones come from the config's own fields, the icon ones from `iconLimits`. */
+export interface NativeImageDecodeLimits {
+  /** RLIMIT_DATA of every process of the job. */
+  memoryLimitBytes: number;
+  /** Wall clock for the whole job once it has its slot, then SIGKILL. */
+  jobTimeoutMs: number;
+  /** Wall clock for one decoding process, then SIGKILL. */
+  timeoutMs: number;
+  /** Wall clock for a header probe, then SIGKILL. */
+  headerTimeoutMs: number;
 }
 
 /** The only PATH a decode process gets. */
 const CHILD_PATH = "/usr/local/bin:/usr/bin:/bin";
 const MIB = 1024 * 1024;
 
-export const DEFAULT_NATIVE_IMAGE_DECODE_CONCURRENCY = 1;
+/**
+ * 2, not 1: the fair scheduler lets one key (uploader) run at most
+ * max(1, floor(P/2)) jobs, which is every slot when P = 1. At 2, one
+ * uploader's slow images (or an App manager's icons) hold one slot and the
+ * other stays free for everyone else (v1.64.0 audit L3). Each process is
+ * capped at the memory limit below and is the kernel's first OOM victim
+ * (choom), not the server.
+ */
+export const DEFAULT_NATIVE_IMAGE_DECODE_CONCURRENCY = 2;
 export const MAX_NATIVE_IMAGE_DECODE_CONCURRENCY = 8;
 export const DEFAULT_NATIVE_IMAGE_DECODE_MEMORY_LIMIT_MB = 512;
 /**
@@ -216,6 +271,25 @@ export const NATIVE_IMAGE_DECODE_BACKGROUND_QUEUE_TIMEOUT_MS = 30_000;
 export const NATIVE_IMAGE_DECODE_CLEANUP_TIMEOUT_MS = 5_000;
 const INLINE_QUEUE_TIMEOUT_MS = 3_000;
 
+/**
+ * App logos, monochrome icons and MCP server icons (#raft-architecture:#75,
+ * design §3.1): 5 s for each process and for the whole job, the render
+ * deadline of the in-process path (IMAGE_RENDER_DEADLINE_SECONDS, #18842),
+ * which here is a real SIGKILL; 512 MiB of data each, as attachments. 256 MiB
+ * was too tight: an SVG drawn near the 16 MP cap (a long thin logo, about
+ * 10 MP) failed on a CI runner with "could not create a thread (memory
+ * limit)", which an icon job answers as the image's fault (400). The peak-RSS
+ * series (slock_image_decode_icon_peak_rss_bytes) decides whether to lower it.
+ */
+export const NATIVE_ICON_DECODE_LIMITS: NativeImageDecodeLimits = Object.freeze({
+  memoryLimitBytes: 512 * 1024 * 1024,
+  jobTimeoutMs: 5_000,
+  timeoutMs: 5_000,
+  headerTimeoutMs: 5_000,
+});
+/** The most pixels a raster icon may have (4096²), checked with `vipsheader` before it is decoded. */
+export const NATIVE_ICON_MAX_PIXELS = 4096 * 4096;
+
 function positiveInt(raw: string | undefined, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
   const value = Number(raw?.trim());
   if (!raw?.trim() || !Number.isFinite(value) || value < 1) return fallback;
@@ -224,7 +298,7 @@ function positiveInt(raw: string | undefined, fallback: number, max = Number.MAX
 
 /**
  * The runner's settings: SLOCK_ATTACHMENT_IMAGE_DECODE_CONCURRENCY (default
- * 1, at most 8), SLOCK_ATTACHMENT_IMAGE_DECODE_MEMORY_LIMIT_MB (default 512)
+ * 2, at most 8; 1 gives up per-uploader isolation), SLOCK_ATTACHMENT_IMAGE_DECODE_MEMORY_LIMIT_MB (default 512)
  * and SLOCK_ATTACHMENT_IMAGE_DECODE_TIMEOUT_MS (default 20000; the 30 s job
  * deadline still applies), read when the runner is first used.
  */
@@ -236,7 +310,8 @@ export function nativeImageDecodeConfigFromEnv(env: NodeJS.ProcessEnv = process.
       DEFAULT_NATIVE_IMAGE_DECODE_CONCURRENCY,
       MAX_NATIVE_IMAGE_DECODE_CONCURRENCY,
     ),
-    queueLimit: 32,
+    queueLimit: 64,
+    perKeyQueueLimit: 16,
     queueTimeoutMs: INLINE_QUEUE_TIMEOUT_MS,
     backgroundQueueTimeoutMs: NATIVE_IMAGE_DECODE_BACKGROUND_QUEUE_TIMEOUT_MS,
     jobTimeoutMs: NATIVE_IMAGE_DECODE_JOB_TIMEOUT_MS,
@@ -247,65 +322,18 @@ export function nativeImageDecodeConfigFromEnv(env: NodeJS.ProcessEnv = process.
     headerTimeoutMs: Math.min(timeoutMs, 5_000),
     tmpRoot: os.tmpdir(),
     binaries: { choom: "choom", prlimit: "prlimit", setpriv: "setpriv", time: "time", vipsheader: "vipsheader", vips: "vips" },
+    iconLimits: NATIVE_ICON_DECODE_LIMITS,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Concurrency: a bounded semaphore with a bounded, timed queue
-// ---------------------------------------------------------------------------
-
-interface Waiter {
-  resolve: () => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-class DecodeSlots {
-  private running = 0;
-  private readonly waiting: Waiter[] = [];
-  constructor(private readonly config: NativeImageDecodeConfig) {}
-
-  async run<R>(queueTimeoutMs: number, fn: () => Promise<R>): Promise<R> {
-    await this.acquire(queueTimeoutMs);
-    try {
-      return await fn();
-    } finally {
-      this.release();
-    }
-  }
-
-  private acquire(queueTimeoutMs: number): Promise<void> {
-    if (this.running < this.config.concurrency) {
-      this.running += 1;
-      return Promise.resolve();
-    }
-    if (this.waiting.length >= this.config.queueLimit) {
-      return Promise.reject(new AttachmentImageDecodeUnavailable("queue_full", "image decode queue is full"));
-    }
-    return new Promise<void>((resolve, reject) => {
-      const waiter: Waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          const index = this.waiting.indexOf(waiter);
-          if (index >= 0) this.waiting.splice(index, 1);
-          reject(new AttachmentImageDecodeUnavailable("queue_timeout", "timed out waiting for an image decode slot"));
-        }, queueTimeoutMs),
-      };
-      if (typeof waiter.timer === "object" && "unref" in waiter.timer) waiter.timer.unref();
-      this.waiting.push(waiter);
-    });
-  }
-
-  private release(): void {
-    const next = this.waiting.shift();
-    if (next) {
-      clearTimeout(next.timer);
-      next.resolve();
-      return;
-    }
-    this.running -= 1;
-  }
+/** The limits of an attachment job: the config's own fields. */
+function attachmentLimits(config: NativeImageDecodeConfig): NativeImageDecodeLimits {
+  return {
+    memoryLimitBytes: config.memoryLimitBytes,
+    jobTimeoutMs: config.jobTimeoutMs,
+    timeoutMs: config.timeoutMs,
+    headerTimeoutMs: config.headerTimeoutMs,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +501,15 @@ async function readTimeReport(file: string): Promise<{ peakRssBytes: number | nu
 
 interface Job {
   config: NativeImageDecodeConfig;
+  /** What this job's processes are held to (attachment or icon limits). */
+  limits: NativeImageDecodeLimits;
+  /**
+   * Whether "could not create a thread" with little memory used counts as the
+   * host's thread limit (retryable, spawn_error). Not for icon jobs: under
+   * their RLIMIT_DATA a thread's stack is the likelier cause, which
+   * is the image's (memory, final), not a 503.
+   */
+  threadLimitIsHost: boolean;
   /** Where the server writes the image: the decoder can read it, not write it. */
   inputDir: string;
   /** The decoder's own dir, for all it writes; nothing in it is to be trusted. */
@@ -555,7 +592,7 @@ async function runProcess(
     "-n", "1000", "--",
     config.binaries.prlimit,
     "--core=0",
-    `--data=${config.memoryLimitBytes}`,
+    `--data=${job.limits.memoryLimitBytes}`,
     `--fsize=${config.fileSizeLimitBytes}`,
     "--",
     ...(serverIsRoot() ? [config.binaries.setpriv, ...AS_DECODER] : []),
@@ -677,8 +714,12 @@ function assertSucceeded(job: Job, result: ProcessResult, step: string): void {
   }
   // The host's thread limit, unless the tool had used enough memory that its
   // own limit is the likelier cause (a hit on that one is final).
-  if (THREAD_LIMIT_RE.test(result.stderr) && result.peakRssBytes < job.config.memoryLimitBytes / 4) {
-    throw new AttachmentImageDecodeUnavailable("spawn_error", `${step}: could not create a thread`);
+  // An icon job's (threadLimitIsHost false) is its memory limit: final.
+  if (THREAD_LIMIT_RE.test(result.stderr)) {
+    if (!job.threadLimitIsHost) throw new AttachmentImageDecodeFailed("memory", `${step}: could not create a thread (memory limit)`);
+    if (result.peakRssBytes < job.limits.memoryLimitBytes / 4) {
+      throw new AttachmentImageDecodeUnavailable("spawn_error", `${step}: could not create a thread`);
+    }
   }
   const reason = MEMORY_ERROR_RE.test(result.stderr) ? "memory" : "decode_error";
   throw new AttachmentImageDecodeFailed(reason, `${step}: exit ${result.code}: ${shortStderr(result.stderr)}`);
@@ -691,7 +732,7 @@ function assertSucceeded(job: Job, result: ProcessResult, step: string): void {
 /** `vipsheader <file>` prints `<file>: <width>x<height> ...`; the name is ours, so nothing else can match. */
 async function probeSize(job: Job, file: string, blockUntrusted = true): Promise<{ width: number; height: number }> {
   const result = await runProcess(job, job.config.binaries.vipsheader, [file], {
-    timeoutMs: job.config.headerTimeoutMs,
+    timeoutMs: job.limits.headerTimeoutMs,
     blockUntrusted,
   });
   assertSucceeded(job, result, "vipsheader");
@@ -707,7 +748,7 @@ async function probeSize(job: Job, file: string, blockUntrusted = true): Promise
 
 async function probePages(job: Job, file: string): Promise<number> {
   const result = await runProcess(job, job.config.binaries.vipsheader, ["-f", "n-pages", file], {
-    timeoutMs: job.config.headerTimeoutMs,
+    timeoutMs: job.limits.headerTimeoutMs,
     blockUntrusted: true,
   });
   // A GIF without the field is one frame.
@@ -722,14 +763,16 @@ const VIPS_MAX_COORD = 10_000_000;
 
 /**
  * `vips thumbnail` (not vipsthumbnail, which has no --fail-on in 8.14): only
- * ever shrinks, auto-rotates by EXIF orientation, and fails on a truncated or
+ * ever shrinks (unless `cover`), auto-rotates by EXIF orientation (unless
+ * `noRotate`), and fails on a truncated or
  * corrupt image rather than thumbnailing half of it, as sharp's default did.
  */
 function thumbnailArgs(input: string, output: string, target: AttachmentImageTarget, convertProfile = true): string[] {
   return [
     "thumbnail", input, output, String(target.maxWidth),
     "--height", String(target.maxHeight ?? VIPS_MAX_COORD),
-    "--size", "down",
+    ...(target.cover ? ["--crop", "centre", "--size", "both"] : ["--size", "down"]),
+    ...(target.noRotate ? ["--no-rotate"] : []),
     "--fail-on", "warning",
     // Convert from the embedded profile (an iPhone's Display P3) to sRGB, as
     // sharp did; libvips' default keeps the source profile's values, which
@@ -743,14 +786,29 @@ const PROFILE_MISMATCH_RE = /^icc_transform: unable to load or find any compatib
 
 /** Read, check and clean the WebP a step wrote. */
 async function readOutput(file: string, target: AttachmentImageTarget): Promise<Buffer> {
-  return checkOutput(await readDecoderFile(file, target.maxOutputBytes));
+  const exact = target.cover && target.maxHeight !== null ? { width: target.maxWidth, height: target.maxHeight } : undefined;
+  return checkOutput(await readDecoderFile(file, target.maxOutputBytes), exact);
 }
 
-function checkOutput(bytes: Awaited<ReturnType<typeof readDecoderFile>>): Buffer {
+/** The cleaned WebP; with `exact`, its declared canvas must be exactly that size (a cover render's). */
+function checkOutput(bytes: Awaited<ReturnType<typeof readDecoderFile>>, exact?: { width: number; height: number }): Buffer {
   if (typeof bytes === "string") throw new AttachmentImageDecodeFailed("output_invalid", `output is ${bytes}`);
   if (!hasWebpMagic(bytes)) throw new AttachmentImageDecodeFailed("output_invalid", "output is not WebP");
   const clean = stripWebpMetadata(bytes);
   if (!clean) throw new AttachmentImageDecodeFailed("output_invalid", "output is not a well-formed WebP");
+  if (exact) {
+    // A cover render is one still frame; animation chunks are output sharp could never have made.
+    if (webpChunkIds(clean)?.some((id) => id === "ANIM" || id === "ANMF")) {
+      throw new AttachmentImageDecodeFailed("output_invalid", "output is animated, not one still frame");
+    }
+    const size = webpCanvasSize(clean);
+    if (!size || size.width !== exact.width || size.height !== exact.height) {
+      throw new AttachmentImageDecodeFailed(
+        "output_invalid",
+        `output is ${size ? `${size.width}x${size.height}` : "of no readable size"}, not ${exact.width}x${exact.height}`,
+      );
+    }
+  }
   return clean;
 }
 
@@ -763,7 +821,7 @@ function checkOutput(bytes: Awaited<ReturnType<typeof readDecoderFile>>): Buffer
 async function renderStill(job: Job, input: string, target: AttachmentImageTarget): Promise<Buffer> {
   const intermediate = path.join(job.scratch, "thumb.png");
   const output = path.join(job.scratch, "out.webp");
-  const limits = { timeoutMs: job.config.timeoutMs, blockUntrusted: true };
+  const limits = { timeoutMs: job.limits.timeoutMs, blockUntrusted: true };
   const thumbnail = (convertProfile: boolean) => runProcess(
     job,
     job.config.binaries.vips,
@@ -804,7 +862,7 @@ async function renderAnimatedGif(
       job,
       job.config.binaries.vips,
       thumbnailArgs(`${input}[n=-1]`, `${output}[Q=${target.quality},effort=${ANIMATED_GIF_THUMBNAIL_EFFORT},strip]`, target),
-      { timeoutMs: job.config.timeoutMs, blockUntrusted: true },
+      { timeoutMs: job.limits.timeoutMs, blockUntrusted: true },
     ), "vips thumbnail animated");
     const bytes = await readDecoderFile(output, ANIMATED_GIF_THUMBNAIL_MAX_BYTES);
     // Over the byte budget is a budget, not a failure: the still one instead.
@@ -845,6 +903,13 @@ const SVG_PROBE_SCALE = 1 / 32;
 const SVG_PROBE_UNCERTAIN_FACTOR = 4;
 
 /**
+ * The scale of an SVG's full render, from the smallest full size its 1/32
+ * probe allows (a probe side of 1 px counts as 16 px). Without one it renders
+ * at full size.
+ */
+type SvgRenderScale = (fullAtLeast: { width: number; height: number }) => number;
+
+/**
  * An SVG, rendered by librsvg through `vips svgload_source` named explicitly
  * (never libvips' loader detection, which could route a mislabelled file to
  * ImageMagick or poppler), at SVG_RASTER_DENSITY DPI. It reads the SVG on
@@ -854,16 +919,24 @@ const SVG_PROBE_UNCERTAIN_FACTOR = 4;
  * several times over grows without end). The file has a random name all the
  * same. The server opens it for the decoder, and as root: so from the dir the
  * decoder cannot write. Pixel cap (SVG_RASTER_MAX_PIXELS) checked on a 1/32
- * probe before the full render, and exactly after it. Then the still pipeline.
+ * probe before the full render, and exactly after it. Returns the rendered
+ * PNG (in the scratch dir).
+ *
+ * `scaleFor` draws the full render at about the size the caller makes of it
+ * (`--scale`), as sharp does for App logos: a 256 px icon of a large SVG is
+ * not drawn at full size first, and one of a small SVG is drawn sharp, not
+ * enlarged from a small bitmap. The probe is coarse, so the scale is taken
+ * from the smallest size it allows: the render may come out larger than
+ * asked (the caller shrinks it), never more than the pixel cap.
  */
-async function renderSvg(job: Job, bytes: Buffer, target: AttachmentImageTarget): Promise<Buffer> {
+async function rasteriseSvg(job: Job, bytes: Buffer, scaleFor?: SvgRenderScale): Promise<string> {
   const input = await writeInput(job, bytes, `${randomUUID()}.svg`);
   const dpi = String(SVG_RASTER_DENSITY);
 
   const probe = path.join(job.scratch, "probe.png");
   assertSucceeded(job, await runProcess(job, job.config.binaries.vips, [
     "svgload_source", "[descriptor=0]", probe, "--dpi", dpi, "--scale", String(SVG_PROBE_SCALE),
-  ], { timeoutMs: job.config.timeoutMs, blockUntrusted: false, stdinFile: input }), "vips svgload probe");
+  ], { timeoutMs: job.limits.timeoutMs, blockUntrusted: false, stdinFile: input }), "vips svgload probe");
   const small = await probeSize(job, probe);
   const factor = 1 / SVG_PROBE_SCALE;
   const lowest = Math.max(0, small.width - 1) * factor * Math.max(0, small.height - 1) * factor;
@@ -871,16 +944,27 @@ async function renderSvg(job: Job, bytes: Buffer, target: AttachmentImageTarget)
   if (lowest > SVG_RASTER_MAX_PIXELS || highest > SVG_RASTER_MAX_PIXELS * SVG_PROBE_UNCERTAIN_FACTOR) {
     throw new AttachmentImageDecodeFailed("over_limit", `SVG renders to about ${small.width * factor}x${small.height * factor}, over the pixel cap`);
   }
+  // The largest scale whose render the probe allows to stay within the pixel cap.
+  const capScale = Math.sqrt(SVG_RASTER_MAX_PIXELS / highest);
+  const scale = scaleFor
+    ? Math.min(capScale, scaleFor({ width: Math.max(0.5, small.width - 1) * factor, height: Math.max(0.5, small.height - 1) * factor }))
+    : 1;
 
   const full = path.join(job.scratch, "full.png");
   assertSucceeded(job, await runProcess(job, job.config.binaries.vips, [
     "svgload_source", "[descriptor=0]", `${full}[compression=1]`, "--dpi", dpi,
-  ], { timeoutMs: job.config.timeoutMs, blockUntrusted: false, stdinFile: input }), "vips svgload");
+    ...(scale > 0 && scale !== 1 ? ["--scale", String(scale)] : []),
+  ], { timeoutMs: job.limits.timeoutMs, blockUntrusted: false, stdinFile: input }), "vips svgload");
   const rendered = await probeSize(job, full);
   if (rendered.width * rendered.height > SVG_RASTER_MAX_PIXELS) {
     throw new AttachmentImageDecodeFailed("over_limit", `SVG renders to ${rendered.width}x${rendered.height}, over the pixel cap`);
   }
-  return renderStill(job, full, target);
+  return full;
+}
+
+/** An attachment SVG's thumbnail or preview: rendered at full size, then the still pipeline. */
+async function renderSvg(job: Job, bytes: Buffer, target: AttachmentImageTarget): Promise<Buffer> {
+  return renderStill(job, await rasteriseSvg(job, bytes), target);
 }
 
 // ---------------------------------------------------------------------------
@@ -923,21 +1007,24 @@ export function sniffAttachmentRasterFormat(bytes: Buffer): AttachmentRasterForm
 // ---------------------------------------------------------------------------
 
 let config: NativeImageDecodeConfig | null = null;
-let slots: DecodeSlots | null = null;
+let scheduler: ImageDecodeScheduler | null = null;
 
-function runtime(): { config: NativeImageDecodeConfig; slots: DecodeSlots } {
-  if (!config || !slots) {
+function runtime(): { config: NativeImageDecodeConfig; scheduler: ImageDecodeScheduler } {
+  if (!config || !scheduler) {
     config = nativeImageDecodeConfigFromEnv();
-    slots = new DecodeSlots(config);
+    scheduler = new ImageDecodeScheduler(config);
   }
-  return { config, slots };
+  return { config, scheduler };
 }
 
-/** Test seam: replace the configuration (and with it the slots); null restores the environment's. */
+/** Test seam: replace the configuration (and with it the scheduler); null restores the environment's. */
 export function setNativeImageDecodeConfigForTests(next: NativeImageDecodeConfig | null): void {
   config = next;
-  slots = next ? new DecodeSlots(next) : null;
+  scheduler = next ? new ImageDecodeScheduler(next) : null;
 }
+
+/** Jobs with no uploader in their context share this key. */
+const UNKEYED = imageDecodeKey({});
 
 const SAFE_PATH_RE = /^[A-Za-z0-9_./-]+$/;
 
@@ -954,36 +1041,60 @@ function noteFailure(kind: AttachmentImageDecodeKind, error: AttachmentImageDeco
   });
 }
 
+/**
+ * Runs `body` in a scheduler slot, in a fresh private temp dir, under
+ * `limits`; the temp dir goes whatever happens. A queue refusal becomes
+ * AttachmentImageDecodeUnavailable. `onJob` sees the job once it exists (its
+ * peak RSS, for the caller's metrics).
+ */
+async function runInSlot<R>(
+  ticket: ImageDecodeTicket,
+  limitsOf: (config: NativeImageDecodeConfig) => NativeImageDecodeLimits,
+  threadLimitIsHost: boolean,
+  onJob: (job: Job) => void,
+  body: (job: Job) => Promise<R>,
+): Promise<R> {
+  const { config: current, scheduler: currentScheduler } = runtime();
+  return currentScheduler.run(ticket, async () => {
+    let dir: string;
+    try {
+      dir = await mkdtemp(path.join(current.tmpRoot, "slock-image-decode-"));
+    } catch (error) {
+      throw new AttachmentImageDecodeUnavailable("io_error", "could not create the decode temp dir", { cause: error });
+    }
+    try {
+      if (!SAFE_PATH_RE.test(dir)) throw new AttachmentImageDecodeUnavailable("io_error", "decode temp dir path has unexpected characters");
+      await makeJobDirs(dir).catch((error: unknown) => {
+        throw new AttachmentImageDecodeUnavailable("io_error", "could not set up the decode temp dir", { cause: error });
+      });
+      const limits = limitsOf(current);
+      const job: Job = { config: current, limits, threadLimitIsHost, inputDir: inputDirOf(dir), scratch: scratchDirOf(dir), deadline: performance.now() + limits.jobTimeoutMs, processes: 0, peakRssBytes: null };
+      onJob(job);
+      return await body(job);
+    } finally {
+      await removeJobDir(current, dir);
+    }
+  }).catch((error: unknown) => {
+    if (error instanceof ImageDecodeQueueRefusal) throw new AttachmentImageDecodeUnavailable(error.reason, error.message);
+    throw error;
+  });
+}
+
+/** An attachment job: in the attachment series (slock_attachment_image_decode_*) under its kind. */
 async function runJob(
   kind: AttachmentImageDecodeKind | (() => AttachmentImageDecodeKind),
   context: AttachmentImageDecodeContext,
   body: (job: Job) => Promise<Buffer>,
 ): Promise<Buffer> {
-  const { config: current, slots: currentSlots } = runtime();
   const startedAt = performance.now();
   let job: Job | null = null;
   let outcome = "ok";
   const kindOf = () => (typeof kind === "function" ? kind() : kind);
   try {
-    const queueTimeoutMs = context.background ? current.backgroundQueueTimeoutMs : current.queueTimeoutMs;
-    return await currentSlots.run(queueTimeoutMs, async () => {
-      let dir: string;
-      try {
-        dir = await mkdtemp(path.join(current.tmpRoot, "slock-image-decode-"));
-      } catch (error) {
-        throw new AttachmentImageDecodeUnavailable("io_error", "could not create the decode temp dir", { cause: error });
-      }
-      try {
-        if (!SAFE_PATH_RE.test(dir)) throw new AttachmentImageDecodeUnavailable("io_error", "decode temp dir path has unexpected characters");
-        await makeJobDirs(dir).catch((error: unknown) => {
-          throw new AttachmentImageDecodeUnavailable("io_error", "could not set up the decode temp dir", { cause: error });
-        });
-        job = { config: current, inputDir: inputDirOf(dir), scratch: scratchDirOf(dir), deadline: performance.now() + current.jobTimeoutMs, processes: 0, peakRssBytes: null };
-        return await body(job);
-      } finally {
-        await removeJobDir(current, dir);
-      }
-    });
+    const ticket: ImageDecodeTicket = { key: context.key ?? UNKEYED, class: context.background ? "background" : "interactive", surface: "attachment" };
+    return await runInSlot(ticket, attachmentLimits, true, (started) => {
+      job = started;
+    }, body);
   } catch (error) {
     if (error instanceof AttachmentImageDecodeFailed) {
       outcome = error.reason;
@@ -1060,4 +1171,203 @@ function renderAttachmentSvg(
     return Promise.reject(new AttachmentImageDecodeFailed("unsupported", "the bytes of an SVG attachment are not SVG text"));
   }
   return runJob(kind, context, (job) => renderSvg(job, bytes, target));
+}
+
+// ---------------------------------------------------------------------------
+// App icons and MCP server icons (#raft-architecture:#75 step 2, design §3.3)
+// ---------------------------------------------------------------------------
+//
+// The same processes, limits and hostile-output reads as attachments, under
+// the tighter NativeImageDecodeConfig.iconLimits: the librsvg render sharp
+// cannot interrupt is here a process SIGKILLed at the deadline, and its slot
+// comes back at once. Used only for the surfaces SLOCK_IMAGE_DECODE_NATIVE_SURFACES
+// names (nativeSurfaces.ts); the callers map the errors to their refusals.
+// Not in the attachment series (slock_attachment_image_decode_*): their kind
+// label is a closed set dashboards read. Icon jobs have their own
+// (slock_image_decode_icon_*, by surface); the scheduler's series carry the
+// surface too.
+//
+// Rasters: only PNG, JPEG, GIF and WebP (each caller narrows that further),
+// read from the magic bytes; anything else (TIFF, BMP, HEIC, AVIF, ...) is
+// `unsupported` before a process runs. sharp's path also read TIFF; the
+// callers refuse it with their bad-format refusal.
+
+/** An icon surface that may decode here. */
+export type NativeIconSurface = "app_icon" | "mcp_icon";
+
+export interface NativeIconDecodeContext {
+  surface: NativeIconSurface;
+  /** Whose job it is: the acting user or agent (imageDecodeKey). Jobs without one share one key. */
+  key?: ImageDecodeKey;
+}
+
+/** The raster formats an icon may be, read from the magic bytes; each recipe's caller says which it takes. */
+export type NativeIconRasterFormat = "png" | "jpeg" | "gif" | "webp";
+
+/** The largest WebP an icon recipe accepts back. */
+const ICON_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+type IconSource = { kind: "svg" } | { kind: "raster"; format: NativeIconRasterFormat };
+
+/**
+ * What the icon's bytes are, before a slot is taken: SVG text, or one of the
+ * raster formats the caller takes. Gzip (a compressed SVG), HEIC, other
+ * formats and bytes that are no image are `unsupported`.
+ */
+function iconSource(bytes: Buffer, accepts: readonly NativeIconRasterFormat[]): IconSource {
+  const kind = sniffUploadedImageKind(bytes);
+  if (kind === "gzip") throw new AttachmentImageDecodeFailed("unsupported", "gzip (a compressed SVG) is not rendered");
+  if (kind === "svg") return { kind: "svg" };
+  const format = sniffAttachmentRasterFormat(bytes);
+  if (!format || format === "heif" || !accepts.includes(format)) {
+    throw new AttachmentImageDecodeFailed("unsupported", `the bytes are not ${accepts.join(", ")} or SVG`);
+  }
+  return { kind: "raster", format };
+}
+
+/**
+ * The file the icon's last steps read: a raster written as it came (its size
+ * checked with `vipsheader` first: NATIVE_ICON_MAX_PIXELS, and `maxSide` when
+ * given), or an SVG rendered at `scaleFor` of its full size.
+ */
+async function iconInput(job: Job, bytes: Buffer, source: IconSource, scaleFor: SvgRenderScale, maxSide?: number): Promise<string> {
+  if (source.kind === "svg") return rasteriseSvg(job, bytes, scaleFor);
+  const input = await writeInput(job, bytes, `in.${RASTER_EXTENSIONS[source.format]}`);
+  const { width, height } = await probeSize(job, input);
+  if (width * height > NATIVE_ICON_MAX_PIXELS || (maxSide !== undefined && (width > maxSide || height > maxSide))) {
+    throw new AttachmentImageDecodeFailed("over_limit", `${width}x${height} is over the icon size cap`);
+  }
+  return input;
+}
+
+/**
+ * An icon job, in the icon series: slock_image_decode_icon_duration_seconds
+ * by surface and outcome (ok, or the failure's or unavailability's reason;
+ * `error` for anything else), and its peak RSS by surface. A refusal before
+ * a slot is taken (iconSource) is no job and is not recorded.
+ */
+async function runIconJob<R>(context: NativeIconDecodeContext, body: (job: Job) => Promise<R>): Promise<R> {
+  const ticket: ImageDecodeTicket = { key: context.key ?? UNKEYED, class: "interactive", surface: context.surface };
+  // The run, not the wait for a slot; a job the queue refused: its wait.
+  let startedAt = performance.now();
+  let job: Job | null = null;
+  let outcome = "ok";
+  try {
+    return await runInSlot(ticket, (current) => current.iconLimits, false, (started) => {
+      job = started;
+      startedAt = performance.now();
+    }, body);
+  } catch (error) {
+    if (error instanceof AttachmentImageDecodeFailed) {
+      outcome = error.reason;
+      if (error.reason !== "over_limit" && error.reason !== "unsupported") {
+        console.error(`[image-decode] icon decoder ${error.reason}`, { surface: context.surface, detail: error.message });
+      }
+    } else if (error instanceof AttachmentImageDecodeUnavailable) {
+      outcome = error.reason;
+      console.error("[image-decode] icon decoder unavailable", { surface: context.surface, reason: error.reason, detail: error.message });
+    } else {
+      outcome = "error";
+    }
+    throw error;
+  } finally {
+    imageDecodeIconDurationSeconds.observe({ surface: context.surface, outcome }, (performance.now() - startedAt) / 1000);
+    const peak = (job as Job | null)?.peakRssBytes;
+    if (peak) imageDecodeIconPeakRssBytes.observe({ surface: context.surface }, peak);
+  }
+}
+
+/**
+ * Recipe `square_webp(size, quality)`: the icon (raster or SVG) as a
+ * size × size WebP, centre-cropped and enlarged as needed (sharp's
+ * `resize(size, size, { fit: "cover" })`), converted to sRGB, metadata
+ * stripped, the EXIF orientation ignored (as sharp without `.rotate()`).
+ * The WebP must be exactly size × size (output_invalid otherwise). An SVG is
+ * drawn at about `size` (its shorter side), not at full size. Rejects with AttachmentImageDecodeFailed (the bytes' fault; reason
+ * `timeout` when killed at the deadline) or AttachmentImageDecodeUnavailable
+ * (ours: try again).
+ */
+export function renderNativeSquareWebp(
+  bytes: Buffer,
+  options: { size: number; quality: number; rasterFormats: readonly NativeIconRasterFormat[]; maxSide?: number },
+  context: NativeIconDecodeContext,
+): Promise<Buffer> {
+  let source: IconSource;
+  try {
+    source = iconSource(bytes, options.rasterFormats);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const target: AttachmentImageTarget = {
+    maxWidth: options.size,
+    maxHeight: options.size,
+    quality: options.quality,
+    maxOutputBytes: ICON_MAX_OUTPUT_BYTES,
+    cover: true,
+    noRotate: true,
+  };
+  return runIconJob(context, async (job) => {
+    const input = await iconInput(job, bytes, source, (full) => options.size / Math.min(full.width, full.height), options.maxSide);
+    return renderStill(job, input, target);
+  });
+}
+
+/** An icon fitted into a square, as 8-bit RGBA pixels (alpha 255 everywhere when the image has none). */
+export interface NativeAlphaMaskPixels {
+  width: number;
+  height: number;
+  /** width × height × 4 bytes, RGBA. */
+  rgba: Buffer;
+}
+
+/**
+ * Recipe `alpha_mask(content)`: the icon (raster or SVG) fitted inside
+ * content × content (sharp's `resize(content, content, { fit: "inside" })`,
+ * enlarged as needed) as raw sRGB pixels, written by the decoder
+ * (`vips colourspace … srgb` to a `.raw` file, libvips' rawsave) and read
+ * back as exactly width × height × 4 (or × 3, no alpha) bytes. The caller
+ * makes the mask from these server-side; nothing it encodes is the upload's.
+ */
+export function renderNativeAlphaMask(
+  bytes: Buffer,
+  options: { content: number; rasterFormats: readonly NativeIconRasterFormat[] },
+  context: NativeIconDecodeContext,
+): Promise<NativeAlphaMaskPixels> {
+  let source: IconSource;
+  try {
+    source = iconSource(bytes, options.rasterFormats);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const { content } = options;
+  return runIconJob(context, async (job) => {
+    const input = await iconInput(job, bytes, source, (full) => content / Math.max(full.width, full.height));
+    const fitted = path.join(job.scratch, "fitted.png");
+    assertSucceeded(job, await runProcess(job, job.config.binaries.vips, [
+      "thumbnail", input, `${fitted}[strip,compression=1]`, String(content),
+      "--height", String(content),
+      "--size", "both",
+      "--no-rotate",
+      "--fail-on", "warning",
+    ], { timeoutMs: job.limits.timeoutMs, blockUntrusted: true }), "vips thumbnail");
+    const { width, height } = await probeSize(job, fitted);
+    if (width > content || height > content) {
+      throw new AttachmentImageDecodeFailed("output_invalid", `fitted icon is ${width}x${height}, not inside ${content}x${content}`);
+    }
+    const raw = path.join(job.scratch, "pixels.raw");
+    assertSucceeded(job, await runProcess(job, job.config.binaries.vips, ["colourspace", fitted, raw, "srgb"], {
+      timeoutMs: job.limits.timeoutMs,
+      blockUntrusted: true,
+    }), "vips colourspace rawsave");
+    const pixels = width * height;
+    const data = await readDecoderFile(raw, pixels * 4);
+    if (typeof data === "string") throw new AttachmentImageDecodeFailed("output_invalid", `pixels are ${data}`);
+    if (data.length === pixels * 4) return { width, height, rgba: data };
+    if (data.length !== pixels * 3) {
+      throw new AttachmentImageDecodeFailed("output_invalid", `pixels are ${data.length} bytes, not ${width}x${height} RGB(A)`);
+    }
+    const rgba = Buffer.alloc(pixels * 4, 0xff);
+    for (let i = 0; i < pixels; i += 1) data.copy(rgba, i * 4, i * 3, i * 3 + 3);
+    return { width, height, rgba };
+  });
 }

@@ -28,7 +28,7 @@ import { runtimeUpdateCheckSchema, type RuntimeUpdateCheck } from "./runtimeUpgr
  * agent its own provider and key (its own BOTTEGA_HOME), so there is nothing
  * to sign in on the Computer.
  */
-export const RUNTIME_AUTH_RUNTIMES = ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"] as const;
+export const RUNTIME_AUTH_RUNTIMES = ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin", "minimax-code"] as const;
 export type RuntimeAuthRuntime = (typeof RUNTIME_AUTH_RUNTIMES)[number];
 
 export function isRuntimeAuthRuntime(value: unknown): value is RuntimeAuthRuntime {
@@ -83,6 +83,8 @@ export const RUNTIME_AUTH_ACTIONS: Readonly<Record<RuntimeAuthRuntime, readonly 
   bottega: [],
   muse: ["login", "logout"],
   devin: [],
+  // OAR 0.150 has a device-code login for MiniMax Code, and no logout or status query.
+  "minimax-code": ["login"],
 };
 
 export function runtimeAuthSupports(runtime: RuntimeAuthRuntime, action: RuntimeAuthAction): boolean {
@@ -124,6 +126,18 @@ export const RUNTIME_AUTH_LOGIN_REGION_CHOICES: Readonly<Record<RuntimeAuthRunti
   bottega: [],
   muse: [],
   devin: [],
+  // MiniMax Code signs in to MiniMax Global or MiniMax China (`mcode login
+  // --region global|cn`); Global is preselected (RUNTIME_AUTH_LOGIN_REGION_DEFAULT).
+  "minimax-code": ["global", "mainland-cn"],
+};
+
+/**
+ * The region a runtime's login preselects, for a runtime that has one; the
+ * person can still choose another before it starts. Kimi Code has none (it
+ * always asks, xxchan); MiniMax Code starts on Global.
+ */
+export const RUNTIME_AUTH_LOGIN_REGION_DEFAULT: Readonly<Partial<Record<RuntimeAuthRuntime, RuntimeAuthLoginRegion>>> = {
+  "minimax-code": "global",
 };
 
 /**
@@ -181,6 +195,10 @@ const AUTH_RUNTIME_BY_RAFT_RUNTIME = new Map<string, RuntimeAuthRuntime>([
   // (`runtimeAuthStatusOnly`), status read via `devin auth status` and Install
   // on macOS/Linux; users sign in natively (`devin auth login` or `WINDSURF_API_KEY`).
   ["devin", "devin"],
+  // MiniMax Code, OAR-only (behind `agent_runtime_oar_minimax_code`): device
+  // code login from the web (MiniMax Global or China), no logout, and no
+  // status query (OAR has none), so its card reads `unknown` once installed.
+  ["minimax-code", "minimax-code"],
 ]);
 
 export function runtimeAuthRuntimeFor(raftRuntimeId: string): RuntimeAuthRuntime | null {
@@ -259,12 +277,27 @@ export type RuntimeAuthLoginId = string & { readonly __runtimeAuthLoginId: uniqu
 const LOGIN_ID_PATTERN = /^rtl_[A-Za-z0-9_-]{16,64}$/;
 
 /**
- * A code pasted from a runtime's sign-in page, as both the server and the
- * daemon accept it: one line after trimming, no control characters, a sane
- * length. The server trims before sending; OAR strips any inner whitespace.
+ * Pi's external-CLI-only Google AI Ultra plan provider (#proj-runtime:#163,
+ * Gemini 4 pilot ending 2027-01-09). Gated on the server by
+ * `PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY` for Raft's web sign-in entry.
+ */
+export const PI_GOOGLE_AI_ULTRA_PROVIDER_ID = "google-ai-ultra" as const;
+
+/** Max length for a pasted login code or OAuth callback URL (matches OAR's Pi CLI login bound). */
+export const RUNTIME_AUTH_PASTED_CODE_MAX_LENGTH = 8192;
+
+/** Max length for an `info` disclosure message relayed during login (never truncate required provider terms). */
+export const RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH = 1000;
+
+/**
+ * A code pasted from a runtime's sign-in page (or the full localhost OAuth
+ * callback URL for paste-address flows such as Google AI Ultra), as both the
+ * server and the daemon accept it: one line after trimming, no control
+ * characters, bounded by RUNTIME_AUTH_PASTED_CODE_MAX_LENGTH. The server trims
+ * before sending; OAR strips any inner whitespace.
  */
 export function isRuntimeAuthPastedCode(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(value);
+  return typeof value === "string" && value.length > 0 && value.length <= RUNTIME_AUTH_PASTED_CODE_MAX_LENGTH && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
 /** The only mint for a login id: the server's random id, or one received over the wire and checked. */
@@ -460,6 +493,7 @@ export const runtimeAuthStatusReportSchema = lazySchema("runtimeAuthStatusReport
     bottega: runtimeAuthStatusSchema.optional(),
     muse: runtimeAuthStatusSchema.optional(),
     devin: runtimeAuthStatusSchema.optional(),
+    "minimax-code": runtimeAuthStatusSchema.optional(),
   } satisfies Record<RuntimeAuthRuntime, z.ZodType>),
   /**
    * Upgrade on the web (SERVER_CAPABILITY_RUNTIME_UPGRADE_V1 only): the
@@ -552,7 +586,7 @@ export const runtimeAuthLoginEventSchema = lazySchema("runtimeAuthLoginEventSche
     verificationUri: httpsUrlSchema,
     expiresInSeconds: z.number().int().positive().max(3600).optional(),
   }),
-  z.strictObject({ kind: z.literal("info"), message: safeTextSchema(500) }),
+  z.strictObject({ kind: z.literal("info"), message: safeTextSchema(RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH) }),
   z.strictObject({ kind: z.literal("code_prompt"), message: safeTextSchema(500).optional(), retry: z.boolean().optional() }),
 ]));
 export type RuntimeAuthLoginEvent = z.infer<typeof runtimeAuthLoginEventSchema>;

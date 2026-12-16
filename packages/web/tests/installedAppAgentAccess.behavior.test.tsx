@@ -500,7 +500,6 @@ function renderInstall(agentAccessDefault: "all" | "selected", onConfirm: (choic
       <MarketplaceInstallConfirm
         listing={listing(agentAccessDefault)}
         serverName="Acme Studio"
-        promptTextConsent={false}
         saving={false}
         errorBanner={null}
         installWithBot

@@ -13,7 +13,6 @@ import {
 import {
   CommentCard,
   CommentEntry,
-  CommentEntryAuthor,
   CommentEntryBody,
   CommentEntryHeader,
   CommentEntryTime,
@@ -24,7 +23,8 @@ import {
 import type { ArtifactCommentPart, ArtifactWebReview } from "@botiverse/raft-shared";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
-import { AgentTag, ArtifactActorAvatar } from "./ArtifactActorParts";
+import { AgentTag } from "./ArtifactActorParts";
+import { ArtifactActorTrigger } from "./ArtifactActorLink";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { artifactActorName } from "./artifactFacts";
@@ -103,8 +103,9 @@ export function ReviewSummary({ review, body }: { review: ArtifactWebReview; bod
     <CommentCard data-testid="artifact-comments-review-summary">
       <CommentEntry>
         <CommentEntryHeader>
-          <ArtifactActorAvatar actor={review.author} context="comment-entry" />
-          <CommentEntryAuthor>{artifactActorName(review.author, formatMessage)}</CommentEntryAuthor>
+          <ArtifactActorTrigger actor={review.author} context="comment-entry">
+            {artifactActorName(review.author, formatMessage)}
+          </ArtifactActorTrigger>
           {review.author.type === "agent" ? <AgentTag /> : null}
           <CommentEntryTime dateTime={review.createdAt}>{formatRelativeTime(review.createdAt, locale) ?? ""}</CommentEntryTime>
         </CommentEntryHeader>

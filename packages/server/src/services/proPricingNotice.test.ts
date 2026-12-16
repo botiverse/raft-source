@@ -128,6 +128,22 @@ test("a cheaper one set to end that the cutover moves (marked ending) gets the s
   assert.deepEqual(gone.held.map((h) => [h.serverId, h.reason]), [["gone", "ends_before_switch"]]);
 });
 
+test("a dearer or same one set to end that the cutover moves or keeps waiting (marked ending) gets the ending letter too", () => {
+  const up: CutoverDecision = { kind: "move", change: "up", proration: "none", refundCents: 0, itemId: "si_1", newPriceId: "price_person", newQuantity: 3, currentCents: 42240, newCents: 63360, held: false, ending: true };
+  const wait: CutoverDecision = { kind: "wait", renewsAt: new Date("2026-12-20T10:36:57Z"), currentCents: 4000, newCents: 6000, ending: true };
+  const same: CutoverDecision = { ...up, change: "same", newQuantity: 1, currentCents: 21120, newCents: 21120 };
+  const result = plan([
+    row("annual-dearer", { interval: "annual", seatQuantity: 4, people: 3, renewsAt: "2027-06-28T02:15:03.000Z", decision: up }),
+    row("monthly-dearer", { seatQuantity: 4, people: 3, renewsAt: "2026-12-20T10:36:57.000Z", decision: wait }),
+    row("annual-same", { interval: "annual", seatQuantity: 2, people: 1, renewsAt: "2027-06-30T07:48:59.000Z", decision: same }),
+  ]);
+  assert.deepEqual(result.notices.map((n) => [n.serverId, n.variant, n.values.endsAt]), [
+    ["annual-dearer", "dearer.annual.ending", "2027-06-28T02:15:03.000Z"],
+    ["monthly-dearer", "dearer.monthly.second_run.ending", "2026-12-20T10:36:57.000Z"],
+    ["annual-same", "same.annual.ending", "2027-06-30T07:48:59.000Z"],
+  ]);
+});
+
 test("a payment being retried hears the price its seats and people give", () => {
   const notice = only(plan([row("s1", { seatQuantity: 2, people: 1, renewsAt: "2026-12-15T05:13:48.000Z", decision: manual("past_due") })]));
   assert.deepEqual([notice.variant, notice.from, notice.values.currentCents, notice.values.newCents, notice.values.endsAt], ["same.monthly", "past_due", 2000, 2000, null]);

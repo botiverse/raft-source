@@ -4,8 +4,7 @@
 // own message:new / message:updated does not reach everyone who lists the card:
 // a thread's goes only to its followers. So this goes to the person's own room
 // of the Server that shows the card (user:<id>:server:<id>), for every surface
-// the card is on (a Joint Channel's projections), only where `to_answer_list`
-// is on for that Server.
+// the card is on (a Joint Channel's projections).
 //
 // Audience (audienceOf): the person asked by name, or for "anyone" the people
 // who may operate cards there, narrowed to those who read the conversation. A
@@ -28,7 +27,7 @@ import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { isAgentLoungeChannel } from "./agentLoungeService";
 import { filterUsersWithChannelAccess, getJointThreadProjectionByLocalThread } from "./channelService";
-import { TO_ANSWER_ACTION_TYPES, toAnswerListEnabled } from "./toAnswerList";
+import { TO_ANSWER_ACTION_TYPES } from "./toAnswerList";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -116,7 +115,6 @@ export async function emitToAnswerChanged(
     const meaning = toAnswerChangeOf(carrier, event);
     if (!meaning) return;
     for (const surface of surfaces) {
-      if (!await toAnswerListEnabled(surface.serverId)) continue;
       const payload: ToAnswerChangedEvent = { serverId: surface.serverId, messageId: carrier.id, ...meaning.change };
       for (const userId of await audienceOf(surface.serverId, surface.channelId, meaning.addresseeUserId)) {
         io.to(socketUserServerRoom(userId, surface.serverId)).emit(TO_ANSWER_CHANGED_SOCKET_EVENT, payload);

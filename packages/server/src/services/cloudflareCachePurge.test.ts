@@ -20,6 +20,7 @@ import {
   type StoragePutOptions,
 } from "./storageService";
 import { deleteStoredUserAvatarIfUnused, storeUserAvatar } from "./avatarService";
+import { renderIntegrationLogo } from "./integrationIconImage";
 import { deleteStaleIntegrationLogo, storeIntegrationLogo } from "./oauthService";
 
 const VALID_ZONE_ID = "0123456789abcdef0123456789abcdef";
@@ -206,7 +207,7 @@ describe("cloudflareCachePurge", () => {
     assert.equal(storage.puts.at(-1)?.options?.cacheControl, undefined);
     assert.ok(avatarWithoutPurge.startsWith("https://cdn.raft.test/avatars/users/"));
 
-    await storeIntegrationLogo("11111111-1111-4111-8111-111111111111", png);
+    await storeIntegrationLogo("11111111-1111-4111-8111-111111111111", await renderIntegrationLogo(png));
     assert.equal(storage.puts.at(-1)?.options?.cacheControl, undefined);
 
     // With purge configured: immutable Cache-Control is written and delete purges AFTER storage.delete.
@@ -242,7 +243,7 @@ describe("cloudflareCachePurge", () => {
     const avatarWithPurge = await storeUserAvatar(null, png);
     assert.equal(storage.puts.at(-1)?.options?.cacheControl, IMMUTABLE_PUBLIC_ASSET_CACHE_CONTROL);
 
-    const logoWithPurge = await storeIntegrationLogo("22222222-2222-4222-8222-222222222222", png);
+    const logoWithPurge = await storeIntegrationLogo("22222222-2222-4222-8222-222222222222", await renderIntegrationLogo(png));
     assert.equal(storage.puts.at(-1)?.options?.cacheControl, IMMUTABLE_PUBLIC_ASSET_CACHE_CONTROL);
 
     const deleted = await deleteStoredUserAvatarIfUnused(avatarWithPurge, async () => false);

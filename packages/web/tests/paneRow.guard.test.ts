@@ -102,6 +102,7 @@ const HEAD_HEIGHT_BY_HAND: Record<string, string> = {
   "components/auth/AccountIdentitySetupPage.tsx": "a full-page setup head, not a pane",
   "features/search/SearchPageHeader.tsx": "the search page's own head, alone in its column",
   "boot/bootSkeletons.tsx": "the boot skeleton's stand-in head, before raft-ui loads",
+  "components/message/attachmentPreviewChrome.tsx": "a phone's comments sheet folded to its own PanelHeader: the sheet's height, not a pane row",
 };
 
 const HEIGHT_CLASS = /(?<![\w-])(?:!?[\w@/[\]()=&*,:.-]+:)*!?(?:min-|max-)?h-(?:\d[\w.]*|\[[^\]\s]*\]|\([^)\s]*\)|panel-header|list-toolbar)(?![\w-])/g;

@@ -33,6 +33,13 @@ import {
   useTotpSecretKey,
   wrongTotpCode,
 } from "../test/integration/secondFactor";
+import { afterEach, beforeEach } from "vitest";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+// These tests sign in through the legacy grantless device login, which the
+// rollout switch (device_login_grant_required_v0) can turn back on.
+beforeEach(() => __setGrantlessDeviceLoginRefusedForTests(false));
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 const test = createApiTest();
 useTotpSecretKey();

@@ -4,6 +4,7 @@ import { withSecondFactorStepUp } from "../components/settings/secondFactorStepU
 import { bootListKey, coalesce, noteFreshLoad, useServerStore } from "./serverStore";
 import { registerServerReset } from "./serverResetRegistry";
 import { purgeStoredMachineKeys } from "./machineKeyStorage";
+import { setServedSuggestedVersions } from "../features/computer/servedSuggestedVersions";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import {
   applyMachineEvent,
@@ -459,11 +460,9 @@ export const useMachineStore = create<MachineState>((set, get) => {
           const { data } = await api.get(`/servers/${serverId}/machines`);
           if (useServerStore.getState().serverEpoch !== epoch) return;
           const machines = Array.isArray(data) ? data : data.machines;
-          const latestComputerVersion = Array.isArray(data)
-            ? null
-            : (data.latestComputerVersion ?? null);
-          // Additive field; re-validated here so a bad payload drops the
-          // notes instead of reaching the renderer.
+          const latestComputerVersion = Array.isArray(data) ? null : (data.latestComputerVersion ?? null);
+          // Additive fields, re-validated here so a bad payload drops them instead of reaching
+          // the renderer: release notes, and OAR suggested versions (model field hint, display only).
           const releaseNotes = Array.isArray(data) ? null : data.latestComputerReleaseNotes;
           const latestComputerReleaseNotes = normalizeComputerReleaseNotes(releaseNotes?.version, releaseNotes);
           dispatchMachineEvent({
@@ -472,6 +471,7 @@ export const useMachineStore = create<MachineState>((set, get) => {
             latestComputerVersion,
           });
           set({ latestComputerReleaseNotes, loading: false, loadStatus: "loaded", loadError: false, computerOfflineFromRefusal: {} });
+          setServedSuggestedVersions(Array.isArray(data) ? null : data.suggestedRuntimeVersions);
           noteFreshLoad(bootListKey.machines(serverId, epoch));
         } catch (err) {
           console.error("Failed to load machines:", err);

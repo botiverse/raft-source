@@ -17,7 +17,6 @@ import { setMobileFeedbackAppsForTest } from "../test/handsFeedbackStub";
 import { openTestApp } from "../test/integration/app";
 import { vi } from "vitest";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, inboxItemsLaunch, listAgentAppItems } from "../services/agentInboxItems";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { recordAgentCliInboxItems } from "../services/agentCliInboxItems";
 import { asServerId } from "@botiverse/raft-shared";
 import { sendFeedbackCard } from "../services/productFeedbackSendService";
@@ -397,7 +396,6 @@ test("a second submission while the row is unread joins it without a second wake
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
   try {
     await withTriageHarness({ triageAgent: true }, async (h) => {
-      await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
       // Merging needs the triage agent's CLI to list app inbox items (#proj-apps:#88).
       await recordAgentCliInboxItems(h.triageAgentId, null, true);
       const pushed = recordingDeliverer();

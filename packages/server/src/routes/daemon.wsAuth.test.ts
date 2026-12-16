@@ -113,6 +113,25 @@ async function seedUser(): Promise<string> {
   return u.id;
 }
 
+// Computer keys are looked up by a 16-character prefix: only 4 hex digits
+// after "sk_computer_", 65,536 values. Earlier cases in this file leave
+// Computer rows behind (13 by the argon2 case), so a fresh random key can share
+// a prefix with one of them. The lookup then finds that row as an extra
+// candidate: a key meant to match nothing gets computer_key_hash_mismatch, and a
+// seeded key costs a second argon2 verify (#triage:#846, staging 12-14).
+// Every case here draws its keys until the prefix matches no row.
+async function freshComputerKeyMaterial(): ReturnType<typeof generateComputerApiKeyMaterial> {
+  for (;;) {
+    const material = await generateComputerApiKeyMaterial();
+    const taken = await getDb()
+      .select({ id: computers.id })
+      .from(computers)
+      .where(eq(computers.apiKeyPrefix, material.apiKeyPrefix))
+      .limit(1);
+    if (taken.length === 0) return material;
+  }
+}
+
 type ConnectResult = { status?: number; reason?: string; refusalCode?: string; open?: boolean; firstMessage?: unknown; upgradeHeaders?: Record<string, string | string[] | undefined> };
 
 function attemptConnect(
@@ -243,7 +262,7 @@ test("unrecognized key format → 401 invalid_key_format", async () => {
 });
 
 test("computer key with no matching row → 401 computer_not_found", async () => {
-  const { apiKey } = await generateComputerApiKeyMaterial();
+  const { apiKey } = await freshComputerKeyMaterial();
   const res = await attemptConnect(apiKey);
   assert.equal(res.status, 401);
   assert.equal(res.reason, "computer_not_found");
@@ -257,7 +276,7 @@ test("revoked computer attachment → 401 computer_revoked", async () => {
   const userId = await seedUser();
   const server = await createRaftServer("Revoked Co", `ws-rev-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, "m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   const revokedAt = new Date("2026-11-20T03:06:37.355Z");
   const [row] = await getDb().insert(computers).values({
     serverId: server.id,
@@ -287,7 +306,7 @@ test("a revoked key's rejection is remembered: the next attempt gets the same 40
   const userId = await seedUser();
   const server = await createRaftServer("Cache Co", `ws-cache-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, "m");
-  const revoked = await generateComputerApiKeyMaterial();
+  const revoked = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id, name: "cached-revoked", apiKeyHash: revoked.apiKeyHash, apiKeyPrefix: revoked.apiKeyPrefix,
     attachedByUserId: userId, machineId: machine.id, revokedAt: new Date(),
@@ -304,7 +323,7 @@ test("a revoked key's rejection is remembered: the next attempt gets the same 40
   assert.equal(lastSpan().endAttrs?.argon2_verify_count, 0, "no verify for a remembered rejection");
   assert.equal(lastSpan().endAttrs?.machine_id, machine.id, "a remembered rejection still names the machine (B2)");
 
-  const unlinked = await generateComputerApiKeyMaterial();
+  const unlinked = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id, name: "cached-unlinked", apiKeyHash: unlinked.apiKeyHash, apiKeyPrefix: unlinked.apiKeyPrefix,
     attachedByUserId: userId, machineId: null,
@@ -317,8 +336,8 @@ test("a revoked key's rejection is remembered: the next attempt gets the same 40
 test("same prefix but non-verifying key → 401 computer_key_hash_mismatch", async () => {
   const userId = await seedUser();
   const server = await createRaftServer("Mismatch Co", `ws-mm-${randomUUID()}`, userId);
-  const present = await generateComputerApiKeyMaterial();
-  const other = await generateComputerApiKeyMaterial();
+  const present = await freshComputerKeyMaterial();
+  const other = await freshComputerKeyMaterial();
   // Row carries the PRESENTED key's prefix but a DIFFERENT key's hash → the
   // prefix candidate is found but argon2 verify fails.
   await getDb().insert(computers).values({
@@ -340,7 +359,7 @@ test("same prefix but non-verifying key → 401 computer_key_hash_mismatch", asy
 test("computer attachment with null machineId → 401 computer_machine_unlinked", async () => {
   const userId = await seedUser();
   const server = await createRaftServer("Unlinked Co", `ws-ul-${randomUUID()}`, userId);
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "unlinked-box",
@@ -367,7 +386,7 @@ test("deleting the linked machine nulls machineId (FK) → 401 computer_machine_
   const userId = await seedUser();
   const server = await createRaftServer("DeleteMachine Co", `ws-dm-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, "doomed-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "fk-box",
@@ -422,7 +441,7 @@ test("live attachment whose server is soft-deleted → 401 server_not_found", as
   const userId = await seedUser();
   const server = await createRaftServer("Soon-Deleted Co", `ws-sd-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, "sd-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "sd-box",
@@ -447,8 +466,8 @@ async function deletedServerComputer(label: string, extra: { revokedAt?: Date; w
   const userId = await seedUser();
   const server = await createRaftServer(`${label} Co`, `ws-${label}-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, `${label}-m`);
-  const present = await generateComputerApiKeyMaterial();
-  const other = await generateComputerApiKeyMaterial();
+  const present = await freshComputerKeyMaterial();
+  const other = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: `${label}-box`,
@@ -474,7 +493,7 @@ test("valid computer attachment → 101 accepted; span carries ids, never the ke
   const server = await createRaftServer("Live Co", `ws-live-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, "live-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   const [row] = await getDb()
     .insert(computers)
     .values({
@@ -537,7 +556,7 @@ test("draining → 503 server_draining before any auth work, even for a valid ke
   const server = await createRaftServer("Draining Co", `ws-drain-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, "drain-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "drain-box",
@@ -577,7 +596,7 @@ test("computer slots full → 429 server_busy (not a 5xx) before any auth work; 
   const server = await createRaftServer("Busy Co", `ws-busy-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, "busy-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "busy-box",
@@ -623,7 +642,7 @@ test("a key refused for its Computer version is short-circuited at the handshake
   const server = await createRaftServer("Version Refused Co", `ws-vr-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, "vr-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
     name: "vr-box",
@@ -659,8 +678,7 @@ test("argon2 cost on the auth span: 0 when no candidate, 1 on a legacy key's fir
   const server = await createRaftServer("Argon2 Cost Co", `ws-a2-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
 
-  const unknown = await generateComputerApiKeyMaterial();
-  const miss = await attemptConnect(unknown.apiKey);
+  const miss = await attemptConnect((await freshComputerKeyMaterial()).apiKey);
   assert.equal(miss.reason, "computer_not_found");
   assert.equal(lastSpan().endAttrs?.argon2_verify_count, 0);
   assert.equal(lastSpan().endAttrs?.argon2_verify_ms_total, 0);
@@ -692,7 +710,7 @@ test("task #1268: the accepted 101 response carries Raft-Server-Capabilities wit
   const server = await createRaftServer("Live Co", `ws-caps-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, "caps-m");
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb()
     .insert(computers)
     .values({
@@ -719,7 +737,7 @@ async function seedLiveComputerKey(label: string): Promise<{ apiKey: string; mac
   const server = await createRaftServer(`Loop ${label}`, `ws-loop-${label}-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { machine } = await registerMachine(server.id, userId, `loop-${label}`);
-  const mat = await generateComputerApiKeyMaterial();
+  const mat = await freshComputerKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id, name: `loop-${label}`, apiKeyHash: mat.apiKeyHash, apiKeyPrefix: mat.apiKeyPrefix,
     attachedByUserId: userId, machineId: machine.id,
@@ -818,7 +836,7 @@ describe("#432 handshake stop of long-refused Computers", () => {
       createdAt: new Date(now - 30 * DAY_MS),
     }).where(eq(machines.id, machine.id));
     if (opts.legacy) return { key: legacyKey, machineId: machine.id };
-    const mat = await generateComputerApiKeyMaterial();
+    const mat = await freshComputerKeyMaterial();
     await getDb().insert(computers).values({
       serverId: server.id, name: "stop-box", apiKeyHash: mat.apiKeyHash, apiKeyPrefix: mat.apiKeyPrefix,
       attachedByUserId: userId, machineId: machine.id,
@@ -968,6 +986,7 @@ test("a deleted server whose lookup fails: a 500 without Slock-Refusal-Code, and
 });
 
 test("auth resolution throws → 500; span ended outcome=error reason=exception, no leak", async () => {
+  // No lookup reaches a row here (the database is closed), so any key will do.
   const { apiKey } = await generateComputerApiKeyMaterial();
   await closeTestDatabase();
   const res = await attemptConnect(apiKey);

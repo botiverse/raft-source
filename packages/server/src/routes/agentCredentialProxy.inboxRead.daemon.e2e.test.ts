@@ -25,7 +25,6 @@ import { addAgent, addHuman, createChannel, getAgentLegacyReadCursor } from "../
 import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { buildThirdPartyAgentMessage, createOAuthClient } from "../services/oauthService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
 import {
@@ -70,7 +69,6 @@ async function seed() {
   await addHuman(general.id, owner!.id);
   await addAgent(general.id, agent.id);
   // RFC 081 inbox items on for this server (with the launch time stubbed above).
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const { apiKey } = await mintAgentCredential({ agentId: agent.id, scopes: ["send", "read"], name: "inbox-read-e2e", issuedVia: "computer", createdByUserId: null });
   return { owner: owner!, server, agent, general, apiKey };
 }

@@ -30,7 +30,6 @@ import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import * as serverAgreementService from "./serverAgreementService";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
 import { assertHumanCapacityAvailable, getServerBillingEntitlement, getServerBillingUsage } from "./planService";
-import { evaluateFeatureFlag, ONBOARDING_OWNER_WIZARD_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { autoInstallOfficialAppsForProvisionedServer } from "./officialAppAutoInstallService";
 import { hasServerCompletedSetupForProjection } from "./serverSetupCompletionService";
 import { newAuditOperationId, recordIntegrationAuditEvent, recordSystemAgentRoleGrant, serverAuditContextMetadata, type IntegrationAuditSource } from "./integrationAuditService";
@@ -395,6 +394,11 @@ export async function getServer(serverId: string) {
   return server || null;
 }
 
+/**
+ * Whether the owner onboarding wizard shows for this server: every live server
+ * except community and community-cn (the `onboarding_owner_wizard_v0` flag is
+ * retired).
+ */
 export async function isOnboardingWizardEnabledForServer(
   serverId: string,
   executor: DatabaseExecutor = getDb(),
@@ -405,15 +409,7 @@ export async function isOnboardingWizardEnabledForServer(
     .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)));
   if (!server) return false;
 
-  if (server.slug === "community" || server.slug === "community-cn") {
-    return false;
-  }
-
-  const evaluation = await evaluateFeatureFlag({
-    key: ONBOARDING_OWNER_WIZARD_FEATURE_FLAG_KEY,
-    serverId,
-  }, executor);
-  return evaluation.enabled;
+  return server.slug !== "community" && server.slug !== "community-cn";
 }
 
 export async function getServerBySlug(slug: string) {

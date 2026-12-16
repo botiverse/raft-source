@@ -3,7 +3,7 @@ import { inboxNotificationFacts, personalMessageHides } from "../db/schema";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
-import { MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, projectInlineQuoteContent, asServerId, isMessageCardMetadata, stripLeadingBom } from "@botiverse/raft-shared";
+import { MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, projectInlineQuoteContent, asServerId, isMessageCardMetadata, isMessageUiKind, stripLeadingBom } from "@botiverse/raft-shared";
 import { evaluateFeatureFlag } from "./featureFlagService";
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { resolveMessageResourceAccess, type MessageResourceActor } from "./messageResourceAccess";
@@ -19,7 +19,7 @@ import { archiveMessageRevision, deleteMessageBody, editPlainAuthorBody, hasMess
 import { prepareMessageChangeReaders, queueMessageChangeNotices, pushMessageChangeNotices, type ChangeNoticeRuntime } from "./messageChangeNotices";
 import { buildSearchText } from "./searchTokenizer";
 import { recordMessageReferences, deleteMessageReferences } from "./messageReferences";
-import { logInboxRowChanged, logMessageChanged } from "./messageChangeLog";
+import { logInboxRowChanged, logMessageChanged, logOwnInboxRowChanged } from "./messageChangeLog";
 import { refreshDeletedMessageActivity, removeDeletedMessageActivity } from "./messageDeletionActivity";
 import { emitActionCardMessageUpdated } from "./actionCardsService";
 import { revokeDeletedMessageDependents, retractDelegatedMessage } from "./delegatedMessageRetraction";
@@ -57,7 +57,8 @@ async function authorize(ctx: MessageMutationContext, change: Pick<Change, "kind
   const [visible] = await canView({ type: ctx.actor.type, id: ctx.actor.id, serverId: asServerId(ctx.serverId) },
     [{ kind: "conversation", channelId: localChannelId }]);
   if (!visible) missing();
-  if (message.messageType !== "chat" || isMessageCardMetadata(message.actionMetadata)
+  // A generated view (#proj-chat:#74) was checked against the text it was sent with; neither changes after sending.
+  if (message.messageType !== "chat" || isMessageCardMetadata(message.actionMetadata) || isMessageUiKind(message.actionMetadata)
       || (message.actionMetadata as { kind?: string } | null)?.kind === "action-card") {
     throw new MessageMutationError(409, "edit_unavailable", "This message cannot be changed here.");
   }
@@ -92,6 +93,8 @@ export async function hideMessageForUser(ctx: MessageMutationContext) {
     if (inserted.length) {
       // Removing an already-cached row also works after the socket was offline.
       await tx.execute(sql`SELECT public.change_log_add(NULL, 'user', ${userId}::uuid, NULL, 'message', ${messageId}::text, ${keepRoot ? 'upsert' : 'delete'})`);
+      // Their Activity row may show it (its preview, a thread's parent preview): inbox_row capability.
+      await logOwnInboxRowChanged(tx, { serverId: ctx.serverId, userId, channelId: access.localChannelId, messageId });
     }
     const receivers = await tx.delete(inboxNotificationFacts).where(and(eq(inboxNotificationFacts.receiverType, "user"),
       eq(inboxNotificationFacts.receiverId, userId), eq(inboxNotificationFacts.messageId, messageId)))
@@ -191,7 +194,7 @@ export async function editMessage(ctx: MessageMutationContext, change: Omit<Extr
     const revision = await editPlainAuthorBody(tx, id, content, buildSearchText(content), ctx.receivedAt);
     await recordEditedMessageMentions(tx, access.message, access.localChannelId, ctx.serverId, ctx.actor, content);
     await logMessageChanged(tx, { messageId: id, channelId: access.message.channelId });
-    await logInboxRowChanged(tx, { channelId: access.message.channelId });
+    await logInboxRowChanged(tx, { channelId: access.message.channelId, messageId: id });
     return { id, storageChannelId: access.message.channelId, revision, editedAt: ctx.receivedAt, previousContent: row.content, notices, readAgents };
   });
   if (result.previousContent !== null) {
@@ -206,7 +209,7 @@ export async function editMessage(ctx: MessageMutationContext, change: Omit<Extr
     }).catch((error) => console.warn("Could not update held agent inboxes for edited message", error));
     await pushMessageChangeNotices(result.notices, ctx.runtime);
     recordMessageReferences({ messageId: result.id, content, previousContent: result.previousContent });
-    await emitActionCardMessageUpdated(ctx.io, { id: result.id });
+    await emitActionCardMessageUpdated(ctx.io, { id: result.id }, { changeLogged: true });
   }
   return { messageId: result.id, bodyRevision: result.revision, editedAt: result.editedAt.toISOString(), readBefore: { agents: result.readAgents } };
 }
@@ -248,7 +251,7 @@ export async function deleteMessage(ctx: MessageMutationContext) {
     const queuedGcObjectIds = await revokeDeletedMessageDependents(tx, id, ctx.serverId, ctx.actor, ctx.receivedAt, "message_deleted");
     const receivers = await removeDeletedMessageActivity(tx, id);
     await logMessageChanged(tx, { messageId: id, channelId: access.message.channelId });
-    await logInboxRowChanged(tx, { channelId: access.message.channelId });
+    await logInboxRowChanged(tx, { channelId: access.message.channelId, messageId: id });
     return { id, storageChannelId: access.message.channelId, deletedAt: ctx.receivedAt, receivers, changed: true, notices, readAgents, queuedGcObjectIds };
   });
   if (result.changed) {
@@ -263,7 +266,7 @@ export async function deleteMessage(ctx: MessageMutationContext) {
     }).catch((error) => console.warn("Could not purge held agent inboxes for deleted message", error));
     await pushMessageChangeNotices(result.notices, ctx.runtime);
     refreshDeletedMessageActivity(result.receivers);
-    await emitActionCardMessageUpdated(ctx.io, { id: result.id });
+    await emitActionCardMessageUpdated(ctx.io, { id: result.id }, { changeLogged: true });
   }
   return { messageId: result.id, deletedAt: result.deletedAt.toISOString(), deletedBy: "author", ...(result.readAgents === undefined ? {} : { readBefore: { agents: result.readAgents } }) };
 }

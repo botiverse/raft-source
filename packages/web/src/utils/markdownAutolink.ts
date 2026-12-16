@@ -118,16 +118,21 @@ function isBareAutolinkNode(node: any): boolean {
   return child?.type === "text" && child.value === node.url;
 }
 
+// `raft://` links to a server route (Raft Desktop's copied links) too: they
+// link to the same route on the web, keeping the text as written. A
+// `raft://` starts a word: the character before it (group 1) is matched and
+// left as text, since a lookbehind does not parse in Safari < 16.4. That
+// character is never part of a match: a URL runs up to a space, `<` or `>`.
+export const BARE_URL_PATTERN = /https?:\/\/[^\s<>]+|(^|[^\p{L}\p{N}_])(raft:\/\/[^\s<>]+)/gu;
+
 function splitTextNodeForBareUrls(value: string): any[] {
   const nodes: any[] = [];
-  // `raft://` links to a server route (Raft Desktop's copied links) too: they
-  // link to the same route on the web, keeping the text as written.
-  const pattern = /https?:\/\/[^\s<>]+|(?<![\p{L}\p{N}_])raft:\/\/[^\s<>]+/gu;
   let cursor = 0;
 
-  for (const match of value.matchAll(pattern)) {
-    const rawUrl = match[0];
-    const index = match.index ?? 0;
+  for (const match of value.matchAll(BARE_URL_PATTERN)) {
+    const before = match[1] ?? "";
+    const rawUrl = match[2] ?? match[0];
+    const index = (match.index ?? 0) + before.length;
     if (index > cursor) nodes.push({ type: "text", value: value.slice(cursor, index) });
 
     const { url, boundary } = rawUrl.startsWith("raft:")

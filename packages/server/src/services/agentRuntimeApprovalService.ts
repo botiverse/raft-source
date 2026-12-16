@@ -745,12 +745,17 @@ async function reopenApprovalCard(messageId: string, io: SocketServer | null | u
     const locked = await lockedApprovalCard(tx as Executor, messageId);
     if (!locked || locked.card.state !== "executed" || locked.card.executedByUserId !== null || resultStatusOf(locked.card.result) !== "unavailable") return false;
     const now = new Date();
-    await tx.update(actionCards).set({ state: "prepared", result: null, executedAt: null, updatedAt: now }).where(eq(actionCards.id, locked.card.id));
+    // A client keeps an ended card unless the open copy carries a higher confirmation version: raise it.
+    const [updated] = await tx.update(actionCards)
+      .set({ state: "prepared", result: null, executedAt: null, confirmationVersion: sql`${actionCards.confirmationVersion} + 1`, updatedAt: now })
+      .where(eq(actionCards.id, locked.card.id))
+      .returning({ confirmationVersion: actionCards.confirmationVersion });
     const metadata: ActionCardMetadata = {
       ...locked.stored,
       state: "prepared",
       result: null,
       executedAt: null,
+      confirmationVersion: updated!.confirmationVersion,
       presentation: actionCardPresentationFor(locked.action, {
         names: storedActionCardSpecNames(locked.stored.presentation),
         ...(locked.stored.targetServerName ? { serverName: locked.stored.targetServerName } : {}),

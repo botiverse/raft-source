@@ -657,6 +657,22 @@ describe("task and agent notices", () => {
     assert.equal(required.push.subtitle, "Acme");
     assert.equal(required.push.body, "Please approve the deploy");
   });
+
+  test("agent_attention: a completed migration's starter notice is titled `<agent> finished moving`", () => {
+    const agent = { id: "ag-1", name: "Ferris" };
+    const content = "Migration completed: Ferris moved from Old Box to New Box, in about 3 minutes.\n迁移完成：…";
+    const completed = buildNotification(
+      messageContext({ conversation: DM, sender: SYSTEM_SENDER, content, notice: { type: "agent_attention", event: "agent_action_required", agent, title: "agent_migration_completed" } }),
+      { category: "agent_attention", personal: true },
+      FULL,
+    );
+    assertWellFormed(completed);
+    assert.equal(completed.envelope.title, "Ferris finished moving");
+    assert.equal(completed.push.title, "Ferris finished moving");
+    assert.deepEqual(completed.push.localization?.titleKey, "push.title.agent_migration_completed");
+    assert.equal(completed.envelope.event, "agent_action_required");
+    assert.equal(completed.push.body, "Migration completed: Ferris moved from Old Box to New Box, in about 3 minutes.");
+  });
 });
 
 describe("notice events without a message", () => {

@@ -1,4 +1,5 @@
 import {
+  boundInboundAttachmentRetry,
   type ExternalAttachmentAuthority,
   type ExternalAttachmentProviderFailure,
   type ExternalInboundAttachmentProviderAdapter,
@@ -221,15 +222,17 @@ export function createSlackInboundAttachmentAdapter(
         });
       }
     },
-    classifyFailure(error) {
-      return error instanceof SlackInboundAttachmentError
+    classifyFailure(error, context) {
+      // Slack's refusals that are final (file_not_found, missing_scope, 404/410) end the file at once; anything
+      // else retried (transport, 5xx, an unlisted error code, a busy credential) ends it after the retry window.
+      return boundInboundAttachmentRetry(error instanceof SlackInboundAttachmentError
         ? error.failure
         : {
           class: "transient",
           reason: "provider_attachment_unavailable",
           retryAfterMs: null,
           scope: "asset_global",
-        };
+        }, context);
     },
   };
 }

@@ -6,9 +6,14 @@
 // screen, once per object while one waits and at most once per 10 s per
 // object, never under the pointer or focus (Kirby), never for a busy card,
 // with no busy state (no Working…); an answer with no card keeps the card.
+// Also (#proj-stamp:#269): a pressed execute button is not lost when its
+// message unmounts (the person leaves the channel, or the row scrolls out of
+// a virtualized list): its undo window runs on, and a press whose handle is
+// old reads the card again with the press's own signal, not the mount's.
 // The real hook with a fake socket, a controllable IntersectionObserver and
 // fake timers.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { LINK_CARD_CHANGED_EVENT } from "@botiverse/raft-shared/src/appLinkPreview";
@@ -35,11 +40,12 @@ vi.mock("../src/api/socket", async (importOriginal) => ({
 const { default: api } = await import("../src/api/client");
 const { useAuthStore } = await import("../src/store/authStore");
 const { useServerStore } = await import("../src/store/serverStore");
-const { INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
 const { clearAppLinkPreviewCacheForTests, LINK_CARD_READ_RETRIES, useAppLinkPreviews } = await import("../src/components/message/useAppLinkPreviews");
 const { LINK_CARD_READ_CAPABILITIES } = await import("../src/components/message/linkCardRead");
 const { LINK_CARD_CHANGED_MIN_INTERVAL_MS, resetLinkCardChangedForTests } = await import("../src/components/message/linkCardChangedRereads");
-const { linkCardViewKey, resetLinkCardActionsForTests, useLinkCardActionStore } = await import("../src/components/message/linkCardExecute");
+const linkCardWire = await import("../src/components/message/linkCardWire");
+const { LINK_CARD_HANDLE_FRESH_MS, linkCardViewKey, pressLinkCardButton, resetLinkCardActionsForTests, useLinkCardActionStore } = await import("../src/components/message/linkCardExecute");
+type LinkCardButton = import("../src/components/message/linkCardExecute").LinkCardButton;
 
 const URL_A = "https://stamp.example.test/pr/1";
 const URL_B = "https://stamp.example.test/pr/2";
@@ -130,7 +136,6 @@ beforeEach(() => {
   resetLinkCardChangedForTests(() => 0.5);
   useAuthStore.setState({ user: { id: "user-1" } as never });
   useServerStore.setState({ current: { id: "server-1" } as never });
-  setServerFeatureFlagForTests("server-1", INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, true);
   vi.spyOn(api, "post").mockImplementation(async (path: string, body?: unknown) => {
     assert.equal(path, "/messages/message-1/link-cards/read");
     const read = body as ReadBody;
@@ -144,7 +149,6 @@ afterEach(() => {
   clearAppLinkPreviewCacheForTests();
   resetLinkCardChangedForTests();
   resetLinkCardActionsForTests();
-  resetServerFeatureFlagsForTests();
   globalThis.IntersectionObserver = originalObserver;
   window.IntersectionObserver = originalObserver;
   socketListeners.clear();
@@ -340,4 +344,104 @@ test("a cached answer of a nudged object is shown on the next mount and read aga
   assert.equal(reads.length, 2);
   assert.equal(reads[1]!.urls, undefined, "the whole message");
   assert.equal(third.card(URL_A).title, "Merged");
+});
+
+// ---------------------------------------------------------------------------
+// A pressed execute and the message unmounting (#proj-stamp:#269).
+
+const WINDOW_MS = 5000;
+const OPERATION = "6b0a3c1e-2f4d-4a8b-9c7e-1d2e3f4a5b6c";
+const pressFormat = ((descriptor: { id: string }) => descriptor.id) as Parameters<typeof pressLinkCardButton>[0]["format"];
+
+/**
+ * A message with one link whose card has an undo-window Approve; each read
+ * answers a new handle. `holdNextLinkRead`: the next read of one link (a
+ * press's) waits until released, or is cancelled with its request's signal as
+ * axios cancels it.
+ */
+function mountPressable(options: { holdNextLinkRead?: boolean } = {}) {
+  // Fake time can finish the undo window before WebCrypto returns. Keep the
+  // digest on the microtask queue so a late execute cannot reach the next test.
+  vi.spyOn(linkCardWire, "linkCardUrlSha256").mockImplementation(async (url) => createHash("sha256").update(url).digest("hex"));
+  let handles = 0;
+  let holdNext = options.holdNextLinkRead ?? false;
+  const state: { held: { release: () => void } | null; executes: Array<Record<string, unknown>> } = { held: null, executes: [] };
+  const pressable = (url: string) => ({
+    kind: "v2", url, app: { id: "app-1", name: "Stamp", icon: null }, ticket: null,
+    actions: [{ action_id: "approve", handle: `h-${(handles += 1)}` }],
+    preview: {
+      version: 2, display: "card", title: "PR 1", card_revision: "r1", business_revision: "b1",
+      card: { root: "root", elements: {
+        root: { type: "Stack", props: {}, children: ["approve"] },
+        approve: { type: "Button", props: { label: "Approve", action: { kind: "execute", action_id: "approve", undoWindowMs: WINDOW_MS } } },
+      } },
+    },
+  });
+  vi.mocked(api.post).mockImplementation(async (path: string, body?: unknown, config?: { signal?: AbortSignal }) => {
+    if (path === "/link-cards/execute") {
+      state.executes.push(body as Record<string, unknown>);
+      return { data: { operation_id: OPERATION, state: "done" } } as never;
+    }
+    assert.equal(path, "/messages/message-1/link-cards/read");
+    if ((body as ReadBody).urls && holdNext) {
+      holdNext = false;
+      await new Promise<void>((resolve, reject) => {
+        state.held = { release: resolve };
+        config?.signal?.addEventListener("abort", () => reject(new Error("canceled")), { once: true });
+      });
+    }
+    return { data: { items: [pressable(URL_A)] } } as never;
+  });
+  const element = document.createElement("div");
+  document.body.append(element);
+  const hook = renderHook(() => useAppLinkPreviews({ messageId: "message-1", content: URL_A, conversationId: "channel-1", enabled: true, target: { current: element }, seen: true }));
+  const shown = () => {
+    const result = hook.result.current.results.get(URL_A);
+    assert.ok(result?.kind === "card" && result.view, "a v2 card with its view");
+    const node = result.cardV2?.elements.approve;
+    assert.ok(node?.type === "Button");
+    return { result, button: node.props as LinkCardButton, viewKey: linkCardViewKey(result.view, URL_A) };
+  };
+  return { hook, shown, state };
+}
+
+test("a press in its undo window: the message unmounting (left the channel, scrolled out of the list) doesn't stop it; execute goes when the window ends", async () => {
+  const { hook, shown, state } = mountPressable();
+  await advance(0);
+  const { result, button, viewKey } = shown();
+  await act(async () => { await pressLinkCardButton({ result, button, owner: "chip-1", format: pressFormat }); });
+  assert.equal(useLinkCardActionStore.getState().views[viewKey]?.busy, "holding");
+
+  hook.unmount();
+  await advance(WINDOW_MS - 1);
+  assert.equal(state.executes.length, 0, "the window still runs");
+  await advance(1);
+  assert.equal(state.executes.length, 1, "execute is sent once the window ends");
+  assert.equal(state.executes[0]!.handle, "h-1");
+  await advance(10_000);
+  assert.equal(state.executes.length, 1, "once");
+});
+
+test("a press whose handle is old: the message unmounting while its re-read is on its way doesn't cancel it; the window starts on its answer and execute goes", async () => {
+  const { hook, shown, state } = mountPressable({ holdNextLinkRead: true });
+  await advance(0);
+  const { result, button, viewKey } = shown();
+  vi.setSystemTime(Date.now() + LINK_CARD_HANDLE_FRESH_MS + 1);
+  let pressed: Promise<void> = Promise.resolve();
+  await act(async () => { pressed = pressLinkCardButton({ result, button, owner: "chip-1", format: pressFormat }); });
+  await advance(0);
+  assert.equal(useLinkCardActionStore.getState().views[viewKey]?.busy, "reading", "Working… while the card is read again");
+  assert.ok(state.held, "the re-read is on its way");
+
+  hook.unmount();
+  await advance(0);
+  assert.equal(useLinkCardActionStore.getState().views[viewKey]?.busy, "reading", "the unmount didn't cancel it");
+  state.held!.release();
+  await advance(0);
+  await act(async () => { await pressed; });
+  assert.equal(useLinkCardActionStore.getState().views[viewKey]?.busy, "holding", "its answer starts the window");
+
+  await advance(WINDOW_MS);
+  assert.equal(state.executes.length, 1, "execute is sent");
+  assert.equal(state.executes[0]!.handle, "h-2", "with the handle read again");
 });

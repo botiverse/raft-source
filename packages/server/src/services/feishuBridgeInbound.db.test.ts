@@ -58,15 +58,17 @@ import {
 import { FEISHU_MAX_INBOUND_CONTENT_BYTES } from "./feishuBridgeInboundRender";
 import { FEISHU_THREAD_ROOT_WAIT_MS } from "./feishuBridgeThreadRootWaits";
 import { FEISHU_THREAD_ROOT_MISSING_NOTICE } from "./feishuInboundRenderer";
-import type { ExternalAttachmentAuthority } from "./externalAttachmentProviderAdapter";
+import {
+  type ExternalAttachmentAuthority,
+  INBOUND_ATTACHMENT_MIN_ATTEMPTS,
+  INBOUND_ATTACHMENT_RETRY_WINDOW_MS,
+} from "./externalAttachmentProviderAdapter";
 import { feishuBridgeMissingScopes } from "./feishuBridgeMissingScopes";
 import { processExternalInboundAttachmentOnce } from "./externalInboundAttachmentWorkerService";
 import {
   createFeishuInboundAttachmentAdapter,
   createFeishuInboundAttachmentWorkerDependencies,
   createFeishuStoredInboundFileResolver,
-  FEISHU_ATTACHMENT_MIN_ATTEMPTS,
-  FEISHU_ATTACHMENT_RETRY_WINDOW_MS,
   FeishuInboundAttachmentError,
 } from "./feishuInboundAttachmentAdapter";
 import type { FeishuOpenApi } from "./feishuBridgeOpenApi";
@@ -1492,9 +1494,9 @@ test("② a file that keeps failing is retried for 30 minutes, then left unavail
   assert.equal(first.kind === "retry" ? first.reason : null, "feishu_resource_unavailable");
   assert.equal((await channelMessages(h)).length, 0, "the group's next message waits behind the file");
 
-  // The window has passed, but a file always gets FEISHU_ATTACHMENT_MIN_ATTEMPTS tries.
-  h.advance(FEISHU_ATTACHMENT_RETRY_WINDOW_MS + 1_000);
-  for (let attempt = 2; attempt < FEISHU_ATTACHMENT_MIN_ATTEMPTS; attempt += 1) {
+  // The window has passed, but a file always gets INBOUND_ATTACHMENT_MIN_ATTEMPTS tries.
+  h.advance(INBOUND_ATTACHMENT_RETRY_WINDOW_MS + 1_000);
+  for (let attempt = 2; attempt < INBOUND_ATTACHMENT_MIN_ATTEMPTS; attempt += 1) {
     fake.injectFault("resource", { kind: "server_error" });
     const retried = await h.inbound().processAttachmentOnce();
     assert.equal(retried.kind, "retry", `try ${attempt}`);

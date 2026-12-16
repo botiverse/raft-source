@@ -137,6 +137,21 @@ test("a deadline timer that fires early re-arms for the time left", async () => 
   assert.equal((await waiting).finished, "deadline");
 });
 
+// Mira's Z3 audit (#raft-airwing-1:#48): the deadline timer fires before
+// the poll at the same time (it was armed first). An agent that went quiet
+// since the last poll, by an edge no reconcile reported, settles `quiet`.
+test("an agent quiet when the deadline fires settles quiet, not deadline", async () => {
+  const state = { progress: busy("agent-a") as AgentDrainProgress };
+  const { drain, clock } = drainWith(state);
+  const waiting = drain.begin({ deadlineMs: 5_000 });
+  clock.advance(4_500);
+  state.progress = quiet;
+  clock.advance(500);
+  const summary = await waiting;
+  assert.equal(summary.finished, "quiet");
+  assert.deepEqual(summary.notQuiet, []);
+});
+
 test("the poll is the backstop for an edge no reconcile saw", async () => {
   const state = { progress: busy("agent-a") as AgentDrainProgress };
   const { drain, clock } = drainWith(state);

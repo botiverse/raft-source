@@ -13,6 +13,7 @@ import {
   createAttachmentUploadSessionRequestSchema,
   getAttachmentUploadResponseSchema,
   listAttachmentUploadSessionsPathParamsSchema,
+  stickerCapability,
 } from "@botiverse/raft-shared/src/attachmentUploadContract";
 import * as channelService from "../services/channelService";
 import { findNulCharacter } from "../middleware/nulCharacterRefusal";
@@ -108,7 +109,8 @@ async function webCapabilities(
   const result = service ? await service.capabilities(context) : await disabledCapabilities(context);
   if (result.status !== 200) return result;
   const quota = await getFileUploadQuotaSummary(context.serverId);
-  return { status: 200, body: { ...(result.body as object), monthlyUpload: monthlyUpload(quota) } };
+  // `stickers`: this server takes attachmentPresentations and /reuse (#proj-mobile:#667); older ones omit it.
+  return { status: 200, body: { ...(result.body as object), monthlyUpload: monthlyUpload(quota), stickers: stickerCapability() } };
 }
 
 async function disabledCapabilities(context: AttachmentUploadSessionContext): Promise<AttachmentUploadSessionResult> {

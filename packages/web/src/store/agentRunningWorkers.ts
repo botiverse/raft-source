@@ -34,7 +34,7 @@ export function displayRunningWorkers(
   const count = activityState?.runningWorkers;
   if (!count || count <= 0) return null;
   if (activityState.activity === "offline" || activityState.activity === "error") return null;
-  if (activityState.deliveryHold || activityState.credentialHold) return null;
+  if (activityState.deliveryHold || activityState.credentialHold || activityState.raftCredentialHold) return null;
   const peer = Boolean(agent?.serverId && viewer && agent.serverId !== viewer.id);
   return peer || viewer?.role === "guest" ? { runningWorkers: 1, runningWorkersPresenceOnly: true } : { runningWorkers: count };
 }

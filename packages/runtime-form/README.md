@@ -441,7 +441,14 @@ What differs from v2 (contract docs carry the details):
   as-is), `defaultValueByValue` its default; the source mirrors
   the model source's status. A model without a key (a typed model) hides the
   optional field and keeps its value (an edit submits the stored one).
-  Refreshing a source re-requests its dependents.
+  Refreshing a source re-requests its dependents. Codex (a pass-through
+  runtime, #oar-raft:#117): a live model's levels keep the order its
+  Computer's list declares, and a level Raft has no copy for is listed under
+  its own id; the served definition (create and edit) gives such a level
+  `choices` copy from the Computer's `reasoningEffortDetails` (the runtime's
+  name, else the id; its description), taken from the first live model that
+  has one, since choice copy is per field. Known levels keep Raft's copy; the
+  bundled fallback keeps catalog order.
 - Codex speed (`speed`, #wg-runtime-form:#27/#31), v3 only: mutually exclusive
   with `fastMode` per model via `uiSchema.rules` (a v2 body omits `speed`).
   Models whose Computer lists two or more fast tiers (`serviceTierChoices`)

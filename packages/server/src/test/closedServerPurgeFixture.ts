@@ -92,9 +92,14 @@ export async function seedServer(seed: Seed) {
 
   // A joint projection: the canonical conversation lives in another (storage) server.
   const storage = await seed.server({ owner });
+  // The joint storage namespace server, as the product's (servers.kind): the purge's live-copy guard leaves its channels to the joint's rule.
+  await db.update(servers).set({ kind: "joint_storage" }).where(eq(servers.id, storage.id));
   const [canonical] = await db.insert(channels).values({ serverId: storage.id, name: `joint-canonical-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
   const [local] = await db.insert(channels).values({ serverId: server.id, name: `joint-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
   const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical!.id, createdByServerId: storage.id, createdByUserId: owner.id }).returning();
+  // Its creator's copy, active on a live server: it keeps the joint alive (closedServerKeptChannels jointKeptAliveSql).
+  const [hostCopy] = await db.insert(channels).values({ serverId: storage.id, name: `joint-host-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
+  await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: storage.id, localChannelId: hostCopy!.id, role: "host" });
   await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: server.id, localChannelId: local!.id });
   const jointParent = await insertMessage(local!.id, owner.id);
   await insertMessage(local!.id, owner.id);

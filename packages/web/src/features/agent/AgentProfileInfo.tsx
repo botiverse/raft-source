@@ -12,7 +12,6 @@ import type { ServerRole } from "@botiverse/raft-shared";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { reasoningEffortDisplayLabel } from "../../utils/reasoningEffortOptions";
-import { deprecatedRuntimeWarningId } from "../../utils/runtimeCapabilityHint";
 import { RuntimeAccountUsageGateChip } from "../../components/machine/RuntimeAccountUsageChip";
 import { AgentRuntimeUsageRow } from "./AgentRuntimeUsageRow";
 import { useModelLabelCatalog } from "../../store/modelLabelCatalogStore";
@@ -53,6 +52,7 @@ import { AgentModelLimitsWarning } from "./AgentModelLimitsWarning";
 import { RUNTIME_CHIP_CLASS, INFO_ICON_BUTTON_CLASS } from "./agentDetailClassNames";
 import { useEditableAgentRoleOptions } from "./useEditableAgentRoleOptions";
 import { AgentRuntimeConfigEditor } from "./AgentRuntimeConfigEditor";
+import { DeprecatedRuntimeInfo } from "./DeprecatedRuntimeInfo";
 
 const HOSTED_RUNTIME_POLL_MS = 5_000;
 // Private surfaces — workspace, activity, DMs, reminders, and integrations —
@@ -621,7 +621,8 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                 {/* Vertical label | value rows (same as Info); values keep their original styling. */}
                 <DescriptionList direction="horizontal">
                   <InfoRow label={formatMessage({ id: "agent.runtimeConfig.runtime" })}>
-                    <RuntimeAccountUsageGateChip
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      <RuntimeAccountUsageGateChip
                         enabled={canViewRuntimeAccountUsage}
                         runtimeId={currentRuntimeConfig.runtime}
                         runtimeVersion={agentMachine?.runtimeVersions?.[currentRuntimeConfig.runtime]}
@@ -635,14 +636,15 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                             name from it, so the cpu icon lives on the hero chip only. */}
                         {formatRuntimeLabelWithStatus(currentRuntimeConfig.runtime, formatMessage, currentRuntimeDeprecated)}
                       </RuntimeAccountUsageGateChip>
+                      {/* Why it's deprecated and how to move off it, behind an ⓘ (cindyz,
+                          #customer-support:#280). A retired runtime no longer runs: its
+                          status chip says so, with Change runtime. */}
+                      {currentRuntimeDeprecated && !isRuntimeRetired(currentRuntimeConfig.runtime) && (
+                        <DeprecatedRuntimeInfo runtimeId={currentRuntimeConfig.runtime} testId="agent-runtime-config-deprecated-info" />
+                      )}
+                    </span>
                   </InfoRow>
                   <AgentRuntimeUsageRow enabled={canViewRuntimeAccountUsage && !isExternalAgent} serverId={currentServer?.id ?? null} machineId={agentMachine?.id ?? ""} runtimeId={currentRuntimeConfig.runtime} agentId={agent.id} model={currentRuntimeModel} />
-                  {/* A retired runtime no longer runs: the status chip says so, with Change runtime. */}
-                  {currentRuntimeDeprecated && !isRuntimeRetired(currentRuntimeConfig.runtime) && (
-                    <Banner intent="warning" density="sm" className="col-span-full my-1">
-                      {formatMessage({ id: deprecatedRuntimeWarningId(currentRuntimeConfig.runtime) })}
-                    </Banner>
-                  )}
                   <InfoRow label={formatMessage({ id: "agent.runtimeConfig.model" })}>
                     <span className="inline-flex min-w-0 items-center gap-1.5 break-all font-mono">
                       <ModelVendorIcon modelId={currentRuntimeModel} label={currentRuntimeModelLabel} className="size-3.5 text-foreground-muted" />

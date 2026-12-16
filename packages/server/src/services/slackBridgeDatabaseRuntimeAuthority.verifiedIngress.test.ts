@@ -151,10 +151,31 @@ test("verified Slack preparer resolves current human authority and rejects an ac
   assert.equal(await surface.db.transaction(tx => botAtThree.validateCurrentAuthority(tx, botAtThree.authority, NOW)), true);
   const selfBot = { ...envelope, event: { ...envelope.event, subtype: "bot_message", bot_id: "B_RUNTIME_BOT" } };
   assert.equal((await prepare(selfBot, aad, NOW)).kind, "skip");
-  for (const subtype of ["channel_join", "channel_topic", "thread_broadcast", "message_deleted"]) {
+  for (const subtype of ["channel_join", "channel_topic", "message_deleted"]) {
     assert.deepEqual(await prepare({ ...envelope, event: { ...envelope.event, subtype } }, aad, NOW),
-      { kind: "skip", reason: "unsupported_message_subtype" });
+      { kind: "skip", reason: "unsupported_message_subtype", rule: "message_subtype_unsupported" });
   }
+  // One "Also send to channel" reply: Slack sends the thread_broadcast and an
+  // unchanged message_changed of the same reply, in either order (#93).
+  const broadcast = { ...envelope.event, subtype: "thread_broadcast", ts: "1785758341.000002",
+    thread_ts: "1785758340.000001", text: "broadcast reply", root: { ts: "1785758340.000001", reply_count: 1 } };
+  assert.equal((await prepare({ ...envelope, event: broadcast }, aad, NOW)).kind, "materialize", "the person's reply is delivered");
+  assert.partialDeepStrictEqual(JSON.parse(plaintext), { providerMessageId: "1785758341.000002",
+    providerThreadId: "1785758340.000001", content: "broadcast reply" });
+  const changed = (message: Record<string, unknown>, previous: Record<string, unknown>) => ({ ...envelope, event: {
+    type: "message", subtype: "message_changed", hidden: true, channel: aad.providerConversationId, ts: "1785758341.000900",
+    event_ts: "1785758341.000900", message, previous_message: previous } });
+  assert.deepEqual(await prepare(changed(broadcast, broadcast), aad, NOW),
+    { kind: "skip", reason: "message_change_metadata_only", rule: "changed_message_unchanged" },
+    "the echo carries nothing new: discarded, not quarantined");
+  assert.deepEqual(await prepare(changed({ subtype: "tombstone", hidden: true, user: "USLACKBOT", text: "This message was deleted.",
+    ts: "1785758340.000001", thread_ts: "1785758340.000001" }, envelope.event), aad, NOW),
+  { kind: "skip", reason: "unsupported_message_subtype", rule: "changed_message_subtype_unsupported" },
+  "a deleted thread parent's tombstone is a notice, like the deletion itself");
+  assert.partialDeepStrictEqual(await prepare(changed({ ...broadcast, text: "edited reply",
+    edited: { user: surface.projection.externalActorId, ts: "1785758341.000900" } }, broadcast), aad, NOW), { kind: "materialize" },
+  "a person's edit of a broadcast reply is applied");
+  assert.equal(JSON.parse(plaintext).providerEditedTs, "1785758341.000900");
   const unknown = { ...envelope, event: { ...envelope.event, user: "U_NOT_IN_DIRECTORY" } };
   assert.partialDeepStrictEqual(await prepare(unknown, aad, NOW), { kind: "unrecognized", reason: "actor_identity_pending" });
   await deleteFeatureFlagRule(SLACK_BRIDGE_FEATURE_FLAG_KEYS.master, surface.masterRule.id);
@@ -1156,6 +1177,278 @@ test("anonymous attachment transfer requires exact signed file custody", async (
   assert.equal(await slackAttachmentAuthorityIsCurrent(surface.db, authority, fact.sourceActorProjectionId, proof), true);
 });
 
+test("another bot's message with a file is delivered and does not hold its channel's later messages", async () => {
+  const { enableTestSlackIngress, enableTestSlackBotProtocol } = await import("../test/integration/slackIngressRollout");
+  const { enqueueSlackVerifiedIngress } = await import("./slackVerifiedIngressInbox");
+  const { sealSlackVerifiedIngress, openSlackVerifiedIngress } = await import("./slackVerifiedIngressCrypto");
+  const { createSlackVerifiedIngressPreparer } = await import("./slackVerifiedIngressPrepare");
+  const { processVerifiedSlackIngressOnce } = await import("./slackVerifiedIngressRuntime");
+  const { processExternalInboundEventOnce } = await import("./externalInboundWorkerService");
+  const { processExternalInboundAttachmentOnce } = await import("./externalInboundAttachmentWorkerService");
+  const { verifySlackInboundFile } = await import("./slackVerifiedInboundFileProvenance");
+  const { slackAttachmentAuthorityIsCurrent } = await import("./slackBridgeServerRuntime");
+  const { attachments, externalAttachmentMessageFacts } = await import("../db/schema");
+  const surface = await fixture("public");
+  await enableTestSlackIngress(); await enableTestSlackBotProtocol();
+  let clock = NOW;
+  const scope = { registrationId: surface.registration.id, environment: "test" as const };
+  const key = Buffer.alloc(32, 17);
+  const second = Math.floor(NOW.getTime() / 1000);
+  const send = async (providerEventId: string, event: Record<string, unknown>) => {
+    const aad = { purpose: "slack-verified-ingress" as const, version: 1 as const, ...scope,
+      providerAppId: surface.registration.providerAppId, providerAuthorityId: surface.install.providerAuthorityId,
+      providerConversationId: surface.binding.providerConversationId, providerEventId };
+    const bytes = Buffer.from(JSON.stringify({ type: "event_callback", api_app_id: aad.providerAppId, team_id: aad.providerAuthorityId,
+      event_id: providerEventId, event: { type: "message", channel: aad.providerConversationId, ...event } }));
+    await enqueueSlackVerifiedIngress({ db: surface.db, aad, rawDigest: createHash("sha256").update(bytes).digest("hex"),
+      encryptedPayload: sealSlackVerifiedIngress({ bytes, key, aad }), envelopeKeyId: "key", now: clock, validateEndpoint: async () => true });
+  };
+  const prepare = createSlackVerifiedIngressPreparer({ db: surface.db, now: () => clock, botSyncEnabled: true,
+    runtimeResolver: createSlackDatabaseIngressRuntimeResolver(surface.db), payloadSealer: { async sealNormalizedPayload(input) {
+      return { encryptedPayload: input.plaintext, envelopeKeyId: "test", aadVersion: 1 };
+    } } });
+  const ingest = () => processVerifiedSlackIngressOnce({ db: surface.db, leaseOwner: "bot-file-raw", leaseMs: 30_000, now: () => clock, scope, prepare,
+    crypto: { async seal() { throw new Error("unused"); }, async open(input) {
+      return openSlackVerifiedIngress({ envelope: input.encryptedPayload, key, aad: input.aad });
+    } } });
+  const work = () => processExternalInboundEventOnce({ db: surface.db, leaseOwner: "bot-file-normalized", durableSlackMode: true,
+    providerScope: "slack", dependencies: { now: () => clock, decryptNormalizedPayload: async input => input.ciphertext,
+      resolveCurrentRuntime: createSlackDatabaseInboundWorkerRuntimeResolver(surface.db, () => clock) } });
+  await send("Ev_BOT_FILE", { subtype: "bot_message", bot_id: "B_REPORTS", ts: `${second}.001000`, text: "weekly report", files: [{ id: "F_BOT" }] });
+  assert.equal((await ingest()).kind, "materialized");
+  assert.partialDeepStrictEqual(await work(), { kind: "blocked", reason: "attachment_transfer_pending" });
+  const [fact] = await surface.db.select().from(externalAttachmentMessageFacts);
+  assert.ok(fact?.inboundEventId && fact.sourceActorProjectionId);
+  const [bot] = await surface.db.select().from(externalActorProjections).where(eq(externalActorProjections.id, fact.sourceActorProjectionId));
+  assert.equal(bot!.actorKind, "bot");
+  // The proof still needs the exact file, schema and an active bot.
+  const [event] = await surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.id, fact.inboundEventId));
+  const { writeSlackFixture } = await import("../test/integration/slackIngressRollout");
+  const leased = (encryptedPayload: string) => writeSlackFixture(() => surface.db.update(externalInboundEvents).set({ status: "processing",
+    leaseOwner: "proof", leaseGeneration: event!.leaseGeneration + 1, leaseExpiresAt: new Date(NOW.getTime() + 30_000), encryptedPayload,
+    normalizedPayloadDigest: createHash("sha256").update(encryptedPayload).digest("hex") }).where(eq(externalInboundEvents.id, event!.id)));
+  const verify = (sourcePlaintext: string, providerFileId = "F_BOT") => verifySlackInboundFile(surface.db, { eventId: event!.id, projectionId: bot!.id,
+    providerFileId, orderedPosition: 0, proof: { leaseOwner: "proof", leaseGeneration: event!.leaseGeneration + 1, at: NOW, sourcePlaintext } });
+  const body = event!.encryptedPayload!;
+  const asPerson = JSON.stringify({ ...JSON.parse(body), schema: "external-inbound-normalized-event.v3" });
+  await leased(asPerson);
+  assert.equal(await verify(asPerson), null, "a bot's file is proven only by a bot message");
+  await leased(body);
+  assert.ok(await verify(body));
+  assert.equal(await verify(body, "F_FORGED"), null);
+  await surface.db.update(externalActorProjections).set({ deactivated: true }).where(eq(externalActorProjections.id, bot!.id));
+  assert.equal(await verify(body), null, "a removed bot's file is not proven");
+  await writeSlackFixture(() => surface.db.update(externalInboundEvents).set({ status: "queued", leaseOwner: null, leaseExpiresAt: null,
+    leaseGeneration: event!.leaseGeneration, outcomeReason: null }).where(eq(externalInboundEvents.id, event!.id)));
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  // An authority refusal can change (the bot comes back): it is retried within the file retry window (#92).
+  assert.partialDeepStrictEqual(await work(), { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
+  assert.deepEqual(warned.mock.calls, [["[ExternalInbound] attachment preparation failed", { event: "server.external_inbound.attachment_prepare.failed",
+    provider: "slack", eventId: event!.id, payloadSchema: "external-inbound-normalized-event.v4", actorKind: "bot", errorCode: "authority_mismatch",
+    failures: 1, givenUp: null }]],
+    "the log names the event, its schema tag, its author's kind and a code, and nothing of the message");
+  warned.mockRestore();
+  await surface.db.update(externalActorProjections).set({ deactivated: false }).where(eq(externalActorProjections.id, bot!.id));
+  // The file comes in with the bridge's own author check, then the message commits with it.
+  const file = Buffer.from("numbers");
+  const stored = new Map<string, Buffer>();
+  const dependencies: Parameters<typeof processExternalInboundAttachmentOnce>[0]["dependencies"] = {
+    now: () => clock, maximumFileSizeBytes: async () => 1024,
+    authorityIsCurrent: (authority, projectionId, executor, custody) => slackAttachmentAuthorityIsCurrent(executor ?? surface.db, authority, projectionId, custody),
+    storage: { async put(path, data) { stored.set(path, Buffer.from(data)); }, async get() { throw new Error("unused"); }, async delete(path) { stored.delete(path); } },
+    resolveAdapter: () => ({ provider: "slack", capabilities: { inboundDownload: true, outboundUpload: false, batchCompletion: false,
+      authenticatedCorrelation: false, maximumFilesPerMessage: 10, maximumBytesPerFile: 1024 },
+    async inspectInboundAsset({ providerFileId }) {
+      return { metadata: { providerFileId, sourceExternalActorId: "U_REPORTS", filename: "report.txt", declaredSizeBytes: file.length,
+        mimeType: "text/plain", providerCreatedAt: NOW }, downloadHandle: providerFileId };
+    },
+    async *downloadInboundAsset() { yield file; },
+    classifyFailure(error) {
+      return { class: "deterministic", reason: error instanceof Error ? error.message : "failed", retryAfterMs: null, scope: "asset_global" };
+    } }),
+  };
+  const transfer = () => processExternalInboundAttachmentOnce({ db: surface.db, leaseOwner: "bot-file-transfer", provider: "slack", dependencies });
+  assert.equal((await transfer()).kind, "metadata_ready");
+  assert.equal((await transfer()).kind, "stored");
+  clock = new Date(NOW.getTime() + 31_000);
+  const committed = await work();
+  assert.equal(committed.kind, "committed");
+  if (committed.kind !== "committed") throw new Error("expected commit");
+  const [message] = await surface.db.select().from(messages).where(eq(messages.id, committed.messageId));
+  assert.equal(message!.content, "weekly report");
+  assert.equal(message!.senderId, bot!.id);
+  assert.deepEqual((await surface.db.select().from(attachments).where(eq(attachments.messageId, committed.messageId))).map(row => row.filename), ["report.txt"]);
+  await send("Ev_AFTER_BOT_FILE", { user: surface.projection.externalActorId, ts: `${second}.002000`, text: "thanks" });
+  let next = await ingest();
+  if (next.kind === "empty") next = await ingest();
+  assert.equal(next.kind, "materialized");
+  assert.equal((await work()).kind, "committed");
+});
+
+/** A durable Slack conversation with a person's messages and files, driven step by step (#botiverse-raft-IM-bridge:#92). */
+async function slackFileConversation() {
+  const { enableTestSlackIngress } = await import("../test/integration/slackIngressRollout");
+  const { enqueueSlackVerifiedIngress } = await import("./slackVerifiedIngressInbox");
+  const { sealSlackVerifiedIngress, openSlackVerifiedIngress } = await import("./slackVerifiedIngressCrypto");
+  const { createSlackVerifiedIngressPreparer } = await import("./slackVerifiedIngressPrepare");
+  const { processVerifiedSlackIngressOnce } = await import("./slackVerifiedIngressRuntime");
+  const { processExternalInboundEventOnce } = await import("./externalInboundWorkerService");
+  const { processExternalInboundAttachmentOnce } = await import("./externalInboundAttachmentWorkerService");
+  const { slackAttachmentAuthorityIsCurrent } = await import("./slackBridgeServerRuntime");
+  const surface = await fixture("public");
+  await enableTestSlackIngress();
+  const state = { clock: NOW };
+  const scope = { registrationId: surface.registration.id, environment: "test" as const };
+  const key = Buffer.alloc(32, 23);
+  const second = Math.floor(NOW.getTime() / 1000);
+  const send = async (providerEventId: string, position: number, text: string, fileIds: string[]) => {
+    const aad = { purpose: "slack-verified-ingress" as const, version: 1 as const, ...scope,
+      providerAppId: surface.registration.providerAppId, providerAuthorityId: surface.install.providerAuthorityId,
+      providerConversationId: surface.binding.providerConversationId, providerEventId };
+    const bytes = Buffer.from(JSON.stringify({ type: "event_callback", api_app_id: aad.providerAppId, team_id: aad.providerAuthorityId,
+      event_id: providerEventId, event: { type: "message", channel: aad.providerConversationId, user: surface.projection.externalActorId,
+        ts: `${second}.00${position}000`, text, ...(fileIds.length ? { subtype: "file_share", files: fileIds.map(id => ({ id })) } : {}) } }));
+    await enqueueSlackVerifiedIngress({ db: surface.db, aad, rawDigest: createHash("sha256").update(bytes).digest("hex"),
+      encryptedPayload: sealSlackVerifiedIngress({ bytes, key, aad }), envelopeKeyId: "key", now: state.clock, validateEndpoint: async () => true });
+  };
+  const prepare = createSlackVerifiedIngressPreparer({ db: surface.db, now: () => state.clock, botSyncEnabled: false,
+    runtimeResolver: createSlackDatabaseIngressRuntimeResolver(surface.db), payloadSealer: { async sealNormalizedPayload(input) {
+      return { encryptedPayload: input.plaintext, envelopeKeyId: "test", aadVersion: 1 };
+    } } });
+  /** Materializes the conversation's next receipt (settling a delivered head first). */
+  const ingest = async () => {
+    for (let pass = 0; pass < 3; pass += 1) {
+      const result = await processVerifiedSlackIngressOnce({ db: surface.db, leaseOwner: "file-raw", leaseMs: 30_000, now: () => state.clock,
+        scope, prepare, crypto: { async seal() { throw new Error("unused"); }, async open(input) {
+          return openSlackVerifiedIngress({ envelope: input.encryptedPayload, key, aad: input.aad });
+        } } });
+      if (result.kind === "materialized") return result;
+    }
+    throw new Error("no receipt materialized");
+  };
+  const work = () => processExternalInboundEventOnce({ db: surface.db, leaseOwner: "file-normalized", durableSlackMode: true,
+    providerScope: "slack", dependencies: { now: () => state.clock, decryptNormalizedPayload: async input => input.ciphertext,
+      resolveCurrentRuntime: createSlackDatabaseInboundWorkerRuntimeResolver(surface.db, () => state.clock) } });
+  const file = Buffer.from("numbers");
+  const transfer = () => processExternalInboundAttachmentOnce({ db: surface.db, leaseOwner: "file-transfer", provider: "slack", dependencies: {
+    now: () => state.clock, maximumFileSizeBytes: async () => 1024,
+    authorityIsCurrent: (authority, projectionId, executor, custody) => slackAttachmentAuthorityIsCurrent(executor ?? surface.db, authority, projectionId, custody),
+    storage: { async put() {}, async get() { throw new Error("unused"); }, async delete() {} },
+    resolveAdapter: () => ({ provider: "slack", capabilities: { inboundDownload: true, outboundUpload: false, batchCompletion: false,
+      authenticatedCorrelation: false, maximumFilesPerMessage: 10, maximumBytesPerFile: 1024 },
+    async inspectInboundAsset({ providerFileId }) {
+      return { metadata: { providerFileId, sourceExternalActorId: surface.projection.externalActorId, filename: "report.txt",
+        declaredSizeBytes: file.length, mimeType: "text/plain", providerCreatedAt: NOW }, downloadHandle: providerFileId };
+    },
+    async *downloadInboundAsset() { yield file; },
+    classifyFailure(error) {
+      return { class: "deterministic", reason: error instanceof Error ? error.message : "failed", retryAfterMs: null, scope: "asset_global" };
+    } }) } });
+  /** The next retry of a released event: blocked events wait 30 s. */
+  const later = (ms = 31_000) => { state.clock = new Date(state.clock.getTime() + ms); };
+  const receiptOf = async (eventId: string) => (await surface.db.select().from(slackVerifiedIngressEvents)
+    .where(eq(slackVerifiedIngressEvents.materializedInboundEventId, eventId)))[0]!;
+  const messageOf = async (messageId: string) => (await surface.db.select().from(messages).where(eq(messages.id, messageId)))[0]!;
+  return { surface, state, send, ingest, work, transfer, later, receiptOf, messageOf };
+}
+
+test("a Slack message whose files are refused lands marked, and the conversation's next message follows in order", async () => {
+  const { externalAttachmentAssets, attachments } = await import("../db/schema");
+  const h = await slackFileConversation();
+  await h.send("Ev_REFUSED_FILE", 1, "", ["F_REFUSED"]);
+  await h.send("Ev_AFTER_REFUSED", 2, "after the file", []);
+  const first = await h.ingest();
+  const [event] = await h.surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, "Ev_REFUSED_FILE"));
+  // The same Slack file is already recorded under another authority: preparing it is refused on every try.
+  await h.surface.db.insert(externalAttachmentAssets).values({ originDirection: "provider_inbound", provider: "slack",
+    appRegistrationId: event!.appRegistrationId, installId: event!.installId, workspaceId: event!.workspaceId,
+    providerAuthorityId: "T_ELSEWHERE", providerFileId: "F_REFUSED", state: "observed" });
+  assert.equal(first.kind, "materialized");
+  // A receipt quarantined before v1.64.0 and redelivered (#93) keeps its discard detail and recovery classification.
+  const earlier = { schema: "slack-ingress-outcome.v1" as const, rule: "recorded_before_detail" as const, eventType: "message",
+    subtype: "file_share", innerSubtype: null, actorKind: "person" as const,
+    recovery: { schema: "slack-echo-recovery.v1" as const, branch: "broadcast_echo_person" as const, wouldRedeliver: true,
+      classifiedAt: NOW.toISOString() } };
+  const { writeSlackFixture } = await import("../test/integration/slackIngressRollout");
+  await writeSlackFixture(() => h.surface.db.update(slackVerifiedIngressEvents).set({ outcomeDetail: earlier })
+    .where(eq(slackVerifiedIngressEvents.materializedInboundEventId, event!.id)));
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const delivered = await h.work();
+  const givenUp = warned.mock.calls.map(([, fields]) => (fields as { givenUp?: unknown }).givenUp);
+  warned.mockRestore();
+  assert.deepEqual(givenUp, ["prepare_replay_conflict"], "the log says the message went ahead without its file");
+  assert.equal(delivered.kind, "committed", "the message does not wait for a file that can never come");
+  if (delivered.kind !== "committed") throw new Error("expected commit");
+  const message = await h.messageOf(delivered.messageId);
+  assert.equal(message.content, "[Attachment]\n\n[One or more attachments unavailable]", "a files-only message still lands, marked");
+  assert.equal((await h.surface.db.select().from(attachments).where(eq(attachments.messageId, message.id))).length, 0);
+  assert.deepEqual((await h.receiptOf(event!.id)).outcomeDetail, { ...earlier, attachments: { schema: "slack-ingress-attachments.v1",
+    inboundEventId: event!.id, prepare: { failures: 1, firstFailedAt: NOW.toISOString(), lastReason: "prepare_replay_conflict" },
+    unavailable: [{ providerFileId: "F_REFUSED", reason: "prepare_replay_conflict", attempts: 1 }] } },
+  "the receipt names the file and why, nothing of the message, and keeps what it already held");
+  assert.equal((await h.ingest()).kind, "materialized", "the next message is no longer held");
+  const next = await h.work();
+  assert.equal(next.kind, "committed");
+  if (next.kind !== "committed") throw new Error("expected commit");
+  const nextMessage = await h.messageOf(next.messageId);
+  assert.equal(nextMessage.content, "after the file");
+  assert.ok(nextMessage.seq > message.seq, "order is kept");
+});
+
+test("a Slack file whose preparation fails retryably comes in once it succeeds, and ends after the retry window", async () => {
+  const { attachments } = await import("../db/schema");
+  const { INBOUND_ATTACHMENT_RETRY_WINDOW_MS } = await import("./externalAttachmentProviderAdapter");
+  const h = await slackFileConversation();
+  // A database error while preparing (not a refusal): every insert of a file's row fails while it is on.
+  await h.surface.db.execute(sql`CREATE FUNCTION test_refuse_asset() RETURNS trigger LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'storage hiccup'; END $$`);
+  const failInserts = (on: boolean) => h.surface.db.execute(on
+    ? sql`CREATE TRIGGER test_refuse_asset BEFORE INSERT ON external_attachment_assets FOR EACH ROW EXECUTE FUNCTION test_refuse_asset()`
+    : sql`DROP TRIGGER test_refuse_asset ON external_attachment_assets`);
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  await h.send("Ev_FLAKY_FILE", 1, "recovers", ["F_FLAKY"]);
+  await h.send("Ev_STUCK_FILE", 2, "gives up", ["F_STUCK"]);
+  await h.ingest();
+  const [flaky] = await h.surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, "Ev_FLAKY_FILE"));
+  await failInserts(true);
+  assert.partialDeepStrictEqual(await h.work(), { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
+  h.later();
+  assert.partialDeepStrictEqual(await h.work(), { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
+  assert.partialDeepStrictEqual((await h.receiptOf(flaky!.id)).outcomeDetail, { attachments: { schema: "slack-ingress-attachments.v1",
+    prepare: { failures: 2, lastReason: "prepare_sqlstate_P0001" }, unavailable: [] } }, "the wait is visible on the receipt");
+  await failInserts(false);
+  h.later();
+  assert.partialDeepStrictEqual(await h.work(), { kind: "blocked", reason: "attachment_transfer_pending" });
+  assert.equal((await h.transfer()).kind, "metadata_ready");
+  assert.equal((await h.transfer()).kind, "stored");
+  h.later();
+  const recovered = await h.work();
+  assert.equal(recovered.kind, "committed");
+  if (recovered.kind !== "committed") throw new Error("expected commit");
+  assert.equal((await h.messageOf(recovered.messageId)).content, "recovers", "no marker: the file came over");
+  assert.deepEqual((await h.surface.db.select().from(attachments).where(eq(attachments.messageId, recovered.messageId)))
+    .map(row => row.filename), ["report.txt"]);
+
+  await h.ingest();
+  const [stuck] = await h.surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, "Ev_STUCK_FILE"));
+  await failInserts(true);
+  const firstFailedAt = h.state.clock;
+  assert.partialDeepStrictEqual(await h.work(), { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
+  // Past the window after two tries: a file still gets its third.
+  h.later(INBOUND_ATTACHMENT_RETRY_WINDOW_MS);
+  assert.partialDeepStrictEqual(await h.work(), { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
+  h.later();
+  const ended = await h.work();
+  assert.equal(ended.kind, "committed", "the window and tries are spent: the message goes ahead");
+  if (ended.kind !== "committed") throw new Error("expected commit");
+  assert.equal((await h.messageOf(ended.messageId)).content, "gives up\n\n[One or more attachments unavailable]");
+  assert.deepEqual((await h.receiptOf(stuck!.id)).outcomeDetail, { attachments: { schema: "slack-ingress-attachments.v1",
+    inboundEventId: stuck!.id, prepare: { failures: 3, firstFailedAt: firstFailedAt.toISOString(), lastReason: "prepare_sqlstate_P0001" },
+    unavailable: [{ providerFileId: "F_STUCK", reason: "prepare_retry_exhausted", attempts: 3 }] } });
+  warned.mockRestore();
+  await failInserts(false);
+});
+
 test("unavailable reaction author waits 24 hours and is rechecked before discard", async () => {
   const { createSlackVerifiedIngressPreparer } = await import("./slackVerifiedIngressPrepare");
   const { enableTestSlackIngress } = await import("../test/integration/slackIngressRollout");
@@ -1516,6 +1809,24 @@ test.each(["anonymous", "unresolved", "unknown_present", "unknown_departed"] as 
       projectionId: fileFact.sourceActorProjectionId, providerFileId: "F_FALLBACK" }), true);
     assert.equal(await hasVerifiedSlackFileFact(surface.db, { factId: fileFact.id, eventId: fileFact.inboundEventId,
       projectionId: fileFact.sourceActorProjectionId, providerFileId: "F_WRONG" }), false);
+    // #92: while the unresolved author's own wait has not run out at the claim, its refused file proof is that wait,
+    // not a failure. Even a spent retry window gives nothing up: the commit, a moment later, may be past the wait
+    // and would land the message without its file.
+    const { writeSlackFixture } = await import("../test/integration/slackIngressRollout");
+    await writeSlackFixture(async () => {
+      await surface.db.update(externalInboundEvents).set({ receivedAt: clock }).where(eq(externalInboundEvents.id, fileFact.inboundEventId!));
+      await surface.db.update(slackVerifiedIngressEvents).set({ outcomeDetail: { attachments: { schema: "slack-ingress-attachments.v1",
+        inboundEventId: fileFact.inboundEventId!, prepare: { failures: 5, firstFailedAt: new Date(clock.getTime() - 60 * 60_000).toISOString(),
+          lastReason: "prepare_authority_mismatch" }, unavailable: [] } } })
+        .where(eq(slackVerifiedIngressEvents.materializedInboundEventId, fileFact.inboundEventId!));
+    });
+    clock = new Date(clock.getTime() + 31_000);
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const waiting = await processExternalInboundEventOnce({ db: surface.db, leaseOwner: "fallback-normalized-file-wait", durableSlackMode: true,
+      providerScope: "slack", dependencies: { now: () => clock, decryptNormalizedPayload: async input => input.ciphertext,
+        resolveCurrentRuntime: createSlackDatabaseInboundWorkerRuntimeResolver(surface.db, () => clock) } });
+    warned.mockRestore();
+    assert.partialDeepStrictEqual(waiting, { kind: "blocked", reason: "attachment_transfer_prepare_failed" });
   }
   assert.equal((await surface.db.select().from(messageMentions).where(eq(messageMentions.messageId, message.id))).length, 0);
   assert.equal((await surface.db.select().from(inboxNotificationFacts).where(and(
@@ -1673,4 +1984,74 @@ test.each(["unknown_human", "self_bot"] as const)("verified %s is safely settled
   const [replayed] = await surface.db.select().from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.id, held.id));
   assert.equal(replayed.state, "queued"); assert.ok(replayed.encryptedPayload);
   assert.equal((await surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, aad.providerEventId))).length, 0);
+});
+
+test.each(["broadcast_echo", "tombstone", "tombstone_held_after_replay"] as const)("a %s quarantined before #93 stays quarantined with its payload when replayed", async kind => {
+  const { enableTestSlackIngress } = await import("../test/integration/slackIngressRollout");
+  const { enqueueSlackVerifiedIngress } = await import("./slackVerifiedIngressInbox");
+  const { sealSlackVerifiedIngress, openSlackVerifiedIngress } = await import("./slackVerifiedIngressCrypto");
+  const { createSlackVerifiedIngressPreparer } = await import("./slackVerifiedIngressPrepare");
+  const { processVerifiedSlackIngressOnce } = await import("./slackVerifiedIngressRuntime");
+  const { replayHeldSlackIngress } = await import("./slackVerifiedIngressWorker");
+  const surface = await fixture("public"); await enableTestSlackIngress();
+  const aad = (providerEventId: string) => ({ purpose: "slack-verified-ingress" as const, version: 1 as const,
+    registrationId: surface.registration.id, environment: "test" as const,
+    providerAppId: surface.registration.providerAppId, providerAuthorityId: surface.install.providerAuthorityId,
+    providerConversationId: surface.binding.providerConversationId, providerEventId });
+  const reply = { type: "message", subtype: "thread_broadcast", user: surface.projection.externalActorId,
+    text: "the only copy of this reply", ts: "1785758341.000002", thread_ts: "1785758340.000001" };
+  // A deleted thread parent's tombstone: not an echo, but now a discard (inner notice subtype).
+  const tombstone = { type: "message", subtype: "tombstone", hidden: true, user: "USLACKBOT",
+    text: "This message was deleted.", ts: reply.ts, thread_ts: reply.thread_ts };
+  const key = Buffer.alloc(32, 13);
+  const enqueue = async (providerEventId: string) => {
+    const bytes = Buffer.from(JSON.stringify({ type: "event_callback", api_app_id: surface.registration.providerAppId,
+      team_id: surface.install.providerAuthorityId, event_id: providerEventId, event: { type: "message", subtype: "message_changed",
+        hidden: true, channel: surface.binding.providerConversationId, ts: "1785758341.000900", event_ts: "1785758341.000900",
+        message: kind === "broadcast_echo" ? reply : tombstone, previous_message: reply } }));
+    return enqueueSlackVerifiedIngress({ db: surface.db, aad: aad(providerEventId), rawDigest: createHash("sha256").update(bytes).digest("hex"),
+      encryptedPayload: sealSlackVerifiedIngress({ bytes, key, aad: aad(providerEventId) }), envelopeKeyId: "test-key", now: NOW,
+      validateEndpoint: async () => true });
+  };
+  let clock = new Date(NOW);
+  const current = createSlackVerifiedIngressPreparer({ db: surface.db, now: () => clock,
+    runtimeResolver: createSlackDatabaseIngressRuntimeResolver(surface.db), payloadSealer: { async sealNormalizedPayload() {
+      throw new Error("an echo is never sealed"); } } });
+  // The shape check before this change refused the echo's inner subtype.
+  const beforeFix: typeof current = async () => ({ kind: "unrecognized", reason: "invalid_event_shape" });
+  const tick = (prepare: typeof current) => processVerifiedSlackIngressOnce({ db: surface.db, leaseOwner: "echo", leaseMs: 30_000,
+    now: () => clock, scope: { registrationId: aad("").registrationId, environment: "test" }, prepare,
+    crypto: { async seal() { throw new Error("unused"); }, async open(input) {
+      return openSlackVerifiedIngress({ envelope: input.encryptedPayload, key, aad: input.aad });
+    } } });
+  const old = await enqueue("Ev_ECHO_BEFORE_FIX");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.equal((await tick(beforeFix)).kind, attempt === 3 ? "quarantined" : "deferred");
+    clock = new Date(clock.getTime() + 60_000);
+  }
+  const [quarantined] = await surface.db.select().from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.id, old.id));
+  assert.equal(await replayHeldSlackIngress({ db: surface.db, partitionId: quarantined!.partitionId, eventId: old.id, now: () => clock,
+    authorize: async () => ({ kind: "human" as const, id: "test-operator" }) }), true);
+  if (kind === "tombstone_held_after_replay") {
+    // A later hold (say, waiting for an author) overwrites the last isolation
+    // reason; the replay audit still says it was quarantined for its shape.
+    const { withSlackIngressProtocol } = await import("./slackVerifiedIngressRollout");
+    await withSlackIngressProtocol({ db: surface.db, purpose: "settle", run: tx => tx.update(slackVerifiedIngressEvents)
+      .set({ lastIsolationReason: "actor_identity_pending", lastIsolatedAt: clock }).where(eq(slackVerifiedIngressEvents.id, old.id)) });
+  }
+  assert.equal((await tick(current)).kind, "quarantined", "a replay goes back to quarantine, not to discard");
+  const [kept] = await surface.db.select().from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.id, old.id));
+  assert.equal(kept!.state, "quarantined");
+  assert.ok(kept!.encryptedPayload, "the reply's only copy survives the replay");
+  assert.equal(kept!.outcomeReason, "invalid_event_shape");
+  assert.partialDeepStrictEqual(kept!.outcomeDetail, kind === "broadcast_echo"
+    ? { rule: "changed_message_unchanged", retainedDiscard: "message_change_metadata_only",
+      subtype: "message_changed", innerSubtype: "thread_broadcast", actorKind: "person" }
+    : { rule: "changed_message_subtype_unsupported", retainedDiscard: "unsupported_message_subtype",
+      subtype: "message_changed", innerSubtype: "tombstone", actorKind: "bot" });
+  const live = await enqueue("Ev_ECHO_LIVE");
+  assert.equal((await tick(current)).kind, "discarded", "the same shape arriving live is never isolated first and is discarded");
+  const [dropped] = await surface.db.select().from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.id, live.id));
+  assert.equal(dropped!.outcomeReason, kind === "broadcast_echo" ? "message_change_metadata_only" : "unsupported_message_subtype");
+  assert.equal(dropped!.encryptedPayload, null);
 });

@@ -6392,6 +6392,62 @@
       "when": 1796895445819,
       "tag": "0912_close_server_owner_function",
       "breakpoints": true
+    },
+    {
+      "idx": 913,
+      "version": "7",
+      "when": 1796918085704,
+      "tag": "0913_attachment_thumbnail_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 914,
+      "version": "7",
+      "when": 1797048081858,
+      "tag": "0914_slack_ingress_outcome_detail",
+      "breakpoints": true
+    },
+    {
+      "idx": 915,
+      "version": "7",
+      "when": 1797167175483,
+      "tag": "0915_change_log_maintain_search_path",
+      "breakpoints": true
+    },
+    {
+      "idx": 916,
+      "version": "7",
+      "when": 1797167996819,
+      "tag": "0916_passkey_use_ids_migration",
+      "breakpoints": true
+    },
+    {
+      "idx": 917,
+      "version": "7",
+      "when": 1797204660307,
+      "tag": "0917_app_private_network_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 918,
+      "version": "7",
+      "when": 1797303320120,
+      "tag": "0918_change_log_message_xid_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 919,
+      "version": "7",
+      "when": 1797323398152,
+      "tag": "0919_attachment_presentation",
+      "breakpoints": true
+    },
+    {
+      "idx": 920,
+      "version": "7",
+      "when": 1797323409080,
+      "tag": "0920_attachment_presentation_validate",
+      "breakpoints": true
     }
   ]
 }

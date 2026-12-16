@@ -12,9 +12,8 @@ import { formatAgentHistoryMessageLine, formatAgentMessageLine, formatWorkerEnde
 
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { featureFlags, messages, tasks, users } from "../db/schema";
+import { messages, tasks, users } from "../db/schema";
 import { recordAgentCliInboxItems } from "../services/agentCliInboxItems";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/inboxItemsLaunch";
 import { WORKER_ENDED_RECORD_SUBTYPE } from "../services/workerEndedRecord";
 import { agentApi, postReminder, seedReminderApp, seedReminderWorld } from "../test/appAgentReminderFixture";
@@ -201,8 +200,6 @@ const FRAMES = { [RAFT_CLIENT_CAPABILITIES_HEADER]: MESSAGE_FRAMES_CAPABILITY };
 /** `raft inbox read` is on for the agent (RFC 081), so a conversation's unread page can be read through it. */
 async function turnOnInboxItems(agentId: string): Promise<void> {
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2025-01-01T00:00:00Z");
-  await getDb().insert(featureFlags).values({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
-    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
   await recordAgentCliInboxItems(agentId, null, true);
 }
 

@@ -26,7 +26,7 @@ test("each OAuth flow pi has runs headless from the web; one Raft does not know 
   assert.equal(PI_OAUTH_FLOWS["openai-codex"]?.select, "device_code");
   assert.equal(piOAuthFlow("radius"), "device_code");
   assert.equal(PI_OAUTH_FLOWS.radius?.select, "device-code");
-  for (const id of ["openai", "openrouter"]) assert.equal(piOAuthFlow(id), "paste_address", id);
+  for (const id of ["openai", "openrouter", "google-ai-ultra"]) assert.equal(piOAuthFlow(id), "paste_address", id);
   for (const id of ["github-copilot", "kimi-coding", "xai", "meta"]) assert.equal(piOAuthFlow(id), "device_code", id);
   assert.equal(PI_OAUTH_FLOWS["github-copilot"]?.blankText, true, "Copilot's Enterprise question is answered github.com");
   assert.equal(piOAuthFlow("future-sso"), "computer_only");

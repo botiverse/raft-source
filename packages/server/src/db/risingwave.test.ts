@@ -1,12 +1,22 @@
+import { EventEmitter } from "node:events";
 import { strict as assert } from "node:assert";
 import { vi } from "vitest";
 import type pg from "pg";
+import * as shadow from "./risingwaveShadow";
 import {
   asRisingWaveOverload,
   asRisingWaveReadError,
+  closeRisingWavePool,
+  DEFAULT_RISINGWAVE_CONNECTION_TIMEOUT_MS,
+  DEFAULT_RISINGWAVE_IDLE_TIMEOUT_MS,
+  DEFAULT_RISINGWAVE_POOL_MIN,
   getRisingWaveConnectionTimeoutMillis,
   getRisingWaveInboxRfc056ServingMode,
+  getRisingWavePool,
+  getRisingWavePoolWithTarget,
+  isMissingRelationError,
   queryRisingWave,
+  RISINGWAVE_RETIRED_POOL_DRAIN_DELAY_MS,
   withUnreachableProbe,
   RisingWaveNotConfiguredError,
   RisingWaveOverloadedError,
@@ -14,18 +24,21 @@ import {
   UNIFIED_CHAIN_VIEWS,
   UnifiedChainViewUnavailableError,
   withUnifiedChainTransition,
+  __testRisingWavePool,
   __testUnifiedChainTransition,
 } from "./risingwave";
+import { refreshRisingWaveReadTarget, __testRisingWaveReadTarget } from "./risingwaveReadTarget";
 import { risingWaveInboxFailureAttrs } from "../tracing/risingWaveInboxTrace";
 import { dbQueryDuration, dbQueryErrorsTotal } from "../metrics";
 
 test("RisingWave connection timeout defaults to a bounded fail-soft value", () => {
-  assert.equal(getRisingWaveConnectionTimeoutMillis({}), 1_000);
+  assert.equal(DEFAULT_RISINGWAVE_CONNECTION_TIMEOUT_MS, 2_500);
+  assert.equal(getRisingWaveConnectionTimeoutMillis({}), 2_500);
   assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "750" }), 750);
   assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "100" }), 250);
   assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "60000" }), 10_000);
   assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "1000.9" }), 1_000);
-  assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "not-a-number" }), 1_000);
+  assert.equal(getRisingWaveConnectionTimeoutMillis({ RISINGWAVE_CONNECTION_TIMEOUT_MS: "not-a-number" }), 2_500);
 });
 
 test("RFC056 serving mode is fail-closed and requires an explicit shadow or on value", () => {
@@ -303,6 +316,54 @@ test("unified chain transition: other errors and other relations are not swallow
   }
 });
 
+test("isMissingRelationError requires SQLSTATE 42P01 or 42704 and rejects SQLSTATE-less or recovery errors mentioning 'not found'", async () => {
+  const rel = "rw_activity_thread_parents_v1";
+  assert.equal(
+    isMissingRelationError(Object.assign(new Error(`Catalog error: table or source not found: ${rel}`), { code: "42704" }), rel),
+    true,
+  );
+  assert.equal(
+    isMissingRelationError(Object.assign(new Error(`relation "${rel}" does not exist`), { code: "42P01" }), rel),
+    true,
+  );
+  assert.equal(
+    isMissingRelationError(Object.assign(new Error("table or source not found: rw_other_view"), { code: "42704" }), rel),
+    false,
+  );
+
+  // Recovery / internal / driver errors mentioning the relation name + "not found" or "does not exist"
+  // without code in {"42P01", "42704"} must NEVER classify as a missing relation.
+  for (const nonMissing of [
+    new Error(`table or source not found: ${rel}`),
+    new Error(`relation "${rel}" does not exist`),
+    Object.assign(new Error(`recovery actor not found while scanning ${rel}`), { code: "XX000" }),
+    Object.assign(new Error(`table or source not found: ${rel}`), { code: "57014" }),
+  ]) {
+    assert.equal(isMissingRelationError(nonMissing, rel), false, nonMissing.message);
+  }
+
+  __testUnifiedChainTransition.reset();
+  try {
+    const query = `SELECT 1 FROM ${UNIFIED_CHAIN_VIEWS.serving} i`;
+    for (const err of [
+      new Error(`table or source not found: ${UNIFIED_CHAIN_VIEWS.serving}`),
+      Object.assign(new Error(`actor not found for ${UNIFIED_CHAIN_VIEWS.serving}`), { code: "XX000" }),
+    ]) {
+      let attempts = 0;
+      await assert.rejects(
+        withUnifiedChainTransition(query, async () => {
+          attempts += 1;
+          throw err;
+        }),
+        (thrown: unknown) => thrown === err,
+      );
+      assert.equal(attempts, 1, "must not fall back or retry without SQLSTATE 42P01/42704");
+    }
+  } finally {
+    __testUnifiedChainTransition.reset();
+  }
+});
+
 test("asRisingWaveReadError wraps only untyped RisingWave read failures", () => {
   const driverError = new Error("connect ECONNREFUSED 10.0.0.1:4566");
   const wrapped = asRisingWaveReadError(driverError);
@@ -412,5 +473,451 @@ test("only endpoint refusal during acquisition opens the per-pool recovery circu
     await read();
   } finally {
     now.mockRestore();
+  }
+});
+
+class FakePgClient extends EventEmitter {
+  static instances: FakePgClient[] = [];
+  static connectHook?: (client: FakePgClient, finish: () => void) => void;
+  readonly connectionString: string | undefined;
+  _queryable = false;
+  _ending = false;
+  _connected = false;
+  ended = false;
+  endCalls = 0;
+  release?: (err?: Error | boolean) => void;
+
+  constructor(config?: string | pg.ClientConfig) {
+    super();
+    this.connectionString = typeof config === "string" ? config : config?.connectionString;
+    FakePgClient.instances.push(this);
+  }
+
+  isConnected(): boolean {
+    return this._connected;
+  }
+
+  connect(cb?: (err?: Error) => void): Promise<void> | void {
+    const complete = () => {
+      this._connected = true;
+      this._queryable = true;
+      this._ending = false;
+      if (cb) cb();
+    };
+    if (FakePgClient.connectHook) {
+      if (cb) {
+        FakePgClient.connectHook(this, complete);
+        return;
+      }
+      return new Promise<void>((resolve) => {
+        FakePgClient.connectHook!(this, () => {
+          complete();
+          resolve();
+        });
+      });
+    }
+    if (cb) {
+      complete();
+      return;
+    }
+    complete();
+    return Promise.resolve();
+  }
+
+  query(
+    text: string,
+    values?: unknown[] | ((err?: Error, res?: { rows: Array<{ ok: number }> }) => void),
+    cb?: (err?: Error, res?: { rows: Array<{ ok: number }> }) => void,
+  ): Promise<{ rows: Array<{ ok: number }> }> | void {
+    const callback = typeof values === "function" ? values : cb;
+    if (!this._connected || this.ended) {
+      const err = new Error(`Query on closed client: ${text}`);
+      if (callback) {
+        callback(err);
+        return;
+      }
+      return Promise.reject(err);
+    }
+    const result = { rows: [{ ok: 1 }] };
+    if (callback) {
+      callback(undefined, result);
+      return;
+    }
+    return Promise.resolve(result);
+  }
+
+  end(cb?: (err?: Error) => void): Promise<void> {
+    this.endCalls += 1;
+    this._ending = true;
+    this._queryable = false;
+    this._connected = false;
+    this.ended = true;
+    this.emit("end");
+    if (cb) cb();
+    return Promise.resolve();
+  }
+
+  ref(): void {}
+  unref(): void {}
+}
+
+test("primary client is idle before shadow work, even when scheduling fails", async () => {
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  vi.stubEnv("RISINGWAVE_DATABASE_URL", "postgres://env-host:4566/dev");
+  vi.stubEnv("RISINGWAVE_ALTERNATE_DATABASE_URL", undefined);
+  const idleCounts: number[] = [];
+  const schedule = vi.spyOn(shadow, "maybeScheduleRisingWaveShadowRead").mockImplementation((pool) => {
+    idleCounts.push(pool.idleCount);
+    throw new Error("shadow scheduling failed");
+  });
+  try {
+    const pool = getRisingWavePool();
+    assert.ok(pool);
+    const read = await queryRisingWave(pool, "SELECT 1");
+    assert.deepEqual(read.result.rows, [{ ok: 1 }]);
+    assert.deepEqual(idleCounts, [1]);
+  } finally {
+    schedule.mockRestore();
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.unstubAllEnvs();
+  }
+});
+
+test("active RisingWave pool configures 2,500ms connect timeout, 5-minute idle timeout, and keeps min=2 warm connections", async () => {
+  const savedEnv = { ...process.env };
+  FakePgClient.instances = [];
+  vi.useFakeTimers();
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  try {
+    process.env.RISINGWAVE_DATABASE_URL = "postgres://env-host:4566/dev";
+    delete process.env.RISINGWAVE_ALTERNATE_DATABASE_URL;
+
+    const { pool, target } = getRisingWavePoolWithTarget();
+    assert.ok(pool);
+    assert.equal(target, "env");
+    assert.equal(pool.options.connectionTimeoutMillis, 2_500);
+    assert.equal(pool.options.idleTimeoutMillis, DEFAULT_RISINGWAVE_IDLE_TIMEOUT_MS);
+    assert.equal(pool.options.idleTimeoutMillis, 300_000);
+    assert.equal(pool.options.min, DEFAULT_RISINGWAVE_POOL_MIN);
+    assert.equal(pool.options.min, 2);
+
+    // Acquire 3 clients concurrently, then return all 3 to idle.
+    const [c1, c2, c3] = await Promise.all([pool.connect(), pool.connect(), pool.connect()]);
+    assert.equal(pool.totalCount, 3);
+    assert.equal(pool.idleCount, 0);
+    c3.release();
+    c2.release();
+    c1.release();
+    assert.equal(pool.totalCount, 3);
+    assert.equal(pool.idleCount, 3);
+
+    // At 60s (the previous idle timeout), all 3 connections remain open.
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(pool.totalCount, 3);
+    assert.equal(pool.idleCount, 3);
+
+    // Past 5 minutes (300,000ms), only the 3rd connection above min=2 is evicted.
+    await vi.advanceTimersByTimeAsync(240_001);
+    assert.equal(pool.totalCount, 2);
+    assert.equal(pool.idleCount, 2);
+
+    // Even after 10 more quiet minutes, min=2 warm connections stay alive.
+    await vi.advanceTimersByTimeAsync(600_000);
+    assert.equal(pool.totalCount, 2);
+    assert.equal(pool.idleCount, 2);
+  } finally {
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
+  }
+});
+
+test("target switch removes the old pool at once and ends it after 30s so two already-idle min=2 connections drain to totalCount=0 while the new target pool has min=2", async () => {
+  const savedEnv = { ...process.env };
+  FakePgClient.instances = [];
+  FakePgClient.connectHook = undefined;
+  vi.useFakeTimers();
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  try {
+    process.env.RISINGWAVE_DATABASE_URL = "postgres://env-host:4566/dev";
+    process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-host:4566/dev";
+
+    const { pool: envPool, target: initialTarget } = getRisingWavePoolWithTarget();
+    assert.ok(envPool);
+    assert.equal(initialTarget, "env");
+    assert.equal(envPool.options.min, 2);
+
+    // Check out 2 clients on envPool and return BOTH to idle BEFORE switching target.
+    // Because totalCount (2) <= min (2), pg-pool 3.13.0 sets NO idle timer on either client.
+    const [envC1, envC2] = await Promise.all([envPool.connect(), envPool.connect()]);
+    envC1.release();
+    envC2.release();
+    assert.equal(envPool.totalCount, 2);
+    assert.equal(envPool.idleCount, 2);
+
+    // Switch target to "alternate" without ever borrowing from envPool again.
+    await refreshRisingWaveReadTarget({
+      readWanted: async () => "alternate",
+      alternateConfigured: () => true,
+      log: () => {},
+    });
+
+    // New target's pool has min=2 and never returns the retired envPool.
+    const { pool: alternatePool, target: altTarget } = getRisingWavePoolWithTarget();
+    assert.ok(alternatePool);
+    assert.equal(altTarget, "alternate");
+    assert.notEqual(alternatePool, envPool);
+    assert.equal(getRisingWavePool(), alternatePool);
+    assert.equal(alternatePool.options.min, 2);
+    assert.equal(alternatePool.options.connectionTimeoutMillis, 2_500);
+    assert.equal(alternatePool.options.idleTimeoutMillis, 300_000);
+
+    // During the 30s grace window, envPool is detached from selection but has not called end() yet.
+    assert.equal(RISINGWAVE_RETIRED_POOL_DRAIN_DELAY_MS, 30_000);
+    assert.equal(__testRisingWavePool.isRetiredPendingDrain(envPool), true);
+    await vi.advanceTimersByTimeAsync(29_999);
+    assert.equal((envPool as pg.Pool & { ending?: boolean }).ending, false);
+
+    // At 30s, pool.end() runs on the retired envPool and closes both idle min=2 clients immediately.
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(__testRisingWavePool.isRetiredPendingDrain(envPool), false);
+    assert.equal((envPool as pg.Pool & { ending?: boolean }).ending, true);
+    assert.equal((envPool as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(envPool.idleCount, 0);
+    assert.equal(envPool.totalCount, 0);
+
+    // Advance 5 minutes and re-verify old pool stays at totalCount=0 with both sockets closed once.
+    await vi.advanceTimersByTimeAsync(300_001);
+    assert.equal(envPool.totalCount, 0);
+    assert.equal(envPool.idleCount, 0);
+    const initialEnvClients = FakePgClient.instances.filter((c) => c.connectionString?.includes("env-host"));
+    assert.equal(initialEnvClients.length, 2);
+    assert.ok(initialEnvClients.every((c) => c.ended && c.endCalls === 1), "both pre-switch idle clients on envPool closed cleanly");
+  } finally {
+    FakePgClient.connectHook = undefined;
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
+  }
+});
+
+test("30s drain grace window lets callers holding an old pool ref, queued max=1 waiters, in-flight connects, and checked-out queries succeed across a target switch", async () => {
+  const savedEnv = { ...process.env };
+  FakePgClient.instances = [];
+  FakePgClient.connectHook = undefined;
+  vi.useFakeTimers();
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  try {
+    process.env.RISINGWAVE_DATABASE_URL = "postgres://env-host:4566/dev";
+    process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-host:4566/dev";
+    process.env.RISINGWAVE_POOL_MAX = "1";
+
+    const { pool: envPool } = getRisingWavePoolWithTarget();
+    assert.ok(envPool);
+    assert.equal(envPool.options.max, 1);
+    assert.equal(envPool.options.min, 1);
+
+    // 1) Borrow the single slot, queue a second waiter BEFORE target switch, and hold a stale reference
+    // simulating a request that called getRisingWavePoolWithTarget() right before the flip and connects right after.
+    const checkedOut = await envPool.connect();
+    const queuedBeforeSwitch = envPool.connect();
+    assert.equal(envPool.waitingCount, 1);
+    const callerHoldingOldPoolRef = envPool;
+
+    // Flip target "env" -> "alternate" while checkedOut is busy and queuedBeforeSwitch is waiting.
+    __testRisingWaveReadTarget.set("alternate");
+    const { pool: alternatePool, target: altTarget } = getRisingWavePoolWithTarget();
+    assert.ok(alternatePool);
+    assert.equal(altTarget, "alternate");
+    assert.notEqual(alternatePool, envPool);
+
+    // Checked-out query finishes and releases -> queued waiter immediately acquires the slot instead of timing out at 2.5s!
+    const checkedOutRes = await checkedOut.query("SELECT 1");
+    assert.deepEqual(checkedOutRes.rows, [{ ok: 1 }]);
+    checkedOut.release();
+
+    const queuedClient = await queuedBeforeSwitch;
+    assert.equal(envPool.waitingCount, 0);
+    const queuedRes = await queuedClient.query("SELECT 1");
+    assert.deepEqual(queuedRes.rows, [{ ok: 1 }]);
+    queuedClient.release();
+
+    // Caller that already held callerHoldingOldPoolRef and calls connect() right after the switch ALSO succeeds.
+    const lateRefClient = await callerHoldingOldPoolRef.connect();
+    const lateRefRes = await lateRefClient.query("SELECT 1");
+    assert.deepEqual(lateRefRes.rows, [{ ok: 1 }]);
+    lateRefClient.release();
+
+    // 2) Also verify an async client.connect() handshake still in flight on alternatePool when switching back to "env".
+    let finishHandshake: (() => void) | undefined;
+    FakePgClient.connectHook = (_client, finish) => {
+      finishHandshake = finish;
+    };
+    const connectingDuringSwitch = alternatePool.connect();
+    assert.ok(finishHandshake, "new client handshake is in flight");
+    FakePgClient.connectHook = undefined;
+
+    __testRisingWaveReadTarget.set("env");
+    const { pool: envPool2 } = getRisingWavePoolWithTarget();
+    assert.ok(envPool2);
+    assert.notEqual(envPool2, envPool);
+
+    // Complete the handshake after the switch; query and release both succeed.
+    finishHandshake!();
+    const handshakenClient = await connectingDuringSwitch;
+    assert.deepEqual((await handshakenClient.query("SELECT 1")).rows, [{ ok: 1 }]);
+    handshakenClient.release();
+
+    // Advance 30s: both retired pools drain completely to totalCount=0.
+    await vi.advanceTimersByTimeAsync(30_000);
+    assert.equal((envPool as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(envPool.totalCount, 0);
+    assert.equal((alternatePool as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(alternatePool.totalCount, 0);
+  } finally {
+    FakePgClient.connectHook = undefined;
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
+  }
+});
+
+test("rapid env -> alternate -> env round-trip within 30s closes only the captured old pool instance, and closeRisingWavePool clears pending timers without double end()", async () => {
+  const savedEnv = { ...process.env };
+  FakePgClient.instances = [];
+  FakePgClient.connectHook = undefined;
+  vi.useFakeTimers();
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  try {
+    process.env.RISINGWAVE_DATABASE_URL = "postgres://env-host:4566/dev";
+    process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-host:4566/dev";
+
+    // t = 0s: warm 2 connections on envPool1.
+    const { pool: envPool1 } = getRisingWavePoolWithTarget();
+    assert.ok(envPool1);
+    const [e1a, e1b] = await Promise.all([envPool1.connect(), envPool1.connect()]);
+    e1a.release();
+    e1b.release();
+    assert.equal(envPool1.totalCount, 2);
+
+    // t = 0s: switch env -> alternate (retires envPool1 with timer at t = 30s) and warm 2 connections on alternatePool1.
+    __testRisingWaveReadTarget.set("alternate");
+    const { pool: alternatePool1 } = getRisingWavePoolWithTarget();
+    assert.ok(alternatePool1);
+    const [a1a, a1b] = await Promise.all([alternatePool1.connect(), alternatePool1.connect()]);
+    a1a.release();
+    a1b.release();
+    assert.equal(alternatePool1.totalCount, 2);
+
+    // t = 10s: switch back alternate -> env BEFORE envPool1's 30s timer fires!
+    // Retires alternatePool1 (timer at t = 40s) and creates a fresh envPool2.
+    await vi.advanceTimersByTimeAsync(10_000);
+    __testRisingWaveReadTarget.set("env");
+    const { pool: envPool2 } = getRisingWavePoolWithTarget();
+    assert.ok(envPool2);
+    assert.notEqual(envPool2, envPool1);
+    const [e2a, e2b] = await Promise.all([envPool2.connect(), envPool2.connect()]);
+    e2a.release();
+    e2b.release();
+    assert.equal(envPool2.totalCount, 2);
+
+    // t = 30s (+20s): envPool1's timer fires and closes ONLY envPool1; envPool2 stays active and untouched!
+    await vi.advanceTimersByTimeAsync(20_000);
+    assert.equal((envPool1 as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(envPool1.totalCount, 0);
+    assert.equal((envPool2 as pg.Pool & { ending?: boolean }).ending, false);
+    assert.equal(envPool2.totalCount, 2);
+    assert.equal(envPool2.idleCount, 2);
+    assert.equal(getRisingWavePool(), envPool2);
+    // alternatePool1 still has 10s left on its grace timer.
+    assert.equal(__testRisingWavePool.isRetiredPendingDrain(alternatePool1), true);
+    assert.equal((alternatePool1 as pg.Pool & { ending?: boolean }).ending, false);
+
+    // t = 35s (+5s): process shutdown calls closeRisingWavePool() while alternatePool1's timer is still pending.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await closeRisingWavePool();
+    assert.equal(__testRisingWavePool.isRetiredPendingDrain(alternatePool1), false);
+    assert.equal((alternatePool1 as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(alternatePool1.totalCount, 0);
+    assert.equal((envPool2 as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(envPool2.totalCount, 0);
+
+    // Advancing well past t = 40s triggers no second end() call on any pool or client.
+    await vi.advanceTimersByTimeAsync(30_000);
+    assert.ok(FakePgClient.instances.every((c) => c.ended && c.endCalls === 1));
+  } finally {
+    FakePgClient.connectHook = undefined;
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
+  }
+});
+
+test("closeRisingWavePool awaits a retired pool whose 30s end() timer already fired while a client is still checked out", async () => {
+  const savedEnv = { ...process.env };
+  FakePgClient.instances = [];
+  FakePgClient.connectHook = undefined;
+  vi.useFakeTimers();
+  __testRisingWaveReadTarget.reset();
+  __testRisingWavePool.setClientConstructor(FakePgClient as unknown as new (config?: string | pg.ClientConfig) => pg.ClientBase);
+  try {
+    process.env.RISINGWAVE_DATABASE_URL = "postgres://env-host:4566/dev";
+    process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-host:4566/dev";
+
+    const { pool: envPool } = getRisingWavePoolWithTarget();
+    assert.ok(envPool);
+    const longRunningClient = await envPool.connect();
+
+    // Switch target to "alternate" while longRunningClient stays checked out past the 30s grace timer.
+    __testRisingWaveReadTarget.set("alternate");
+    const { pool: alternatePool } = getRisingWavePoolWithTarget();
+    assert.ok(alternatePool);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    assert.equal(__testRisingWavePool.isRetiredPendingDrain(envPool), false);
+    assert.equal((envPool as pg.Pool & { ending?: boolean }).ending, true);
+    assert.equal((envPool as pg.Pool & { ended?: boolean }).ended, false, "end() started at 30s but is waiting on checked-out client");
+    assert.equal(envPool.totalCount, 1);
+
+    // Shutdown starts while longRunningClient is still checked out: closeRisingWavePool() must wait.
+    let closeResolved = false;
+    const closing = closeRisingWavePool().then(() => {
+      closeResolved = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(closeResolved, false, "closeRisingWavePool does not resolve while retired pool still has a checked-out client");
+
+    // Once the in-flight query finishes and releases, envPool.end() finishes and closeRisingWavePool() resolves.
+    assert.deepEqual((await longRunningClient.query("SELECT 1")).rows, [{ ok: 1 }]);
+    longRunningClient.release();
+    await closing;
+    assert.equal(closeResolved, true);
+    assert.equal((envPool as pg.Pool & { ended?: boolean }).ended, true);
+    assert.equal(envPool.totalCount, 0);
+    assert.equal((alternatePool as pg.Pool & { ended?: boolean }).ended, true);
+    assert.ok(FakePgClient.instances.every((c) => c.ended && c.endCalls === 1));
+  } finally {
+    FakePgClient.connectHook = undefined;
+    __testRisingWavePool.setClientConstructor(undefined);
+    __testRisingWaveReadTarget.reset();
+    await closeRisingWavePool();
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
   }
 });

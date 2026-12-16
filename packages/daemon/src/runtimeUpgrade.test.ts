@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
-import type { InstallationSnapshot, Runtime, UpgradeResult } from "@botiverse/oar";
-import type { RuntimeAuthRuntime, RuntimeUpgradeResult } from "@botiverse/raft-shared";
+import { DEFAULT_UPDATE_CHECK_TIMEOUT_MS, DEFAULT_UPGRADE_TIMEOUT_MS, type InstallationSnapshot, type Runtime, type UpgradeResult } from "@botiverse/oar";
+import { RUNTIME_UPGRADE_RELAY_BUDGET_MS, type RuntimeAuthRuntime, type RuntimeUpgradeResult } from "@botiverse/raft-shared";
 
 import { DAEMON_CORE_TRACE_ATTR_CONTRACTS } from "./core";
 import { RuntimeAuthHost } from "./runtimeAuth/runtimeAuthHost";
@@ -11,7 +11,7 @@ const SECRET_OUTPUT = "installing to /home/someone/.local/bin with token=abc123"
 
 function host(
   runtime: Partial<Runtime> | (() => Promise<Runtime>),
-  options: { serverReadsBroken?: () => boolean; target?: string } = {},
+  options: { serverReadsBroken?: () => boolean; serverReadsFailedReason?: () => boolean; target?: string; timeoutMs?: number } = {},
 ) {
   const sent: Array<{ requestId: string; result: RuntimeUpgradeResult }> = [];
   const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
@@ -23,7 +23,9 @@ function host(
     rescan: () => { rescans += 1; },
     forgetUpdateCheck: (id) => { forgotten.push(id); },
     ...(options.serverReadsBroken ? { serverReadsBroken: options.serverReadsBroken } : {}),
+    ...(options.serverReadsFailedReason ? { serverReadsFailedReason: options.serverReadsFailedReason } : {}),
     ...(options.target ? { target: options.target } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     recordEvent: (name, attrs) => events.push({ name, attrs }),
     now: () => 1_000,
   });
@@ -184,6 +186,29 @@ test("for an older server without SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1, b
   assert.equal(older.events[0]!.attrs.broken_downgraded, true);
 });
 
+test("failed carries OAR's reason for a server that reads it (an unknown word as unknown, none as none); an older server gets none, the trace still has it", async () => {
+  const failed = (reason?: string): UpgradeResult => ({ kind: "failed", exitCode: null, output: SECRET_OUTPUT, ...(reason === undefined ? {} : { reason }) } as UpgradeResult);
+  const cases: Array<[string | undefined, RuntimeUpgradeResult]> = [
+    ["timed_out", { kind: "failed", exitCode: null, reason: "timed_out" }],
+    ["permission_denied", { kind: "failed", exitCode: null, reason: "permission_denied" }],
+    ["unknown", { kind: "failed", exitCode: null, reason: "unknown" }],
+    ["some_future_reason", { kind: "failed", exitCode: null, reason: "unknown" }],
+    [undefined, { kind: "failed", exitCode: null }],
+  ];
+  for (const [reason, expected] of cases) {
+    assert.deepEqual(upgradeResultForServer(failed(reason)), expected, String(reason));
+    const reads = host({ installation: available, upgrade: async () => failed(reason) }, { serverReadsFailedReason: () => true });
+    await reads.upgradeHost.upgrade("reads", "claude");
+    assert.deepEqual(reads.sent[0]!.result, expected, String(reason));
+    assert.equal(reads.events[0]!.attrs.reason, "reason" in expected ? expected.reason : undefined, String(reason));
+
+    const older = host({ installation: available, upgrade: async () => failed(reason) }, { serverReadsFailedReason: () => false });
+    await older.upgradeHost.upgrade("older", "claude");
+    assert.deepEqual(older.sent[0]!.result, { kind: "failed", exitCode: null }, String(reason));
+    assert.equal(older.events[0]!.attrs.reason, "reason" in expected ? expected.reason : undefined, String(reason));
+  }
+});
+
 test("upgrade sends its result before rescanning and every traced attribute is in DAEMON_CORE_TRACE_ATTR_CONTRACTS", async () => {
   const order: string[] = [];
   const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
@@ -328,4 +353,39 @@ test("a status report names the installed runtimes whose updater runs from the w
   const older = authHost(false);
   const plain = await older.authHostInstance.collectStatus(["claude", "codex"], ["claude", "codex"]);
   assert.equal("upgradable" in plain, false, "an older server's strict schema would refuse the field");
+});
+
+test("by default runtime.upgrade is called without overriding timeoutMs so OAR keeps its 20s check and 10m updater bounds; explicit timeoutMs is forwarded", async () => {
+  const defaultOptions: unknown[] = [];
+  const defaultHost = host({
+    installation: available,
+    upgrade: async (_installation, options) => {
+      defaultOptions.push(options);
+      return { kind: "upgraded", from: "1.5.25", to: "1.5.27", output: "" };
+    },
+  });
+  await defaultHost.upgradeHost.upgrade("req-default", "antigravity");
+  assert.deepEqual(defaultOptions, [undefined]);
+
+  const overrideOptions: unknown[] = [];
+  const overrideHost = host(
+    {
+      installation: available,
+      upgrade: async (_installation, options) => {
+        overrideOptions.push(options);
+        return { kind: "upgraded", from: "1.5.25", to: "1.5.27", output: "" };
+      },
+    },
+    { timeoutMs: 42_000 },
+  );
+  await overrideHost.upgradeHost.upgrade("req-override", "antigravity");
+  assert.deepEqual(overrideOptions, [{ timeoutMs: 42_000 }]);
+});
+
+test("#proj-runtime:#160 / oar#1445: RUNTIME_UPGRADE_RELAY_BUDGET_MS covers OAR's default update-check + upgrade timeouts with headroom", () => {
+  const oarCombinedMs = DEFAULT_UPDATE_CHECK_TIMEOUT_MS + DEFAULT_UPGRADE_TIMEOUT_MS;
+  assert.ok(
+    RUNTIME_UPGRADE_RELAY_BUDGET_MS >= oarCombinedMs + 60_000,
+    `RUNTIME_UPGRADE_RELAY_BUDGET_MS (${RUNTIME_UPGRADE_RELAY_BUDGET_MS}) must cover DEFAULT_UPDATE_CHECK_TIMEOUT_MS (${DEFAULT_UPDATE_CHECK_TIMEOUT_MS}) + DEFAULT_UPGRADE_TIMEOUT_MS (${DEFAULT_UPGRADE_TIMEOUT_MS}) plus >= 60s headroom for installation probe, post-upgrade rescan, and relay overhead`,
+  );
 });

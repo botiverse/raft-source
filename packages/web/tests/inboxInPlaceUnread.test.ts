@@ -237,7 +237,8 @@ test("a thread reply adds one unread on its thread row; a lifecycle line does no
   try {
     const reply = liveMessage({ id: "reply-2", channelId: "thread-244", seq: 51 });
     useInboxStore.getState().receiveThreadReply(reply, liveActivityUnread(reply, "thread_reply"));
-    const lifecycle = liveMessage({ id: "reply-3", channelId: "thread-244", seq: 52, messageType: "system" } as Partial<Message>);
+    // A joint row places a live message by createdAt (#67 Tenny 9959d843): the line is after the reply.
+    const lifecycle = liveMessage({ id: "reply-3", channelId: "thread-244", seq: 52, messageType: "system", createdAt: "2026-11-09T10:00:06.000Z" } as Partial<Message>);
     useInboxStore.getState().receiveThreadReply(lifecycle, liveActivityUnread(lifecycle, "thread_reply"));
     const threadRow = useInboxStore.getState().items[0] as Extract<InboxItem, { kind: "thread" }>;
     assert.equal(threadRow.latestActivityMessageId, "reply-3");
@@ -365,4 +366,39 @@ test("agreements are sampled one in 20 (with the rate); every conflict is sent",
     assert.equal(traces[2].outcome, "conflict");
     assert.equal(traces[2].attrs["inbox.inplace.sample_rate"], "1");
   } finally { restore(); }
+});
+
+test("a message another device's read already covers (the read landed first) adds no unread or @, and its check says read_before=1", async () => {
+  const { consumeReadStateUpdate, resetReadStateSyncForTests } = await import("../src/store/readStateSync");
+  serve();
+  reset([makeChannelItem()]);
+  resetReadStateSyncForTests();
+  try {
+    // #raft-architecture:#67: read_state:updated through 101 first, then message:new of 101 (seq == read: read).
+    consumeReadStateUpdate({ serverId: "server-244", scopeId: "channel-244", maxReadSeq: 101, readStateVersion: 2 });
+    deliver(liveMessage({ mentions: [{ type: "user", id: ME }] as Message["mentions"] }));
+    assert.equal(row().lastMessageId, "message-2", "the row still moves");
+    assert.equal(row().unreadCount, 0);
+    assert.equal(row().hasMention, false);
+    served = [makeChannelItem({ lastMessageId: "message-2", latestActivitySeq: "101" })];
+    await reread();
+    assert.equal(traces.length, 1);
+    assert.match(traces[0].detail, /;result=match;.*;read_before=1$/);
+
+    // Above the read it counts as usual.
+    deliver(liveMessage({ id: "message-3", seq: 102 }));
+    assert.equal(row().unreadCount, 1);
+  } finally { resetReadStateSyncForTests(); restore(); }
+});
+
+test("after Mark as Unread (the accepted read marked unread) a late message at or below the old read counts", async () => {
+  const { consumeReadStateUpdate, resetReadStateSyncForTests } = await import("../src/store/readStateSync");
+  reset([makeChannelItem()]);
+  resetReadStateSyncForTests();
+  try {
+    consumeReadStateUpdate({ serverId: "server-244", scopeId: "channel-244", maxReadSeq: 101, readStateVersion: 2, markedUnread: true });
+    deliver(liveMessage({ mentions: [{ type: "user", id: ME }] as Message["mentions"] }));
+    assert.equal(row().unreadCount, 1);
+    assert.equal(row().hasMention, true);
+  } finally { resetReadStateSyncForTests(); restore(); }
 });

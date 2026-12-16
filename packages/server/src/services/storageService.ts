@@ -413,18 +413,33 @@ export function classifyPublicAssetKey(key: string): PublicAssetKeyGeneration {
   return "legacy";
 }
 
+/**
+ * Thumbnail key variants: `retry` is the key the thumbnail worker writes when
+ * the key the upload planned was already swept (attachmentThumbnailWorkerService.ts).
+ */
+export type AttachmentThumbnailKeyVariant = "retry";
+
+function thumbnailFileName(attachmentId: string, variant?: AttachmentThumbnailKeyVariant): string {
+  return variant ? `${attachmentId}-${variant}.webp` : `${attachmentId}.webp`;
+}
+
 export function buildAttachmentThumbnailKey(
   serverId: string,
   attachmentId: string,
   generation: Exclude<PublicAssetKeyGeneration, "unknown">,
+  variant?: AttachmentThumbnailKeyVariant,
 ): string {
-  const key = `thumbs/${serverId}/${attachmentId}.webp`;
+  const key = `thumbs/${serverId}/${thumbnailFileName(attachmentId, variant)}`;
   return generation === "v2" ? `${PUBLIC_CONTENT_V2_KEY_PREFIX}${key}` : key;
 }
 
 /** Private thumbnail key stored in the dedicated direct-upload attachment bucket (`d`). */
-export function buildPrivateAttachmentThumbnailKey(serverId: string, attachmentId: string): string {
-  return `${ATTACHMENT_STORAGE_KEY_PREFIX}thumbs/${serverId}/${attachmentId}.webp`;
+export function buildPrivateAttachmentThumbnailKey(
+  serverId: string,
+  attachmentId: string,
+  variant?: AttachmentThumbnailKeyVariant,
+): string {
+  return `${ATTACHMENT_STORAGE_KEY_PREFIX}thumbs/${serverId}/${thumbnailFileName(attachmentId, variant)}`;
 }
 
 export function isPrivateAttachmentThumbnailKey(key: string | null | undefined): boolean {

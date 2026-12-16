@@ -24,6 +24,12 @@ export {
   AGENT_STATE_HISTORY_NOT_FOUND_CODE,
   AGENT_STATE_HISTORY_WINDOW_INVALID_CODE,
 } from "./agentStateHistory";
+export {
+  AGENT_CREATE_CHOICES_COMPUTER_AMBIGUOUS_CODE,
+  AGENT_CREATE_CHOICES_COMPUTER_NOT_FOUND_CODE,
+  AGENT_CREATE_CHOICES_FORBIDDEN_CODE,
+  AGENT_CREATE_CHOICES_RUNTIME_NOT_OFFERED_CODE,
+} from "./agentCreateChoices";
 export { AGENT_API_RATE_LIMITED_CODE, agentApiRateLimitedSentence, parseAgentApiRateLimitedBody } from "./agentApiRateLimit";
 export { AGENT_API_CLIENT_UPGRADE_REQUIRED_CODE } from "./agentApiClientUpgrade";
 export {
@@ -284,6 +290,7 @@ export {
   COLUMN_ZERO_CAPABILITY,
   FORWARDED_RESOLVE_CAPABILITY,
   INBOX_ITEMS_CAPABILITY,
+  MESSAGE_UI_CAPABILITY,
   MANUAL_CONTEXT_CAPABILITY,
   hasMessageFramesCapability,
   isMeasuredInFrames,
@@ -313,6 +320,15 @@ export {
   messageCardStoredContent,
   parseMessageCard,
 } from "./messageCard";
+export {
+  MESSAGE_UI_DISABLED_ERROR,
+  MESSAGE_UI_DISABLED_NEXT_STEP,
+  MESSAGE_UI_ERROR_CODES,
+  MESSAGE_UI_FIX_NEXT_STEP,
+  MESSAGE_UI_LIMITS,
+  messageUiSourceProblem,
+  messageUiTextProblem,
+} from "./messageUi";
 export { RAFT_CLIENT_VERSION_HEADER } from "./requestOriginHeaders";
 export { WORKER_SCOPE_REFUSED_CODE } from "./workerScopeRefusal";
 export { localProxyLifecycleCliCode, RAFT_CLI_ENTRY_ENV, RAFT_CLI_ENTRY_HEADER, RAFT_CLI_STABLE_ENTRY } from "./cliStableEntry";
@@ -344,7 +360,7 @@ export { asArtifactId, asArtifactReviewId } from "./workspaceArtifacts";
 export { formatHint, RAFT_HINTS } from "./agentOps/hint";
 export { messageFramesClientCapabilities, raftHoldsLineBreak, raftOneLineValue } from "./agentText/attachedFramesWrite";
 export { RAFT_FRAME_BREAKS, RAFT_MESSAGE_FRAMES_WRITING, raftTextHoldsBreak } from "./agentText/attachedFrames";
-export { AGENT_ROW_UNPRINTABLE, agentRowHandle } from "./agentText/rowText";
+export { AGENT_ROW_UNPRINTABLE, agentRowHandle, formatAgentRowTexts } from "./agentText/rowText";
 export { formatChannelMuteResult } from "./agentOps/channels";
 export { TASK_CREATE_STATUSES, isTaskCreateStatus } from "./taskCreateStatus";
 export { checkTaskStatusReason } from "./taskStatusReason";

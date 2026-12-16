@@ -225,6 +225,61 @@ test("global_read_all statement count is O(1): thread sweep N=[4,52,200] equal, 
   }
 });
 
+/**
+ * #proj-deploy:#100: the person's authority row serializes every read write of
+ * theirs on the server, so the claim's execution takes it only for its short
+ * terminal section, never across capture and apply. Counts the statements the
+ * execution transaction runs from the authority row lock to its end.
+ */
+async function countStatementsUnderAuthorityLock(channelCount: number): Promise<number> {
+  const { owner, server } = await seedGlobalFixture({ channelCount, threadEvery: 0 });
+  await admitReadMutation({
+    serverId: server.id,
+    principalId: owner.id,
+    mutationId: randomUUID(),
+    mutation: { kind: "global_read_all" },
+  });
+  const client = (getDb() as unknown as { $client: PgliteLike }).$client;
+  const originalTransaction = client.transaction.bind(client);
+  const transactions: string[][] = [];
+  client.transaction = (async <T,>(fn: (tx: PgliteLike) => Promise<T>, ...rest: unknown[]) => {
+    const statements: string[] = [];
+    transactions.push(statements);
+    return originalTransaction(async (tx: PgliteLike) => {
+      const originalQuery = tx.query.bind(tx);
+      tx.query = ((...args: unknown[]) => {
+        statements.push(String(args[0]));
+        return originalQuery(...args);
+      }) as PgliteLike["query"];
+      return fn(tx);
+    }, ...rest);
+  }) as PgliteLike["transaction"];
+  try {
+    const ack = await processNextReadMutation({
+      serverId: server.id,
+      principalId: owner.id,
+      leaseOwner: `authority-hold-${randomUUID()}`,
+      leaseMs: 60_000,
+    });
+    assert.ok(ack, "expected the admitted global_read_all to be claimed");
+    assert.equal(ack.scopes.length, channelCount);
+  } finally {
+    client.transaction = originalTransaction;
+  }
+  const execution = transactions.at(-1)!;
+  const lockedAt = execution.findIndex((text) => /read_mutation_authorities[\s\S]*FOR UPDATE/i.test(text));
+  assert.ok(lockedAt >= 0, "the execution transaction must take the authority row");
+  return execution.length - lockedAt;
+}
+
+test("global_read_all execution holds the authority row for a fixed handful of statements, not across capture/apply (N=[1,50,200])", async ({ db }) => {
+  const counts: number[] = [];
+  for (const size of [1, 50, 200]) counts.push(await countStatementsUnderAuthorityLock(size));
+  assert.deepEqual(counts, [counts[0], counts[0], counts[0]], `statements under the authority row must not grow with N: ${counts.join(", ")}`);
+  // The lock itself, the terminal CAS on read_mutations, the authority update.
+  assert.equal(counts[0], 3, `the authority row must cover only lock + terminal CAS + authority update, got ${counts[0]} statements`);
+});
+
 test("batched global_read_all preserves candidate ordering in boundary and ack (digest input)", async ({ db }) => {
   const { owner, server, scopeIds } = await seedGlobalFixture({ channelCount: 12, threadEvery: 4 });
   await admitReadMutation({

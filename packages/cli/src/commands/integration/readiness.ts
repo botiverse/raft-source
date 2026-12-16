@@ -8,6 +8,7 @@ import {
 import type { RegisteredIntegrationService } from "./_format";
 import {
   AgentManifestFetchError,
+  AgentManifestPolicyError,
   AgentManifestResponseFormatError,
   fetchAgentManifest,
   fetchAgentManifestWithWellKnownAliases,
@@ -206,9 +207,9 @@ export async function probeIntegrationManifest(
       ? (options.fetchManifestWithAliases
         ?? ((url: string) => fetchAgentManifestWithWellKnownAliases(
           url,
-          (candidate) => fetchAgentManifest(candidate, options.env),
+          (candidate) => fetchAgentManifest(candidate, options.env, service),
         )))
-      : (options.fetchManifest ?? ((url: string) => fetchAgentManifest(url, options.env)));
+      : (options.fetchManifest ?? ((url: string) => fetchAgentManifest(url, options.env, service)));
     const manifest = await fetchManifest(service.agentManifestUrl);
     const surface = validSurface(manifest);
     if (!surface) {
@@ -351,7 +352,9 @@ export async function probeIntegrationManifest(
           retryable: false,
           next_action: schemaPath
             ? `Ask the service owner to fix manifest schema path ${schemaPath}.`
-            : "Ask the service owner to fix the manifest URL, size, redirect, or credential-free transport policy.",
+            : error instanceof AgentManifestPolicyError && error.nextAction
+              ? error.nextAction
+              : "Ask the service owner to fix the manifest URL, size, redirect, or credential-free transport policy.",
           schema_path: schemaPath ?? undefined,
           detail: observedOneLine(error.message),
         },

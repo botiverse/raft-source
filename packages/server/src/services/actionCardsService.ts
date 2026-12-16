@@ -23,7 +23,8 @@ import { assertProviderProvisioningAvailable } from "./agentRuntimeProvisionServ
 import { getHostedRuntimeModels, isHostedModelPickerEnabled } from "./hostedAgentModelService";
 import { isRuntimeAdmittedForNewUse, newAgentAdmittedRuntimeIds, resolveRuntimeAdmissionPolicy } from "./runtimeAdmissionService";
 import { agentLounges, jointChannels, jointChannelServers, serverMembers } from "../db/schema";
-import { recordTraceEvent } from "../tracing/semanticTrace";
+import { errorClassOf, recordTraceEvent } from "../tracing/semanticTrace";
+import { messageChangeLogWriteFailedTotal } from "../metrics";
 import { getRuntimeInfo, HOSTED_DEFAULT_MODEL, isActionCardReadOnlyInServer, isRuntimeDeprecated } from "@botiverse/raft-shared";
 import { isMcpConnectionAuthorized } from "./managedMcpService";
 import { publishChannelUpdate } from "./channelRealtimeEvents";
@@ -104,6 +105,7 @@ import {
   ACTION_CARD_ENDED_STATUS,
   isPlainEndableCardType,
   PLAIN_CARD_CLOSED_NEXT_STEP,
+  plainCardAlreadyRanNextStep,
   WITHDRAWABLE_CARD_TYPES,
   type PlainEndableCardType,
   QUESTION_CARD_RATE_LIMITED_STATUS,
@@ -122,15 +124,15 @@ import {
   PREPARED_REQUEST_ACTION_TYPE,
 } from "@botiverse/raft-shared";
 import { isProductFeedbackEnabled } from "./productFeedbackSendService";
-import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "./historyWindow";
+import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "./historyWindow";
 import { personLocalConversationId } from "./messageResourceAccess";
 import { canView } from "./visibilityService";
 import { externalInviteCardEmails, externalInviteCardHandled, externalInviteCardToStore, isExternalInviteCardEnabled, openExternalInviteCardEmails, type ExternalInviteCardPayload } from "./externalInviteCard";
 import { isHostJointProjection } from "./externalInviteService";
-import { ACTION_CARD_EXPIRY_ANNOUNCED_KEY, assertActionCardNotExpired } from "./actionCardExpiry";
+import { ACTION_CARD_EXPIRY_ANNOUNCED_KEY, assertActionCardNotExpired, servedActionCardMetadata } from "./actionCardExpiry";
 import { AgentMigrationBatchRefusal, isAgentMigrationBatchEnabled, recordAgentMigrationBatch } from "./agentMigrationBatch";
 import { agentMigrationBatchPrepareEcho, planAgentMigrationBatchCard, type AgentMigrationBatchCardPlan } from "./agentMigrationBatchCard";
-import { actionCardPresentationFor, actionCardSpecFor, storedActionCardSpecNames, withoutAgentHiddenActionCardSpec, withoutExternalInviteAddresses } from "./actionCardPresentation";
+import { actionCardPresentationFor, actionCardSpecFor, storedActionCardSpecNames, withStoredActionCardSpec, withoutAgentHiddenActionCardSpec, withoutExternalInviteAddresses } from "./actionCardPresentation";
 import {
   actionCardFormHandlerFor,
   checkActionCardForm,
@@ -153,6 +155,7 @@ import {
   isServerOnFreePlan,
 } from "./agentUpgradeCardService";
 import { getDb } from "../db/index";
+import { logInboxRowChanged, logMessageChangedById } from "./messageChangeLog";
 import { actionCards, agentMigrations, agents, channelAgents, channelHumans, channels, managedMcpServers, messages, oauthAccessRequests, oauthClientMaintainers, oauthClients, oauthGrants, servers, tasks, users } from "../db/schema";
 import { isLiveAgentRow, isLiveUserRow } from "../platform/actors";
 import { questionCardHandledByPlace } from "./questionCardHandledBy";
@@ -624,7 +627,30 @@ export async function clearActionCardSubmittedInput(executor: DatabaseExecutor, 
     .where(and(eq(actionCards.messageId, messageId), isNotNull(actionCards.submittedInput)));
 }
 
-export async function emitActionCardMessageUpdated(io: SocketServer, row: Pick<typeof messages.$inferSelect, "id">): Promise<void> {
+/**
+ * Pushes a changed card carrier (or an author-edited/deleted message) to open
+ * clients, and logs one `message` change row (RFC 082 §4.4) so a client that
+ * was away reads it through sync. Card state has some twenty writers, each in
+ * its own transaction, and every one of them calls this once it has committed,
+ * so the row is written here, after the commit, not in each writer's
+ * transaction. Its xid is then newer than the change, so a sync read never
+ * misses it; only a crash between the commit and this write loses it, as it
+ * loses the socket push. `changeLogged`: the writer already logged the row in
+ * its own transaction (messageMutationService edits and deletes).
+ */
+export async function emitActionCardMessageUpdated(
+  io: SocketServer,
+  row: Pick<typeof messages.$inferSelect, "id">,
+  options: { changeLogged?: boolean } = {},
+): Promise<void> {
+  if (!options.changeLogged) {
+    await logMessageChangedById(getDb(), row.id).catch((err: unknown) => {
+      // Lost for sync: alertable (slock_message_change_log_write_failed_total).
+      messageChangeLogWriteFailedTotal.labels("action_card").inc();
+      recordTraceEvent("server.message_change_log.write_failed", { writer: "action_card", error_class: errorClassOf(err) });
+      console.error("[ActionCard] message change row not written", { messageId: row.id, err: err instanceof Error ? err.message : err });
+    });
+  }
   await emitActionCardCarrierMessage(io, row, "message:updated");
 }
 
@@ -661,6 +687,8 @@ export async function postServerBuiltActionCard(args: {
     executedByUserId: null,
     executedByUserName: null,
     result: null,
+    // The row's confirmation_version starts at 1; a card that reopens raises both (agentRuntimeApprovalService.reopenApprovalCard).
+    confirmationVersion: 1,
   };
   const posted = await getDb().transaction(async (tx) => {
     const [msg] = await insertMessageBody(tx, {
@@ -1312,6 +1340,12 @@ async function assertHostedAgentCardPreparable(serverId: string, action: ActionC
  * off). Read for the server, not a person (no one has picked yet). The
  * refusal names the offered ids. The Computer is the dialog's question: there
  * the person sees when the computer they chose cannot run it.
+ *
+ * `suggestedModel` / `suggestedEffort` get no such check, on purpose
+ * (#triage:#822): the schema bounds their shape and that is all. The agent
+ * may not be able to list a Computer's models, and the dialog applies them
+ * only where the chosen Computer + runtime offer them; the create route then
+ * checks what the person submits as for any hand-filled form.
  */
 async function assertSuggestedRuntimePreparable(serverId: string, action: ActionCardAction): Promise<void> {
   if (action.type !== "agent:create" || action.suggestedRuntime === undefined) return;
@@ -2813,6 +2847,76 @@ export async function assertActionCardVisibleToUser(args: {
   return { createdAt: row.createdAt, actionType: row.actionType };
 }
 
+/**
+ * A 404 from assertActionCardUsableByUser: the card is not this person's to
+ * see (`NOT_FOUND`), or it is behind the plan's history window
+ * (`history_limited`, humanHistoryLimitedError's sentence).
+ */
+export class ActionCardUnusableError extends ActionCardError {}
+
+/**
+ * Before a person acts on a card (its own routes, and a dialog's write that
+ * names it with `actionCardMessageId`): visibility first, so a card they can't
+ * see is never said to exist, then the plan's history window
+ * (services/historyWindow.ts) by the card message's time. Throws
+ * ActionCardUnusableError (404) for either; returns what the visibility check read.
+ */
+export async function assertActionCardUsableByUser(args: {
+  messageId: string;
+  serverId: ServerId;
+  userId: string;
+}): Promise<{ createdAt: Date; actionType: string | null }> {
+  let visible: { createdAt: Date; actionType: string | null };
+  try {
+    visible = await assertActionCardVisibleToUser(args);
+  } catch (err) {
+    if (err instanceof ActionCardError && err.status === 404) throw new ActionCardUnusableError(404, err.code, err.message);
+    throw err;
+  }
+  const historyWindow = await getServerHistoryWindowForRead(args.serverId);
+  if (isBehindHistoryWindow(visible.createdAt, historyWindow)) {
+    const refusal = humanHistoryLimitedError(historyWindow);
+    throw new ActionCardUnusableError(404, refusal.code, refusal.error);
+  }
+  return visible;
+}
+
+/**
+ * A press refused 409 CONFIRMATION_VERSION_MISMATCH (any card type: the card
+ * was reopened or confirmed again since the client drew it) gets the card as
+ * served now on the error (`metadata`, with the row's current
+ * `confirmationVersion`), so the client redraws it and the person can press
+ * again (ActionCardConfirmationVersionMismatchBody). Only when this person may
+ * use the card (assertActionCardUsableByUser); otherwise, or when the read
+ * fails, the refusal stays as it was. Anything else is left alone.
+ */
+export async function withCurrentCardOnVersionMismatch(err: unknown, args: {
+  messageId: string | undefined;
+  serverId: ServerId | undefined;
+  userId: string | undefined;
+}): Promise<void> {
+  if (!(err instanceof ActionCardConfirmationVersionMismatchError) || err.metadata) return;
+  const { messageId, serverId, userId } = args;
+  if (!messageId || !serverId || !userId) return;
+  try {
+    // Visible to this person and inside the plan's history window, else it throws (the plain refusal).
+    await assertActionCardUsableByUser({ messageId, serverId, userId });
+    const [row] = await getDb().select({
+      actionMetadata: messages.actionMetadata,
+      confirmationVersion: actionCards.confirmationVersion,
+      createdAt: actionCards.createdAt,
+      requesterUserId: actionCards.requesterUserId,
+    }).from(actionCards).innerJoin(messages, eq(messages.id, actionCards.messageId)).where(eq(actionCards.messageId, messageId)).limit(1);
+    const stored = row?.actionMetadata as Partial<ActionCardMetadata> | null | undefined;
+    if (!row || !stored || stored.kind !== "action-card") return;
+    // The row's version is the one the next press is checked against, whatever the stored metadata says.
+    const current = withStoredActionCardSpec({ ...stored, confirmationVersion: row.confirmationVersion }) as ActionCardMetadata;
+    err.metadata = servedActionCardMetadata(current, { createdAt: row.createdAt, requesterUserId: row.requesterUserId });
+  } catch {
+    // Not theirs to see, or gone: the plain refusal.
+  }
+}
+
 export async function executeActionCard(args: ExecuteActionCardArgs): Promise<{
   messageId: string;
   metadata: ActionCardMetadata;
@@ -3313,6 +3417,9 @@ async function executeActionCardInner(
         .set({ actionMetadata: nextMeta, updatedAt: new Date() })
         .where(eq(messages.id, args.messageId))
         .returning();
+    // The answered text is the preview of the Activity rows that may show the card (its
+    // conversation's, a thread opened on it): inbox_row capability, in this transaction.
+    if (answeredContent !== null && updated) await logInboxRowChanged(tx, { channelId: updated.channelId, messageId: updated.id });
     await productEventsService.recordActionCardEvent({
       cardId: preflight.cardId,
       eventType: "action_card.execute_success",
@@ -3506,7 +3613,8 @@ async function loadSendableFeedbackCard(args: {
   /** The card message's time, as the visibility check read it (for the history window). */
   messageCreatedAt: Date;
 }> {
-  const { createdAt: messageCreatedAt } = await assertActionCardVisibleToUser(args);
+  // Visible and inside the plan's history window, before anything else about the card is told.
+  const { createdAt: messageCreatedAt } = await assertActionCardUsableByUser(args);
   await assertActionCardConversationWritable(args);
   const db = getDb();
   const [row] = await db.select({ channelId: messages.channelId, actionMetadata: messages.actionMetadata })
@@ -5013,7 +5121,7 @@ async function withdrawPlainActionCard(args: {
     if (current.state === "withdrawn") return { messageId: card.messageId, metadata, alreadyWithdrawn: true };
     if (current.state === "executed") {
       throw new ActionCardError(409, "ALREADY_EXECUTED", "A person already pressed this card and it ran, so it can't be withdrawn", {
-        suggestedNextAction: "Nothing was withdrawn. Its result came to you as a reply in the card's thread; read the card for it.",
+        suggestedNextAction: plainCardAlreadyRanNextStep(formatHint(RAFT_HINTS.messageRead({ target: "<thread>" }))),
         details: { metadata: withoutAgentHiddenActionCardSpec(metadata) },
       });
     }
@@ -6143,13 +6251,14 @@ async function performAction(
       );
     }
     case "agent:create_external": {
-      // Confirmed in the external agent dialog, whose own route creates the agent, adds its channels and records
-      // its login handoff in one transaction.
+      // Never reached from the execute route: it confirms this type through the dialog's own confirm
+      // (routes/actions.ts confirmExternalAgentCardRoute, the card as proposed), which creates the agent, adds its
+      // channels and records its login handoff in one transaction. Anything else calling executeActionCard is refused.
       void io;
       throw new ActionCardError(
         409,
         "DIALOG_REQUIRED",
-        "agent:create_external is confirmed in the external agent dialog (POST /api/actions/:messageId/create-external-agent); frontend should open the dialog.",
+        "agent:create_external is confirmed through POST /api/actions/:messageId/execute or /create-external-agent, not executeActionCard.",
       );
     }
     case "agent:migrate_batch": {

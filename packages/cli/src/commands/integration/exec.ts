@@ -56,7 +56,9 @@ async function runChild(program: string, args: string[], env: NodeJS.ProcessEnv,
       return handler;
     });
     const cleanup = () => FORWARDED_SIGNALS.forEach((signal, i) => process.removeListener(signal, handlers[i]!));
-    child.once("error", (error: NodeJS.ErrnoException) => {
+    // `on`, not `once`: every signal that could not be sent emits `error` (EPERM for a program that changed its
+    // user, as sudo does), and an `error` nobody listens for is thrown, which would print a stack on stderr.
+    child.on("error", (error: NodeJS.ErrnoException) => {
       // After the start an `error` (a signal that could not be sent) says nothing here: the exit status follows.
       if (started) return;
       cleanup();
@@ -173,6 +175,8 @@ export const integrationExecCommand = defineCommand({
     "number if a signal ended it).",
     "What the command prints reaches you as usual: don't run one that prints its environment",
     "(echo $X, env, printenv, set -x).",
+    "Once the program starts, everything in this command's output is the program's, not Raft's, even a",
+    "line that looks like a Raft notice.",
     "The env is checked first: names ^[A-Z][A-Z0-9_]{0,63}$, at most 16, values up to 4096 bytes",
     "without line breaks, an expires_at that has not passed (or null: the values do not expire), and",
     "no name that changes how programs run (PATH, LD_*, NODE_OPTIONS, GIT_*, proxies, RAFT_*, ...).",

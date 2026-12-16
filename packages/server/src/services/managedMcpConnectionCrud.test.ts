@@ -17,6 +17,7 @@ import { createServer } from "./serverService";
 import { decryptManagedMcpHeaders } from "./managedMcpCredentialService";
 import { ManagedMcpGatewayError } from "./managedMcpGateway";
 import {
+  __refreshManagedMcpCatalogWithLoaderForTest,
   createManagedMcpServer,
   executeManagedMcpCall,
   setManagedMcpAssignment,
@@ -352,4 +353,57 @@ test("⭐ list-02: an API key's handshake for the default stores what the server
   }, { listTools: describe });
   const [after] = await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.appId));
   assert.deepEqual(after.serverInfo, { protocolVersion: "2025-11-25", name: "keyed-mcp", version: "1", suggested: { name: "keyed-mcp", description: "Keyed things." } });
+});
+
+test("⭐ #proj-apps:#166 with no default, a pinned API key still brings the App's tools", async () => {
+  const f = await seedHeaderApp();
+  await deleteMcpConnection({ serverId: f.server.id, appId: f.appId, connectionId: f.defaultConnectionId, actorUserId: f.user.id });
+  const clearCatalog = () => getDb().update(managedMcpServers).set({ toolCatalog: [] }).where(eq(managedMcpServers.id, f.appId));
+  const toolNames = async () => {
+    const [app] = await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.appId));
+    return app.toolCatalog.map((tool) => tool.name);
+  };
+  await clearCatalog();
+
+  const key = await createManagedMcpHeaderConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, name: "Pinned", headers: { "X-Api-Key": "pinned-fixture-key" },
+  }, { listTools: handshakeOk });
+  assert.equal(key.isServerDefault, false, "the key is not made the default");
+  assert.deepEqual(await toolNames(), ["search"], "⭐ the App's tools come from the key's handshake");
+  await setManagedMcpAssignment({ serverId: f.server.id, userId: f.user.id, agentId: f.agent.id, mcpServerId: f.appId, connectionId: key.id });
+  const { sent, call } = caller(f);
+  await call(f.agent.id);
+  assert.deepEqual(sent, ["pinned-fixture-key"], "⭐ the pinned Agent can call them");
+  const other = await createAgent(f.server.id, `other-${randomUUID().slice(0, 8)}`, { creatorType: "user", creatorId: f.user.id });
+  await assert.rejects(call(other.id), { code: "managed_mcp_login_required" }, "⭐ an Agent that follows the default still cannot");
+  assert.equal(sent.length, 1);
+
+  // A further non-default key does not replace a list the App already has.
+  const otherTools = async () => [{ name: "write", inputSchema: { type: "object" as const } }];
+  await createManagedMcpHeaderConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, name: "Another", headers: { "X-Api-Key": "another-fixture-key" },
+  }, { listTools: otherTools });
+  assert.deepEqual(await toolNames(), ["search"]);
+
+  // An App left without a list by the old rule: replacing the key, or Refresh, fills it.
+  await clearCatalog();
+  await updateManagedMcpConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, connectionId: key.id, headers: { "X-Api-Key": "replaced-fixture-key" },
+  }, { listTools: handshakeOk });
+  assert.deepEqual(await toolNames(), ["search"], "replacing a non-default key fills an empty list");
+  await clearCatalog();
+  let checkedWith: Record<string, string> | null = null;
+  const check = () => __refreshManagedMcpCatalogWithLoaderForTest(f.server.id, f.appId, async (_server, credential) => {
+    checkedWith = credential ? decryptManagedMcpHeaders(credential.encryptedHeaders) : null;
+    return catalog;
+  });
+  await check();
+  assert.deepEqual(checkedWith, { "X-Api-Key": "replaced-fixture-key" }, "⭐ Refresh uses the oldest ready shared key");
+  assert.deepEqual(await toolNames(), ["search"]);
+
+  // Never a key entered for another server.
+  await getDb().update(managedMcpCredentials).set({ authorizedEndpointUrl: "https://elsewhere.example.test/mcp" })
+    .where(eq(managedMcpCredentials.mcpServerId, f.appId));
+  await check();
+  assert.equal(checkedWith, null, "⭐ a key validated for another origin is not sent");
 });

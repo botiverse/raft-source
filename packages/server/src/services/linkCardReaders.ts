@@ -1,12 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Redis } from "ioredis";
-import { LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { LinkCardObjectKeySha256, LinkCardObjectRef } from "@botiverse/raft-shared/src/appLinkPreview";
 import { UUID_RE } from "../lib/messageId";
 import { getBoundedRedis, isRedisAvailable } from "../redis";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
-import { evaluateFeatureFlags } from "./featureFlagService";
-import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 
 // Who read which App object recently, for link cards that update themselves
 // (docs/development/app-link-previews.md, "Telling Raft a card changed";
@@ -215,20 +212,6 @@ export function linkCardReaderStore(): LinkCardReaderStore {
   return testStore ?? (isRedisAvailable() ? redisStore : memoryStore);
 }
 
-/**
- * Whether `link_card_changed_hints` is on for each Server, in order; off for
- * all on any failure (a broken flag store records and sends nothing).
- */
-export async function linkCardChangedHintsOn(serverIds: readonly string[]): Promise<boolean[]> {
-  try {
-    return await cachedServerFlagAnswers(serverIds, LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY, async (missing) =>
-      (await evaluateFeatureFlags(missing.map((serverId) => ({ key: LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY, serverId })))).map((answer) => answer.enabled));
-  } catch (error) {
-    console.warn("[LinkCardChanged] flag evaluation failed; reading it as off", serializeErrorForLog(error));
-    return serverIds.map(() => false);
-  }
-}
-
 /** Each object's readers within the window, parsed; a malformed member is skipped. */
 export async function linkCardObjectReaders(objectKeys: readonly LinkCardObjectKeySha256[], nowMs: number): Promise<LinkCardReader[][]> {
   const members = await linkCardReaderStore().readers(objectKeys, nowMs - LINK_CARD_READERS_WINDOW_MS);
@@ -245,16 +228,13 @@ export function trackLinkCardChangedWork(work: Promise<void>): void {
 /**
  * Records that `viewerId` was shown cards of these objects on `serverId`, in
  * the background: the caller never waits, and nothing it does can fail the
- * read. Only where `link_card_changed_hints` is on for that Server. Logs the
- * failure, never the keys.
+ * read. Logs the failure, never the keys.
  */
 export function recordLinkCardReaders(input: { serverId: string; viewerId: string; objectKeys: readonly LinkCardObjectKeySha256[] }): void {
   const objectKeys = [...new Set(input.objectKeys)];
   if (!objectKeys.length) return;
   trackLinkCardChangedWork((async () => {
     try {
-      const [on] = await linkCardChangedHintsOn([input.serverId]);
-      if (!on) return;
       await linkCardReaderStore().record(objectKeys, readerMember(input), Date.now());
     } catch (error) {
       console.warn("[LinkCardChanged] reader record failed", { objects: objectKeys.length, error: serializeErrorForLog(error) });

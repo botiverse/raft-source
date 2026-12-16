@@ -38,6 +38,17 @@
  *   unread_before / unread_after   unread counts, capped at UNREAD_COUNT_CAP
  *   flips_in_change   rows this one change flipped (a read-all elsewhere flips
  *                     many); at most MAX_FLIP_EVENTS_PER_CHANGE are reported
+ *   joint             a joint conversation's row (a joint channel, or a thread
+ *                     under one). Its seqs are the global messages.seq, as a
+ *                     plain row's, and `cause` is judged by seq the same way;
+ *                     its served display pair can point at a different message
+ *                     than the storage-latest one (quiet lines, pre-mute, a
+ *                     zero-reply parent) (#raft-architecture:#67, Tenny 6943c809)
+ *
+ * Each flip is also sent as `slock.state.transition` (bisect tier, the
+ * family that may carry a row id), event `activity:unread_flip`, entityId the
+ * row's inbox key, as `activity:inplace_check` (position_audit) carries it:
+ * store/inboxUnreadFlipTrace.ts.
  */
 
 import { emitWebEvent } from "./webAuthTrace";
@@ -83,6 +94,7 @@ export function reportActivityUnreadFlipped(input: Readonly<{
   unreadBefore: number;
   unreadAfter: number;
   flipsInChange: number;
+  joint: boolean;
 }>): void {
   try {
     emitter("slock.activity.unread_state_flipped", {
@@ -95,6 +107,7 @@ export function reportActivityUnreadFlipped(input: Readonly<{
       unread_before: whole(input.unreadBefore, UNREAD_COUNT_CAP),
       unread_after: whole(input.unreadAfter, UNREAD_COUNT_CAP),
       flips_in_change: whole(input.flipsInChange, 10_000),
+      joint: input.joint,
     });
   } catch {
     // Tracing never affects the list it describes.

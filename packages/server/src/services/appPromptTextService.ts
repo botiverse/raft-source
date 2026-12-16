@@ -11,15 +11,12 @@
 //   read the revision their Server confirmed, never the live text, so an
 //   unconfirmed edit leaves the previous confirmed text in place.
 //
-// The app_prompt_text_consent flag is per Server. While it is off for a
-// Server, that Server behaves as before: every change counts as confirmed
-// there (advanceConfirmationsWhereConsentOff) and its agents read the app's
-// current text.
+// On for every Server (the app_prompt_text_consent flag that rolled it out is
+// retired).
 import { currentDate } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { oauthAppTextRevisions, oauthClientInstalls, oauthClients } from "../db/schema";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "./featureFlagService";
 import * as integrationAuditService from "./integrationAuditService";
 import { announcePermissionUpdatesChanged, announcePermissionUpdatesForApp } from "./listChangedRealtime";
 
@@ -36,46 +33,6 @@ export type AppPromptText = {
 export type AppTextRevision = typeof oauthAppTextRevisions.$inferSelect;
 
 export type PromptTextActor = { type: "human" | "agent" | "system"; id: string | null };
-
-let consentEvaluatorForTests: ((serverId: string) => Promise<boolean>) | null = null;
-
-/** Tests make the flag evaluation throw to prove the write paths fail closed. */
-export function __setPromptTextConsentEvaluatorForTests(evaluator: ((serverId: string) => Promise<boolean>) | null) {
-  consentEvaluatorForTests = evaluator;
-}
-
-async function evaluateConsent(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
-  if (consentEvaluatorForTests) return consentEvaluatorForTests(serverId);
-  return (await evaluateFeatureFlag({ key: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, serverId }, executor)).enabled === true;
-}
-
-/**
- * Read paths (what agents and screens see): off when the evaluation fails.
- * That is transient and shows what the Server showed before task #4.
- */
-export async function promptTextConsentEnabled(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
-  try {
-    return await evaluateConsent(serverId, executor);
-  } catch (error) {
-    console.warn(`[appPromptText] ${APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY} evaluation failed; reading as off`, error);
-    return false;
-  }
-}
-
-/**
- * Write paths (review gating, counting a change as confirmed, an install
- * without the shown revision): ON when the evaluation fails. A failed read
- * must never skip review or record a confirmation nobody gave, and what it
- * writes is permanent.
- */
-export async function promptTextConsentForWrite(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
-  try {
-    return await evaluateConsent(serverId, executor);
-  } catch (error) {
-    console.warn(`[appPromptText] ${APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY} evaluation failed; treating it as on for this write`, error);
-    return true;
-  }
-}
 
 /** Marketplace review applies to an app in the public marketplace lifecycle. */
 export function promptTextReviewApplies(client: { appType: string; publishStatus: string }): boolean {
@@ -150,40 +107,6 @@ export async function ensureCurrentTextRevision(tx: Tx, clientId: string): Promi
 export async function currentTextConfirmation(tx: Tx, clientId: string, userId: string | null = null) {
   const { revisionId } = await ensureCurrentTextRevision(tx, clientId);
   return { confirmedTextRevisionId: revisionId, textConfirmedByUserId: userId, textConfirmedAt: currentDate() };
-}
-
-/**
- * Servers whose flag is off keep today's behavior: whatever the app's text
- * becomes counts as confirmed there, so turning the flag on later never
- * rewinds their agents to older text.
- */
-async function advanceConfirmationsWhereConsentOff(tx: Tx, input: {
-  clientId: string;
-  sourceServerId: string;
-  revisionId: string;
-}) {
-  const installs = await tx.select({ id: oauthClientInstalls.id, serverId: oauthClientInstalls.serverId })
-    .from(oauthClientInstalls)
-    .where(eq(oauthClientInstalls.clientId, input.clientId));
-  const serverIds = [...new Set([input.sourceServerId, ...installs.map((install) => install.serverId)])];
-  const offServerIds = new Set<string>();
-  for (const serverId of serverIds) {
-    if (!await promptTextConsentForWrite(serverId, tx)) offServerIds.add(serverId);
-  }
-  const offInstallIds = installs.filter((install) => offServerIds.has(install.serverId)).map((install) => install.id);
-  const now = currentDate();
-  if (offInstallIds.length > 0) {
-    await tx.update(oauthClientInstalls).set({
-      confirmedTextRevisionId: input.revisionId,
-      textConfirmedByUserId: null,
-      textConfirmedAt: now,
-      updatedAt: now,
-    }).where(inArray(oauthClientInstalls.id, offInstallIds));
-  }
-  if (offServerIds.has(input.sourceServerId)) {
-    await tx.update(oauthClients).set({ localConfirmedTextRevisionId: input.revisionId })
-      .where(eq(oauthClients.id, input.clientId));
-  }
 }
 
 /**
@@ -294,7 +217,7 @@ export async function recordPromptTextEdit(tx: Tx, input: {
     ));
   }
 
-  const reviewed = promptTextReviewApplies(before) && await promptTextConsentForWrite(before.serverId, tx);
+  const reviewed = promptTextReviewApplies(before);
   const [row] = await tx.insert(oauthAppTextRevisions).values({
     clientId: before.id,
     revision,
@@ -337,7 +260,6 @@ export async function recordPromptTextEdit(tx: Tx, input: {
       userId: input.actor.type === "human" ? input.actor.id : null,
     });
   }
-  await advanceConfirmationsWhereConsentOff(tx, { clientId: before.id, sourceServerId: before.serverId, revisionId });
   await advanceConfirmationsOfUnchangedAgentText(tx, { clientId: before.id, revisionId, text: next });
   // New current text: each installing Server's admins may have it to confirm.
   await announcePermissionUpdatesForApp(tx, before.id);
@@ -446,8 +368,7 @@ export async function getAppPromptTextState(clientId: string, executor: Database
 
 /**
  * The text a Server's agents read for each app: the revision that Server
- * confirmed while its flag is on, the app's current text while it is off.
- * An app with no confirmed revision gets null text (it stays out of the
+ * confirmed. An app with no confirmed revision gets null text (it stays out of the
  * prompt). `confirmedRevisionId` is the install's for a third-party app and
  * the app's source slot for a server_local one.
  */
@@ -456,9 +377,6 @@ export async function resolveAgentFacingPromptText<T extends AppPromptText & { i
   clients: readonly (T & { confirmedTextRevisionId: string | null })[],
   executor: DatabaseExecutor = getDb(),
 ): Promise<Array<T & { promptText: AppPromptText | null }>> {
-  if (!await promptTextConsentEnabled(serverId)) {
-    return clients.map((client) => ({ ...client, promptText: promptTextOf(client) }));
-  }
   const revisions = await getTextRevisions(clients.map((client) => client.confirmedTextRevisionId), executor);
   return clients.map((client) => {
     const revision = client.confirmedTextRevisionId ? revisions.get(client.confirmedTextRevisionId) : undefined;
@@ -471,8 +389,8 @@ export async function resolveAgentFacingPromptText<T extends AppPromptText & { i
  * code: apps with no revision get revision 1 from their live text, and
  * installs with no confirmation confirm the current revision, exactly as the
  * migration's backfill did for everything that existed. Idempotent; a
- * dry run only counts. Must be run (and return zeros) before
- * app_prompt_text_consent is turned on for any Server.
+ * dry run only counts. Had to be run (and return zeros) before
+ * app_prompt_text_consent (since retired) was turned on for any Server.
  */
 export async function backfillAppPromptTextRevisions(db: Db, apply: boolean) {
   const unrevisioned = await db.select({ id: oauthClients.id }).from(oauthClients)

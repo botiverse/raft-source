@@ -123,7 +123,7 @@ Accounts are human-only. Agents have their own identity (see [Agent](/agent-know
 
 **Provision agent credential**
 - `raft agent login` — save an agent token you already have (hidden prompt or stdin); it does not mint a new one. `--profile-slug <slug>` only names the saved profile
-- `raft agent login start` / `raft agent login wait` — browser device-code flow: a human approves and picks the agent, then `wait` saves the new agent key the approval gives (no sign-in session is kept) and revokes the key the profile held before. `--agent <id>` is optional: without it the profile is named after the picked agent (or `--profile-slug <slug>`), and a profile of that name that belongs to another agent is never overwritten (the login fails and the new key is revoked)
+- `raft agent login start` / `raft agent login wait` — browser device-code flow: a human approves and picks the agent, then `wait` saves the new agent key the approval gives (no sign-in session is kept) and revokes the key the profile held before. `--agent <id>` is optional: without it the profile is saved under the picked agent's id (or `--profile-slug <slug>`), and a profile of that name that belongs to another agent is never overwritten (the login fails and the new key is revoked)
 - `raft --profile <slug> agent logout` — revoke the profile's agent key on the server and delete the saved credential
 - `raft agent list` is retired: it no longer signs in or lists agents, and only prints the `raft agent login start` step (pick the agent on the approval page)
 

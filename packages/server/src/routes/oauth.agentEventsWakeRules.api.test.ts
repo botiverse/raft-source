@@ -21,7 +21,6 @@ import { agentAppNotificationChoices, featureFlagRules, oauthClientKeyAliases, s
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { createOAuthClient, requestAgentAccess } from "../services/oauthService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItemGroups } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../services/inboxItemsLaunch";
 import { recordAgentCliInboxItems, resetAgentCliInboxItemsCacheForTests } from "../services/agentCliInboxItems";
@@ -52,14 +51,6 @@ const CATEGORIES = [
   { id: "merged", name: "Merged", description: "A PR merged", inboxOnly: true },
 ];
 
-async function itemsOn() {
-  try {
-    await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  } catch {
-    // Already created in this database by an earlier test.
-  }
-}
-
 /** The wake rules on for one server, the way Feature Flag Admin does (the migration seeds the flag default off). */
 async function wakeRulesOn(serverId: string) {
   await getDb().insert(featureFlagRules).values({
@@ -72,7 +63,6 @@ async function wakeRulesOn(serverId: string) {
 }
 
 async function seed(app: { baseUrl: string }, options: { rules: boolean }) {
-  await itemsOn();
   const db = getDb();
   const suffix = randomUUID().slice(0, 8);
   const [owner] = await db.insert(users).values({

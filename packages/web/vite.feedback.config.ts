@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { FEEDBACK_CARD_COPY_IDS } from "./src/feedback/feedbackCardCopy";
 import { pageMetaCspPlugin } from "./scripts/pageMetaCsp";
 import { registeredVarFallbacksPlugin } from "./scripts/registeredVarFallbacks";
+import { WEB_CSS_BUILD_TARGET, WEB_JS_BUILD_TARGET } from "./scripts/browserTargets";
 const root = fileURLToPath(new URL(".", import.meta.url));
 // The page's own ids, plus the `feedback:submit` card form's (standalone/actionCard.tsx).
 const copyKeys = [...FEEDBACK_CARD_COPY_IDS, "feedback.native.diagnostics.edit", "feedback.native.diagnostics.rejected", "feedback.native.diagnostics.unavailable", "feedback.native.diagnosticsTitle", "feedback.native.diagnostics.preparing", "feedback.native.diagnostics.uploading", "feedback.native.diagnostics.submitting", "feedback.native.diagnostics.failed", "feedback.native.diagnostics.skip", "feedback.native.diagnostics.retry", "feedback.native.diagnostics.omit", "feedback.native.hostRequired", "feedback.native.authRequired", "feedback.native.authRestored", "settings.about.feedbackTitle", "settings.about.feedbackAttachmentOpenError", "common.lightbox.close"];
@@ -107,5 +108,5 @@ export default defineConfig({
         this.error(`Feedback entry css budget exceeded: ${totals.css} > ${budget.css}`);
     },
   }],
-  build: { outDir: resolve(root, "dist/feedback"), emptyOutDir: true, manifest: true, rolldownOptions: { input: resolve(root, "feedback/index.html") } },
+  build: { outDir: resolve(root, "dist/feedback"), emptyOutDir: true, manifest: true, target: WEB_JS_BUILD_TARGET, cssTarget: WEB_CSS_BUILD_TARGET, rolldownOptions: { input: resolve(root, "feedback/index.html") } },
 });

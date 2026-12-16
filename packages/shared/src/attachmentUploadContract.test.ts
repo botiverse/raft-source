@@ -22,7 +22,7 @@ import {
 } from "./openApiContract";
 
 const fixtureSchema = z.strictObject({
-  operation: z.enum(["list", "create", "complete", "cancel", "status"]),
+  operation: z.enum(["list", "create", "complete", "cancel", "status", "reuse"]),
   status: z.int().positive(),
   body: z.record(z.string(), z.unknown()),
 });
@@ -42,9 +42,9 @@ const readFixtureFile = (filename: string) => {
 test("central OpenAPI registry keeps the attachment module additive, unmounted, and explicit by status", () => {
   assert.deepEqual(Object.keys(openApiContractModules), ["attachmentUploads", "readState", "voiceDictation", "agentCodexRealtime"]);
   assert.equal(openApiContractModules.attachmentUploads.operations, attachmentUploadContract);
-  assert.deepEqual(Object.keys(attachmentUploadContract), ["capabilities", "list", "create", "complete", "cancel", "status"]);
+  assert.deepEqual(Object.keys(attachmentUploadContract), ["capabilities", "list", "create", "complete", "cancel", "status", "reuse"]);
   const operations = Object.values(attachmentUploadContract);
-  assert.equal(new Set(operations.map(({ operationId }) => operationId)).size, 6, "operation ids are unique");
+  assert.equal(new Set(operations.map(({ operationId }) => operationId)).size, 7, "operation ids are unique");
   for (const operation of operations) {
     const placeholders = [...operation.path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]);
     const pathParams = "requestParams" in operation
@@ -71,6 +71,7 @@ test("central OpenAPI registry keeps the attachment module additive, unmounted, 
       complete: [200, 403, 404, 409, 410, 422],
       cancel: [200, 403, 404, 409],
       status: [200, 403, 404],
+      reuse: [201, 400, 403, 404, 409, 422],
     },
   );
 

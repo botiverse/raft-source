@@ -29,7 +29,8 @@ import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import type { AgentContext } from "../../auth/env";
 import { cliError, CliError, type CliErrorCode, type CliErrorOptions, type FileWriteEffectState, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
 import { writeJson, writeText, NL, adoptCliReplyText } from "../../core/renderer";
-import { CanonicalFetchTransportError, fetchWithCanonicalProxy } from "../../proxy";
+import { CanonicalFetchTransportError } from "../../proxy";
+import { AgentManifestPolicyError, appHostRedirectError, fetchAppHost } from "./manifestRoute";
 import { apiFailureError } from "../_apiFailure";
 import { agentHandoffProtocol } from "./agentHandoffDirect";
 import { loginWithAgentProof } from "./agentHandoffProof";
@@ -1573,7 +1574,7 @@ async function invokeHttpAction(input: {
   const init: RequestInit = {
     method: input.action.endpoint.method,
     headers,
-    redirect: "follow",
+    redirect: "manual",
   };
 
   if (input.action.endpoint.method === "GET") {
@@ -1586,8 +1587,22 @@ async function invokeHttpAction(input: {
 
   let response: Response;
   try {
-    response = await fetchWithCanonicalProxy(url, init, input.env);
+    // The manifest's address rule, pinned, no redirects (manifestRoute.ts).
+    response = await fetchAppHost(url, init, input.env, input.service);
+    if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
+      throw appHostRedirectError(response.status, response.headers.get("location"), url);
+    }
   } catch (cause) {
+    if (cause instanceof AgentManifestPolicyError) {
+      throw cliError(undefined, cause.message, {
+        cause,
+        layer: "integration_action_policy",
+        faultDomain: "integration_action_policy",
+        retryable: false,
+        suggestedNextAction: cause.nextAction ?? "Ask the service owner to serve the action at its final URL.",
+      });
+    }
     if (!(cause instanceof CanonicalFetchTransportError)) throw cause;
     const diagnostics = cause.diagnostics;
     // The cause code is the `.code` of an exception.

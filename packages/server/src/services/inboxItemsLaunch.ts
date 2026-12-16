@@ -1,7 +1,7 @@
 // RFC 081 inbox items: when they launched on this deployment
-// (`RAFT_INBOX_ITEMS_LAUNCH_AT`), and whether they are on for a server: the
-// per-server flag `agent_inbox_items_v0` AND a launch time. A server with the
-// flag on but no launch time is off (Tenny, #13787): the list ignores
+// (`RAFT_INBOX_ITEMS_LAUNCH_AT`), and so whether they are on: they are on
+// wherever a launch time is set (the `agent_inbox_items_v0` flag is retired).
+// Without one, inbox items are off (Tenny, #13787): the list ignores
 // `items=true`, read and dismiss refuse INBOX_ITEMS_DISABLED, and the daemon
 // is not told to teach `raft inbox read`. Kept apart from agentInboxItems.ts
 // so the orchestrator reads it without the inbox queries' imports.
@@ -9,7 +9,7 @@
 // Setting it (operators): both are ISO 8601 times in the server's env, read
 // on every call (no restart needed to change them, only a new env).
 //   RAFT_INBOX_ITEMS_LAUNCH_AT=2026-11-17T00:00:00Z
-//     The launch: 00:00Z of the day the flag goes on. Reminder fires from
+//     The launch: 00:00Z of the launch day. Reminder fires from
 //     then on are items (older ones stay with the daemon, D9), and
 //     conversations quiet since its day are the pre-launch line that
 //     `inbox dismiss --before <day>` clears. A time in the past is fine.
@@ -25,8 +25,6 @@ import { and, eq, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { AGENT_INBOX_APP_TARGET_PREFIX, type AgentInboxItemPushedRow } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents, type SystemAppKey } from "../db/schema";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "./featureFlagService";
-import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 import { appNotificationWakeRulesEnabled } from "./agentAppNotificationChoices";
 import { agentCliHasAppChoiceCommands } from "./agentCliInboxItems";
 import { appEventPushedRow } from "./appEventInboxRow";
@@ -90,54 +88,14 @@ export function inboxItemsLaunch(env: NodeJS.ProcessEnv = process.env): InboxIte
   return { at, appEventsFrom: appEventsFromOf(env, at), dayStart: new Date(`${day}T00:00:00.000Z`), day };
 }
 
-let warnedFlagWithoutLaunch = false;
-
 /**
- * The flag is per server, so this is said once per process, at the first
- * evaluation that finds it on with no launch time.
+ * Whether inbox items are on: a launch time is set (the same on every server).
+ * Also what the orchestrator sends as `AgentConfig.inboxItems`. Every inbox
+ * call asks this (`inbox check`, `inbox read`, `inbox rows`, `inbox dismiss`,
+ * the push path).
  */
-function warnFlagWithoutLaunch(): void {
-  if (warnedFlagWithoutLaunch) return;
-  warnedFlagWithoutLaunch = true;
-  console.warn(`[AgentInboxItems] ${AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY} is on for a server but ${INBOX_ITEMS_LAUNCH_AT_ENV} is not set: inbox items stay off until it is`);
-}
-
-/**
- * Whether inbox items are on, given the flag's answer for a server: only with
- * a launch time. Also what the orchestrator sends as `AgentConfig.inboxItems`.
- */
-export function inboxItemsOnWith(flagOn: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!flagOn) return false;
-  if (inboxItemsLaunch(env)) return true;
-  warnFlagWithoutLaunch();
-  return false;
-}
-
-/**
- * Whether inbox items are on for this server: the flag (an evaluation failure
- * reads as off) and a launch time.
- *
- * Every inbox call asks this (`inbox check`, `inbox read`, `inbox rows`,
- * `inbox dismiss`, the push path), so without `executor` the flag's answer
- * comes from the per-process flag cache (featureFlagReadCache.ts): one
- * evaluation per server per FLAG_READ_CACHE_TTL_MS (30 s) instead of two
- * queries per call. A flag change this replica's notifier sees is forgotten
- * at once; one it misses is at most that TTL old. A caller that decides a
- * wake or a write by it passes `executor` (its transaction, or getDb()) and
- * reads the flag uncached (appItemWakeCoalescing.ts).
- */
-export async function inboxItemsEnabled(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
-  let flagOn = false;
-  try {
-    const evaluate = async () => (await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId }, executor)).enabled === true;
-    flagOn = executor
-      ? await evaluate()
-      : (await cachedServerFlagAnswers([serverId], AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, async () => [await evaluate()]))[0] === true;
-  } catch (err) {
-    console.error("[AgentInboxItems] flag evaluation failed; reading it as off", serializeErrorForLog(err));
-    return false;
-  }
-  return inboxItemsOnWith(flagOn);
+export function inboxItemsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return inboxItemsLaunch(env) !== null;
 }
 
 /**
@@ -164,7 +122,7 @@ type PushedAppEvent = { third_party_event?: { id: string; client_id: string; inb
 
 /**
  * Messages about to be pushed to a managed daemon: each app event that is an
- * inbox item on this server (inboxItemsEnabled, then appEventInboxItemTarget
+ * inbox item (inbox items launched, then appEventInboxItemTarget
  * on its row) gets `third_party_event.inbox_item_target`; every other message,
  * and every event when inbox items are off, goes as it was. Never throws: on a
  * failure the events go without it (the daemon then lists them as before).
@@ -183,7 +141,6 @@ export async function withInboxItemTargets<M extends PushedAppEvent>(
   const ids = [...new Set(messages.flatMap((message) => (message.third_party_event?.id ? [message.third_party_event.id] : [])))];
   if (ids.length === 0 || !serverId) return [...messages];
   try {
-    if (!await inboxItemsEnabled(serverId)) return [...messages];
     const launch = inboxItemsLaunch();
     if (!launch) return [...messages];
     const rows = await executor.select({
@@ -270,5 +227,4 @@ async function unreadByItem(executor: DatabaseExecutor, agentId: string, launch:
 export function __resetInboxItemsLaunchWarningsForTests(): void {
   warnedInvalidLaunchAt = null;
   warnedAppEventsFrom = null;
-  warnedFlagWithoutLaunch = false;
 }

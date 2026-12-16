@@ -145,7 +145,7 @@ export const formatStartHandoff = axSurface(
   if (options.agent) {
     out += `Login started for profile '${oneLineValue(paths?.profileSlug ?? options.agent)}'. Ask the user to give this agent a key in a browser:\n`;
   } else {
-    const profile = paths ? `profile '${oneLineValue(paths.profileSlug)}'` : "the profile named after the agent the user picks";
+    const profile = paths ? `profile '${oneLineValue(paths.profileSlug)}'` : "the profile saved under the id of the agent the user picks";
     out += `Login started for ${profile}. Ask the user to give an agent a key in a browser:\n`;
   }
   out += `  Browser authorization URL: ${authorization.verificationUri}\n`;

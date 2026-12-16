@@ -186,6 +186,43 @@ for (const route of REFUSED_ROUTES) {
   });
 }
 
+// #proj-deploy:#100: a lock conflict on the person's authority row (another read write, or a stray holder) times out
+// admission after the sequencer lock_timeout. Nothing was admitted, so the route answers the retryable 429
+// `read_mutation_busy` (Retry-After), never a 500.
+const BUSY_ROUTES: Array<{ name: string; request: (app: TestApp, seeded: Seeded) => Promise<Response> }> = [
+  { name: "POST /api/channels/:id/read", request: (app, s) => post(app, s, `/api/channels/${s.channel.id}/read`, { seq: Number(s.latest.seq) }) },
+  { name: "POST /api/channels/:id/read-all", request: (app, s) => post(app, s, `/api/channels/${s.channel.id}/read-all`) },
+  { name: "POST /api/read-mutations (row_read)", request: (app, s) => post(app, s, "/api/read-mutations", { mutationId: randomUUID(), kind: "row_read", scopeId: s.channel.id, throughSeq: Number(s.latest.seq) }) },
+];
+
+for (const route of BUSY_ROUTES) {
+  test(`real PG route: ${route.name} answers 429 read_mutation_busy, not 500, when admission times out on the person's authority row`, REAL_PG_TEST, async () => {
+    await withRealPgApp(async (app, observer) => {
+      const seeded = await seed();
+      const primed = await post(app, seeded, `/api/channels/${seeded.channel.id}/read`, { seq: Number(seeded.parent.seq) });
+      assert.equal(primed.status, 200, "an earlier read creates the person's authority row");
+      const admittedBefore = await actorMutations(seeded);
+      const holder = await observer.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query(
+          "SELECT 1 FROM read_mutation_authorities WHERE server_id = $1 AND principal_type = 'human' AND principal_id = $2 FOR UPDATE",
+          [seeded.server.id, seeded.actor.id],
+        );
+        const res = await route.request(app, seeded);
+        const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+        assert.equal(res.status, 429, JSON.stringify(body));
+        assert.equal(body.code, "read_mutation_busy");
+        assert.equal(res.headers.get("retry-after"), "1");
+        assert.equal(await actorMutations(seeded), admittedBefore, "nothing was admitted");
+      } finally {
+        await holder.query("ROLLBACK").catch(() => undefined);
+        holder.release();
+      }
+    });
+  });
+}
+
 test("real PG route: POST /api/channels/threads/follow still follows when the read-state side effect is refused", REAL_PG_TEST, async () => {
   await withRealPgApp(async (app, observer) => {
     const seeded = await seed();

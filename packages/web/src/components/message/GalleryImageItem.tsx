@@ -34,7 +34,8 @@ export function GalleryImageItem({
   refetchPreviewSrc,
 }: {
   att: NonNullable<Message["attachments"]>[number];
-  previewSrc: string;
+  /** Absent while the image's URL is still being fetched: the tile keeps its box, blank (#triage:#855). */
+  previewSrc: string | undefined;
   isOptimistic: boolean;
   imageIndex: number;
   lightboxImages: NonNullable<Message["attachments"]>[number][];
@@ -94,7 +95,9 @@ export function GalleryImageItem({
   return (
     <Tooltip content={att.filename}>
     <MessageImageGalleryItem ref={dragSource} layout={layout}>
-      {preview.failed ? (
+      {!effectivePreviewSrc ? (
+        <span data-testid="gallery-image-pending" className="block size-full bg-fill-muted" />
+      ) : preview.failed ? (
         <span
           data-testid="gallery-image-placeholder"
           className="flex size-full items-center justify-center bg-fill-muted text-foreground-hint"

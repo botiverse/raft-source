@@ -7,8 +7,10 @@ import {
   buildFetchDispatcher,
   CanonicalFetchTransportError,
   credentialFreeDiagnosticUrl,
+  describeNetworkFailure,
   fetchWithCanonicalProxy,
   fetchWithDispatcher,
+  networkFailureOf,
 } from "./proxy";
 
 async function listen(server: http.Server): Promise<number> {
@@ -282,4 +284,45 @@ test("fetchWithDispatcher sends a FormData body through a real proxy with the pa
       new Promise<void>((resolve) => origin.close(() => resolve())),
     ]);
   }
+});
+
+function fetchFailed(cause: Record<string, unknown>): Error {
+  return new TypeError("fetch failed", { cause: Object.assign(new Error(String(cause.message ?? "")), cause) });
+}
+
+test("networkFailureOf names the host and the layer a fetch stopped at, never the path or query", () => {
+  const url = "https://media.example.test/objects/a/b.png?X-Amz-Signature=secret";
+  const cases: Array<[Record<string, unknown>, boolean, string]> = [
+    [{ code: "ENOTFOUND", syscall: "getaddrinfo", message: "getaddrinfo ENOTFOUND media.example.test" }, false, "dns/ENOTFOUND"],
+    [{ code: "ECONNREFUSED", syscall: "connect", message: "connect ECONNREFUSED 10.0.0.1:443" }, false, "tcp/ECONNREFUSED"],
+    [{ code: "ETIMEDOUT", syscall: "connect", message: "connect ETIMEDOUT 10.0.0.1:443" }, false, "tcp/ETIMEDOUT"],
+    [{ code: "UND_ERR_CONNECT_TIMEOUT", message: "Connect Timeout Error" }, true, "proxy_connect/UND_ERR_CONNECT_TIMEOUT"],
+    [{ code: "ERR_TLS_CERT_ALTNAME_INVALID", message: "Hostname/IP does not match certificate's altnames" }, false, "tls/ERR_TLS_CERT_ALTNAME_INVALID"],
+    [{ code: "ECONNREFUSED", syscall: "connect", message: "connect ECONNREFUSED 127.0.0.1:3128" }, true, "proxy_connect/ECONNREFUSED"],
+    [{ code: "UND_ERR_HEADERS_TIMEOUT", message: "Headers Timeout Error" }, false, "read_timeout/UND_ERR_HEADERS_TIMEOUT"],
+    [{ message: "something odd" }, false, "unknown/"],
+  ];
+  for (const [cause, proxyUsed, expected] of cases) {
+    const failure = networkFailureOf(url, fetchFailed(cause), proxyUsed);
+    assert.equal(failure.host, "media.example.test");
+    assert.equal(`${failure.layer}/${failure.code ?? ""}`, expected, JSON.stringify(cause));
+    assert.doesNotMatch(describeNetworkFailure(failure), /objects|X-Amz|secret/);
+  }
+});
+
+test("describeNetworkFailure is one clause with the host, the layer and the code", () => {
+  assert.equal(
+    describeNetworkFailure({ host: "media.example.test", layer: "tcp", code: "ECONNREFUSED" }),
+    "could not connect to media.example.test (tcp, ECONNREFUSED)",
+  );
+  assert.equal(describeNetworkFailure({ host: "media.example.test", layer: "dns", code: "ENOTFOUND" }), "could not resolve media.example.test (dns, ENOTFOUND)");
+  assert.equal(describeNetworkFailure({ host: "media.example.test", layer: "tls" }), "TLS handshake with media.example.test failed (tls)");
+  assert.equal(
+    describeNetworkFailure({ host: "media.example.test", layer: "proxy_connect", code: "ECONNREFUSED" }),
+    "the proxy could not connect to media.example.test (proxy_connect, ECONNREFUSED)",
+  );
+  assert.equal(
+    describeNetworkFailure({ host: "media.example.test", layer: "read_timeout", code: "UND_ERR_BODY_TIMEOUT" }),
+    "timed out waiting for media.example.test (read_timeout, UND_ERR_BODY_TIMEOUT)",
+  );
 });

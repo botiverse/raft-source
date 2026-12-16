@@ -45,7 +45,7 @@ import {
   extractRaftMentionHandlePlaces,
   setClockTimeout,
 } from "@botiverse/raft-shared";
-import { logMessageChanged } from "./messageChangeLog";
+import { logInboxRowChanged, logMessageChanged } from "./messageChangeLog";
 import { recordMessageReferences } from "./messageReferences";
 
 import { withSlackIngressProtocol, readSlackIngressRollout } from "./slackVerifiedIngressRollout";
@@ -59,6 +59,7 @@ import {
   externalActorProjections,
   externalAttachmentAssets,
   externalAttachmentMessageFacts,
+  externalAttachmentTransferJobs,
   externalAddressabilityProjections,
   externalAppInstalls,
   externalChannelBindings,
@@ -102,7 +103,10 @@ import { agentsNamedAfterBotMention } from "./botMentionAgentNaming";
 import { assertChannelWritableInTransaction, ChannelConversionInProgressError } from "./channelConversionFenceService";
 import {
   createInboundExternalAttachmentTransferWithExecutor,
+  ExternalAttachmentTransferError,
 } from "./externalAttachmentTransferService";
+import { INBOUND_ATTACHMENT_MIN_ATTEMPTS, INBOUND_ATTACHMENT_RETRY_WINDOW_MS } from "./externalAttachmentProviderAdapter";
+import type { SlackIngressAttachmentOutcome } from "./slackIngressOutcomeDetail";
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import { applyExternalReactionObservation } from "./externalReactionSyncService";
 import { normalizeSlackMentionHandle, renderSlackUsergroupMentions, type SlackUsergroupMention } from "./slackMentionTokens";
@@ -928,6 +932,113 @@ function terminalEraseWithoutMessage(
 async function inboundTransaction<T>(db: Database, durableSlack: boolean, purpose: "claim" | "settle",
   run: (tx: DatabaseTransaction) => Promise<T>): Promise<T> {
   return durableSlack ? withSlackIngressProtocol({ db, purpose, run }) : db.transaction(run);
+}
+
+/**
+ * Why an event's files could not be prepared, with the two facts only its sealed payload holds (its schema tag and its
+ * author's kind), and whether the message now goes ahead without them. A waiting event holds its conversation's
+ * later events, so it must be diagnosable from the log. Codes only: no text, file or person.
+ */
+async function logAttachmentPrepareFailure(db: Database, claim: InboundEvent, payload: ParsedExternalInboundNormalizedMessage,
+  error: unknown, verdict: AttachmentPrepareVerdict): Promise<void> {
+  const [author] = await db.select({ kind: externalActorProjections.actorKind }).from(externalActorProjections)
+    .where(eq(externalActorProjections.id, payload.projectionId)).limit(1).catch(() => []);
+  console.warn("[ExternalInbound] attachment preparation failed", { event: "server.external_inbound.attachment_prepare.failed",
+    provider: claim.provider, eventId: claim.id, payloadSchema: payload.schema, actorKind: author?.kind ?? null,
+    errorCode: error instanceof ExternalAttachmentTransferError ? error.code : "unexpected",
+    failures: verdict.failures, givenUp: verdict.givenUp });
+}
+
+/**
+ * Sets `outcome_detail.attachments` on a receipt, keeping everything else it holds: a receipt once discarded or
+ * quarantined and later replayed keeps its discard detail and #93 `recovery`, which the operator queries read.
+ */
+async function mergeSlackReceiptAttachments(tx: DatabaseTransaction, receiptId: string, attachments: SlackIngressAttachmentOutcome) {
+  await tx.update(slackVerifiedIngressEvents).set({ outcomeDetail: sql`coalesce(${slackVerifiedIngressEvents.outcomeDetail}, '{}'::jsonb)
+    || jsonb_build_object('attachments', ${JSON.stringify(attachments)}::jsonb)` }).where(eq(slackVerifiedIngressEvents.id, receiptId));
+}
+
+/** Whether a message stops waiting for files whose transfer could not be set up: the reason it goes without them, or null. */
+type AttachmentPrepareVerdict = { givenUp: string | null; failures: number | null };
+/** A message going ahead without its files: why, and after how many tries to set them up. */
+type FilesGivenUp = { reason: string; attempts: number };
+
+/**
+ * A durable Slack event's files could not be prepared (#botiverse-raft-IM-bridge:#92). Preparing only writes Raft's
+ * own rows. A `replay_conflict` (the file id is already recorded with other coordinates) fails the same way on every
+ * try: the message goes ahead without its files at once. Anything else is retried, counted on the event's receipt,
+ * until the file retry window and tries have passed (INBOUND_ATTACHMENT_*, as a file's own transfer): a database
+ * error, and an `authority_mismatch`, whose custody proof and author checks read state that can change (an author
+ * reactivated, a fallback author's wait running out). While an unresolved author's own wait has not run out at this
+ * claim, the refused proof is that wait, not a failure: nothing is counted or given up, since the commit, a moment
+ * later, may already be past it and would land without the file. Going ahead is not durable by itself: if the
+ * message then cannot land either, it is released and tries its files again next time.
+ */
+async function settleSlackAttachmentPrepareFailure(db: Database, claim: InboundEvent, payload: ParsedExternalInboundNormalizedMessage,
+  error: unknown, now: Date): Promise<AttachmentPrepareVerdict> {
+  const transferCode = error instanceof ExternalAttachmentTransferError ? error.code : null;
+  if (transferCode === "authority_mismatch" && payload.fallbackAuthor === "unresolved" && !await slackFallbackWaitElapsed(db, {
+    projectionId: payload.projectionId, registrationId: claim.appRegistrationId, installId: claim.installId,
+    workspaceId: claim.workspaceId, externalActorId: payload.externalActorId,
+  }, claim.receivedAt, now).catch(() => false)) return { givenUp: null, failures: null };
+  const refused = transferCode === "replay_conflict" ? "prepare_replay_conflict" : null;
+  const sqlState = [error, error instanceof Error ? error.cause : null]
+    .map((candidate) => (candidate && typeof candidate === "object" ? (candidate as { code?: unknown }).code : null))
+    .find((code): code is string => typeof code === "string" && /^[0-9A-Z]{5}$/.test(code));
+  const reason = transferCode ? `prepare_${transferCode}` : sqlState ? `prepare_sqlstate_${sqlState}` : "prepare_unexpected";
+  try {
+    return await inboundTransaction(db, true, "settle", async (tx) => {
+      const [receipt] = await tx.select({ id: slackVerifiedIngressEvents.id, detail: slackVerifiedIngressEvents.outcomeDetail })
+        .from(slackVerifiedIngressEvents).where(and(eq(slackVerifiedIngressEvents.materializedInboundEventId, claim.id),
+          eq(slackVerifiedIngressEvents.state, "materialized"))).for("update").limit(1);
+      if (!receipt) return { givenUp: refused, failures: null };
+      const previous = receipt.detail?.attachments?.inboundEventId === claim.id ? receipt.detail.attachments.prepare : null;
+      const failures = (previous?.failures ?? 0) + 1;
+      const firstFailedAt = previous ? new Date(previous.firstFailedAt) : now;
+      const exhausted = failures >= INBOUND_ATTACHMENT_MIN_ATTEMPTS
+        && now.getTime() - firstFailedAt.getTime() >= INBOUND_ATTACHMENT_RETRY_WINDOW_MS;
+      await mergeSlackReceiptAttachments(tx, receipt.id, { schema: "slack-ingress-attachments.v1", inboundEventId: claim.id,
+        prepare: { failures, firstFailedAt: firstFailedAt.toISOString(), lastReason: reason }, unavailable: [] });
+      return { givenUp: refused ?? (exhausted ? "prepare_retry_exhausted" : null), failures };
+    });
+  } catch {
+    // The count is bookkeeping: without it a refusal still ends the wait, a retryable failure waits as before.
+    return { givenUp: refused, failures: null };
+  }
+}
+
+/**
+ * After a durable Slack message landed without some of its files, its receipt names them and why (metadata only),
+ * so an operator can see what was not brought over. Best effort: the message is already committed.
+ */
+async function recordSlackUnavailableFiles(db: Database, event: InboundEvent, payload: ParsedExternalInboundNormalizedMessage,
+  givenUp: FilesGivenUp | null): Promise<void> {
+  try {
+    await inboundTransaction(db, true, "settle", async (tx) => {
+      const [receipt] = await tx.select({ id: slackVerifiedIngressEvents.id, detail: slackVerifiedIngressEvents.outcomeDetail })
+        .from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.materializedInboundEventId, event.id))
+        .for("update").limit(1);
+      if (!receipt) return;
+      const unavailable = givenUp
+        ? payload.providerFileIds.map((providerFileId) => ({ providerFileId, reason: givenUp.reason, attempts: givenUp.attempts }))
+        : (await tx.select({ position: externalAttachmentMessageFacts.orderedPosition, state: externalAttachmentMessageFacts.state,
+          reason: externalAttachmentMessageFacts.terminalFailureClass, attempts: externalAttachmentTransferJobs.attempts })
+          .from(externalAttachmentMessageFacts)
+          .leftJoin(externalAttachmentTransferJobs, eq(externalAttachmentTransferJobs.messageFactId, externalAttachmentMessageFacts.id))
+          .where(and(eq(externalAttachmentMessageFacts.inboundEventId, event.id),
+            inArray(externalAttachmentMessageFacts.state, ["unavailable", "revoked"])))
+          .orderBy(asc(externalAttachmentMessageFacts.orderedPosition)))
+          .map((fact) => ({ providerFileId: payload.providerFileIds[fact.position] ?? "", reason: fact.reason ?? fact.state,
+            attempts: fact.attempts ?? 0 }));
+      if (unavailable.length === 0) return;
+      const previous = receipt.detail?.attachments?.inboundEventId === event.id ? receipt.detail.attachments.prepare : null;
+      await mergeSlackReceiptAttachments(tx, receipt.id, { schema: "slack-ingress-attachments.v1", inboundEventId: event.id,
+        prepare: previous, unavailable });
+    });
+  } catch (error) {
+    console.warn("[ExternalInbound] unavailable files not recorded on receipt", { event: "server.external_inbound.attachment_unavailable.unrecorded",
+      provider: event.provider, eventId: event.id, error: error instanceof Error ? error.name : "unknown" });
+  }
 }
 
 async function releaseLease(
@@ -1810,6 +1921,8 @@ export async function processExternalInboundEventOnce(input: {
   }
   if (!payload) throw new Error("External inbound message payload routing invariant failed");
 
+  // Set when the message goes ahead without its files (durable Slack only, #botiverse-raft-IM-bridge:#92).
+  let filesGivenUp: FilesGivenUp | null = null;
   if (payload.providerFileIds.length > 0) {
     let attachmentFacts;
     try {
@@ -1845,35 +1958,45 @@ export async function processExternalInboundEventOnce(input: {
           .orderBy(asc(externalAttachmentMessageFacts.orderedPosition))
           .for("update");
       });
-    } catch {
-      await releaseClaim("attachment_transfer_prepare_failed");
-      return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_prepare_failed" };
+    } catch (error) {
+      const verdict = durableSlack && claim.provider === "slack"
+        ? await settleSlackAttachmentPrepareFailure(input.db, claim, payload, error, claimAt)
+        : { givenUp: null, failures: null };
+      await logAttachmentPrepareFailure(input.db, claim, payload, error, verdict);
+      if (!verdict.givenUp) {
+        await releaseClaim("attachment_transfer_prepare_failed");
+        return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_prepare_failed" };
+      }
+      filesGivenUp = { reason: verdict.givenUp, attempts: verdict.failures ?? 1 };
     }
-    if (!attachmentFacts || attachmentFacts.length !== payload.providerFileIds.length) {
-      await terminalizeLeaseWithoutMessage(
-        input.db,
-        claim,
-        input.leaseOwner,
-        claim.leaseGeneration,
-        "quarantined",
-        "attachment_transfer_set_invalid",
-        claimAt, durableSlack && claim.provider === "slack");
-      return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_set_invalid" };
-    }
-    if (attachmentFacts.some((fact) => fact.state === "pending")) {
-      await releaseClaim("attachment_transfer_pending");
-      return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_pending" };
-    }
-    if (attachmentFacts.some((fact) => fact.state !== "stored" && fact.state !== "unavailable" && fact.state !== "revoked")) {
-      await terminalizeLeaseWithoutMessage(
-        input.db,
-        claim,
-        input.leaseOwner,
-        claim.leaseGeneration,
-        "quarantined",
-        "attachment_transfer_state_invalid",
-        claimAt, durableSlack && claim.provider === "slack");
-      return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_state_invalid" };
+    // A message going ahead without its files (above) has none to check.
+    if (!filesGivenUp) {
+      if (!attachmentFacts || attachmentFacts.length !== payload.providerFileIds.length) {
+        await terminalizeLeaseWithoutMessage(
+          input.db,
+          claim,
+          input.leaseOwner,
+          claim.leaseGeneration,
+          "quarantined",
+          "attachment_transfer_set_invalid",
+          claimAt, durableSlack && claim.provider === "slack");
+        return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_set_invalid" };
+      }
+      if (attachmentFacts.some((fact) => fact.state === "pending")) {
+        await releaseClaim("attachment_transfer_pending");
+        return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_pending" };
+      }
+      if (attachmentFacts.some((fact) => fact.state !== "stored" && fact.state !== "unavailable" && fact.state !== "revoked")) {
+        await terminalizeLeaseWithoutMessage(
+          input.db,
+          claim,
+          input.leaseOwner,
+          claim.leaseGeneration,
+          "quarantined",
+          "attachment_transfer_state_invalid",
+          claimAt, durableSlack && claim.provider === "slack");
+        return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_state_invalid" };
+      }
     }
   }
 
@@ -2119,8 +2242,11 @@ export async function processExternalInboundEventOnce(input: {
         await editMessageBody(executor, message.id, { content, searchText: content, updatedAt }, undefined, match);
         committedContent = { messageId: message.id, content, previousContent: message.content };
         // RFC 082 §4.4: clients that were away replace it through sync (one
-        // `message` change row, in this transaction).
+        // `message` change row, in this transaction), and the Activity rows
+        // that may show it (its preview, a thread's parent preview) through
+        // the inbox_row capability.
         await logMessageChanged(executor, { messageId: message.id, channelId: message.channelId });
+        await logInboxRowChanged(executor, { channelId: message.channelId, messageId: message.id });
         await executor.update(externalMessageAuthorFacts).set({ contentDigest: sha256(content) })
           .where(eq(externalMessageAuthorFacts.messageId, message.id));
 
@@ -2209,22 +2335,23 @@ export async function processExternalInboundEventOnce(input: {
             executor,
           )
         : [];
-      const attachmentFacts = payload.providerFileIds.length === 0
+      // A message going ahead without its files links none of them, whatever their transfer rows say.
+      const attachmentFacts = payload.providerFileIds.length === 0 || filesGivenUp
         ? []
         : await executor.select().from(externalAttachmentMessageFacts)
           .where(eq(externalAttachmentMessageFacts.inboundEventId, event.id))
           .orderBy(asc(externalAttachmentMessageFacts.orderedPosition))
           .for("update");
       if (
-        attachmentFacts.length !== payload.providerFileIds.length
+        !filesGivenUp && (attachmentFacts.length !== payload.providerFileIds.length
         || attachmentFacts.some((fact) => (
           fact.state !== "stored" && fact.state !== "unavailable" && fact.state !== "revoked"
-        ))
+        )))
       ) {
         commitBlockReason = "attachment_transfer_pending";
         return null;
       }
-      const unavailableAttachment = attachmentFacts.some(
+      const unavailableAttachment = filesGivenUp !== null || attachmentFacts.some(
         (fact) => fact.state === "unavailable" || fact.state === "revoked",
       );
       // Mention scope mirrors resolveMentionScopeForChannel: for a thread it
@@ -2789,6 +2916,9 @@ export async function processExternalInboundEventOnce(input: {
   }
 
   if (committed) {
+    if (committed.kind === "committed" && durableSlack && claim.provider === "slack" && payload.providerFileIds.length > 0) {
+      await recordSlackUnavailableFiles(input.db, claim, payload, filesGivenUp);
+    }
     // Its links to first-party objects (#proj-workspace:#336): a new message's
     // or an edit's, after the commit, never awaited; nothing for text without
     // an address on Raft's hosts.

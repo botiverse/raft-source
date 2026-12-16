@@ -20,11 +20,19 @@ export function useHostDesktop(): boolean {
   return on;
 }
 
+export type ArtifactPhoneTalkComposerPlacement = "page" | "sheet";
+
 export interface ArtifactPhoneTalkState {
   /** Whether the phone talk-bar layout is active (phone, not Desktop mode, no `hostHead`). */
   enabled: boolean;
   /** Whether the one-line keyboard reply box opened from the talk bar is open. */
   composerOpen: boolean;
+  /**
+   * Which surface owns the open talk composer (`"page"` renders in the page's keyboard-attached portal;
+   * `"sheet"` renders inline inside the open Comments bottom sheet so it stays inside the modal Drawer's
+   * stacking context and focus scope, #proj-workspace:#519).
+   */
+  composerPlacement: ArtifactPhoneTalkComposerPlacement | null;
   /** Initial text inserted into the talk bar's reply box (e.g. Report a display problem). */
   composerInsert: { key: number; text: string } | null;
   /** Open the one-line keyboard reply box (called inside flushSync on tap for iOS keyboard). */

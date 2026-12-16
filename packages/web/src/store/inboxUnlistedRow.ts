@@ -21,7 +21,7 @@
 import { currentTimeMs } from "@botiverse/raft-shared";
 import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
-import type { LiveRowReceipt } from "./inboxInPlaceUnread";
+import type { LiveRowReceipt } from "./inboxLiveRowReceipt";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
 import { ROW_INSERT_RETRIES, requestRowInsert } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxBackgroundRefreshPending, inboxListSettled, useInboxStore } from "./inboxStore";

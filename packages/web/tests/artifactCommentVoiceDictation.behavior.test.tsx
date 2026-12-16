@@ -75,10 +75,9 @@ vi.mock("../src/apps/artifacts/useWorkspaceArtifactsEnabled", () => ({
 
 const { TestIntlProvider } = await import("./helpers/intl");
 const { useServerStore } = await import("../src/store/serverStore");
-const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, VOICE_DICTATION_FEATURE_FLAG_KEY } = await import("../src/store/serverFeatureFlags");
 const { resetPrivacyModeForTests, setPrivacyMode } = await import("../src/store/privacyMode");
 const { __setVoiceDictationOutcomeSenderForTest } = await import("../src/features/composer/voiceDictationOutcome");
-const { resetVoiceDictationFeedbackPolicyForTest } = await import("../src/features/composer/voiceDictationFeedbackPolicy");
 import type { VoiceDictationOutcomeReport } from "../src/features/composer/voiceDictationOutcome";
 const { ArtifactCommentsProvider } = await import("../src/apps/artifacts/ArtifactCommentsContext");
 const { ArtifactReviewProvider, TOUCH_QUERY } = await import("../src/apps/artifacts/ArtifactReviewContext");
@@ -120,10 +119,9 @@ function installMicApis() {
   Object.defineProperty(window, "AudioContext", { configurable: true, value: function FakeAudioContext() {} });
 }
 
-function seed({ flag, sampleFlag = false, role = "member" }: { flag: boolean; sampleFlag?: boolean; role?: "member" | "guest" }) {
+function seed({ flag, role = "member" }: { flag: boolean; role?: "member" | "guest" }) {
   useServerStore.setState({ current: { id: SERVER_ID, name: "Server", slug: "server", ownerId: "u_me", role, plan: "free" }, members: [] } as never);
   setServerFeatureFlagForTests(SERVER_ID, VOICE_DICTATION_FEATURE_FLAG_KEY, flag);
-  setServerFeatureFlagForTests(SERVER_ID, VOICE_FEEDBACK_SAMPLE_FLAG_KEY, sampleFlag);
 }
 
 function makeViewerData(): ArtifactViewerData {
@@ -237,7 +235,6 @@ afterEach(() => {
   releasePrewarmedDictationMic();
   fake.lastChannelId = undefined;
   __setVoiceDictationOutcomeSenderForTest(null);
-  resetVoiceDictationFeedbackPolicyForTest();
   resetPrivacyModeForTests();
   useServerStore.setState(useServerStore.getInitialState(), true);
   resetServerFeatureFlagsForTests();
@@ -459,10 +456,10 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
     await waitFor(() => assert.ok(fake.resolveFinish !== null, "second shortcut press stops cleanly rather than aborting"));
   });
 
-  it("reports submitted dictation outcome (not abandoned) and portals the floating feedback popover outside the comment box", async () => {
+  it("reports submitted dictation outcome (not abandoned)", async () => {
     installMedia({ phone: false, touch: false });
     installMicApis();
-    seed({ flag: true, sampleFlag: true });
+    seed({ flag: true });
     setPrivacyMode(false);
     const posted: Array<{ body: unknown }> = [];
     const outcomes: VoiceDictationOutcomeReport[] = [];
@@ -472,7 +469,6 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
     render(<DesktopBox />);
     await act(async () => {});
 
-    const box = screen.getByTestId("artifact-comment-box");
     const input = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
     const mic = screen.getByTestId("composer-voice-dictation-button");
     input.focus();
@@ -485,7 +481,6 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
       fake.callbacks?.onFinished({ reason: "done" });
     });
     await waitFor(() => assert.equal(input.value, "Looks good to ship"));
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "feedback waits until comment is sent");
 
     fireEvent.click(screen.getByTestId("artifact-comment-send"));
     await waitFor(() => assert.equal(posted.length, 1));
@@ -493,10 +488,7 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
     assert.equal(outcomes[0]!.sessionId, "jti_artifact_comment_1");
     assert.equal(outcomes[0]!.clientMetrics.abandoned, false, "posted Artifact comment must report submitted, not abandoned");
     assert.equal(outcomes[0]!.clientMetrics.sentAsIs, true);
-
-    const popover = await screen.findByTestId("composer-voice-dictation-feedback-popover");
-    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") !== null);
-    assert.ok(!box.contains(popover), "feedback popover must portal outside the comment box to avoid Popover/ScrollArea clipping");
+    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "no post-dictation feedback strip");
   });
 });
 

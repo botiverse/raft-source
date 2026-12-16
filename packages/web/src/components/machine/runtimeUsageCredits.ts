@@ -17,32 +17,53 @@ export function usageOnCredits(account: Pick<RuntimeAccountUsageAccount, "credit
 /** A window to list on its own (RuntimeUsageWindowList), and whether its account runs on credits once it is used up. */
 export type RuntimeUsageListWindow = RuntimeAccountUsageWindow & { onCredits?: boolean };
 
+/** A balance as Codex writes it: digits, optionally a decimal point and more digits ("62495.5163125000"). */
+const DECIMAL_BALANCE = /^(\d{1,15})(?:\.(\d+))?$/;
+
 /**
- * A whole balance of up to 15 digits (exact as a number) Intl formats with the
- * locale's grouping ("30784" → "30,784").
- * Any other shape ("12.3456", "1,234.5") is shown as the runtime wrote it, so
- * no digit is rounded away (a tiny "0.0004" never reads "0 credits").
+ * A balance below 1 cut (never rounded up) to its first two significant
+ * digits, as an exact decimal string: "0.5163" → "0.51", "0.000409" →
+ * "0.0004"; null when it is 0.
  */
-const PLAIN_NUMBER = /^-?\d{1,15}$/;
+function fractionToTwoDigits(fraction: string): string | null {
+  const first = fraction.search(/[1-9]/);
+  if (first === -1) return null;
+  const kept = fraction.slice(0, first + 2).replace(/0+$/, "");
+  return `0.${kept}`;
+}
 
 /**
  * The account's credits as its usage card says them beside the account:
- * "30,784 credits", "Unlimited credits", "No credits left"; null when the
- * account does not say (the runtime did not report them).
+ * "62,496 credits", "0.51 credits", "Unlimited credits", "No credits left";
+ * null when the account does not say (the runtime did not report them).
+ * A balance of 1 or more is rounded to a whole number as the Codex CLI's
+ * /status rounds it ("62495.5163" → "62,496"), and grouped. Below 1 it keeps
+ * two significant digits, cut, so a tiny "0.0004" never reads "0 credits" as
+ * it does in the CLI (#triage:#829).
+ * Any other shape ("1,234.5", past 15 whole digits) is shown as the runtime
+ * wrote it. Mobile follows the same rule (#triage:#828).
  */
 export function usageCreditsText(
   credits: RuntimeAccountUsageAccount["credits"],
   formatMessage: IntlShape["formatMessage"],
+  locale: string,
 ): string | null {
   if (!credits) return null;
   if (!credits.available) return formatMessage({ id: "machine.runtimeUsage.credits.none" });
   if (credits.unlimited) return formatMessage({ id: "machine.runtimeUsage.credits.unlimited" });
   const { balance } = credits;
   if (balance === undefined) return formatMessage({ id: "machine.runtimeUsage.credits.available" });
-  const count = PLAIN_NUMBER.test(balance) ? Number(balance) : Number.NaN;
-  return Number.isFinite(count)
-    ? formatMessage({ id: "machine.runtimeUsage.credits.balance" }, { count })
-    : formatMessage({ id: "machine.runtimeUsage.credits.balanceText" }, { balance });
+  const match = DECIMAL_BALANCE.exec(balance);
+  if (!match) return formatMessage({ id: "machine.runtimeUsage.credits.balanceText" }, { balance });
+  const whole = Number(match[1]);
+  const fraction = match[2] ?? "";
+  // Rounded to the nearest whole number as the Codex CLI's /status rounds it, so the two agree.
+  if (whole >= 1) return formatMessage({ id: "machine.runtimeUsage.credits.balance" }, { count: whole + (fraction >= "5" ? 1 : 0) });
+  const small = fractionToTwoDigits(fraction);
+  if (small === null) return formatMessage({ id: "machine.runtimeUsage.credits.balance" }, { count: 0 });
+  // The locale's decimal mark on the exact cut text: no number round trip, no fraction-digit limit.
+  const mark = new Intl.NumberFormat(locale).formatToParts(0.5).find((part) => part.type === "decimal")?.value ?? ".";
+  return formatMessage({ id: "machine.runtimeUsage.credits.balanceText" }, { balance: small.replace(".", mark) });
 }
 
 /**

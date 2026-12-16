@@ -1,5 +1,6 @@
 /**
- * Channel announcements (#proj-chat:#29, flag channel_announcement_v0): each
+ * Channel announcements (#proj-chat:#29; wherever Artifacts are on,
+ * workspace_artifacts_v0, since an announcement is an Artifact): each
  * open channel's announcement as this person sees it
  * (ChannelAnnouncementForPerson: the Artifact, its version, who made it,
  * whether they have seen it and the first line of its text), for the strip under the channel header and the
@@ -18,8 +19,8 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import {
-  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF,
+  WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   channelTypeSupportsAnnouncement,
 } from "@botiverse/raft-shared";
 import type { ChannelAnnouncementForPerson, ChannelAnnouncementUnavailableReason } from "@botiverse/raft-shared";
@@ -228,7 +229,7 @@ export function channelRowHasAnnouncement(row: Channel | undefined): boolean {
 /**
  * The announcement of a channel while it is shown (`channelId` null: none
  * shown), as the store has it: null for none, undefined until first read and
- * always where the flag is off or the channel can't have one (a DM, a
+ * always where Artifacts are off or the channel can't have one (a DM, a
  * thread), so nothing about announcements shows there. Read only on events:
  * - when the channel opens, unless the store holds an answer applied in the
  *   last CHANNEL_ANNOUNCEMENT_OPEN_FRESH_MS (one request at a time per
@@ -250,7 +251,7 @@ export function channelRowHasAnnouncement(row: Channel | undefined): boolean {
  * through one of these (a server push of new versions would close that gap).
  */
 export function useChannelAnnouncement(channelId: string | null, channelType: string | null | undefined): ChannelAnnouncementForPerson | null | undefined {
-  const flag = useServerFeatureFlag(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY);
+  const flag = useServerFeatureFlag(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY);
   const enabled = flag.enabled && channelId !== null && channelTypeSupportsAnnouncement(channelType);
   const announcement = useChannelAnnouncementStore((state) => (channelId ? state.byChannel[channelId] : undefined));
   const rowKey = useChannelStore((state) => (enabled && channelId ? channelRowAnnouncementKey(findStoredChannel(state, channelId)) : undefined));
@@ -308,7 +309,7 @@ export function useChannelAnnouncement(channelId: string | null, channelType: st
  * undefined. Reads nothing itself: use it beside useChannelAnnouncement.
  */
 export function useChannelAnnouncementUnavailable(channelId: string | null, channelType: string | null | undefined): ChannelAnnouncementUnavailableReason | undefined {
-  const flag = useServerFeatureFlag(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY);
+  const flag = useServerFeatureFlag(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY);
   const enabled = flag.enabled && channelId !== null && channelTypeSupportsAnnouncement(channelType);
   const reason = useChannelAnnouncementStore((state) => (channelId ? state.unavailableByChannel[channelId] : undefined));
   return enabled ? reason : undefined;
@@ -322,7 +323,7 @@ export function useChannelAnnouncementUnavailable(channelId: string | null, chan
  * yet, and the initial read has not failed.
  */
 export function useChannelAnnouncementPending(channelId: string | null, channelType: string | null | undefined): boolean {
-  const flag = useServerFeatureFlag(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY);
+  const flag = useServerFeatureFlag(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY);
   const enabled = flag.enabled && channelId !== null && channelTypeSupportsAnnouncement(channelType);
   const loaded = useChannelAnnouncementStore((state) => (channelId !== null && Object.hasOwn(state.byChannel, channelId)));
   const failed = useChannelAnnouncementStore((state) => (channelId !== null && state.failedByChannel[channelId] === true));

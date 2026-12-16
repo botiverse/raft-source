@@ -519,6 +519,7 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   oauth_client_install_sources: "which share link each of a never-shared app's installations came through, with the app or the link",
   app_card_executors: "who an installation's App knows through a card execute (#proj-apps:#130), with the installation or the app",
   oauth_app_link_previews: "a never-shared app's link-preview registration, with the app",
+  app_private_network_grants: "a never-shared app's private-network grant (#proj-apps:#169), with the app",
   oauth_app_card_encryption_kids: "the kids a never-shared app set card encryption keys under, with the app",
   oauth_app_text_revisions: "a never-shared app's text revisions, with the app",
   app_release_notes: "a never-shared app's release notes, with the app",

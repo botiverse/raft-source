@@ -1782,7 +1782,7 @@ test("a private channel's name never reaches a reader outside it: not listed, an
   assert.deepEqual((await conversationsOf(app, world.who.owner, world.secret.name)).map(({ id }) => id), [world.secret.id]);
 });
 
-test("conversations' `q`: contained in the name or a DM peer's, any case, trimmed, a leading # dropped; blank is none; 50 at most, the newest; refused as the authors' are", async ({ app, seed }) => {
+test("conversations' `q`: contained in the name or a DM peer's, any case, trimmed, a leading # dropped; blank is none; refused as the authors' are", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const ids = async (q: string) => (await conversationsOf(app, world.who.reader, q)).map(({ id }) => id);
   const teamName = world.team.name;
@@ -1797,7 +1797,11 @@ test("conversations' `q`: contained in the name or a DM peer's, any case, trimme
     assert.equal(res.status, 400, path);
     assert.equal(res.body.code, "INVALID_REQUEST", path);
   }
+});
 
+// Seed before the first request so no idle HTTP socket spans the 50-channel setup.
+test("conversations return the newest 50 at most, in order", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
   const made: string[] = [];
   for (let index = 0; index < ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT; index += 1) {
     const channel = await seed.channel({ server: world.server, members: [world.owner, world.reader], visibility: "private", name: `many-${label()}` });

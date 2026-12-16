@@ -10,7 +10,7 @@ import {
 } from "../db/schema";
 import { accountModeServerInfoInScope, computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
-import { getTextRevisions, promptTextConsentEnabled } from "./appPromptTextService";
+import { getTextRevisions } from "./appPromptTextService";
 import {
   approveUpdateActionEndpoint,
   currentAppPermissionSet,
@@ -214,13 +214,12 @@ export async function getAppNotificationInstallationState(input: {
   const [update] = await appPermissionUpdateInstallRows(input.serverId, { clientId: input.clientId });
   const requestedScopes = (update?.requested ?? currentAppPermissionSet({ allowedScopes, outboundCurrentGroups: row.requestedGroups })).scopes;
   // Task #4: the text this Server's agents read (confirmed) and the app's
-  // current text. Confirmation is only asked for while the flag is on.
+  // current text.
   const textRevisions = await getTextRevisions([confirmedTextRevisionId, currentTextRevisionId]);
   const confirmedText = confirmedTextRevisionId ? textRevisions.get(confirmedTextRevisionId) ?? null : null;
   const currentText = currentTextRevisionId ? textRevisions.get(currentTextRevisionId) ?? null : null;
   const textConfirmationRequired = Boolean(currentText)
-    && confirmedTextRevisionId !== currentTextRevisionId
-    && await promptTextConsentEnabled(input.serverId);
+    && confirmedTextRevisionId !== currentTextRevisionId;
   // Login scopes the app added after this server approved it (task #2).
   const newScopes = requestedScopes.filter((scope) => !row.approvedScopes.includes(scope));
   return {

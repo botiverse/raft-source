@@ -37,7 +37,7 @@ export { usePhoneHistoryEntry } from "./artifactPhoneHistory";
 export { backPastArtifactFrame } from "./artifactFrameBack";
 export type { ArtifactAttachmentContext, ArtifactAttachmentInput } from "./ArtifactAttachment";
 export { artifactLinkSendNoteKey, setArtifactShareHost } from "./artifactShareHost";
-export { requestArtifactHostOpen } from "./artifactPageOpening";
+export { requestArtifactHostOpen, requestArtifactHostOpenPerson } from "./artifactPageOpening";
 /** "Send to conversation": an Artifact as what core's Forward dialog forwards. */
 export { useArtifactForward } from "./ArtifactForward";
 export type { ArtifactForward } from "./ArtifactForward";

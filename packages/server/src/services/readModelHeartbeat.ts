@@ -308,6 +308,31 @@ export async function withReadModelHeartbeatView<T>(run: (include: boolean) => P
   }
 }
 
+/**
+ * Only badge reconciliation requests this diagnostic. The latest heartbeat
+ * view has at most one row. A LEFT JOIN preserves every totals arm even
+ * with no heartbeat. Shadow comparison already ignores heartbeatMessageSeq.
+ */
+export async function withBadgeProgress<T extends { result: { rows: Record<string, unknown>[] } }>(
+  sql: string,
+  observe: ((seq: number) => void) | undefined,
+  query: (text: string) => Promise<T>,
+): Promise<T> {
+  if (!observe) return query(sql);
+  return withReadModelHeartbeatView(async (include) => {
+    if (!include) return query(sql);
+    const read = await query(`SELECT totals.*, hb.message_seq AS "heartbeatMessageSeq"
+      FROM (${sql}) AS totals
+      LEFT JOIN ${READ_MODEL_HEARTBEAT_VIEW} AS hb ON true`);
+    const value = read.result.rows[0]?.heartbeatMessageSeq;
+    if (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) {
+      const seq = Number(value);
+      if (Number.isSafeInteger(seq) && seq >= 0) observe(seq);
+    }
+    return read;
+  });
+}
+
 /** Tests only. */
 export const __testReadModelHeartbeat = {
   resetViewMemo() { viewMissingUntil = 0; },

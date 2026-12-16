@@ -1,7 +1,10 @@
 import { memo } from "react";
 import type { ChangeEvent, RefObject } from "react";
 
-const MEDIA_PICKER_ACCEPT = "image/*,video/*";
+// "Attach media" lists images, video and audio; "Attach file" takes anything.
+// Audio was left out once and people read the greyed-out mp3 as "Raft can't
+// upload audio" (#triage:#849); the server filters no upload by type.
+const MEDIA_PICKER_ACCEPT = "image/*,video/*,audio/*";
 /**
  * The composer's two hidden file pickers, kept out of the composer's
  * re-renders: React 19 rewrites an `<input>`'s `name` and `type` on every

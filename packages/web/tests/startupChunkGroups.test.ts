@@ -264,3 +264,62 @@ test("pureWebBarrelsWithoutSideEffectsPlugin marks multi-line pure web barrels s
   assert.equal(transform.handler('import "./sideEffect";\nexport * from "./other";'), null);
   assert.equal(transform.handler('export const x = 1;\nexport * from "./other";'), null);
 });
+
+test("exact startup closure ignores same-name imports from other modules and filters pure star barrels", () => {
+  const graph: Record<string, { code: string; importedIds: string[] }> = {
+    "/repo/packages/web/src/main.tsx": {
+      code: [
+        'import { usedLeaf } from "@botiverse/raft-shared";',
+        'import { collidingName } from "./local";',
+        "usedLeaf(); collidingName();",
+      ].join("\n"),
+      importedIds: ["/repo/packages/shared/src/index.ts", "/repo/packages/web/src/local.ts"],
+    },
+    "/repo/packages/web/src/local.ts": {
+      code: "export function collidingName() {}",
+      importedIds: [],
+    },
+    "/repo/packages/shared/src/index.ts": {
+      code: [
+        'export * from "./barrel";',
+        'export * from "./lazyCollider";',
+      ].join("\n"),
+      importedIds: ["/repo/packages/shared/src/barrel.ts", "/repo/packages/shared/src/lazyCollider.ts"],
+    },
+    "/repo/packages/shared/src/barrel.ts": {
+      code: ['export * from "./usedLeaf";', 'export * from "./unusedSibling";'].join("\n"),
+      importedIds: ["/repo/packages/shared/src/usedLeaf.ts", "/repo/packages/shared/src/unusedSibling.ts"],
+    },
+    "/repo/packages/shared/src/usedLeaf.ts": { code: "export function usedLeaf() {}", importedIds: [] },
+    "/repo/packages/shared/src/unusedSibling.ts": { code: "export const UNUSED_HINT = 1;", importedIds: [] },
+    "/repo/packages/shared/src/lazyCollider.ts": { code: "export function collidingName() {}", importedIds: [] },
+  };
+  const ctx = { getModuleInfo: (id: string) => (graph[id] ? { id, ...graph[id] } : null) };
+  const appShell = startupCodeSplittingGroups("/repo/packages/web/src/main.tsx").find((c) => c.debugName === "app-shell")!
+    .name as (moduleId: string, context: typeof ctx) => string | null;
+  assert.equal(appShell("/repo/packages/shared/src/usedLeaf.ts", ctx), "app-shell");
+  assert.equal(appShell("/repo/packages/shared/src/unusedSibling.ts", ctx), null);
+  assert.equal(appShell("/repo/packages/shared/src/lazyCollider.ts", ctx), null);
+});
+
+test("workspace @botiverse/raft-* imports follow only the needed re-exported leaf", () => {
+  const graph: Record<string, { code: string; importedIds: string[]; moduleSideEffects?: boolean }> = {
+    "/repo/packages/web/src/main.tsx": {
+      code: 'import { CAPS } from "@botiverse/raft-runtime-form";\nCAPS();',
+      importedIds: ["/repo/packages/runtime-form/src/index.ts"],
+    },
+    "/repo/packages/runtime-form/src/index.ts": {
+      code: 'export const RELEASED = 1;\nexport * from "./v2";\nexport * from "./v3Rules";',
+      importedIds: ["/repo/packages/runtime-form/src/v2.ts", "/repo/packages/runtime-form/src/v3Rules.ts"],
+      moduleSideEffects: false,
+    },
+    "/repo/packages/runtime-form/src/v2.ts": { code: "export function CAPS() {}", importedIds: [] },
+    "/repo/packages/runtime-form/src/v3Rules.ts": { code: "export function evalRule() {}", importedIds: [] },
+  };
+  const ctx = { getModuleInfo: (id: string) => (graph[id] ? { id, ...graph[id] } : null) };
+  const appShell = startupCodeSplittingGroups("/repo/packages/web/src/main.tsx").find((c) => c.debugName === "app-shell")!
+    .name as (moduleId: string, context: typeof ctx) => string | null;
+  assert.equal(appShell("/repo/packages/runtime-form/src/v2.ts", ctx), "app-shell");
+  assert.equal(appShell("/repo/packages/runtime-form/src/v3Rules.ts", ctx), null);
+  assert.equal(appShell("/repo/packages/runtime-form/src/index.ts", ctx), null);
+});

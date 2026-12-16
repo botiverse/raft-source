@@ -118,6 +118,19 @@ test("Devin CLI is listed only where agent_runtime_oar_devin admits it (experime
   assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "devin"), false);
 });
 
+test("MiniMax Code is listed only where agent_runtime_oar_minimax_code admits it (experimental, OAR-only, v2 form)", () => {
+  const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
+  const minimax = byId.get("minimax-code");
+  assert.equal(minimax?.displayName, "MiniMax Code");
+  assert.equal(minimax?.binary, "mcode");
+  assert.equal(minimax?.experimental, true);
+  assert.equal(minimax?.oarOnly, true);
+  assert.deepEqual(minimax?.models, RUNTIME_MODELS["minimax-code"]);
+  assert.deepEqual(minimax?.forms, [{ kind: "generic" }, { kind: "v2" }]);
+  // Its flag off (or unreadable): not listed.
+  assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "minimax-code"), false);
+});
+
 test("a runtime with a v1 form lists that form instead of the generic one", () => {
   const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
   assert.deepEqual(byId.get("kimi-sdk")?.forms, [

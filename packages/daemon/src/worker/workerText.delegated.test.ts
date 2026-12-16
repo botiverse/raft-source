@@ -53,7 +53,7 @@ const TASK_CONTENT = [
   "w2 has #eng:#8, a task from the same message, and may post there too.",
   "When you are finished with it: raft worker end --object \"#eng:#7\" --done (you keep any other conversation you hold; what you write with it goes only to @tenny).",
   "You have now held more than one conversation.",
-  "You now hold more than one conversation, so updates on a PR you open arrive in none of them unless you name one: stamp pr create --conversation \"#eng:#7\" for this one (--conversation \"\" names none).",
+  "You now hold more than one conversation, so updates on a PR you open with Stamp arrive in none of them unless you name one: stamp pr create --conversation \"#eng:#7\" for this one (--conversation \"\" names none).",
   "@tenny's note: Ask Richard first.\nThen plan it.",
 ].join("\n");
 

@@ -1,24 +1,25 @@
-// Raft voice calls (#wg-runtime-form:#22): what the call window shows, from
-// the call's state and the time alone (AgentVoiceCallCard places it and wires
-// it to the store; the visual case renders it from fixtures). A raft-ui Card:
-// the agent (a ring while it speaks), how the call is going, the last two
-// caption lines (two lines each at most), a warning when the microphone is
-// lost mid-call, and Mute and Sound (raft-ui PanelToggleAction: the pressed
-// sticker) and Hang up, straight under the text; once over, how long it lasted
-// and Close.
+// Raft voice calls (#wg-runtime-form:#22; #wg-live:#75): what the call window
+// shows, from the call's state and the time alone (AgentVoiceCallCard places it
+// and wires it to the store; the visual case renders it from fixtures). A
+// raft-ui Card: the agent (a ring while it speaks), how the call is going, a
+// bounded scrollable live-caption pane that follows the newest text without
+// line-clamping, a warning when the microphone is lost mid-call, and Mute and
+// Sound (raft-ui PanelToggleAction: the pressed sticker) and Hang up, straight
+// under the text; once over, how long it lasted and Close.
 import { useCallback, useState } from "react";
 import type { ChangeEvent, MouseEvent, Ref } from "react";
 import { useIntl } from "react-intl";
-import { Mic, MicOff, PhoneOff, ThumbsDown, ThumbsUp, Volume2, VolumeOff } from "lucide-react";
+import { ArrowDown, Mic, MicOff, PhoneOff, ThumbsDown, ThumbsUp, Volume2, VolumeOff } from "lucide-react";
 import { AGENT_VOICE_CALL_MAX_MINUTES, CODEX_REALTIME_CALL_MAX_MINUTES, VOICE_FEEDBACK_NOTE_MAX_CHARS } from "@botiverse/raft-shared";
 import type { AgentVoiceCallFeedbackRequest, VoiceFeedbackRating, VoiceFeedbackTag } from "@botiverse/raft-shared";
-import { Button, Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle, Input, PanelAction, PanelToggleAction, Text, helperText } from "@botiverse/raft-ui";
+import { Button, Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle, Input, PanelAction, PanelToggleAction, ScrollArea, Text, helperText } from "@botiverse/raft-ui";
+import { useFollowNewest } from "../../components/agent/useFollowNewest";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import Banner from "../../components/ui/Banner";
 import Tooltip from "../../components/ui/Tooltip";
 import type { MessageId } from "../../i18n/messages/en";
 import { formatCallClock } from "./agentVoiceCallStore";
-import type { AgentVoiceCall } from "./agentVoiceCallStore";
+import type { AgentVoiceCall, AgentVoiceCaption } from "./agentVoiceCallStore";
 import type { AgentVoiceCallProblem } from "./agentVoiceCallClient";
 
 /** Every way a call can fail to start or connect, in plain words. */
@@ -209,6 +210,9 @@ function AgentVoiceCallFeedback({
   );
 }
 
+const EMPTY_CAPTIONS: readonly AgentVoiceCaption[] = [];
+const captionKey = (line: AgentVoiceCaption) => line.id;
+
 export type AgentVoiceCallPanelProps = {
   call: AgentVoiceCall;
   /** Now (ms), for the live timer. */
@@ -229,6 +233,14 @@ export function AgentVoiceCallPanel({ call, now, windowRef, onHangUp, onClose, o
   const name = agent.name;
   const inCall = phase === "live" || phase === "reconnecting";
   const over = phase === "ended" || phase === "failed";
+  const visibleCaptions = !over && call.captions.length > 0 ? call.captions : EMPTY_CAPTIONS;
+  const {
+    scrollRef: captionsScrollRef,
+    listRef: captionsListRef,
+    onScroll: onCaptionsScroll,
+    atEnd: captionsAtEnd,
+    jumpToNewest: jumpToLatestCaption,
+  } = useFollowNewest(visibleCaptions, captionKey);
 
   // What a screen reader hears: each change of phase, once; never the ticking clock.
   const announcement = phase === "starting" || phase === "connecting"
@@ -303,17 +315,33 @@ export function AgentVoiceCallPanel({ call, now, windowRef, onHangUp, onClose, o
       </CardHeader>
       {/* One body at the card's padding: the text, then the buttons right under it. */}
       <CardContent className="flex flex-col gap-3">
-        {call.captions.length > 0 && !over ? (
-          <div className="stack-y-1" data-testid="agent-voice-call-captions">
-            {call.captions.map((line) => (
-              <Text.Sans key={line.id} size="small" variant={line.mine ? "note" : "default"} className="line-clamp-2 break-words">
-                <span className="mr-1 font-semibold">
-                  {formatMessage({ id: "agent.voice.call.captionWho" }, { name: line.mine ? formatMessage({ id: "agent.voice.call.you" }) : name })}
-                </span>
-                {line.text}
-              </Text.Sans>
-            ))}
-          </div>
+        {visibleCaptions.length > 0 ? (
+          <ScrollArea
+            ref={captionsScrollRef}
+            onScroll={onCaptionsScroll}
+            fade
+            size="small"
+            overscroll="contain"
+            className="max-h-[min(12rem,32dvh)] [overflow-anchor:none]"
+            contentClassName="pr-2"
+            data-testid="agent-voice-call-captions"
+          >
+            <ol ref={captionsListRef} className="m-0 flex list-none flex-col gap-1.5 p-0">
+              {visibleCaptions.map((line) => (
+                <li key={line.id}>
+                  <Text.Sans size="small" variant={line.mine ? "note" : "default"} className="break-words">
+                    <span className="mr-1 font-semibold">
+                      {formatMessage(
+                        { id: "agent.voice.call.captionWho" },
+                        { name: line.mine ? formatMessage({ id: "agent.voice.call.you" }) : name },
+                      )}
+                    </span>
+                    {line.text}
+                  </Text.Sans>
+                </li>
+              ))}
+            </ol>
+          </ScrollArea>
         ) : null}
         {micWarning ? (
           <Banner intent="warning" density="sm" withIcon data-testid="agent-voice-call-mic">
@@ -331,6 +359,19 @@ export function AgentVoiceCallPanel({ call, now, windowRef, onHangUp, onClose, o
           <AgentVoiceCallFeedback key={call.callId} onSubmitFeedback={onSubmitFeedback} />
         ) : null}
         <div className="flex items-center justify-end gap-2">
+          {visibleCaptions.length > 0 && !captionsAtEnd ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={jumpToLatestCaption}
+              className="mr-auto shrink-0"
+              data-testid="agent-voice-call-captions-jump"
+            >
+              <ArrowDown size={12} aria-hidden="true" />
+              {formatMessage({ id: "message.chatPanel.backToBottom" })}
+            </Button>
+          ) : null}
           {over ? (
             <Button variant="default" onClick={onClose} data-testid="agent-voice-call-close">
               {formatMessage({ id: "common.close" })}

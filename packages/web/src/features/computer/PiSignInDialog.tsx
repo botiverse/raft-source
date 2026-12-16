@@ -1,7 +1,7 @@
 import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldError, FieldLabel, Input, Spinner, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListGroup, ChoiceListItem } from "@botiverse/raft-ui/wip";
-import { getRuntimeDisplayName, runtimeAuthChoosesOAuthMethod, runtimeAuthLiteralApiKeyFits } from "@botiverse/raft-shared";
+import { getRuntimeDisplayName, PI_GOOGLE_AI_ULTRA_PROVIDER_ID, runtimeAuthChoosesOAuthMethod, runtimeAuthLiteralApiKeyFits } from "@botiverse/raft-shared";
 import type { RuntimeAuthProvider, RuntimeAuthProviderOAuthFlow, RuntimeAuthRuntime } from "@botiverse/raft-shared";
 import { CircleCheck } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -141,7 +141,15 @@ export function PiSignInDialog({
 
   const { items, groups } = useMemo(() => {
     const signedIn = (provider: RuntimeAuthProvider, way: "oauth" | "api_key") => provider.signIn?.stored === way
-      ? <span key="signed-in" className="text-success-strong" data-testid={`pi-provider-signed-in-${provider.id}`}>{formatMessage({ id: "machine.runtimeAuth.pi.signedIn" })}</span>
+      ? (
+        <span key="signed-in" className="text-success-strong" data-testid={`pi-provider-signed-in-${provider.id}`}>
+          {formatMessage({
+            id: provider.id === PI_GOOGLE_AI_ULTRA_PROVIDER_ID
+              ? "machine.runtimeAuth.pi.status.savedUnverified"
+              : "machine.runtimeAuth.pi.signedIn",
+          })}
+        </span>
+      )
       : null;
     const accountRows: ChoiceListItem[] = [];
     const keyRows: ChoiceListItem[] = [];

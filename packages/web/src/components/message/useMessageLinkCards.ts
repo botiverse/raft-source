@@ -210,7 +210,7 @@ export function useMessageLinkCards({ messageId, content, conversationId, enable
   // message and content).
   const acting = enabled ? card : null;
   const seen = useSeenOnScreen(target, `${viewer}:${server}:${messageId}:${content}`, hasLinks || !!acting);
-  const { results: appResults, card: messageCard } = useAppLinkPreviews({ messageId, content, conversationId, enabled: enabled && appLinksRead !== null && (appLinks || !!acting), batchedOnly: appLinksRead === "batched", target, seen, card: acting });
+  const { results: appResults, card: messageCard } = useAppLinkPreviews({ messageId, content, conversationId, enabled: enabled && appLinksRead !== null && (appLinks || !!acting), target, seen, card: acting });
 
   // The references read: each once, in message order, MESSAGE_OBJECT_LINK_LIMIT at most.
   const asked = useMemo(() => {

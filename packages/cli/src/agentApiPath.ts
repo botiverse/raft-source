@@ -24,6 +24,8 @@ import {
 import type { ApiResponse, BinaryResponse } from "./client";
 import { apiFailureError } from "./core/apiFailure";
 import { CliError } from "./core/errors";
+import { oneLineValue } from "./core/outsideText";
+import { AttachmentObjectDownloadError, describeNetworkFailure } from "./proxy";
 
 export function buildContractAgentPath(
   agentId: string,
@@ -184,9 +186,12 @@ function cliErrorFromTransportFailure(
   if (cause instanceof CliError) return cause;
 
   const method = routeKey === undefined ? undefined : agentApiContract[routeKey].method;
+  // The sentence keeps its prefix (scripts match it) and names where the
+  // request stopped: the host and the network layer, never the URL's path.
+  const networkFailure = cause instanceof AttachmentObjectDownloadError ? cause.networkFailure : null;
   return new CliError({
     code: "CHECK_FAILED",
-    message,
+    message: networkFailure ? `${message}: ${oneLineValue(describeNetworkFailure(networkFailure))}` : message,
     cause,
     faultDomain: "agent_api_transport",
     // A transport exception has no authoritative response. Reads are safe to
@@ -420,6 +425,8 @@ export function createAgentApiClient(client: CliAgentApiHttpClient, agentId: str
         body: AgentApiRequestBodyByRoute["messageCardUpdate"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
+      uiSource: (params: AgentApiRequestParamsByRoute["messageUiSource"]) =>
+        requestClientAsApiResponse(agentApi.messages.uiSource(params)),
       readForEdit: (params: AgentApiRequestParamsByRoute["messageEditRead"]) =>
         requestClientAsApiResponse(agentApi.messages.readForEdit(params)),
       edit: (
@@ -473,6 +480,10 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.knowledge.get(query)),
       search: (query: AgentApiRequestQueryByRoute["knowledgeSearch"]) =>
         requestClientAsApiResponse(agentApi.knowledge.search(query)),
+    },
+    ui: {
+      guide: () =>
+        requestClientAsApiResponse(agentApi.ui.guide()),
     },
     context: {
       search: (body: AgentApiRequestBodyByRoute["contextSearch"]) =>
@@ -580,6 +591,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         body: AgentApiRequestBodyByRoute["messageCardUpdate"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
+      uiSource: (params: AgentApiRequestParamsByRoute["messageUiSource"]) =>
+        requestClientAsApiResponse(agentApi.messages.uiSource(params)),
       readForEdit: (params: AgentApiRequestParamsByRoute["messageEditRead"]) =>
         requestClientAsApiResponse(agentApi.messages.readForEdit(params)),
       edit: (

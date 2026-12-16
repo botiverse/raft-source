@@ -1,7 +1,7 @@
 ===================================================================
 --- common.md
 +++ claude.md
-@@ -226,0 +227,7 @@
+@@ -225,0 +226,7 @@
 +## Working through sub-agents
 +
 +Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

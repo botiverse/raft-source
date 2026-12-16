@@ -43,8 +43,9 @@ export const ALLOWED_REFUSAL_VALUES: Record<string, Partial<Record<keyof typeof 
     F: ["await host.workStateOfWorker(request.owner)", "value"],
   },
   "worker/workerCwd.ts": {
-    // The reason of a `--cwd` refusal: one of WorkerCwdRefusalReason's words, from the check or from the table of runtimes above it.
-    N: ["reason", "WORKER_CWD_REFUSED_RUNTIMES[places.runtimeId]"],
+    // The reason of a `--cwd` refusal: one of WorkerCwdRefusalReason's words, from the check or from the table of runtimes above it
+    // (#45 `limit.reason`: from workerCwdParentLimitRefusal).
+    N: ["reason", "WORKER_CWD_REFUSED_RUNTIMES[places.runtimeId]", "limit.reason"],
   },
   "worker/workerDeliveryQueue.ts": {
     I: ["error"],

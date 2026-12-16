@@ -83,11 +83,27 @@ function emptyPreviewFacts(): PreviewFacts {
 
 /**
  * Held task writes' spans (recordHeldWriteSpan), keyed by the landing and
- * the write's identity (`agentTaskWriteKey`), with the context they were
- * shown in. Read only for that write's own rerun (getHeldWriteSpan): never
- * by the freshness view, the send planner or delivery.
+ * the write's identity (`agentTaskWriteKey`), each with the time its hold
+ * booked it. Read only for that write's own rerun (getHeldWriteSpan): never
+ * by the freshness view, the send planner or delivery. Not scoped to a model
+ * context: like a held send's saved draft, a span outlives a compaction and
+ * ends HELD_WRITE_SPAN_TTL_MS after it was booked.
  */
-type HeldWriteSpans = { contextId: string | null | undefined; spans: Map<string, number> };
+type HeldWriteSpans = Map<string, { seenUpToSeq: number; bookedAtMs: number }>;
+
+/**
+ * As long as a held send's draft is kept: keep equal to LOCAL_DRAFT_TTL_MINUTES
+ * in packages/shared/src/agentOps/seenPolicy/drafts.ts (10). Not imported: a
+ * new shared subpath in the daemon needs the CI path filter widened too.
+ */
+const HELD_WRITE_SPAN_TTL_MS = 10 * 60 * 1000;
+
+/** Cap on spans kept per agent; the oldest booked go first. */
+const MAX_HELD_WRITE_SPANS_PER_AGENT = 256;
+
+function heldWriteSpanExpired(span: { bookedAtMs: number }, nowMs: number): boolean {
+  return nowMs - span.bookedAtMs > HELD_WRITE_SPAN_TTL_MS;
+}
 
 function heldWriteSpanKey(target: string, writeKey: string): string {
   return `${canonicalVisibleTarget(target)}\u0000${writeKey}`;
@@ -344,6 +360,12 @@ export class AgentVisibleDeliveryLedger {
   private readonly previewsByAgent = new Map<string, PreviewFacts>();
   private readonly heldWriteSpansByAgent = new Map<string, HeldWriteSpans>();
   private readonly aliasesByAgent = new Map<string, ConversationAliases>();
+  private readonly now: () => number;
+
+  /** `now` is the clock held write spans expire by; tests set it. */
+  constructor(options: { now?: () => number } = {}) {
+    this.now = options.now ?? Date.now;
+  }
 
   clearAgent(agentId: string): void {
     this.aliasesByAgent.delete(agentId);
@@ -711,30 +733,50 @@ export class AgentVisibleDeliveryLedger {
    * the CLI books a held send's `seenUpToSeq` for its draft. Nothing else
    * reads it: not the freshness view (a send, another write), not delivery;
    * the `server_held_context` consume stays set-only (CC2), and rows the hold
-   * left out stay pending. `contextId` scopes it as in recordConsumed (under
-   * passive AX), so a compaction drops it.
+   * left out stay pending. Like that draft it is not scoped to the model
+   * context: the rerun passes after a compaction too, for
+   * HELD_WRITE_SPAN_TTL_MS after the hold. A hold of the same write books it
+   * again from then.
    */
-  recordHeldWriteSpan(agentId: string, input: { target: string; writeKey: string; seenUpToSeq: number; contextId?: string | null }): void {
+  recordHeldWriteSpan(agentId: string, input: { target: string; writeKey: string; seenUpToSeq: number }): void {
     if (!Number.isFinite(input.seenUpToSeq) || input.seenUpToSeq <= 0) return;
-    let held = this.heldWriteSpansByAgent.get(agentId);
-    if (!held || held.contextId !== input.contextId) {
-      held = { contextId: input.contextId, spans: new Map() };
-      this.heldWriteSpansByAgent.set(agentId, held);
+    const nowMs = this.now();
+    let spans = this.heldWriteSpansByAgent.get(agentId);
+    if (!spans) {
+      spans = new Map();
+      this.heldWriteSpansByAgent.set(agentId, spans);
+    }
+    for (const [key, span] of spans) {
+      if (heldWriteSpanExpired(span, nowMs)) spans.delete(key);
     }
     const key = heldWriteSpanKey(input.target, input.writeKey);
-    held.spans.set(key, Math.max(held.spans.get(key) ?? 0, Math.floor(input.seenUpToSeq)));
+    const seenUpToSeq = Math.max(spans.get(key)?.seenUpToSeq ?? 0, Math.floor(input.seenUpToSeq));
+    // Deleted first so the map stays ordered by booking time.
+    spans.delete(key);
+    spans.set(key, { seenUpToSeq, bookedAtMs: nowMs });
+    while (spans.size > MAX_HELD_WRITE_SPANS_PER_AGENT) {
+      const oldest = spans.keys().next();
+      if (oldest.done) break;
+      spans.delete(oldest.value);
+    }
   }
 
   /**
-   * The span a hold of this same write booked (recordHeldWriteSpan), when
-   * shown in `context` (the freshnessView signal: undefined without passive
-   * AX, else only the current context id counts).
+   * The span a hold of this same write booked (recordHeldWriteSpan) within
+   * the last HELD_WRITE_SPAN_TTL_MS, in whatever model context: the same
+   * write key and landing only.
    */
-  getHeldWriteSpan(agentId: string, context: { contextId: string | null } | undefined, target: string, writeKey: string): number | undefined {
-    const held = this.heldWriteSpansByAgent.get(agentId);
-    if (!held) return undefined;
-    if (context && (!context.contextId || held.contextId !== context.contextId)) return undefined;
-    return held.spans.get(heldWriteSpanKey(target, writeKey));
+  getHeldWriteSpan(agentId: string, target: string, writeKey: string): number | undefined {
+    const spans = this.heldWriteSpansByAgent.get(agentId);
+    if (!spans) return undefined;
+    const key = heldWriteSpanKey(target, writeKey);
+    const span = spans.get(key);
+    if (!span) return undefined;
+    if (heldWriteSpanExpired(span, this.now())) {
+      spans.delete(key);
+      return undefined;
+    }
+    return span.seenUpToSeq;
   }
 
   /**

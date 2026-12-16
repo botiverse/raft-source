@@ -1,0 +1,125 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_page_never_resurrects_deleted_row",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a page answer never brings back a row the stream deleted since the last bootstrap, whether or not the client held it",
+  "why": "Contract §6.2b: the client keeps the keys it received since the last bootstrap, deletes included. b (held) and g (never loaded: below the pages) were deleted by the stream (not_listed); a page read that started before those deletes reached the read model still lists them, and must not bring them back. h was never received: added.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:30:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:20:00.000Z",
+          "position": "90"
+        }
+      ],
+      "streamOnly": true,
+      "loadedThrough": "2026-12-01T10:20:00.000Z",
+      "received": [
+        "a",
+        "b"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "delete",
+          "id": "b",
+          "position": null,
+          "reason": "not_listed"
+        },
+        {
+          "op": "delete",
+          "id": "g",
+          "position": null,
+          "reason": "not_listed"
+        }
+      ]
+    },
+    {
+      "act": "page",
+      "rows": [
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:20:00.000Z",
+          "position": "90"
+        },
+        {
+          "id": "g",
+          "activityAt": "2026-12-01T10:10:00.000Z",
+          "position": "80"
+        },
+        {
+          "id": "h",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "70"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "rows": [
+          {
+            "id": "a"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "rows": [
+        {
+          "id": "a"
+        },
+        {
+          "id": "h",
+          "shown": true
+        }
+      ]
+    }
+  }
+}

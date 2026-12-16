@@ -82,7 +82,7 @@ test("flags: awaiting the server's listing only once the bridge has answered", (
 
 test("flags: not attached here, update available, diagnostics failed (a problem)", () => {
   const state = deriveThisDeviceState(input({ attachedHere: false, updateAvailable: true, diagnosticsFailed: true }));
-  assert.deepEqual(state.flags, { notAttachedHere: true, updateAvailable: true, diagnosticsFailed: true, awaitingListing: false, serviceRunning: true });
+  assert.deepEqual(state.flags, { notAttachedHere: true, updateAvailable: true, diagnosticsFailed: true, awaitingListing: false, otherAccountHere: false, serviceRunning: true });
   assert.equal(state.problem, true);
 });
 

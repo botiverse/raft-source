@@ -206,7 +206,9 @@ test("every server-wide audit type keeps actorRole and operationId; integration 
     "sso.identity_linked", "sso.signed_in", "sso.sign_in_refused", "sso.connection_tested",
     "sso.domain_lookup_failing_notice", "sso.domain_unverified_notice",
     "mcp_connection.created", "mcp_connection.signed_in", "mcp_connection.deleted", "mcp_connection.signed_out", "mcp_connection.agents_changed",
-    "mcp_connection.members_can_connect_changed", "mcp_app.renamed", "mcp_app.exclusions_changed", "mcp_app.shared_accounts_changed"]);
+    "mcp_connection.members_can_connect_changed", "mcp_app.renamed", "mcp_app.exclusions_changed", "mcp_app.shared_accounts_changed",
+    // #proj-apps:#169: what reaches into the self-hosted Computers of the Server's owners and admins.
+    "app.private_network_access_set", "app.private_network_access_removed"]);
   const operationId = "11111111-1111-4111-8111-111111111111";
   for (const eventType of INTEGRATION_AUDIT_EVENT_TYPES) {
     const sanitized = sanitizeIntegrationAuditMetadata(eventType, { actorRole: "admin", operationId });

@@ -8,7 +8,11 @@ type FormatMessage = IntlShape["formatMessage"];
 
 const CJK_URL_BOUNDARY_PUNCTUATION = "，。、；：！？）》」』】》〉”’（《「『【〈“‘";
 // Raft Desktop's `raft:///s/…` links quote like the web link they stand for.
-const URL_PATTERN = new RegExp(`(?:https?|(?<![\\p{L}\\p{N}_])raft):\\/\\/[^\\s<>"'${CJK_URL_BOUNDARY_PUNCTUATION}]+`, "gu");
+// A `raft://` starts a word: the character before it (group 1) is matched and
+// skipped, since a lookbehind does not parse in Safari < 16.4. That character
+// is never part of a match: a URL runs up to a space, quote or `<`/`>`.
+const URL_REST = `[^\\s<>"'${CJK_URL_BOUNDARY_PUNCTUATION}]+`;
+export const URL_PATTERN = new RegExp(`https?:\\/\\/${URL_REST}|(^|[^\\p{L}\\p{N}_])(raft:\\/\\/${URL_REST})`, "gu");
 const TRAILING_PUNCTUATION = /[),.!?;:，。！？；：]+$/;
 
 export interface ExtractedQuotedMessagePermalink {
@@ -56,8 +60,8 @@ export function extractFirstQuotedMessagePermalink(
   visitOutsideMarkdownCode(content, (chunk) => {
     if (found) return;
     for (const match of chunk.matchAll(URL_PATTERN)) {
-      const raw = match[0];
-      const start = match.index ?? -1;
+      const raw = match[2] ?? match[0];
+      const start = match.index === undefined ? -1 : match.index + (match[1]?.length ?? 0);
       if (start < 0) continue;
 
       // Skip markdown links like [text](https://...)

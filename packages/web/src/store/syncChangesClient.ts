@@ -322,6 +322,19 @@ export type SyncChangesSessionDeps = {
   /** The viewer gained or lost one channel (default: channelAccessLoss, which shows "no longer in this channel"). */
   channelScopeChanged?: (channelId: string, op: "added" | "removed") => void;
   fetch?: SyncChangesFetch;
+  /**
+   * Where the cursor outlives the page (#proj-deploy:#102): every cursor the
+   * session takes or moves to is saved, a dropped one is cleared, and
+   * `adoptStoredCursor` takes the saved one back after a reload. Absent: the
+   * cursor lives in memory only.
+   */
+  cursorStore?: SyncCursorStore;
+};
+
+/** Persistence for the session's cursor (socketBridge keeps it in sessionStorage). */
+export type SyncCursorStore = {
+  load(): SyncChangesCursor | null;
+  save(cursor: SyncChangesCursor | null): void;
 };
 
 /**
@@ -391,10 +404,15 @@ export class SyncChangesSession {
     return this.cursor !== null;
   }
 
+  /**
+   * Leaves the saved cursor alone: a bridge torn down by a page unload or a
+   * server switch hands it to the next page of this tab (keyed by person and
+   * server, so another account or server never adopts it).
+   */
   dispose(): void {
     this.disposed = true;
     this.cancelRetry();
-    this.setCursor(null);
+    this.setCursor(null, { persist: false });
   }
 
   private cancelRetry(): void {
@@ -402,9 +420,35 @@ export class SyncChangesSession {
     this.retryTimer = null;
   }
 
-  private setCursor(cursor: SyncChangesCursor | null): void {
+  private setCursor(cursor: SyncChangesCursor | null, options: { persist?: boolean } = {}): void {
     this.cursor = cursor;
     this.failures = 0;
+    if (options.persist === false || this.disposed) return;
+    try {
+      this.deps.cursorStore?.save(cursor);
+    } catch {
+      // Storage is best effort: the cursor in memory is what this page uses.
+    }
+  }
+
+  /**
+   * Take back the cursor an earlier page of this tab saved, if this session
+   * has none. Safe under the contract (cursor before snapshots): it was taken
+   * before this page read any list, so pulling from it can only bring changes
+   * the lists already hold again (harmless upserts). True when adopted.
+   */
+  adoptStoredCursor(): boolean {
+    if (this.disposed || this.cursor) return this.cursor !== null;
+    let stored: SyncChangesCursor | null = null;
+    try {
+      stored = this.deps.cursorStore?.load() ?? null;
+    } catch {
+      stored = null;
+    }
+    if (typeof stored !== "string" || !stored) return false;
+    this.cursor = stored;
+    this.failures = 0;
+    return true;
   }
 
   get isDisposed(): boolean {
@@ -421,6 +465,12 @@ export class SyncChangesSession {
     for (const name of KNOWN_SNAPSHOTS) {
       if (!except.includes(name as SyncSnapshotName)) void this.runner.request(name as SyncSnapshotName, reason);
     }
+  }
+
+  /** Read one snapshot again, after the cursor (waits for a read already in flight). */
+  resnapshot(name: SyncSnapshotName, reason: ListFetchReason): void {
+    if (this.disposed) return;
+    void this.runner.request(name, reason);
   }
 
   /** Take a cursor (step 1). Resolves false when the server has none for us. */

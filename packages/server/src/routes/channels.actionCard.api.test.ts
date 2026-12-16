@@ -1,13 +1,15 @@
 // Channel create and member adds from an action card: a frozen or
 // reconfirm-required card is the card's typed 409, not a 500, and a card of
-// another server is refused exactly like a missing card.
+// another server is refused exactly like a missing card (404, as the card
+// routes). A card the person can't see, or one behind the plan's history
+// window, is refused 404 before anything is written.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createApiTest } from "../test/integration/apiTest";
 import { accessTokenForTest } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { actionCards, channels, servers, users } from "../db/schema";
+import { actionCards, channels, messages, servers, users } from "../db/schema";
 import { createServer, addMember } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { addHuman, createChannel, isChannelAgent, isChannelHuman } from "../services/channelService";
@@ -116,7 +118,7 @@ test("another server's card is refused on each channel route exactly like a miss
     await getDb().update(actionCards).set({ freezeState }).where(eq(actionCards.messageId, b.messageId));
     for (const route of routes(a)) {
       const missing = await post(app.baseUrl, route.path, a.headers, { ...route.body, actionCardMessageId: randomUUID() });
-      assert.equal(missing.status, 409, `${route.label} missing: ${missing.text}`);
+      assert.equal(missing.status, 404, `${route.label} missing: ${missing.text}`);
       const res = await post(app.baseUrl, route.path, a.headers, { ...route.body, actionCardMessageId: b.messageId });
       assert.equal(res.status, missing.status, `${route.label} ${freezeState}: ${res.text}`);
       assert.equal(res.text, missing.text, `${route.label} ${freezeState}`);
@@ -128,4 +130,63 @@ test("another server's card is refused on each channel route exactly like a miss
   const own = await post(app.baseUrl, `/api/channels/${b.channel.id}/members`, b.headers, { agentId: b.target.id, actionCardMessageId: b.messageId });
   assert.equal(own.status, 200, own.text);
   assert.ok(await isChannelAgent(b.channel.id, b.target.id));
+});
+
+const FORTY_DAYS_MS = 40 * 24 * 60 * 60 * 1000;
+
+async function cardState(messageId: string) {
+  const [row] = await getDb().select({ state: actionCards.state }).from(actionCards).where(eq(actionCards.messageId, messageId));
+  return row?.state;
+}
+
+test("a card behind the Free plan's history window is 404 history_limited on each channel route, whatever its version", async ({ app }) => {
+  const f = await seed("chcard-window");
+  // The card as a prepared card's message stores it, so a 409 can carry it to redraw from.
+  await getDb().update(messages).set({
+    actionMetadata: { kind: "action-card", state: "prepared", confirmationVersion: 1, action: { type: "channel:create", name: "from-card" } },
+  }).where(eq(messages.id, f.messageId));
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, f.server.id));
+  for (const route of routes(f)) {
+    // Inside the window a stale version is still the 409 with the card to redraw from.
+    const inside = await post(app.baseUrl, route.path, f.headers, { ...route.body, actionCardMessageId: f.messageId, actionCardConfirmationVersion: 2 });
+    assert.equal(inside.status, 409, `${route.label} inside: ${inside.text}`);
+    const body = JSON.parse(inside.text) as { code?: string; metadata?: { kind?: string; confirmationVersion?: number } };
+    assert.equal(body.code, "CONFIRMATION_VERSION_MISMATCH", route.label);
+    assert.deepEqual([body.metadata?.kind, body.metadata?.confirmationVersion], ["action-card", 1], `${route.label}: the current card to redraw from`);
+  }
+  await getDb().update(messages).set({ createdAt: new Date(Date.now() - FORTY_DAYS_MS) }).where(eq(messages.id, f.messageId));
+  for (const route of routes(f)) {
+    for (const version of [1, 2]) {
+      const res = await post(app.baseUrl, route.path, f.headers, { ...route.body, actionCardMessageId: f.messageId, actionCardConfirmationVersion: version });
+      assert.equal(res.status, 404, `${route.label} v${version}: ${res.text}`);
+      const body = JSON.parse(res.text) as { code?: string; errorCode?: string; error?: string; metadata?: unknown };
+      assert.equal(body.code, "history_limited", `${route.label} v${version}`);
+      assert.equal(body.errorCode, "history_limited", `${route.label} v${version}`);
+      assert.match(body.error ?? "", /older than the 30-day history/, `${route.label} v${version}`);
+      assert.equal(body.metadata, undefined, `${route.label} v${version}: no card behind the window`);
+      assert.equal(await route.wrote(), false, `${route.label} v${version} wrote with a card behind the window`);
+    }
+  }
+  assert.equal(await cardState(f.messageId), "prepared");
+});
+
+test("a card in a channel this person can't see is 404 NOT_FOUND on each channel route", async ({ app }) => {
+  const f = await seed("chcard-hidden");
+  const [card] = await getDb().select({ requesterAgentId: actionCards.requesterAgentId }).from(actionCards).where(eq(actionCards.messageId, f.messageId));
+  const hidden = await createChannel(f.server.id, "chcard-secret", undefined, "private");
+  const message = await createMessage(hidden.id, "agent", card!.requesterAgentId!, "card");
+  await getDb().insert(actionCards).values({
+    serverId: f.server.id,
+    messageId: message.id,
+    requesterAgentId: card!.requesterAgentId,
+    actionType: "channel:create",
+    payload: { type: "channel:create", name: "from-card" },
+  });
+  for (const route of routes(f)) {
+    const res = await post(app.baseUrl, route.path, f.headers, { ...route.body, actionCardMessageId: message.id });
+    assert.equal(res.status, 404, `${route.label}: ${res.text}`);
+    assert.equal((JSON.parse(res.text) as { code?: string }).code, "NOT_FOUND", route.label);
+    assert.equal(await route.wrote(), false, `${route.label} wrote with a card its person can't see`);
+  }
+  assert.equal(await cardState(message.id), "prepared");
 });

@@ -132,7 +132,7 @@ export const formatWorkerListing = axSurface(
       {
         title: "following an app item",
         args: [[
-          { object: "#eng:#7", worker: "w1", doing: "waiting for CI", forMs: 12 * 60_000, follows: ["app:stamp/github/botiverse/slock#16909"] },
+          { object: "#eng:#7", worker: "w1", doing: "waiting for CI", forMs: 12 * 60_000, follows: ["app:stamp/github/acme/web#128"] },
         ], null],
       },
       {
@@ -301,8 +301,8 @@ export const formatWorkerFollowed = axSurface(
   (input: { target: string; object: string; already: boolean }): string => sharedFollowed(input),
   {
     examples: [
-      { title: "followed", args: [{ target: "app:stamp/github/botiverse/slock#16909", object: "#eng:abcd1234", already: false }] },
-      { title: "already followed", args: [{ target: "app:stamp/github/botiverse/slock#16909", object: "#eng:abcd1234", already: true }] },
+      { title: "followed", args: [{ target: "app:stamp/github/acme/web#128", object: "#eng:abcd1234", already: false }] },
+      { title: "already followed", args: [{ target: "app:stamp/github/acme/web#128", object: "#eng:abcd1234", already: true }] },
     ],
   },
 );

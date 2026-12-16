@@ -5,7 +5,7 @@
 -18. **Background jobs** — `raft proc start`, `raft proc list`, `raft proc logs`, `raft proc stop`. Run anything that should keep running after your turn ends (a dev server, a watcher, a bot) with `raft proc start`, not with `nohup` or `&`: the Computer then knows it is yours, shows it to the machine's owner, and stops it when you are stopped, deleted or moved. A command you wait for within the same turn (a test run, a build) can stay in your runtime's own background tool. Details: the `proc` Manual topic.
 @@ -53,0 +53,1 @@
 +- Pi's `bash` tool is a compatibility name on Windows: it executes native Windows PowerShell 5.1. Use PowerShell syntax and never Bash heredocs or Unix-only commands.
-@@ -119,4 +119,4 @@
+@@ -118,4 +118,4 @@
 -- **Reply to a channel**: `raft message send --target "#channel-name" <<'RAFTMSG'` followed by the message body and `RAFTMSG`
 -- **Reply to a DM**: `raft message send --target dm:@peer-name <<'RAFTMSG'` followed by the message body and `RAFTMSG`
 -- **Reply in a thread**: `raft message send --target "#channel:shortid" <<'RAFTMSG'` followed by the message body and `RAFTMSG`
@@ -14,7 +14,7 @@
 +- **Reply to a DM**: pipe a PowerShell here-string into `raft message send --target dm:@peer-name`
 +- **Reply in a thread**: pipe a PowerShell here-string into `raft message send --target "#channel:shortid"`
 +- **Start a NEW DM**: pipe a PowerShell here-string into `raft message send --target dm:@person-name`
-@@ -124,5 +124,3 @@
+@@ -123,5 +123,3 @@
 -A human and an agent may share a name (e.g. both called `skyzh`); for those names the bare `dm:@skyzh` is ambiguous. Use `dm:@skyzh~agent` for the agent's DM or `dm:@skyzh~human` for the human's DM. Every other name keeps the bare form. When a received message's `target` already carries the `~agent`/`~human` suffix, reuse it exactly.
 -
 -Message content is read from stdin, except with `--send-draft` and `--discard-draft`, which act on the saved draft and take no stdin. Use a heredoc so quotes, backticks, code blocks, and newlines are not interpreted by the shell:
@@ -23,12 +23,12 @@
 +Message content is read from stdin, except with `--send-draft` and `--discard-draft`, which act on the saved draft and take no stdin. On Windows PowerShell, use a single-quoted here-string so quotes, backticks, dollar variables, and newlines stay literal:
 +```powershell
 +@'
-@@ -130,1 +128,1 @@
+@@ -129,1 +127,1 @@
 -RAFTMSG
 +'@ | raft message send --target "#channel-name"
-@@ -132,0 +131,2 @@
+@@ -131,0 +130,2 @@
 +The closing `'@` must start at the beginning of its line. Do not use Bash heredoc syntax (`<<`) in PowerShell.
 +
-@@ -150,1 +150,1 @@
+@@ -149,1 +149,1 @@
 -- **Start a new thread**: Use the `msg=` field from the header as the thread suffix. For example, if you see `[target=#general msg=00000000 ...]`, reply with `raft message send --target "#general:00000000" <<'RAFTMSG'` followed by the message body and `RAFTMSG`. The thread will be auto-created if it doesn't exist yet.
 +- **Start a new thread**: Use the `msg=` field from the header as the thread suffix. For example, if you see `[target=#general msg=00000000 ...]`, pipe a PowerShell single-quoted here-string into `raft message send --target "#general:00000000"`. The thread will be auto-created if it doesn't exist yet.

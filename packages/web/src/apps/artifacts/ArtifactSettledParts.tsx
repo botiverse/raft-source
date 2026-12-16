@@ -4,8 +4,9 @@ import { Badge, DropdownMenuItem, Spinner } from "@botiverse/raft-ui";
 import type { ArtifactCard, ArtifactSettled } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
-import { useArtifactReaderId } from "./artifactAuthorText";
-import { artifactSettledLine } from "./artifactSettled";
+import { artifactAuthorText, useArtifactReaderId } from "./artifactAuthorText";
+import { ArtifactActorInlineLink } from "./ArtifactActorLink";
+import { artifactSettledLine, shortSettledDateTime } from "./artifactSettled";
 import type { ArtifactSettle } from "./useArtifactSettle";
 
 /**
@@ -44,12 +45,33 @@ export function ArtifactSettleMenuItem({ settle, testId }: { settle: ArtifactSet
   );
 }
 
+function SettledByLine({ settled, readerId, onOpened }: { settled: ArtifactSettled; readerId: string | null; onOpened?: () => void }) {
+  const { formatMessage, locale } = useIntl();
+  const name = artifactAuthorText(settled.by, readerId, formatMessage).name;
+  return (
+    <>
+      {formatMessage(
+        { id: "artifacts.settled.line" },
+        {
+          name: (
+            <ArtifactActorInlineLink key="name" actor={settled.by} onOpened={onOpened}>
+              {name}
+            </ArtifactActorInlineLink>
+          ),
+          time: shortSettledDateTime(settled.at, locale),
+          version: settled.version,
+        },
+      )}
+    </>
+  );
+}
+
 /**
  * The details' Status (#334): single status pill (Working or green Settled) plus optional metadata underneath
  * (settled-by line or reopened-after note, zero filler copy). Readers who may comment get a hover/focus-to-toggle
  * pill ("Settle" / "Unsettle") with zero width jitter; read-only readers see the same pill without toggle affordance.
  */
-export function ArtifactStatusSection({ card, settle }: { card: ArtifactCard; settle: ArtifactSettle | null }) {
+export function ArtifactStatusSection({ card, settle, onOpened }: { card: ArtifactCard; settle: ArtifactSettle | null; onOpened?: () => void }) {
   const intl = useIntl();
   const { formatMessage } = intl;
   const readerId = useArtifactReaderId();
@@ -102,10 +124,18 @@ export function ArtifactStatusSection({ card, settle }: { card: ArtifactCard; se
         </Badge>
       )}
       {settled ? (
-        <p className="m-0 text-caption text-foreground-muted">{artifactSettledLine(settled, readerId, intl)}</p>
+        <p className="m-0 text-caption text-foreground-muted">
+          <SettledByLine settled={settled} readerId={readerId} onOpened={onOpened} />
+        </p>
       ) : reopened ? (
         <p className="m-0 text-caption text-foreground-muted" data-testid="artifact-details-reopened">
-          {formatMessage({ id: "artifacts.settled.reopened" }, { version: reopened.version, was: artifactSettledLine(reopened.was, readerId, intl) })}
+          {formatMessage(
+            { id: "artifacts.settled.reopened" },
+            {
+              version: reopened.version,
+              was: <SettledByLine key="was" settled={reopened.was} readerId={readerId} onOpened={onOpened} />,
+            },
+          )}
         </p>
       ) : null}
     </div>

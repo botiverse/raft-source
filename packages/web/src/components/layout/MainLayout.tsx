@@ -450,6 +450,7 @@ import type { MobileTabId } from "../../store/mobileNavStore";
 import JointChannelLinkIntent from "../channel/JointChannelLinkIntent";
 import { ExternalAgentLinkIntent } from "../../features/agent/ExternalAgentLinkIntent";
 import { SendPromptLinkIntent } from "../../features/sendPrompt/SendPromptLinkIntent";
+import { AgentDmLinkIntent } from "../../features/agent/AgentDmLinkIntent";
 import AnnouncementModal from "../AnnouncementModal";
 import UpgradeDialogHost from "../billing/DeferredUpgradeDialogHost";
 import SeatJoinDialogHost from "../billing/SeatJoinDialog";
@@ -2610,6 +2611,7 @@ export default function MainLayout() {
           <JointChannelLinkIntent />
           <ExternalAgentLinkIntent />
           <SendPromptLinkIntent />
+          <AgentDmLinkIntent />
           <AgentContextViewPageSlot />
           <UpgradeDialogHost />
           <SeatJoinDialogHost />

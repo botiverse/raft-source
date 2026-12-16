@@ -56,7 +56,7 @@ export interface BuiltInLocalAppRuntimeOptions {
   cleanerMeasureRaftDiskFootprint?: () => Promise<Readonly<Record<string, unknown>>>;
   getInbox(agentId: string): AgentAppInboxStore;
   notifyInbox(agentId: string, item: AgentInboxAppItem, notice?: AgentAppInboxNoticeOptions): Promise<boolean>;
-  send(message: MachineToServerMessage): void;
+  send(message: MachineToServerMessage): "sent" | "held" | "dropped" | void;
   /**
    * Idle task reminder: the agent's live session and the idle-only write
    * (AgentLifecycleHost). Without both the reminder is not run.

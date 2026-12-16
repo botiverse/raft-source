@@ -5,6 +5,7 @@ import {
   setClockTimeout,
   sanitizeRuntimeEffortUnavailableReason,
   sanitizeRuntimeModelUnavailable,
+  sanitizeRuntimeReasoningEffortDetails,
   type RuntimeModelInfo,
   type RuntimeModelSourceOutcome,
   type RuntimeModelUnavailable,
@@ -175,10 +176,21 @@ export function projectOarModelEntries(
     const effortUnavailableReason = options.keepReasoningEfforts && !efforts && typeof entry.effortUnavailableReason === "string"
       ? sanitizeRuntimeEffortUnavailableReason(scrubRuntimeErrorDiagnosticText(entry.effortUnavailableReason))
       : undefined;
+    // OAR >= 0.150: the runtime's own name and description per level, for
+    // the kept levels only; runtime text everyone sees, scrubbed and bounded
+    // like the reason above.
+    const effortDetails = efforts?.length && Array.isArray(entry.effortDetails)
+      ? sanitizeRuntimeReasoningEffortDetails(entry.effortDetails.map((detail: NonNullable<ModelEntry["effortDetails"]>[number] | null) => (detail && typeof detail === "object" ? {
+          id: detail.id,
+          label: typeof detail.displayName === "string" ? scrubRuntimeErrorDiagnosticText(detail.displayName) : undefined,
+          description: typeof detail.description === "string" ? scrubRuntimeErrorDiagnosticText(detail.description) : undefined,
+        } : null)), efforts)
+      : undefined;
     models.push({
       id: entry.id,
       label: options.label(entry),
       ...(efforts ? { supportedReasoningEfforts: efforts } : {}),
+      ...(effortDetails ? { reasoningEffortDetails: effortDetails } : {}),
       ...(effortUnavailableReason ? { reasoningEffortUnavailableReason: effortUnavailableReason } : {}),
       ...(efforts && entry.defaultEffort && efforts.includes(entry.defaultEffort)
         ? { defaultReasoningEffort: entry.defaultEffort }

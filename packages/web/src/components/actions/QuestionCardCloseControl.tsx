@@ -35,6 +35,7 @@ export function QuestionCardCloseControl({ close, scope }: {
             size="icon-sm"
             className="-me-1 -mb-px shrink-0"
             onClick={close.start}
+            disabled={close.disabled}
             data-action-card-close=""
             data-select-screenshot-action-control="true"
           >

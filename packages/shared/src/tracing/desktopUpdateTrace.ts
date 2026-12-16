@@ -142,6 +142,39 @@ export const DESKTOP_UPDATE_FALLBACK_REASONS = [
 export type DesktopUpdateFallbackReason = (typeof DESKTOP_UPDATE_FALLBACK_REASONS)[number];
 
 /**
+ * Why electron-updater's blockmap (differential) download did not deliver the update and the full file
+ * was downloaded instead (`blockmap_fallback_reason`; Windows NSIS installer). `none`: the differential
+ * download was planned and delivered it. The desktop app's own check, before any range is fetched:
+ *   - `skipped_large`: the plan would fetch at least DESKTOP_UPDATE_BLOCKMAP_MAX_SHARE of the full file;
+ *   - `base_mismatch`: the cached installer it would copy unchanged blocks from is not the file the old
+ *     blockmap describes (its size differs), so the assembled file could never match the feed's sha512;
+ *   - `base_missing`: there is no cached installer to copy from.
+ * electron-updater's own fallback, read off its log line (a closed class, never the text):
+ *   - `checksum_mismatch`: every range came, the assembled file's sha512 was not the feed's;
+ *   - `blockmap_unavailable`: a blockmap could not be fetched or parsed (before any range);
+ *   - `version_mismatch`: the two blockmaps are of different formats;
+ *   - `range_unsupported`: the server did not answer the range request(s) as ranges;
+ *   - `http_status` / `network`: a range request failed;
+ *   - `other`: anything else.
+ */
+export const DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS = [
+  "none",
+  "skipped_large",
+  "base_mismatch",
+  "base_missing",
+  "checksum_mismatch",
+  "blockmap_unavailable",
+  "version_mismatch",
+  "range_unsupported",
+  "http_status",
+  "network",
+  "other",
+] as const;
+export type DesktopUpdateBlockmapFallbackReason = (typeof DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS)[number];
+/** At or above this share of the full file a differential download is not tried (`skipped_large`). */
+export const DESKTOP_UPDATE_BLOCKMAP_MAX_SHARE = 0.7;
+
+/**
  * Why a download attempt (`desktop.update.download`, ok=false) did not finish:
  * a closed class derived in the desktop main process, never the error text.
  *   - `stalled`: no new bytes for the no-progress bound (a request idle for 60 s,
@@ -293,6 +326,11 @@ export const DESKTOP_UPDATE_SWAP_REASONS = [
   "admin_install",
   /** Windows refused to start the helper (Smart App Control, antivirus). */
   "helper_blocked",
+  /**
+   * Staging: the helper ran but failed before it could read the registry (an NTSTATUS exit such as 0xC0000135,
+   * STATUS_DLL_NOT_FOUND; a timeout; it could not be spawned). `detail` has the exit code.
+   */
+  "helper_failed",
   /** The helper or 7-Zip is missing or differs from the sha256 this build recorded. */
   "helper_hash_mismatch",
   "installer_mismatch",
@@ -713,6 +751,14 @@ export interface DesktopUpdateDownloadAttrs extends DesktopUpdateCommonAttrs {
    * One release's built zip has the same size on every Mac.
    */
   patch_zip_bytes?: number;
+  /**
+   * Only when a blockmap (differential) download was considered for this attempt (Windows): `none` when it
+   * delivered the update, else why the full file was downloaded (DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS).
+   * Absent from versions before it, and when no differential was considered (a patch, a cached file).
+   */
+  blockmap_fallback_reason?: DesktopUpdateBlockmapFallbackReason;
+  /** With blockmap_fallback_reason, when the plan was computed: the bytes the differential download would fetch. */
+  blockmap_estimate_bytes?: number;
 }
 
 export interface DesktopUpdateInstallAttrs extends DesktopUpdateCommonAttrs {
@@ -906,6 +952,8 @@ export function buildDesktopUpdateDownloadAttrs(input: {
   /** What step 1 of reject_detail's redaction replaces (redactDesktopUpdateDetail). */
   knownDirs?: DesktopUpdateKnownDirs;
   patchZipBytes?: unknown;
+  blockmapFallbackReason?: unknown;
+  blockmapEstimateBytes?: unknown;
 }): DesktopUpdateDownloadAttrs {
   const fallbackReason = input.fallbackReason === undefined ? "none" : sanitizeDesktopUpdateFallbackReason(input.fallbackReason);
   const rejected = fallbackReason === "install_rejected";
@@ -946,6 +994,12 @@ export function buildDesktopUpdateDownloadAttrs(input: {
     ...((rejected || patchBuilt) && typeof input.patchZipBytes === "number" && Number.isFinite(input.patchZipBytes) && input.patchZipBytes > 0
       ? { patch_zip_bytes: clampInt(input.patchZipBytes, 0, MAX_BYTES) }
       : {}),
+    ...(input.blockmapFallbackReason === undefined ? {} : {
+      blockmap_fallback_reason: pickClosed(input.blockmapFallbackReason, DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS, "other"),
+      ...(typeof input.blockmapEstimateBytes === "number" && Number.isFinite(input.blockmapEstimateBytes) && input.blockmapEstimateBytes >= 0
+        ? { blockmap_estimate_bytes: clampInt(input.blockmapEstimateBytes, 0, MAX_BYTES) }
+        : {}),
+    }),
   };
 }
 

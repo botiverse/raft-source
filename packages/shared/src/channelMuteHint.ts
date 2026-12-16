@@ -1,4 +1,4 @@
-// Channel mute hint (#wg-ax:#51, flag `channel_mute_hint_v0`). An agent that
+// Channel mute hint (#wg-ax:#51; always on). An agent that
 // receives a channel's traffic and never acts there is told, on the delivery
 // of a top-level message, a fact it cannot see (how many top-level messages
 // arrived since its last post there) and the exact command that mutes the

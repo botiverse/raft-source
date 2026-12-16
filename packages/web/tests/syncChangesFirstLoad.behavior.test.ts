@@ -18,10 +18,11 @@ import { bootListKey, noteFreshLoad, resetInFlightLoadersForTest, useServerStore
 import { useThreadStore } from "../src/store/threadStore";
 
 /**
- * First load and the start of incremental sync. The first connect takes no
- * cursor: it reuses the lists the boot path loaded moments ago (a cursor would
- * have every list read again after it, a second GET /channels per page load).
- * Sync starts at the first reconnect: cursor first, then every list after it.
+ * First load and the start of incremental sync. The first connect reuses the
+ * lists the boot path loaded moments ago and reads none again after a cursor
+ * (that would be a second GET /channels per page load); it takes its cursor
+ * after a short random delay (#proj-deploy:#102), so a later reconnect pulls.
+ * A reconnect without a cursor: cursor first, then every list after it.
  *
  * Each loader stands for its endpoint(s) (SYNC_SNAPSHOT_ENDPOINTS):
  * unread GET /channels/unread, inbox GET /channels/inbox, channels
@@ -120,30 +121,34 @@ async function drain() {
   await settle();
 }
 
-test("the first load takes no cursor and reads each list once; DMs and members come from the boot path", SERIAL, async () => {
+test("the first load reads each list once and takes one cursor after them, then the sidebar order once more; DMs and members come from the boot path", SERIAL, async () => {
   const t = setup(cursorPage);
   try {
     const { connect, roomsJoined } = bind();
     connect();
     roomsJoined();
+    await settle();
+    assert.equal(t.cursorRequests(), 0, "no GET /sync/changes at once on the first connect");
     await drain();
-    assert.equal(t.cursorRequests(), 0, "no GET /sync/changes on the first connect");
+    assert.equal(t.cursorRequests(), 1, "one cursor after the page-load delay");
+    // No push carries another device's sidebar order: it alone is read again, once, after the cursor.
+    assert.deepEqual(t.order.slice(-2), ["cursor", "sidebarOrder"], "only the sidebar order is read after it");
     assert.deepEqual(t.calls, {
       unread: 1, inbox: 1, channels: 1, dms: 0, members: 0, agents: 1,
-      machines: 1, sidebarOrder: 1, servers: 1, followedThreads: 1,
+      machines: 1, sidebarOrder: 2, servers: 1, followedThreads: 1,
     });
   } finally {
     t.restore();
   }
 });
 
-test("the first reconnect takes the cursor, then reads every list after it", SERIAL, async () => {
+test("a reconnect before the page-load cursor takes the cursor, then reads every list after it", SERIAL, async () => {
   const t = setup(cursorPage);
   try {
     const { connect, roomsJoined } = bind();
     connect();
     roomsJoined();
-    await drain();
+    await settle();
     const before = { ...t.calls };
     t.order.length = 0;
     connect();
@@ -168,7 +173,7 @@ test("a failed start at the first reconnect falls back to the full reloads; the 
     const { connect, roomsJoined } = bind();
     connect();
     roomsJoined();
-    await drain();
+    await settle();
     const before = { ...t.calls };
     connect();
     roomsJoined();

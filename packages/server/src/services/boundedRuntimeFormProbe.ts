@@ -35,21 +35,29 @@ export interface BoundedRuntimeFormProbe {
  * - When the replay to the owner replica failed, routing reports the probe as
  *   answerable here and the probe reads only the shared cache: the resolver
  *   still runs, so its revision checks are the same as for a live answer.
+ * - `cacheOnly` (an agent's listing of Create Agent choices, #triage:#821)
+ *   takes that same branch from the start: `route` is never called and the
+ *   Computer is never asked, so a listing over every Computer costs no daemon
+ *   request; the resolver answers from the shared cache, or as for a probe
+ *   that ran out of time when nothing is cached.
  */
 export function createBoundedRuntimeFormProbe(input: {
   machine: { daemonVersion?: string | null; computerVersion?: string | null };
   probes: ComputerProbeCacheService;
   orchestrator: Pick<AgentOrchestrator, "detectMachineRuntimeModels" | "detectMachineRuntimeModelsWithAuthority">;
   route: () => Promise<MachineLocalRoutingResult | MachineLocalReplayFailure>;
+  /** Never ask the Computer: answer from the shared cache only. */
+  cacheOnly?: boolean;
 }): BoundedRuntimeFormProbe {
   let failedReplay: MachineLocalReplayFailure | null = null;
   let freshness: ComputerProbeFreshness | null = null;
+  const cacheOnly = input.cacheOnly === true;
 
   const answerModels = (
     machineId: string,
     runtime: string,
     request: () => Promise<MachineRuntimeModelDetection["outcome"]>,
-  ) => failedReplay
+  ) => failedReplay || cacheOnly
     ? input.probes.cachedModels(machineId, runtime)
     : input.probes.probeModels(machineId, runtime, request);
 
@@ -63,6 +71,7 @@ export function createBoundedRuntimeFormProbe(input: {
 
   return {
     async routeToComputer() {
+      if (cacheOnly) return "confirmed_local";
       const routing = await input.route();
       if (!isMachineLocalReplayFailure(routing)) return routing;
       failedReplay = routing;

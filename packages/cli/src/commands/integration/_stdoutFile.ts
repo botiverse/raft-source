@@ -31,6 +31,10 @@ export interface StdoutFile {
 
 const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
 
+/** After the program ran and its stdout could not be kept: it ran once already, so a second run is the agent's call. */
+const STDOUT_LOST_NEXT_STEP = "The program did run and its stdout was not kept. Run the command again only if running the program twice is safe.";
+const STDOUT_LOST_PATH_TAKEN_NEXT_STEP = "The program did run and its stdout was not kept. If running the program twice is safe, run the command again with a --stdout-file path that does not exist.";
+
 /**
  * Check PATH and open the temp file beside it, before the program runs. Refuses a path that exists or is a symlink, a
  * path whose directory does not exist, and a directory the temp file can't be created in.
@@ -103,15 +107,17 @@ export function openStdoutFile(given: string): StdoutFile {
     },
     commit(): { path: string; bytes: number } {
       try {
-        if (writeError !== undefined) throw cliError(undefined, outside`child stdout not written to ${outsidePath(target)}: ${exceptionText(writeError)}`);
+        if (writeError !== undefined) throw cliError(undefined, outside`The program's stdout was not written to ${outsidePath(target)}: ${exceptionText(writeError)}`, { suggestedNextAction: STDOUT_LOST_NEXT_STEP });
         try {
           fsyncSync(fd!);
           close();
           linkSync(temp, target);
         } catch (error) {
           throw cliError(undefined, errno(error) === "EEXIST"
-            ? outside`child stdout not written to ${outsidePath(target)}: it was created while the program ran`
-            : outside`child stdout not written to ${outsidePath(target)}: ${exceptionText(error)}`);
+            ? outside`The program's stdout was not written to ${outsidePath(target)}: a file appeared there while it ran.`
+            : outside`The program's stdout was not written to ${outsidePath(target)}: ${exceptionText(error)}`, {
+            suggestedNextAction: errno(error) === "EEXIST" ? STDOUT_LOST_PATH_TAKEN_NEXT_STEP : STDOUT_LOST_NEXT_STEP,
+          });
         }
         return { path: target, bytes };
       } finally {

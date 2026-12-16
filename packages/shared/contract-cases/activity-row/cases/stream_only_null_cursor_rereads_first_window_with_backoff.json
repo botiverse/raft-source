@@ -1,0 +1,222 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_null_cursor_rereads_first_window_with_backoff",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a first window with syncCursor null is re-read after the longer of retryAfterMs and the backoff step (5 s, 15 s, 60 s, capped), reset by a non-null answer",
+  "why": "Contract §6.1. A null syncCursor (a stale heartbeat, a bad since, an older server) means the server has no position for this content: show its rows, never mint a cursor locally, and read the first window again. The server's retryAfterMs is a floor, the client's own backoff another, so the client waits the longer of the two (step 1: 5 s over 2 s; step 2: the server's 20 s over 15 s; then 60 s, capped). A non-null answer resets the backoff, so the next null after a later bootstrap waits 5 s again (step 7). Every re-read sends since= the cursor the client holds.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ],
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ],
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ],
+      "retryAfterMs": 20000
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102"
+        }
+      ]
+    },
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [],
+      "inboxReset": {
+        "reason": "too_many"
+      }
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102"
+        }
+      ],
+      "retryAfterMs": 1000
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c1",
+        "caughtUp": false,
+        "rows": [
+          {
+            "id": "a",
+            "position": "101"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 5000,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "caughtUp": false,
+        "next": {
+          "request": "snapshot",
+          "afterMs": 20000,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 3,
+      "session": {
+        "caughtUp": false,
+        "next": {
+          "request": "snapshot",
+          "afterMs": 60000,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 4,
+      "session": {
+        "caughtUp": false,
+        "next": {
+          "request": "snapshot",
+          "afterMs": 60000,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 5,
+      "session": {
+        "cursor": "c1",
+        "caughtUp": true,
+        "rows": [
+          {
+            "id": "a",
+            "position": "102"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    },
+    {
+      "afterStep": 6,
+      "session": {
+        "cursor": "c2",
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c2"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "caughtUp": false,
+      "streamOnly": true,
+      "next": {
+        "request": "snapshot",
+        "afterMs": 5000,
+        "since": "c2"
+      }
+    }
+  }
+}

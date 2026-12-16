@@ -1,6 +1,6 @@
 /**
  * The web against the shared action-card.v1 vectors (packages/shared/src/
- * actionCard.v1.vector.json, schemaVersion 14, the file the Kotlin App pins).
+ * actionCard.v1.vector.json, schemaVersion 15, the file the Kotlin App pins).
  * The shared test checks parse and strip; this checks what the web draws from
  * a vector card: readActionCardSpec with the web's own capabilities
  * (WEB_ACTION_CARD_SPEC_CAPABILITIES), which since schemaVersion 11 are every
@@ -29,9 +29,9 @@ const sets = vectors.capabilitySets;
 /** What the web draws from a strip output (null: the legacy presentation). */
 const drawn = (stripped: unknown) => (stripped ? withOneReload(stripped as ActionCardRenderedCard) : null);
 
-test("the vectors are schemaVersion 14 at the recorded SHA-256, and the web declares every capability of it", () => {
-  assert.equal(createHash("sha256").update(vectorBytes).digest("hex"), "bab68b6a54c8216d0f9fd27c0fffcecaf7dae990b603e9cba8fd1c2242c82031");
-  assert.equal(vectors.schemaVersion, 14);
+test("the vectors are schemaVersion 15 at the recorded SHA-256, and the web declares every capability of it", () => {
+  assert.equal(createHash("sha256").update(vectorBytes).digest("hex"), "07d74dce8cac067e1a384dda343fbd691e11e0da49c868c470eb3b8f4de28fa3");
+  assert.equal(vectors.schemaVersion, 15);
   assert.deepEqual([...WEB_ACTION_CARD_SPEC_CAPABILITIES].sort(), [...sets.all!].sort());
 });
 

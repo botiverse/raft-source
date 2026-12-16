@@ -71,7 +71,8 @@ test("canonical message manifest v2: descriptors carry type/nullability/family p
   assert.ok(!attachment.includes("sizeLabel"), "formatted labels are projection-only");
   assert.ok(!attachment.includes("commentCount"), "commentCount is viewer-scoped — excluded from canonical shared facts");
   assert.ok(attachment.includes("hasThumbnail"), "hasThumbnail is an optional non-secret readiness signal on attachment wire");
-  assert.equal(attachment.length, 8);
+  assert.ok(attachment.includes("presentation"), "presentation is an optional per-link display marker on attachment wire (#proj-mobile:#667)");
+  assert.equal(attachment.length, 9);
 });
 
 test("canonical message manifest v2: raw string unions are marked unknown-preserving everywhere", () => {
@@ -83,6 +84,7 @@ test("canonical message manifest v2: raw string unions are marked unknown-preser
     for (const f of fields) if (f.wireType === "string-union-raw") nestedRaw.push(`${shape}.${f.name}`);
   }
   assert.deepEqual(nestedRaw.sort(), [
+    "attachment.presentation",
     "commentRefHostSource.routeKind",
     "commentRefHostSource.type",
     "conversationContext.channelType",

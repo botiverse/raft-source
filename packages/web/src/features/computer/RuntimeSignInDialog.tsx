@@ -1,11 +1,11 @@
 import { Button, CopyableCode, CopyableCodeAction, CopyableCodeRoot, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, Input, Spinner, Text, TextLink, TextLinkExternalIcon, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
-import { RUNTIME_AUTH_LOGIN_REGION_CHOICES, getRuntimeDisplayName } from "@botiverse/raft-shared";
+import { RUNTIME_AUTH_LOGIN_REGION_CHOICES, RUNTIME_AUTH_LOGIN_REGION_DEFAULT, getRuntimeDisplayName } from "@botiverse/raft-shared";
 import type { RuntimeAuthAccount, RuntimeAuthLoginEvent, RuntimeAuthLoginId, RuntimeAuthLoginRegion, RuntimeAuthLoginResult, RuntimeAuthRuntime } from "@botiverse/raft-shared";
 import { CircleCheck } from "lucide-react";
 import LeavingRaftMark from "../../components/ui/LeavingRaftMark";
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent } from "react";
+import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import type { MessageId } from "../../i18n/messages/en";
 import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
@@ -34,12 +34,50 @@ const REGION_LABEL: Record<RuntimeAuthLoginRegion, MessageId> = {
   global: "machine.runtimeAuth.signIn.region.international",
 };
 
+/** A runtime whose regions are named its own way (MiniMax Code: MiniMax Global or China), instead of Kimi's. */
+const RUNTIME_REGION_LABEL: Partial<Record<RuntimeAuthRuntime, Record<RuntimeAuthLoginRegion, MessageId>>> = {
+  "minimax-code": {
+    "mainland-cn": "machine.runtimeAuth.signIn.region.minimaxChina",
+    global: "machine.runtimeAuth.signIn.region.minimaxGlobal",
+  },
+};
+
 /** Why a sign-in stopped, and whether starting it again could help. */
 interface SignInFailure {
   messageId: MessageId;
   retryable: boolean;
   /** A refused request's own sentence, shown instead of `messageId` (refusalSentenceOf). */
   sentence?: string | null;
+}
+
+/**
+ * Renders third-party plain text (e.g. Pi's Google AI Ultra data-usage notice)
+ * verbatim with only `https://` URLs turned into clickable external links.
+ * Never interprets Markdown or HTML (#proj-runtime:#163).
+ */
+const HTTPS_URL_PATTERN = /(https:\/\/[^\s<>)"']+)/gu;
+
+function renderPlainTextWithHttpsLinks(text: string): ReactNode {
+  const parts = text.split(HTTPS_URL_PATTERN);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) => {
+    if (index % 2 === 0) return part;
+    const trimmed = part.replace(/[.,;:!?]+$/u, "");
+    const trailing = part.slice(trimmed.length);
+    try {
+      if (new URL(trimmed).protocol !== "https:") return part;
+    } catch {
+      return part;
+    }
+    return (
+      <span key={`${index}-${trimmed}`}>
+        <TextLink variant="strong" className="break-all" render={<NewTabLink href={trimmed} />}>
+          {trimmed}
+        </TextLink>
+        {trailing}
+      </span>
+    );
+  });
 }
 
 /** The start request was refused. */
@@ -202,13 +240,14 @@ export function RuntimeSignInDialog({
   const oauthMethod = provider?.oauthMethod;
   const computer = useComputerName(machineId) ?? formatMessage({ id: "machine.runtimeAuth.thisComputer" });
   const [state, dispatch] = useReducer(signInReducer, INITIAL_SIGN_IN);
-  // A runtime whose login needs a region (Kimi) asks for it first, with
-  // nothing chosen, and starts only once the person continues (xxchan: no
-  // default, no guess). `region` is the choice; `startedRegion` the one the
-  // login runs with, which Try Again keeps.
+  // A runtime whose login needs a region (Kimi, MiniMax Code) asks for it
+  // first and starts only once the person continues. Kimi has nothing chosen
+  // (xxchan: no default, no guess); MiniMax Code preselects Global
+  // (RUNTIME_AUTH_LOGIN_REGION_DEFAULT). `region` is the choice;
+  // `startedRegion` the one the login runs with, which Try Again keeps.
   const regionChoices = RUNTIME_AUTH_LOGIN_REGION_CHOICES[runtime];
   const asksRegion = regionChoices.length > 0;
-  const [region, setRegion] = useState<RuntimeAuthLoginRegion | null>(null);
+  const [region, setRegion] = useState<RuntimeAuthLoginRegion | null>(() => RUNTIME_AUTH_LOGIN_REGION_DEFAULT[runtime] ?? null);
   const [startedRegion, setStartedRegion] = useState<RuntimeAuthLoginRegion | null>(null);
   const choosingRegion = asksRegion && startedRegion === null;
   const regionPromptId = useId();
@@ -333,8 +372,8 @@ export function RuntimeSignInDialog({
   }, [begin, region]);
 
   const regionItems = useMemo(
-    () => regionChoices.map((choice) => ({ value: choice, label: formatMessage({ id: REGION_LABEL[choice] }) })),
-    [formatMessage, regionChoices],
+    () => regionChoices.map((choice) => ({ value: choice, label: formatMessage({ id: (RUNTIME_REGION_LABEL[runtime] ?? REGION_LABEL)[choice] }) })),
+    [formatMessage, regionChoices, runtime],
   );
 
   const handleCodeChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
@@ -482,7 +521,11 @@ export function RuntimeSignInDialog({
                   ) : null}
                 </div>
               ) : null}
-              {state.info ? <p className="text-caption text-foreground-hint">{state.info}</p> : null}
+              {state.info ? (
+                <p className="whitespace-pre-line text-caption text-foreground-hint" data-testid="runtime-sign-in-info">
+                  {renderPlainTextWithHttpsLinks(state.info)}
+                </p>
+              ) : null}
               {state.codePrompt ? (
                 <form className="grid gap-2" onSubmit={handleSubmitCode}>
                   <Field invalid={codeRejected}>

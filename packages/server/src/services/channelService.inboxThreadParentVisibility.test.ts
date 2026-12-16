@@ -1,25 +1,70 @@
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
-import { __testRisingWaveInbox, getActivityUnreadTotalsBatch, getInboxItems } from "./channelService";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import {
+  __testRisingWaveInbox,
+  ACTIVITY_THREAD_PARENTS_VIEW,
+  getActivityUnreadTotalsBatch,
+  getInboxItems,
+  USER_SERVER_READ_SEQ_VIEW,
+} from "./channelService";
 import { installRisingWaveReadReferences, uninstallRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { __testUnifiedChainTransition } from "../db/risingwave";
+import {
+  __testUnifiedChainTransition,
+  closeRisingWavePool,
+  getRisingWavePoolWithTarget,
+  RisingWaveOverloadedError,
+} from "../db/risingwave";
+import { __testRisingWaveReadTarget, currentRisingWaveReadTarget } from "../db/risingwaveReadTarget";
+import { getActiveShadowQueryMetadata, type ShadowQueryMetadata } from "../db/risingwaveShadowContext";
+import {
+  createTraceDbQueryTracer,
+  runWithTraceSpan,
+  setDefaultTraceTracer,
+} from "../tracing/semanticTrace";
 
 // Until 077's parent condition serves everywhere, the serving views still carry
 // threads below a parent the receiver can no longer see. The Activity read checks
 // those parents in Postgres after the RW read and, if any fail, reads again with
 // them excluded in SQL; the unread totals take their unread back out.
 
+const savedEnvUrl = process.env.RISINGWAVE_DATABASE_URL;
+const savedAlternateUrl = process.env.RISINGWAVE_ALTERNATE_DATABASE_URL;
+
+function selectAlternateReadTarget() {
+  process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-host:4566/dev";
+  __testRisingWaveReadTarget.set("alternate");
+}
+
+function resetReadTarget() {
+  __testRisingWaveReadTarget.reset();
+  if (savedEnvUrl === undefined) {
+    delete process.env.RISINGWAVE_DATABASE_URL;
+  } else {
+    process.env.RISINGWAVE_DATABASE_URL = savedEnvUrl;
+  }
+  if (savedAlternateUrl === undefined) {
+    delete process.env.RISINGWAVE_ALTERNATE_DATABASE_URL;
+  } else {
+    process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = savedAlternateUrl;
+  }
+}
+
 beforeEach(() => {
   uninstallRisingWaveReadReferences();
   __testUnifiedChainTransition.reset();
+  resetReadTarget();
 });
 
-afterEach(() => {
+afterEach(async () => {
   __testRisingWaveInbox.reset();
+  await closeRisingWavePool();
+  resetReadTarget();
+  setDefaultTraceTracer(null);
   installRisingWaveReadReferences();
 });
 
-type Call = { text: string; values: unknown[] };
+type Call = { pool?: unknown; text: string; values: unknown[]; shadowMeta?: ShadowQueryMetadata };
 
 function emptyServingPage(threadParentChannelIds: string[] | null) {
   return {
@@ -141,14 +186,18 @@ test("Activity totals: a badge with only visible thread parents is unchanged", a
   assert.deepEqual(totals.get(f.server.id), { totalUnreadCount: 7, activeUnreadCount: 7 });
 });
 
-test("Activity totals: readSeq per server comes from the same statement as the totals (badge contract §2)", async ({ seed }) => {
+test("Activity totals: readSeq per server comes from the same statement as the totals on both env (inline + narrow shadow override) and alternate (narrow 084)", async ({ seed }) => {
   const f = await fixture(seed);
   const other = await seed.server({ owner: f.user });
   const calls: Call[] = [];
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  setDefaultTraceTracer(tracer);
+
   __testRisingWaveInbox.set({
     getPool: () => ({} as never),
     query: (async (_pool: unknown, text: string, values?: unknown[]) => {
-      calls.push({ text, values: values ?? [] });
+      calls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
       return {
         result: {
           rows: [
@@ -163,13 +212,59 @@ test("Activity totals: readSeq per server comes from the same statement as the t
     }) as never,
   });
 
-  const totals = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }, { serverId: other.id }], f.user.id, { withReadSeq: true });
+  // 1. Default target === "env": primary runs inline SQL; shadow metadata carries narrow 084 override + shadow_correlation_id.
+  const reqSpan = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  const envTotals = await runWithTraceSpan(
+    reqSpan,
+    () =>
+      getActivityUnreadTotalsBatch([{ serverId: f.server.id }, { serverId: other.id }], f.user.id, {
+        withReadSeq: true,
+        traceQuery: createTraceDbQueryTracer("activity_unread_summary.loaded", { dbSystem: "risingwave" }),
+      }),
+    tracer,
+  );
+  reqSpan.end();
 
   assert.equal(calls.length, 1, "readSeq rides the totals round trip");
-  assert.match(calls[0].text, /MAX\(c\.last_applied_authority_seq\)/);
-  assert.match(calls[0].text, /FROM rw_user_channel_read_cursors_v2 c\s+JOIN rw_channels ch ON ch\.id = c\.channel_id/);
-  assert.deepEqual(totals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 41 }, "the read_seq row is not a total");
-  assert.deepEqual(totals.get(other.id), { totalUnreadCount: 1, activeUnreadCount: 1, readSeq: 0 }, "no cursor row: readSeq 0");
+  assert.doesNotMatch(calls[0]!.text, /rw_activity_thread_parents_v1|rw_user_server_read_seq_v1/);
+  assert.match(calls[0]!.text, /FROM rw_inbox_serving_v9 i[\s\S]*GROUP BY i\.server_id, i\.parent_channel_id/);
+  assert.match(calls[0]!.text, /FROM rw_user_channel_read_cursors_v2 c\s+JOIN rw_channels ch ON ch\.id = c\.channel_id/);
+  assert.equal(calls[0]!.shadowMeta?.primaryReadTarget, "env");
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "inline");
+  assert.equal(calls[0]!.shadowMeta?.shadowSqlVariant, "narrow");
+  assert.match(calls[0]!.shadowMeta?.shadowCorrelationId ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /FROM rw_activity_thread_parents_v1 p/);
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /r\.read_seq AS "readSeq"[\s\S]*FROM rw_user_server_read_seq_v1 r/);
+  assert.deepEqual(calls[0]!.shadowMeta?.shadowQueryOverride?.values, calls[0]!.values);
+  assert.deepEqual(envTotals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 41 }, "the read_seq row is not a total");
+  assert.deepEqual(envTotals.get(other.id), { totalUnreadCount: 1, activeUnreadCount: 1, readSeq: 0 }, "no cursor row: readSeq 0");
+
+  // Both db.query.finished (span event) and db.risingwave.activity_primary_read (standalone log event) carry the exact same shadow_correlation_id.
+  const recordedSpan = sink.getAllSpans()[0]!;
+  const dbEvent = recordedSpan.events.find((e) => e.name === "db.query.finished");
+  assert.equal(dbEvent?.attrs?.shadow_correlation_id, calls[0]!.shadowMeta?.shadowCorrelationId);
+  assert.equal(dbEvent?.attrs?.primary_sql_variant, "inline");
+  const primaryLogEvents = sink.getAllLogEvents().filter((e) => e.name === "db.risingwave.activity_primary_read");
+  assert.equal(primaryLogEvents.length, 1);
+  assert.equal(primaryLogEvents[0]!.attrs?.shadow_correlation_id, calls[0]!.shadowMeta?.shadowCorrelationId);
+  assert.equal(primaryLogEvents[0]!.attrs?.primary_sql_variant, "inline");
+  assert.equal(primaryLogEvents[0]!.attrs?.rw_read_target, "env");
+  assert.equal(primaryLogEvents[0]!.attrs?.primary_row_count, 4);
+
+  // 2. target === "alternate": primary runs narrow 084 SQL directly without shadowQueryOverride.
+  calls.length = 0;
+  selectAlternateReadTarget();
+  const altTotals = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }, { serverId: other.id }], f.user.id, { withReadSeq: true });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!.text, /FROM rw_activity_thread_parents_v1 p/);
+  assert.match(calls[0]!.text, /r\.read_seq AS "readSeq"[\s\S]*FROM rw_user_server_read_seq_v1 r/);
+  assert.doesNotMatch(calls[0]!.text, /rw_user_channel_read_cursors_v2/);
+  assert.equal(calls[0]!.shadowMeta?.primaryReadTarget, "alternate");
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "narrow");
+  assert.equal(calls[0]!.shadowMeta?.shadowSqlVariant, "narrow");
+  assert.equal(calls[0]!.shadowMeta?.shadowQueryOverride, undefined);
+  assert.deepEqual(altTotals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 41 });
+  assert.deepEqual(altTotals.get(other.id), { totalUnreadCount: 1, activeUnreadCount: 1, readSeq: 0 });
 });
 
 test("Activity totals: without withReadSeq (the server-list summary) the statement has no readSeq arm", async ({ seed }) => {
@@ -178,16 +273,322 @@ test("Activity totals: without withReadSeq (the server-list summary) the stateme
   __testRisingWaveInbox.set({
     getPool: () => ({} as never),
     query: (async (_pool: unknown, text: string, values?: unknown[]) => {
-      calls.push({ text, values: values ?? [] });
+      calls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
       return { result: { rows: [{ arm: "total", serverId: f.server.id, parentChannelId: null, unreadCount: 4, readSeq: null }] } };
     }) as never,
   });
 
-  const totals = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id);
-
+  // On "env": inline parent arm, no read_seq arm; shadow override carries narrow parent arm, no read_seq arm.
+  const envTotals = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id);
   assert.equal(calls.length, 1);
-  assert.doesNotMatch(calls[0].text, /rw_user_channel_read_cursors_v2/, "the summary does not pay the per-cursor-row arm");
-  assert.deepEqual(totals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4 }, "no readSeq field without the option");
+  assert.match(calls[0]!.text, /FROM rw_inbox_serving_v9 i/);
+  assert.doesNotMatch(calls[0]!.text, /rw_user_server_read_seq_v1|rw_user_channel_read_cursors_v2/, "the summary does not pay the read_seq arm");
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /FROM rw_activity_thread_parents_v1 p/);
+  assert.doesNotMatch(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /rw_user_server_read_seq_v1|rw_user_channel_read_cursors_v2/);
+  assert.deepEqual(envTotals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4 }, "no readSeq field without the option");
+
+  // On "alternate": primary uses narrow parent arm, no read_seq arm.
+  calls.length = 0;
+  selectAlternateReadTarget();
+  const altTotals = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!.text, /FROM rw_activity_thread_parents_v1 p/);
+  assert.doesNotMatch(calls[0]!.text, /rw_user_server_read_seq_v1|rw_user_channel_read_cursors_v2/);
+  assert.deepEqual(altTotals.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4 });
+});
+
+test("Activity totals: env bypasses 084 unconditionally while alternate falls back on missing 084 MVs for 60s (preserving shadowCorrelationId and emitting fallback events even on fallback failure) and never retries non-SQLSTATE/timeout/overload errors", async ({ seed }) => {
+  const f = await fixture(seed);
+  let clock = 10_000_000;
+  const builtViews = new Set<string>();
+  const calls: Call[] = [];
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  setDefaultTraceTracer(tracer);
+  const rwNotFound = (relation: string) =>
+    Object.assign(new Error(`Catalog error: table or source not found: ${relation}`), { code: "42704" });
+
+  __testRisingWaveInbox.set({
+    getPool: () => ({} as never),
+    now: () => clock,
+    query: (async (_pool: unknown, text: string, values?: unknown[]) => {
+      calls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
+      for (const view of [ACTIVITY_THREAD_PARENTS_VIEW, USER_SERVER_READ_SEQ_VIEW]) {
+        if (new RegExp(`\\b${view}\\b`).test(text) && !builtViews.has(view)) {
+          throw rwNotFound(view);
+        }
+      }
+      return {
+        result: {
+          rows: [
+            { arm: "total", serverId: f.server.id, parentChannelId: null, unreadCount: 6, readSeq: null },
+            { arm: "parent", serverId: f.server.id, parentChannelId: f.privateLeft.id, unreadCount: 2, readSeq: null },
+            { arm: "read_seq", serverId: f.server.id, parentChannelId: null, unreadCount: null, readSeq: "77" },
+          ],
+        },
+      };
+    }) as never,
+  });
+
+  // 0. On "env" (Prod Cloud without 084): succeeds in ONE round-trip without probing 084 MVs.
+  const onEnv = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true });
+  assert.deepEqual(onEnv.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 77 });
+  assert.equal(calls.length, 1, "env never probes 084 views on primary");
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "inline");
+  assert.equal(calls[0]!.shadowMeta?.shadowSqlVariant, "narrow");
+  calls.length = 0;
+
+  // 1. Switch to "alternate" while neither 084 MV is built (e.g. staging standby): falls back to inline parent + inline read_seq,
+  // preserving ONE shadowCorrelationId across all 3 attempts and emitting fallback trace + log events.
+  selectAlternateReadTarget();
+  const fallbackSpan = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  const first = await runWithTraceSpan(
+    fallbackSpan,
+    () => getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true }),
+    tracer,
+  );
+  fallbackSpan.end();
+  assert.deepEqual(first.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 77 });
+  assert.equal(calls.length, 3, "tries narrow parent, then narrow read_seq, then succeeds on inline fallback");
+  assert.match(calls[2]!.text, /FROM rw_inbox_serving_v9 i[\s\S]*GROUP BY i\.server_id, i\.parent_channel_id/);
+  assert.match(calls[2]!.text, /FROM rw_user_channel_read_cursors_v2 c\s+JOIN rw_channels ch ON ch\.id = c\.channel_id/);
+  assert.equal(calls[2]!.shadowMeta?.primarySqlVariant, "fallback");
+  const hoistedCorrId = calls[0]!.shadowMeta?.shadowCorrelationId;
+  assert.ok(hoistedCorrId);
+  assert.equal(calls[1]!.shadowMeta?.shadowCorrelationId, hoistedCorrId, "same shadowCorrelationId preserved across retry 1");
+  assert.equal(calls[2]!.shadowMeta?.shadowCorrelationId, hoistedCorrId, "same shadowCorrelationId preserved across retry 2");
+
+  const spanFallbackEvents = sink.getAllSpans()[0]!.events.filter((e) => e.name === "inbox.rw.activity_narrow_view_fallback");
+  assert.equal(spanFallbackEvents.length, 1);
+  assert.equal(spanFallbackEvents[0]!.attrs?.missing_views, `${ACTIVITY_THREAD_PARENTS_VIEW},${USER_SERVER_READ_SEQ_VIEW}`);
+  assert.equal(spanFallbackEvents[0]!.attrs?.fallback_outcome, "success");
+  assert.equal(spanFallbackEvents[0]!.attrs?.shadow_correlation_id, hoistedCorrId);
+
+  const logFallbackEvents = sink.getAllLogEvents().filter((e) => e.name === "db.risingwave.activity_narrow_view_fallback");
+  assert.equal(logFallbackEvents.length, 1);
+  assert.equal(logFallbackEvents[0]!.attrs?.missing_views, `${ACTIVITY_THREAD_PARENTS_VIEW},${USER_SERVER_READ_SEQ_VIEW}`);
+  assert.equal(logFallbackEvents[0]!.attrs?.rw_read_target, "alternate");
+  assert.equal(logFallbackEvents[0]!.attrs?.fallback_outcome, "success");
+  assert.equal(logFallbackEvents[0]!.attrs?.shadow_correlation_id, hoistedCorrId);
+
+  // 2. Within the 60s memo window on "alternate": straight to inline arms in one round-trip ("fallback"), no duplicate fallback event.
+  calls.length = 0;
+  clock += 30_000;
+  await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true });
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(calls[0]!.text, /rw_activity_thread_parents_v1|rw_user_server_read_seq_v1/);
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "fallback");
+  assert.equal(
+    sink.getAllLogEvents().filter((e) => e.name === "db.risingwave.activity_narrow_view_fallback").length,
+    1,
+    "remembered fallback within 60s does not re-emit fallback transition events",
+  );
+
+  // 3. Once both MVs are built and the 60s memo expires on "alternate": returns to the narrow MVs in one round-trip ("narrow").
+  builtViews.add(ACTIVITY_THREAD_PARENTS_VIEW);
+  builtViews.add(USER_SERVER_READ_SEQ_VIEW);
+  calls.length = 0;
+  clock += 30_001;
+  await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!.text, /FROM rw_activity_thread_parents_v1 p/);
+  assert.match(calls[0]!.text, /FROM rw_user_server_read_seq_v1 r/);
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "narrow");
+
+  // 4. Instant rollback to "env" even when 084 does not exist on "env": 1 round-trip, 0 errors.
+  builtViews.clear();
+  __testRisingWaveReadTarget.set("env");
+  calls.length = 0;
+  const rolledBack = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true });
+  assert.deepEqual(rolledBack.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 77 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "inline");
+  assert.equal(calls[0]!.shadowMeta?.shadowSqlVariant, "narrow");
+
+  // 5. Errors mentioning a narrow view name + "not found" WITHOUT SQLSTATE in {"42P01", "42704"}
+  // (e.g. code === undefined or code === "XX000" during RW recovery) must NEVER trigger fallback or poison the 60s memo.
+  selectAlternateReadTarget();
+  clock += 60_001;
+  for (const recoveryErr of [
+    new Error(`table or source not found: ${ACTIVITY_THREAD_PARENTS_VIEW}`),
+    Object.assign(new Error(`recovery actor not found while reading ${ACTIVITY_THREAD_PARENTS_VIEW}`), { code: "XX000" }),
+  ]) {
+    const recoveryCalls: Call[] = [];
+    __testRisingWaveInbox.set({
+      query: (async (_pool: unknown, text: string, values?: unknown[]) => {
+        recoveryCalls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
+        throw recoveryErr;
+      }) as never,
+    });
+    await assert.rejects(
+      getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true }),
+      (err: unknown) => err === recoveryErr || (err as { cause?: unknown })?.cause === recoveryErr,
+    );
+    assert.equal(recoveryCalls.length, 1, "must not retry on non-42P01/42704 error");
+    assert.match(recoveryCalls[0]!.text, /FROM rw_activity_thread_parents_v1 p/, "memo was not poisoned by prior error");
+  }
+
+  // 6. If 42P01/42704 triggers a fallback transition and the fallback retry itself errors (e.g. 57014 timeout),
+  // db.risingwave.activity_narrow_view_fallback is STILL emitted with fallback_outcome="error" and matching shadow_correlation_id.
+  const failRetryCalls: Call[] = [];
+  __testRisingWaveInbox.set({
+    query: (async (_pool: unknown, text: string, values?: unknown[]) => {
+      failRetryCalls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
+      if (new RegExp(`\\b${ACTIVITY_THREAD_PARENTS_VIEW}\\b`).test(text)) {
+        throw Object.assign(new Error(`relation "${ACTIVITY_THREAD_PARENTS_VIEW}" does not exist`), { code: "42P01" });
+      }
+      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    }) as never,
+  });
+  await assert.rejects(
+    getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true }),
+    /statement timeout/,
+  );
+  assert.equal(failRetryCalls.length, 2, "narrow attempt hit 42P01, fallback attempt hit 57014 and stopped");
+  const failedRetryCorrId = failRetryCalls[0]!.shadowMeta?.shadowCorrelationId;
+  assert.ok(failedRetryCorrId);
+  assert.equal(failRetryCalls[1]!.shadowMeta?.shadowCorrelationId, failedRetryCorrId);
+  const errFallbackLog = sink
+    .getAllLogEvents()
+    .find((e) => e.name === "db.risingwave.activity_narrow_view_fallback" && e.attrs?.shadow_correlation_id === failedRetryCorrId);
+  assert.ok(errFallbackLog, "fallback transition event is preserved even when the fallback query fails");
+  assert.equal(errFallbackLog.attrs?.missing_views, ACTIVITY_THREAD_PARENTS_VIEW);
+  assert.equal(errFallbackLog.attrs?.fallback_outcome, "error");
+  const errPrimaryLog = sink
+    .getAllLogEvents()
+    .find((e) => e.name === "db.risingwave.activity_primary_read" && e.attrs?.shadow_correlation_id === failedRetryCorrId);
+  assert.ok(errPrimaryLog);
+  assert.equal(errPrimaryLog.attrs?.outcome, "error");
+  assert.equal(errPrimaryLog.attrs?.primary_sql_variant, "fallback");
+
+  // 7. Statement timeouts (57014) and overload errors on "alternate" must never trigger a retry.
+  clock += 60_001;
+  let attempts = 0;
+  __testRisingWaveInbox.set({
+    query: (async () => {
+      attempts += 1;
+      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    }) as never,
+  });
+  await assert.rejects(
+    getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true }),
+    /statement timeout/,
+  );
+  assert.equal(attempts, 1);
+
+  attempts = 0;
+  __testRisingWaveInbox.set({
+    query: (async () => {
+      attempts += 1;
+      throw new RisingWaveOverloadedError(new Error("pool timeout"));
+    }) as never,
+  });
+  await assert.rejects(
+    getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, { withReadSeq: true }),
+    RisingWaveOverloadedError,
+  );
+  assert.equal(attempts, 1);
+});
+
+test("Activity totals: atomic { pool, target } selection pins target across mid-flight flips so an env pool read never runs 084 SQL or poisons alternate:*", async ({ seed }) => {
+  const f = await fixture(seed);
+  process.env.RISINGWAVE_DATABASE_URL = "postgres://env-cloud-host:4566/dev";
+  process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = "postgres://alternate-selfhosted-host:4566/dev";
+  __testRisingWaveReadTarget.set("env");
+
+  const { pool: envPool, target: initialEnvTarget } = getRisingWavePoolWithTarget();
+  assert.ok(envPool);
+  assert.equal(initialEnvTarget, "env");
+  __testRisingWaveReadTarget.set("alternate");
+  const { pool: alternatePool, target: initialAltTarget } = getRisingWavePoolWithTarget();
+  assert.ok(alternatePool);
+  assert.equal(initialAltTarget, "alternate");
+  assert.notEqual(envPool, alternatePool);
+
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const calls: Call[] = [];
+
+  // Do NOT mock getPool: let getActivityUnreadTotalsBatch call the real getRisingWavePoolWithTarget().
+  // Simulate Cloud ("env") missing 084 views (42P01) while self-hosted ("alternate") has them built.
+  __testRisingWaveInbox.set({
+    query: (async (pool: unknown, text: string, values?: unknown[]) => {
+      calls.push({ pool, text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
+      const connStr = (pool as { options?: { connectionString?: string } } | null)?.options?.connectionString ?? "";
+      if (connStr.includes("env-cloud-host") && /rw_activity_thread_parents_v1|rw_user_server_read_seq_v1/.test(text)) {
+        throw Object.assign(new Error('relation "rw_activity_thread_parents_v1" does not exist'), { code: "42P01" });
+      }
+      return {
+        result: {
+          rows: [
+            { arm: "total", serverId: f.server.id, parentChannelId: null, unreadCount: 5, readSeq: null },
+            { arm: "read_seq", serverId: f.server.id, parentChannelId: null, unreadCount: null, readSeq: "88" },
+          ],
+        },
+      };
+    }) as never,
+  });
+
+  // 1. Start on "env", then flip currentRisingWaveReadTarget() -> "alternate" across an await
+  // BEFORE work() builds/executes the query. Because { pool, target } was selected atomically,
+  // the read on activeEnvPool MUST stay on inline SQL, pin primaryReadTarget="env", and NEVER poison alternate:*.
+  __testRisingWaveReadTarget.set("env");
+  const activeEnvPool = getRisingWavePoolWithTarget().pool;
+  assert.ok(activeEnvPool);
+  assert.notEqual(activeEnvPool, envPool, "switching back creates a fresh env pool after retiring the previous one");
+  const envRead = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, {
+    withReadSeq: true,
+    traceQuery: async (_name, work) => {
+      await Promise.resolve();
+      __testRisingWaveReadTarget.set("alternate");
+      assert.equal(currentRisingWaveReadTarget(), "alternate");
+      return work();
+    },
+  });
+  assert.deepEqual(envRead.get(f.server.id), { totalUnreadCount: 5, activeUnreadCount: 5, readSeq: 88 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.pool, activeEnvPool);
+  assert.doesNotMatch(calls[0]!.text, /rw_activity_thread_parents_v1|rw_user_server_read_seq_v1/);
+  assert.equal(calls[0]!.shadowMeta?.primaryReadTarget, "env");
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "inline");
+  assert.equal(calls[0]!.shadowMeta?.shadowSqlVariant, "narrow");
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /FROM rw_activity_thread_parents_v1 p/);
+
+  // 2. Subsequent read on "alternate" uses activeAltPool and runs narrow 084 SQL on the first try
+  // (proving alternate:* was NOT falsely poisoned as missing). Also flip back to "env" across an await
+  // mid-flight to verify the reverse direction stays pinned to "alternate".
+  calls.length = 0;
+  const activeAltPool = getRisingWavePoolWithTarget().pool;
+  assert.ok(activeAltPool);
+  assert.notEqual(activeAltPool, alternatePool);
+  const altRead = await getActivityUnreadTotalsBatch([{ serverId: f.server.id }], f.user.id, {
+    withReadSeq: true,
+    traceQuery: async (_name, work) => {
+      await Promise.resolve();
+      __testRisingWaveReadTarget.set("env");
+      assert.equal(currentRisingWaveReadTarget(), "env");
+      return work();
+    },
+  });
+  assert.deepEqual(altRead.get(f.server.id), { totalUnreadCount: 5, activeUnreadCount: 5, readSeq: 88 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.pool, activeAltPool);
+  assert.match(calls[0]!.text, /FROM rw_activity_thread_parents_v1 p/);
+  assert.match(calls[0]!.text, /FROM rw_user_server_read_seq_v1 r/);
+  assert.equal(calls[0]!.shadowMeta?.primaryReadTarget, "alternate");
+  assert.equal(calls[0]!.shadowMeta?.primarySqlVariant, "narrow");
+  assert.equal(calls[0]!.shadowMeta?.shadowQueryOverride, undefined);
+
+  const primaryLogs = sink.getAllLogEvents().filter((e) => e.name === "db.risingwave.activity_primary_read");
+  assert.equal(primaryLogs.length, 2);
+  assert.equal(primaryLogs[0]!.attrs?.rw_read_target, "env");
+  assert.equal(primaryLogs[0]!.attrs?.primary_sql_variant, "inline");
+  assert.equal(primaryLogs[1]!.attrs?.rw_read_target, "alternate");
+  assert.equal(primaryLogs[1]!.attrs?.primary_sql_variant, "narrow");
+  assert.equal(
+    sink.getAllLogEvents().filter((e) => e.name === "db.risingwave.activity_narrow_view_fallback").length,
+    0,
+  );
 });
 
 test("Activity totals: with a trigger, the same statement reads whether its snapshot counts the message (badge)", async ({ seed }) => {
@@ -199,7 +600,7 @@ test("Activity totals: with a trigger, the same statement reads whether its snap
   __testRisingWaveInbox.set({
     getPool: () => ({} as never),
     query: (async (_pool: unknown, text: string, values?: unknown[]) => {
-      calls.push({ text, values: values ?? [] });
+      calls.push({ text, values: values ?? [], shadowMeta: getActiveShadowQueryMetadata() });
       return {
         result: {
           rows: [
@@ -223,9 +624,15 @@ test("Activity totals: with a trigger, the same statement reads whether its snap
   ];
   const behind = await read();
   assert.equal(calls.length, 1, "one statement: the trigger rides the totals round trip");
-  assert.match(calls[0].text, /'trigger_latest' AS "arm"[\s\S]*FROM rw_target_latest_v4 tl\s+WHERE tl\.target_id = \$3/);
-  assert.match(calls[0].text, /'trigger_row' AS "arm"[\s\S]*AND i\.server_id = \$4\s+AND COALESCE\(i\.thread_channel_id, i\.channel_id\) = \$3\s+AND \(i\.kind IN/);
-  assert.deepEqual(calls[0].values.slice(2), [target, f.server.id]);
+  assert.match(calls[0]!.text, /t\.server_id IN \(\$2, \$3\)/);
+  assert.match(calls[0]!.text, /i\.server_id IN \(\$2, \$3\)/);
+  assert.match(calls[0]!.text, /ch\.server_id IN \(\$2, \$3\)/);
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /p\.server_id IN \(\$2, \$3\)/);
+  assert.match(calls[0]!.shadowMeta?.shadowQueryOverride?.text ?? "", /r\.server_id IN \(\$2, \$3\)/);
+  assert.match(calls[0]!.text, /'trigger_latest' AS "arm"[\s\S]*FROM rw_target_latest_v4 tl\s+WHERE tl\.target_id = \$4/);
+  assert.match(calls[0]!.text, /'trigger_row' AS "arm"[\s\S]*AND i\.server_id = \$5\s+AND COALESCE\(i\.thread_channel_id, i\.channel_id\) = \$4\s+AND \(i\.kind IN/);
+  assert.deepEqual(calls[0]!.values, [f.user.id, f.server.id, other.id, target, f.server.id]);
+  assert.deepEqual(calls[0]!.shadowMeta?.shadowQueryOverride?.values, calls[0]!.values);
   assert.deepEqual(behind.get(f.server.id), { totalUnreadCount: 4, activeUnreadCount: 4, readSeq: 41, trigger: { targetLatestSeq: 99, rowLastReadSeq: 95, rowExcluded: false } }, "trigger rows are neither totals nor readSeq");
   assert.deepEqual(behind.get(other.id), { totalUnreadCount: 1, activeUnreadCount: 1, readSeq: 0 }, "only the trigger's server reports it");
 

@@ -9,9 +9,9 @@ import { resolveRaftHome } from "../../state/raftHome";
 import {
   CanonicalFetchTransportError,
   credentialFreeDiagnosticUrl,
-  fetchWithCanonicalProxy,
   type FetchTransportCauseClass,
 } from "../../proxy";
+import { AgentManifestPolicyError, fetchAppHost } from "./manifestRoute";
 import { buildAgentCallbackHandoffUrl, type IntegrationLoginResponse, type RegisteredIntegrationService } from "./_format";
 import type { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { agentHandoffProtocol, establishAgentSession, verifyCachedAgentSession, type AgentHandoffBinding } from "./agentHandoffDirect";
@@ -372,12 +372,16 @@ export async function consumeAgentLoginHandoff(input: {
 
   let response: Response;
   try {
-    response = await fetchWithCanonicalProxy(callbackUrl, {
+    // On an origin a private-network grant names: its address rule, pinned (manifestRoute.ts).
+    response = await fetchAppHost(callbackUrl, {
       method: "GET",
       redirect: "manual",
       headers: { accept: "text/html,application/json" },
-    }, env);
+    }, env, input.service);
   } catch (cause) {
+    if (cause instanceof AgentManifestPolicyError) {
+      throw cliError(undefined, cause.message, { cause, retryable: false, ...(cause.nextAction ? { suggestedNextAction: cause.nextAction } : {}) });
+    }
     if (cause instanceof CanonicalFetchTransportError) {
       throw sessionHandoffError({
         service: input.service,
@@ -413,6 +417,8 @@ export async function consumeAgentLoginHandoff(input: {
     });
   }
   const callbackCookies = sessionCookiesFromSetCookie(response.headers, parsedCallbackUrl);
+  // Only the headers matter: drop the body so its connection (a pinned one on a granted origin) is done.
+  await response.body?.cancel().catch(() => {});
   if (freshCookies(callbackCookies).length === 0) {
     throw cliError(
       undefined,

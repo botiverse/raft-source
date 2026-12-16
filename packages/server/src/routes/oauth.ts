@@ -2754,7 +2754,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
       : requestedDelivery;
     // #proj-apps:#88: and only where the agent's CLI lists them.
     const inboxDeliveryUnavailable = decidedDelivery === "inbox"
-      ? await inboxOnlyDeliveryUnavailable(token.serverId, token.agentId, token.clientKey, object.objectRef)
+      ? await inboxOnlyDeliveryUnavailable(token.agentId, token.clientKey, object.objectRef)
       : null;
     const delivery = inboxDeliveryUnavailable ? "wake" : decidedDelivery;
     const relatedChannelId = object.conversation

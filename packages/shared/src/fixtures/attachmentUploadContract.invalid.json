@@ -54,6 +54,24 @@
         "message": "A 403 code must not be accepted by the 404 schema.",
         "retryable": false
       }
+    },
+    {
+      "operation": "reuse",
+      "status": 422,
+      "body": {
+        "code": "sticker_too_big",
+        "message": "An unknown sticker code must not be accepted.",
+        "retryable": false
+      }
+    },
+    {
+      "operation": "reuse",
+      "status": 404,
+      "body": {
+        "code": "UPLOAD_FORBIDDEN",
+        "message": "A 403 code must not be accepted by the 404 schema.",
+        "retryable": false
+      }
     }
   ]
 }

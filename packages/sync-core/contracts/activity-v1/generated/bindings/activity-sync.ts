@@ -9,7 +9,7 @@
 /** Identity of the retained library contract and binding fixtures. */
 export const ACTIVITY_SYNC_CONTRACT = "raft.activity-sync" as const;
 /** Contract revision from revisions.json; this metadata does not enable a serving endpoint. */
-export const ACTIVITY_SYNC_CONTRACT_REVISION = 3 as const;
+export const ACTIVITY_SYNC_CONTRACT_REVISION = 4 as const;
 
 export type OpaqueId = string;
 
@@ -522,6 +522,18 @@ export interface V1NotFoundResponse {
 export interface V1PreconditionFailedResponse {
   readonly statusCode: 412;
   readonly body: V1DoneConflictBody;
+}
+
+export interface V1ReadMutationBusyBody {
+  readonly error: string;
+  readonly code: "read_mutation_busy";
+  readonly errorCode: "read_mutation_busy";
+  readonly retryAfterSeconds: number;
+}
+
+export interface V1TooManyRequestsResponse {
+  readonly statusCode: 429;
+  readonly body: V1ReadMutationBusyBody;
 }
 
 export interface V1UnauthorizedResponse {

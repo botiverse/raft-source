@@ -1,0 +1,415 @@
+{
+  "formatVersion": 1,
+  "id": "joint_row_keeps_live_unread_until_answer_carries_message_id",
+  "rule": "joint_live",
+  "title": "A joint row places a live message by id, then by createdAt (never by seq), keeps its unread until an answer carries that message by id, and keeps a read here until an answer has it or a newer message; past the 90 s bound the answer is taken",
+  "why": "The position rule does not take a joint conversation's live messages: their seqs are in another server's space than the row's, so no seq is comparable between a joint row's live messages and its served row (Tenny 9959d843, Lagoon: the socket's seq and the stored one are two sequences). Where a live message goes is decided by id, then by the server-stored createdAt of the message and of the row's latest message (a channel or DM's lastMessageAt, a thread's lastActivityAt), never by a client clock: the same id is a duplicate, dropped (step 3, its seq comparing past the row's); a different id strictly after the row's latest message is applied, the predicate deciding the count (steps 1, 8, and 12, whose seq compares below the served one); the same time or older, or either time missing, is not patched: the row is re-read and the answer decides (steps 4, 6, 7). createdAt is the transaction's start, so near-simultaneous messages can arrive older: re-read, which is fine (Ray). The row is patched in place, and the list read the message asks for usually comes back before the read model has the message; its served seq cannot say so. Before this rule, that answer's count replaced the live one: unread, then read, then unread again (artin, #raft-architecture:#67). Only the message id says the answer has the live message (steps 2, 5). A read here is held the same way (AndyLok ac9589e7): a joint row has no read-state seq to hold the read by, so it is held by the message read: an answer at it without the read, or at an older message by time, shows read (steps 15, 16); an answer read there (17) or at a newer message by time (20) ends the hold. JOINT_LIVE_KEEP_MS (90 s) is the fallback bound on both holds (steps 10, 24), so a row whose answers never catch up is not kept forever (Tenny 52bcc443).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityJointRow.ts (placeJointLive, reduceActivityJointRow, jointAnswerKeepsLive)",
+      "packages/web/src/store/inboxJointLiveKeep.ts (placeJointLiveMessage, applyJointOpenReadHolds), inboxStore.ts (receiveChannelMessage / receiveThreadReply placement, preserveNewerChannelActivity, preserveNewerThreadActivity, clearReadForChannel), inboxRowPosition.ts (joint rows by the list's keeps)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "700",
+      "mentionOnly": false,
+      "messageId": "m-700",
+      "messageAt": "2026-12-10T08:00:00.000Z"
+    }
+  },
+  "steps": [
+    {
+      "act": "liveMessage",
+      "seq": "701",
+      "messageId": "m-701",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "701",
+        "mentionOnly": false,
+        "messageId": "m-700",
+        "messageAt": "2026-12-10T08:00:00.000Z"
+      }
+    },
+    {
+      "act": "liveMessage",
+      "seq": "9001",
+      "messageId": "m-701",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "liveMessage",
+      "seq": "702",
+      "messageId": "m-699",
+      "createdAt": "2026-12-10T08:00:00.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 2,
+        "hasMention": false,
+        "position": "701",
+        "mentionOnly": false,
+        "messageId": "m-701",
+        "messageAt": "2026-12-10T08:00:01.000Z"
+      }
+    },
+    {
+      "act": "liveMessage",
+      "seq": "702",
+      "messageId": "m-701b",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "liveMessage",
+      "seq": "702",
+      "messageId": "m-701c",
+      "createdAt": null,
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "liveMessage",
+      "seq": "702",
+      "messageId": "m-702",
+      "createdAt": "2026-12-10T08:00:02.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "wait",
+      "ms": 90001
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 2,
+        "hasMention": false,
+        "position": "701",
+        "mentionOnly": false,
+        "messageId": "m-701",
+        "messageAt": "2026-12-10T08:00:01.000Z"
+      }
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "9050",
+        "mentionOnly": false,
+        "messageId": "m-703",
+        "messageAt": "2026-12-10T08:00:03.000Z"
+      }
+    },
+    {
+      "act": "liveMessage",
+      "seq": "704",
+      "messageId": "m-704",
+      "createdAt": "2026-12-10T08:00:04.000Z",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9051",
+        "mentionOnly": false,
+        "messageId": "m-704",
+        "messageAt": "2026-12-10T08:00:04.000Z"
+      }
+    },
+    {
+      "act": "localRead",
+      "seq": "704",
+      "messageId": "m-704"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9051",
+        "mentionOnly": false,
+        "messageId": "m-704",
+        "messageAt": "2026-12-10T08:00:04.000Z"
+      }
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9050",
+        "mentionOnly": false,
+        "messageId": "m-703",
+        "messageAt": "2026-12-10T08:00:03.000Z"
+      }
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "9051",
+        "mentionOnly": false,
+        "messageId": "m-704",
+        "messageAt": "2026-12-10T08:00:04.000Z"
+      }
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9051",
+        "mentionOnly": false,
+        "messageId": "m-704",
+        "messageAt": "2026-12-10T08:00:04.000Z"
+      }
+    },
+    {
+      "act": "localRead",
+      "seq": "9051",
+      "messageId": "m-704"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9052",
+        "mentionOnly": false,
+        "messageId": "m-705",
+        "messageAt": "2026-12-10T08:00:05.000Z"
+      }
+    },
+    {
+      "act": "localRead",
+      "seq": "9052",
+      "messageId": "m-705"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9052",
+        "mentionOnly": false,
+        "messageId": "m-705",
+        "messageAt": "2026-12-10T08:00:05.000Z"
+      }
+    },
+    {
+      "act": "wait",
+      "ms": 90001
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "9052",
+        "mentionOnly": false,
+        "messageId": "m-705",
+        "messageAt": "2026-12-10T08:00:05.000Z"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-701",
+        "position": "701",
+        "messageAt": "2026-12-10T08:00:01.000Z"
+      },
+      "reread": false
+    },
+    {
+      "afterStep": 2,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-701",
+        "position": "701"
+      }
+    },
+    {
+      "afterStep": 3,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-701",
+        "position": "701"
+      },
+      "reread": false
+    },
+    {
+      "afterStep": 4,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-701",
+        "position": "701"
+      },
+      "reread": true
+    },
+    {
+      "afterStep": 5,
+      "row": {
+        "unreadCount": 2,
+        "messageId": "m-701",
+        "position": "701"
+      }
+    },
+    {
+      "afterStep": 6,
+      "row": {
+        "unreadCount": 2,
+        "messageId": "m-701"
+      }
+    },
+    {
+      "afterStep": 7,
+      "row": {
+        "unreadCount": 2,
+        "messageId": "m-701"
+      }
+    },
+    {
+      "afterStep": 8,
+      "row": {
+        "unreadCount": 3,
+        "messageId": "m-702",
+        "position": "702",
+        "messageAt": "2026-12-10T08:00:02.000Z"
+      }
+    },
+    {
+      "afterStep": 10,
+      "row": {
+        "unreadCount": 2,
+        "messageId": "m-701",
+        "position": "701"
+      }
+    },
+    {
+      "afterStep": 11,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-703",
+        "position": "9050"
+      }
+    },
+    {
+      "afterStep": 12,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-704",
+        "position": "704",
+        "messageAt": "2026-12-10T08:00:04.000Z"
+      }
+    },
+    {
+      "afterStep": 13,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-704",
+        "position": "9051"
+      }
+    },
+    {
+      "afterStep": 14,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-704"
+      }
+    },
+    {
+      "afterStep": 15,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-704",
+        "position": "9051"
+      }
+    },
+    {
+      "afterStep": 16,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-703",
+        "position": "9050"
+      }
+    },
+    {
+      "afterStep": 17,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-704",
+        "position": "9051"
+      }
+    },
+    {
+      "afterStep": 18,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-704",
+        "position": "9051"
+      }
+    },
+    {
+      "afterStep": 19,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-704"
+      }
+    },
+    {
+      "afterStep": 20,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-705",
+        "position": "9052"
+      }
+    },
+    {
+      "afterStep": 21,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-705"
+      }
+    },
+    {
+      "afterStep": 22,
+      "row": {
+        "unreadCount": 0,
+        "messageId": "m-705"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 1,
+      "messageId": "m-705",
+      "position": "9052"
+    },
+    "reread": true
+  }
+}

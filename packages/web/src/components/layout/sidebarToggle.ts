@@ -1,4 +1,5 @@
 import { useUIStore } from "../../store/uiStore";
+import { shellRouteLayout } from "./shellRouteLayout";
 
 // The desktop sidebar's collapse control (on the rail) and the column it
 // controls (MainLayout's AppShellSidebarSlot) are in different components; the
@@ -51,4 +52,21 @@ export function setSidebarSlotHiddenKeepingFocus(column: SidebarSlotColumn, hidd
     }
   }
   setSidebarSlotHidden(column, hidden);
+}
+
+/**
+ * A rail click whose page shows a collapsed column (the chat sidebar, Activity's list, the Settings list) brings the
+ * column back, as the rail's Expand Sidebar would (#proj-mobile:#630, artin: someone tapping Activity beside the
+ * conversation they are reading wants Activity's list, not to lose the conversation). `targetPath` is the page the
+ * click shows: the page you are on when you click its own tab, else the tab's place. Returns whether a column came
+ * back; then a click on the page you are on keeps its address (useRailMode).
+ */
+export function expandCollapsedColumnForRailClick(targetPath: string, pathBase: string, { isDesktop, guest }: {
+  isDesktop: boolean;
+  guest: boolean;
+}): boolean {
+  const { sidebarCollapsible, collapseColumn } = shellRouteLayout(targetPath, pathBase, { isDesktop, searchSlotOpen: false, guest });
+  if (!sidebarCollapsible || !isSidebarSlotHidden(collapseColumn)) return false;
+  setSidebarSlotHidden(collapseColumn, false);
+  return true;
 }

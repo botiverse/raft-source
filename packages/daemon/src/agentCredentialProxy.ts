@@ -137,6 +137,10 @@ type ProxyRegistration = {
    * path runs for such a launch: no local hold, no preflight.
    */
   getExactSeenSeqs?: AgentProxyInboxCoordinator["getExactSeenSeqs"];
+  /** For a launch with no coordinator (the OAR host): current model context id for `X-Agent-Context-Id` (#proj-raft-computer:#204). */
+  getContextId?: AgentProxyInboxCoordinator["getContextId"];
+  /** For a launch with no coordinator (the OAR host): task-write unread checks and visible-read ledger (#proj-raft-computer:#206), gated live by `oar_task_write_freshness_v0`. */
+  taskWriteFreshness?: AgentProxyTaskWriteFreshness;
   /** Phase 1 typed app Inbox store (Computer-local). Optional for legacy tests. */
   appInbox?: AgentAppInboxStore;
   tracer: Tracer;
@@ -313,7 +317,8 @@ export type AgentProxyInboxCoordinator = {
    * A held task write's context reached the model: the Server's
    * `seenUpToSeq` covers `target` for that same write's rerun only
    * (`writeKey`, agentTaskWriteKey), never for another write, a send or
-   * delivery (agentVisibleDeliveryLedger recordHeldWriteSpan).
+   * delivery (agentVisibleDeliveryLedger recordHeldWriteSpan). Kept as a held
+   * send's draft is: ten minutes, across a change of model context.
    */
   recordHeldWriteSpan?(input: { target: string; writeKey: string; seenUpToSeq: number }): void;
   /**
@@ -334,7 +339,7 @@ export type AgentProxyInboxCoordinator = {
    * response. Off or absent: every held row counts as seen, as before.
    */
   heldCutPreviewUnseen?(): boolean;
-  /** What a hold of this same write booked, in the model's current context (recordHeldWriteSpan). */
+  /** What a hold of this same write booked in the last ten minutes, in whatever model context (recordHeldWriteSpan). */
   getHeldWriteSpan?(input: { target: string; writeKey: string }): number | undefined;
   /**
    * The thread under `parentTarget` the model saw message `messageId` in,
@@ -359,6 +364,44 @@ export type AgentProxyInboxCoordinator = {
   recordProxyFailure?(input: AgentProxyFailure): void;
   recordTransportNormalizedError?(input: AgentProxyTransportNormalizedError): void;
 };
+
+/**
+ * OAR host task-write unread checks and visible-read ledger (#proj-raft-computer:#206).
+ * Unlike `AgentProxyInboxCoordinator`, this never intercepts `/events` locally and
+ * never alters message-send preflight/holds: it only attests task writes and books
+ * visible responses while `isEnabled()` (`oar_task_write_freshness_v0`) is true.
+ */
+export type AgentProxyTaskWriteFreshness = Pick<
+  AgentProxyInboxCoordinator,
+  | "getBoundary"
+  | "getExactSeenSeqs"
+  | "consumeVisibleMessages"
+  | "recordHeldWriteSpan"
+  | "learnConversationId"
+  | "recordCutPreviewsShown"
+  | "heldCutPreviewUnseen"
+  | "getHeldWriteSpan"
+  | "getThreadTargetOfMessage"
+> & {
+  /** Live `oar_task_write_freshness_v0` Server feature flag (refreshed without restart). */
+  isEnabled(): boolean;
+};
+
+type AgentProxyVisibleResponseConsumer = Pick<
+  AgentProxyInboxCoordinator,
+  | "consumeVisibleMessages"
+  | "recordHeldWriteSpan"
+  | "learnConversationId"
+  | "recordCutPreviewsShown"
+  | "heldCutPreviewUnseen"
+  | "recordSendOutcome"
+  | "recordDrainOutcome"
+>;
+
+function activeTaskWriteFreshness(registration: ProxyRegistration): AgentProxyTaskWriteFreshness | undefined {
+  if (registration.inboxCoordinator) return undefined;
+  return registration.taskWriteFreshness?.isEnabled() === true ? registration.taskWriteFreshness : undefined;
+}
 
 export type AgentProxyInboxProjectionTraceInput = {
   source: "agent_api_inbox_check";
@@ -1184,7 +1227,10 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     // A caller's own values never pass (#154): only the daemon's, or none.
     setOrDeleteHeader(headers, "X-Agent-Launch-Id", registration.launchId);
     // An ended session's model context is no one's: a no-session call names none.
-    setOrDeleteHeader(headers, "X-Agent-Context-Id", dormant ? null : registration.inboxCoordinator?.getContextId?.() ?? null);
+    const contextId = dormant
+      ? null
+      : (registration.inboxCoordinator?.getContextId?.() ?? registration.getContextId?.() ?? null);
+    setOrDeleteHeader(headers, "X-Agent-Context-Id", contextId);
     headers.set("X-Raft-Client", "cli");
     // The daemon is the authority on the entry: a caller's value is replaced.
     setOrDeleteHeader(headers, RAFT_CLI_ENTRY_HEADER, viaStableEntry ? RAFT_CLI_STABLE_ENTRY : null);
@@ -3399,7 +3445,7 @@ function agentApiSideEffectAction(pathname: string): AgentProxyFreshnessAction |
 function sideEffectTarget(
   action: AgentProxyFreshnessAction,
   body: Record<string, unknown>,
-  coordinator: AgentProxyInboxCoordinator | undefined,
+  coordinator: Pick<AgentProxyInboxCoordinator, "getThreadTargetOfMessage"> | undefined,
 ): string | undefined {
   const landing = agentWriteLandingTarget(action, body);
   if (action !== "task_create" || !landing || !coordinator?.getThreadTargetOfMessage) return landing;
@@ -3572,7 +3618,7 @@ function metadataSpelling(target: string): string | undefined {
  * by a typed alias: a task write books its landing's context under it.
  */
 function learnConversationId(
-  coordinator: AgentProxyInboxCoordinator,
+  coordinator: Pick<AgentProxyInboxCoordinator, "learnConversationId">,
   conversationId: unknown,
   spelled: { typed: unknown; server: unknown },
 ): void {
@@ -3758,7 +3804,8 @@ async function prepareAgentApiSideEffectForward(
     return { bodyText: rawBody };
   }
 
-  const target = sideEffectTarget(action, body, registration.inboxCoordinator);
+  const taskFreshness = action !== "send" ? activeTaskWriteFreshness(registration) : undefined;
+  const target = sideEffectTarget(action, body, registration.inboxCoordinator ?? taskFreshness);
   const freshnessContextMode = body.freshnessContextMode === "withheld"
     ? "withheld"
     : "inline";
@@ -3771,13 +3818,14 @@ async function prepareAgentApiSideEffectForward(
     return { bodyText: JSON.stringify(body), target, freshnessContextMode };
   }
   const coordinator = registration.inboxCoordinator;
-  if (!target || !coordinator) {
+  if (!target || (!coordinator && !taskFreshness)) {
     // A launch with no coordinator (the OAR host) still says which messages
     // its model was shown in full, or the Server holds the reply to a message
     // it has just delivered: a read report cannot move the read position
     // inside the settle window. A send always; a task write only when its
     // sender already attests the landing (`seenFor`), so this never turns an
-    // unattested write into a checked one.
+    // unattested write into a checked one (when `oar_task_write_freshness_v0`
+    // is off).
     if (target && registration.getExactSeenSeqs && (action === "send" || typeof body.seenFor === "string")) {
       let seqs: number[] = [];
       try {
@@ -3806,13 +3854,17 @@ async function prepareAgentApiSideEffectForward(
     // The identical rerun of a held write also attests the span that hold
     // showed: the Server holds a write once per catch-up (gateTaskWriteFreshness),
     // and without it the rerun attested only the few messages shown.
+    const reader = coordinator ?? taskFreshness!;
     const taskWriteKey = agentTaskWriteKey(action, body);
-    const heldSpan = coordinator.getHeldWriteSpan?.({ target, writeKey: taskWriteKey }) ?? 0;
-    const boundary = Math.max(existingBoundary ?? 0, coordinator.getBoundary(target) ?? 0, heldSpan);
+    const heldSpan = reader.getHeldWriteSpan?.({ target, writeKey: taskWriteKey }) ?? 0;
+    const boundary = Math.max(existingBoundary ?? 0, reader.getBoundary(target) ?? 0, heldSpan);
     if (boundary > 0) body.seenUpToSeq = boundary;
-    mergeDaemonExactSeenSeqs(body, coordinator.getExactSeenSeqs?.(target) ?? []);
+    mergeDaemonExactSeenSeqs(body, reader.getExactSeenSeqs?.(target) ?? []);
     attestTaskWriteLanding(action, body);
     return { bodyText: JSON.stringify(body), target, freshnessContextMode, taskWriteKey };
+  }
+  if (!coordinator) {
+    return { bodyText: JSON.stringify(body), target, freshnessContextMode };
   }
   const pending = coordinator.getPendingMessages(target);
 
@@ -3872,7 +3924,8 @@ async function prepareAgentApiSideEffectForward(
     return { bodyText: JSON.stringify(body), target, freshnessContextMode, sendFrontier: extractSendFrontierFromBody(body), freshnessCheckIncomplete };
   }
   await applyAgentInboxStateMachineEffects(coordinator, plan.effects);
-  if (typeof plan.forwardSeenUpToSeq === "number") body.seenUpToSeq = plan.forwardSeenUpToSeq;
+  // The plan may raise the boundary the send carries, never lower it.
+  if (typeof plan.forwardSeenUpToSeq === "number") body.seenUpToSeq = Math.max(plan.forwardSeenUpToSeq, existingBoundary ?? 0);
   if (!plan.localResponse) mergeDaemonExactSeenSeqs(body, coordinator.getExactSeenSeqs?.(target) ?? []);
   return {
     bodyText: JSON.stringify(body),
@@ -3916,10 +3969,11 @@ function shouldBufferJsonResponse(upstream: Response, targetUrl: URL, registrati
   if (!contentType.includes("application/json")) return false;
   const pathname = targetUrl.pathname;
   if (isSendAttachmentHistoryRequest(targetUrl, registration.recentSentFrontiers)) return true;
-  if (!registration.inboxCoordinator && !registration.recordMessageCommitted && !registration.recordSendOutcome) {
+  const taskFreshness = activeTaskWriteFreshness(registration);
+  if (!registration.inboxCoordinator && !taskFreshness && !registration.recordMessageCommitted && !registration.recordSendOutcome) {
     return isAgentApiSendPath(pathname);
   }
-  if (!registration.inboxCoordinator) {
+  if (!registration.inboxCoordinator && !taskFreshness) {
     return isAgentApiSendPath(pathname) || pathname === TASK_REPLY_PATH
       || (pathname === MESSAGE_FORWARD_PATH && Boolean(registration.recordMessageCommitted || registration.recordSendOutcome));
   }
@@ -3927,7 +3981,7 @@ function shouldBufferJsonResponse(upstream: Response, targetUrl: URL, registrati
     pathname === MESSAGE_FORWARD_PATH ||
     isAgentApiTaskWritePath(pathname) ||
     // Read only for its message id (noteCommittedMessage).
-    (pathname === TASK_REPLY_PATH && Boolean(registration.inboxCoordinator.recordMessageCommitted)) ||
+    (pathname === TASK_REPLY_PATH && Boolean(registration.inboxCoordinator?.recordMessageCommitted || registration.recordMessageCommitted)) ||
     pathname === "/internal/agent-api/events" ||
     pathname === INBOX_READ_PATH ||
     AGENT_API_HISTORY_WINDOW_TARGETS.has(pathname) ||
@@ -3974,7 +4028,7 @@ function serverResolvedThreadTarget(
  * the identical rerun is not held again for them.
  */
 function consumeHeldContext(
-  coordinator: AgentProxyInboxCoordinator,
+  coordinator: AgentProxyVisibleResponseConsumer,
   target: string | undefined,
   sendTarget: string | undefined,
   rows: AgentProxyVisibleMessage[],
@@ -4019,7 +4073,7 @@ function forwardSendOutcomes(responseText: string): RaftMessageSendOutcome[] {
  * learned with both spellings), so the identical rerun attests it; a sent
  * forward is the agent's own message in each target it reached.
  */
-function consumeForwardResponse(coordinator: AgentProxyInboxCoordinator, parsed: Record<string, unknown>, responseText: string): void {
+function consumeForwardResponse(coordinator: AgentProxyVisibleResponseConsumer, parsed: Record<string, unknown>, responseText: string): void {
   for (const outcome of forwardSendOutcomes(responseText)) coordinator.recordSendOutcome?.(outcome);
   if (parsed.state === "held" && Array.isArray(parsed.unreadTargets)) {
     for (const unread of parsed.unreadTargets as Array<{ target?: unknown; canonicalTarget?: unknown; conversationId?: unknown; hold?: { heldMessages?: unknown; seenUpToSeq?: unknown; freshnessContextMode?: unknown } }>) {
@@ -4054,7 +4108,8 @@ async function consumeVisibleResponse(
   taskWriteKey?: string,
   typedSendTarget?: string,
 ): Promise<void> {
-  const coordinator = registration.inboxCoordinator;
+  const coordinator: AgentProxyVisibleResponseConsumer | undefined =
+    registration.inboxCoordinator ?? activeTaskWriteFreshness(registration);
   if (!coordinator) return;
   let parsed: {
     consumption_scope?: AgentApiHistoryConsumptionScope;
@@ -4789,6 +4844,8 @@ export async function registerAgentCredentialProxy(input: {
   recordSendOutcome?: AgentProxyInboxCoordinator["recordSendOutcome"];
   recordInboxRead?: () => void;
   getExactSeenSeqs?: AgentProxyInboxCoordinator["getExactSeenSeqs"];
+  getContextId?: AgentProxyInboxCoordinator["getContextId"];
+  taskWriteFreshness?: AgentProxyTaskWriteFreshness;
   appInbox?: AgentAppInboxStore;
   tracer?: Tracer;
   daemonVersion?: string | null;
@@ -4815,6 +4872,8 @@ export async function registerAgentCredentialProxy(input: {
     recordSendOutcome: input.recordSendOutcome,
     ...(input.recordInboxRead ? { recordInboxRead: input.recordInboxRead } : {}),
     ...(input.getExactSeenSeqs ? { getExactSeenSeqs: input.getExactSeenSeqs } : {}),
+    ...(input.getContextId ? { getContextId: input.getContextId } : {}),
+    ...(input.taskWriteFreshness ? { taskWriteFreshness: input.taskWriteFreshness } : {}),
     appInbox: input.appInbox,
     tracer: input.tracer ?? noopTracer,
     daemonVersion: input.daemonVersion?.trim() || null,

@@ -14,6 +14,7 @@ import { SearchQueryAbortedError } from "../db/index";
 import {
   buildOnboardingFunnelSql,
   classifyOnboardingFunnelFailure,
+  onboardingFunnelCohortDays,
   onboardingFunnelSlotKey,
   parseOnboardingFunnelRows,
   recordMachineFirstConnected,
@@ -314,7 +315,7 @@ function tracer() {
   return { sink, tracer: new BasicTracer({ sink }) };
 }
 
-test("a run claims its slot, queries the last 14 days of cohorts and emits one event per aggregate", async () => {
+test("a run claims its slot, queries the last 14 cohort days one day at a time and emits one event per aggregate", async () => {
   const { sink, tracer: t } = tracer();
   const claimed: string[] = [];
   const queries: string[] = [];
@@ -323,13 +324,17 @@ test("a run claims its slot, queries the last 14 days of cohorts and emits one e
     claimSlot: async (slot) => { claimed.push(slot); return true; },
     queryPg: async (sqlText) => {
       queries.push(sqlText);
-      return [{ cohort_day: "2026-10-16", owner_first_server: true, replied_ms: 1234.4, result_ms: 5678.6 }];
+      return sqlText.includes("s.created_at >= '2026-10-16T00:00:00.000Z'::timestamptz")
+        ? [{ cohort_day: "2026-10-16", owner_first_server: true, replied_ms: 1234.4, result_ms: 5678.6 }]
+        : [];
     },
     tracer: t,
   });
   assert.equal(result.outcome, "ok");
   assert.deepEqual(claimed, ["2026-10-16T18"]);
-  assert.match(queries[0]!, /s\.created_at >= '2026-10-03T00:00:00\.000Z'::timestamptz AND s\.created_at < '2026-10-16T19:30:00\.000Z'::timestamptz/);
+  assert.equal(queries.length, 14);
+  assert.match(queries[0]!, /s\.created_at >= '2026-10-03T00:00:00\.000Z'::timestamptz AND s\.created_at < '2026-10-04T00:00:00\.000Z'::timestamptz/);
+  assert.match(queries[13]!, /s\.created_at >= '2026-10-16T00:00:00\.000Z'::timestamptz AND s\.created_at < '2026-10-16T19:30:00\.000Z'::timestamptz/);
   const events = sink.getAllLogEvents().filter((e) => e.name === "server.onboarding.funnel");
   assert.equal(events.length, 7);
   assert.deepEqual(events.find((e) => e.attrs?.milestone === "first_agent_reply")?.attrs, {
@@ -392,6 +397,96 @@ test("another replica's claim skips the run; a failed query emits no aggregates"
     [span?.attrs?.path, span?.attrs?.reason, span?.attrs?.sqlstate, span?.attrs?.error_class],
     ["primary", "statement_timeout", "57014", "Error"],
   );
+  assert.deepEqual([span?.attrs?.outcome, span?.attrs?.days_ok, span?.attrs?.days_failed], ["error", 0, 14]);
+  assert.ok(!JSON.stringify(span?.attrs).includes("WITH cohort"));
+});
+
+test("cohort days are 14 UTC days from the window start, the last one ending now", () => {
+  const days = onboardingFunnelCohortDays(new Date("2026-10-16T19:30:00.000Z"));
+  assert.equal(days.length, 14);
+  assert.deepEqual(
+    [days[0], days[1], days[13]].map((day) => [day!.start.toISOString(), day!.end.toISOString()]),
+    [
+      ["2026-10-03T00:00:00.000Z", "2026-10-04T00:00:00.000Z"],
+      ["2026-10-04T00:00:00.000Z", "2026-10-05T00:00:00.000Z"],
+      ["2026-10-16T00:00:00.000Z", "2026-10-16T19:30:00.000Z"],
+    ],
+  );
+  // Contiguous: each day starts where the one before ended.
+  assert.ok(days.every((day, i) => i === 0 || day.start.getTime() === days[i - 1]!.end.getTime()));
+});
+
+test("one query per cohort day gives the same aggregates as one query over the whole window", async () => {
+  const { client } = await fixture();
+  try {
+    // Results on two days, so first_result is compared too. B (10-11) is owner 1's
+    // second server: its owner's first (A) is a day earlier, in another day's query.
+    await client.exec(`
+      INSERT INTO "channels" ("id", "server_id", "name") VALUES
+        ('${CHANNEL_B}', '${SERVER_B}', 'general'), ('${CHANNEL_C}', '${SERVER_C}', 'general');
+      INSERT INTO "agents" ("id", "server_id", "name", "created_at") VALUES
+        ('${AGENT_B}', '${SERVER_B}', 'helper', '${at(B, 1 * MIN)}');
+      ${agentMessage(6, CHANNEL_B, SERVER_B, AGENT_B, at(B, 10 * MIN), { attach: true })}
+      ${taskEvent(4, CHANNEL_C, OWNER_2, { type: "status_changed", actorType: "agent", actorId: AGENT_C, to: "done", when: at(C, DAY + 3 * HOUR) })}
+      ${taskEvent(5, CHANNEL_A, OWNER_1, { type: "status_changed", actorType: "agent", actorId: AGENT_A, to: "done", when: at(A, 38 * MIN) })}
+    `);
+    const now = new Date("2026-10-16T12:00:00.000Z");
+    const query = async (sqlText: string) => (await client.query<Record<string, unknown>>(sqlText)).rows;
+    const whole = summarizeOnboardingFunnel(
+      parseOnboardingFunnelRows(await query(buildOnboardingFunnelSql(onboardingFunnelCohortDays(now)[0]!.start, now))),
+    );
+    // Both owner_first values and two cohort days, so the comparison covers something.
+    assert.equal(whole.length, 3 * 7);
+    let queries = 0;
+    const split = await runOnboardingFunnel({
+      now: () => now,
+      claimSlot: async () => true,
+      queryPg: async (sqlText) => { queries += 1; return query(sqlText); },
+    });
+    assert.equal(queries, 14);
+    assert.equal(split.outcome, "ok");
+    assert.deepEqual(split.aggregates, whole);
+  } finally {
+    await client.close();
+  }
+});
+
+test("a failed day is skipped; the other days still run and emit, and the run is partial", async () => {
+  const { sink, tracer: t } = tracer();
+  let calls = 0;
+  const result = await runOnboardingFunnel({
+    now: () => new Date("2026-10-16T19:30:00.000Z"),
+    claimSlot: async () => true,
+    queryPath: "replica",
+    queryPg: async (sqlText) => {
+      calls += 1;
+      if (sqlText.includes("s.created_at >= '2026-10-10T00:00:00.000Z'::timestamptz")) {
+        throw Object.assign(new Error("Failed query: WITH cohort AS (...)"), { cause: Object.assign(new Error("timeout"), { code: "57014" }) });
+      }
+      if (sqlText.includes("s.created_at >= '2026-10-12T00:00:00.000Z'::timestamptz")) {
+        throw Object.assign(new Error("Failed query: WITH cohort AS (...)"), { cause: Object.assign(new Error("conflict"), { code: "40001" }) });
+      }
+      if (sqlText.includes("s.created_at >= '2026-10-11T00:00:00.000Z'::timestamptz")) {
+        return [{ cohort_day: "2026-10-11", owner_first_server: true, replied_ms: 1000 }];
+      }
+      return [];
+    },
+    tracer: t,
+  });
+  assert.equal(calls, 14);
+  assert.equal(result.outcome, "partial");
+  const events = sink.getAllLogEvents().filter((e) => e.name === "server.onboarding.funnel");
+  assert.equal(events.length, 7);
+  assert.ok(events.every((e) => e.attrs?.cohort_day === "2026-10-11"));
+  const span = sink.getAllSpans().find((s) => s.name === "server.onboarding_funnel.compute");
+  assert.equal(span?.status, "error");
+  // The first failure's reason and SQLSTATE.
+  assert.deepEqual(
+    [span?.attrs?.outcome, span?.attrs?.days_ok, span?.attrs?.days_failed, span?.attrs?.reason, span?.attrs?.sqlstate, span?.attrs?.cohort_servers],
+    ["partial", 12, 2, "statement_timeout", "57014", 1],
+  );
+  assert.equal(typeof span?.attrs?.max_day_ms, "number");
+  assert.equal(typeof span?.attrs?.duration_ms, "number");
   assert.ok(!JSON.stringify(span?.attrs).includes("WITH cohort"));
 });
 

@@ -44,8 +44,6 @@ vi.mock("./appPromptTextService", () => ({
   recordPromptTextEdit: async () => ({ kind: "unchanged" }),
   ensureCurrentTextRevision: async () => ({ revisionId: "text-revision-1", text: { name: "", description: null, whenToUse: null } }),
   currentTextConfirmation: async () => ({}),
-  promptTextConsentEnabled: async () => false,
-  promptTextConsentForWrite: async () => false,
   resolveAgentFacingPromptText: async (_serverId: string, clients: Array<Record<string, unknown>>) =>
     clients.map((client) => ({ ...client, promptText: { name: client.name, description: client.description ?? null, whenToUse: client.whenToUse ?? null } })),
 }));

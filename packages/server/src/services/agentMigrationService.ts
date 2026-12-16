@@ -1711,6 +1711,8 @@ function validateControlManifestForMigration(
     !transferSummary.success
     || transferSummary.data.includedFileCount !== control.archive.entryCount
     || transferSummary.data.includedBytes !== control.archive.expandedBytes
+    // Only the target reports skipped links, on /arrived (markAgentMigrationTargetImportArrived).
+    || transferSummary.data.skippedLinks !== undefined
   ) {
     throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
   }
@@ -4480,6 +4482,13 @@ export async function markAgentMigrationTargetImportArrived(input: {
   targetMachineId: string;
   reportPath?: string | null;
   reportSha256?: string | null;
+  /**
+   * The symlinks the target could not create (Windows EPERM), from a target
+   * that saw SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1: kept as the
+   * summary's `skippedLinks` for the receipt. A legacy row without a summary
+   * keeps none.
+   */
+  skippedLinks?: NonNullable<AgentMigrationTransferSummary["skippedLinks"]> | null;
   now?: Date;
 }): Promise<AgentMigrationTargetArrivalResult> {
   const db = getDb();
@@ -4552,6 +4561,9 @@ export async function markAgentMigrationTargetImportArrived(input: {
         state: "starting",
         arrivalReportPath: input.reportPath ?? null,
         arrivalReportSha256: input.reportSha256 ?? null,
+        ...(input.skippedLinks && migration.transferSummary
+          ? { transferSummary: { ...migration.transferSummary, skippedLinks: input.skippedLinks } }
+          : {}),
         failureReason: null,
         autoStartRemediationLeaseId: null,
         autoStartRemediationLeaseExpiresAt: null,

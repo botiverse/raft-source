@@ -1,0 +1,122 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_pull_state_off_returns_to_list_mode",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a pull answering state off returns to list mode at once with one first-window read, keeping the rows on screen; then list mode as for any off",
+  "why": "Contract §6.0: inboxRows.state going ok/held → off ends stream-only as streamOnly going false does, whatever streamOnly says: one first-window list read at once (a bootstrap, since= the cursor held), today's triggers back on. After it, list mode as §0 says: the bootstrap asks the capability again at once, and an off answer then waits the 10-minute recheck.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ],
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "off",
+        "streamOnly": true
+      },
+      "changes": []
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "off",
+        "streamOnly": true
+      },
+      "changes": []
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "mode": "list",
+        "streamOnly": false,
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "mode": "list",
+        "rows": [
+          {
+            "id": "a",
+            "position": "101"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "mode": "list",
+      "streamOnly": false,
+      "cursor": "c3",
+      "next": {
+        "request": "pull",
+        "afterMs": 600000
+      }
+    }
+  }
+}

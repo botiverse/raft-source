@@ -20,6 +20,7 @@ import {
 } from "./spawnFailureErrors";
 
 import { formatRuntimeResetSessionGuidance } from "./runtimeErrorDiagnostics";
+import { describeFetchNetworkFailure, isFetchNetworkFailure } from "./fetchNetworkFailure";
 
 export type { SpawnFailureReason } from "./spawnFailureErrors";
 
@@ -149,6 +150,20 @@ export function classifySpawnFailure(error: unknown): SpawnFailureClassification
     : classification;
 }
 
+/**
+ * #proj-raft-computer:#210: a mint that got no response is this Computer's
+ * network or proxy, not the Server's deploy; it names where the request
+ * stopped. The Server keys on `reason` only, so this text is free to differ.
+ */
+function runnerCredentialMintUserMessage(error: unknown): string {
+  const mint = error as { code?: unknown; networkFailure?: unknown } | null;
+  if (mint?.code === "runner_credential_mint_network_error") {
+    const where = isFetchNetworkFailure(mint.networkFailure) ? ` (${describeFetchNetworkFailure(mint.networkFailure)})` : "";
+    return `This Computer couldn't reach Raft${where}. Check its network or proxy, then restart the agent.`;
+  }
+  return "Runner credential mint failed. Ensure the server is deployed and the daemon binary is compatible.";
+}
+
 function classifySpawnFailureByCode(error: unknown): SpawnFailureClassification {
   const detail = error instanceof Error ? error.message : String(error);
   // An OAR-only runtime's start names its own way out (agentHostRouter.ts).
@@ -177,7 +192,7 @@ function classifySpawnFailureByCode(error: unknown): SpawnFailureClassification 
       return {
         reason,
         detail,
-        userMessage: "Runner credential mint failed. Ensure the server is deployed and the daemon binary is compatible.",
+        userMessage: runnerCredentialMintUserMessage(error),
       };
     case "model_not_found": {
       const typed = isRuntimeModelNotFoundError(error)

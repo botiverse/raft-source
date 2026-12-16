@@ -11,13 +11,13 @@ import type { AgentActivity, AgentActivityDetailKind, CredentialHoldActivityDiag
 
 import { ACTIVITY_DETAIL_BUCKET_BY_KIND } from "./agentActivityDetailBuckets";
 import { attachSocketTypedCarriers, sameDeliveryHoldCarrier } from "./activityTypedCarriers";
-import type { DeliveryHoldCarrier, RunningWorkersCarrier } from "./activityTypedCarriers";
+import type { DeliveryHoldCarrier, RaftCredentialHoldCarrier, RunningWorkersCarrier } from "./activityTypedCarriers";
 import type { AgentActivityDetailBucket } from "./agentActivityDetailBuckets";
 
 export const MAX_ACTIVITY_LOG_ENTRIES = 200;
 export const MAX_TRAJECTORY_ENTRIES = 500;
 
-export interface AgentActivityState extends DeliveryHoldCarrier, RunningWorkersCarrier {
+export interface AgentActivityState extends DeliveryHoldCarrier, RunningWorkersCarrier, RaftCredentialHoldCarrier {
   activity: AgentActivity;
   activityDetail: string;
   detailKind: AgentActivityDetailKind;
@@ -146,7 +146,7 @@ export type AgentActivityEvent =
       toolStuck?: ToolStuckActivityDiagnostic;
       credentialHold?: CredentialHoldActivityDiagnostic;
       activityErrorCode?: RuntimeErrorCode;
-    } & DeliveryHoldCarrier & RunningWorkersCarrier)
+    } & DeliveryHoldCarrier & RunningWorkersCarrier & RaftCredentialHoldCarrier)
   | {
       kind: "patch:trajectory-append";
       agentId: string;

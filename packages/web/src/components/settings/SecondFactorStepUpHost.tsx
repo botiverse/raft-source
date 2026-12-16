@@ -25,6 +25,7 @@ const DESCRIPTION_IDS = {
   agentKey: "settings.twoStep.stepUpAgentKeyDescription",
   appAccess: "settings.twoStep.stepUpAppAccessDescription",
   agentAccess: "settings.twoStep.stepUpAgentAccessDescription",
+  privateNetwork: "settings.twoStep.stepUpPrivateNetworkDescription",
   secret: "settings.twoStep.stepUpSecretDescription",
   actionCard: "settings.twoStep.stepUpActionCardDescription",
   // Only a lost device's revoke asks (#triage:#386): a plain sign-out needs the password alone.
@@ -72,6 +73,9 @@ export default function SecondFactorStepUpHost() {
       lostDevice={pending.lostDevice}
       onSignOutInstead={handleSignOutInstead}
       testId="second-factor-step-up-dialog"
+      // A step-up can open while the dialog that asked for it stays open (a confirm that waits on
+      // its request, maybe itself at layer 1): mounted later, at layer 1 it paints above both.
+      layer={1}
     />
   );
 }

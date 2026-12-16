@@ -26,9 +26,9 @@ export function AddThisComputerDialog({ host, onClose }: { host: LocalComputerHo
   const serverName = useServerStore((s) => s.current?.name ?? null);
   // This server's setup only (a setup started on another server is not this one's).
   const stored = useAddThisComputerStore();
-  const { phase, progress, error } = setupForServer(stored, serverSlug);
+  const { phase, progress, error, disconnectedOtherAccount } = setupForServer(stored, serverSlug);
   const mac = host.self.deviceKind === "mac";
-  const setup = useMemo(() => ({ phase, progress, error }), [error, phase, progress]);
+  const setup = useMemo(() => ({ phase, progress, error, disconnectedOtherAccount }), [disconnectedOtherAccount, error, phase, progress]);
 
   const close = useCallback(() => {
     resetAddThisComputer();
@@ -37,6 +37,10 @@ export function AddThisComputerDialog({ host, onClose }: { host: LocalComputerHo
   // Try again (keeps where Done goes).
   const run = useCallback(() => {
     if (serverSlug) startAddThisComputer(host, serverSlug);
+  }, [host, serverSlug]);
+  // Attached here under another Raft account: disconnect that, then add it for this one.
+  const disconnectOtherAccount = useCallback(() => {
+    if (serverSlug) startAddThisComputer(host, serverSlug, undefined, { disconnectOtherAccount: true });
   }, [host, serverSlug]);
   const runDiagnostics = useCallback(() => {
     close();
@@ -54,7 +58,7 @@ export function AddThisComputerDialog({ host, onClose }: { host: LocalComputerHo
   }, [close, navigate, serverSlug]);
 
   // One derived view: "This Mac is ready" only once the server lists it.
-  const view = thisDeviceSetupView(phase, host.self);
+  const view = thisDeviceSetupView(phase, host.self, disconnectedOtherAccount);
   // Waiting for the server to list it: `machine:*` socket events bring the
   // row; polling the list is the fallback for a dropped event (as
   // useComputerConnectionWatch does), so it never waits forever.
@@ -74,6 +78,7 @@ export function AddThisComputerDialog({ host, onClose }: { host: LocalComputerHo
           host={host}
           setup={setup}
           onRun={run}
+          onDisconnectOtherAccount={disconnectOtherAccount}
           serverName={serverName ?? `/${serverSlug}`}
           onFinish={finish}
           onRunDiagnostics={runDiagnostics}

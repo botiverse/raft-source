@@ -9,6 +9,7 @@ import { useChannelStore } from "../../store/channelStore";
 import type { Channel } from "../../store/channelStore";
 import { useLoungeTitle } from "../../components/agent/agentLounge";
 import { useMessageStore } from "../../store/messageStore";
+import { isOptimisticRow } from "../../store/failedSendRows";
 import { coerceWireMessageSeqs } from "../../store/wireMessageSeq";
 import type { Message } from "../../store/messageStore";
 import { useServerStore } from "../../store/serverStore";
@@ -371,7 +372,7 @@ export function AuthenticatedThreadPanel({
     else void loadLatestThreadMessages(threadChannelId).catch(() => undefined);
   }, [historyLimited, historyPlan, loadLatestThreadMessages, loadOlderPage, messages.length, olderPages, threadChannelId]);
 
-  const handleThreadChannelResolved = useCallback((resolvedThreadChannelId: string) => {
+  const handleThreadChannelResolved = useCallback((resolvedThreadChannelId: string, outcome?: { sent: boolean }) => {
     if (!parentMessageId) {
       // Task v2: the first send created the task's conversation; bind the
       // dialog to it so the panel loads and the composer posts there.
@@ -381,7 +382,8 @@ export function AuthenticatedThreadPanel({
     const existing = useThreadStore.getState().summaries[parentMessageId];
     useThreadStore.getState().updateSummary(parentMessageId, {
       threadChannelId: resolvedThreadChannelId,
-      replyCount: Math.max(existing?.replyCount ?? 0, messagesRef.current.length + 1),
+      // Replies on the server: a failed first send (sent: false) is not one, nor is a row still being sent.
+      replyCount: Math.max(existing?.replyCount ?? 0, messagesRef.current.filter((message) => !isOptimisticRow(message)).length + (outcome?.sent === false ? 0 : 1)),
       lastReplyAt: existing?.lastReplyAt ?? null,
       participantIds: existing?.participantIds ?? [],
       unreadCount: existing?.unreadCount ?? 0,

@@ -448,8 +448,9 @@ async function writeCatalogFromHandshake(tx: DatabaseExecutor, app: AppRow, { to
 
 /**
  * Adds an API-key Connection. The handshake runs FIRST, with the supplied headers: a server that
- * refuses them, or cannot be reached, leaves no row behind. When the Connection is (or becomes)
- * the default, the App's tool catalogue is taken from that handshake.
+ * refuses them, or cannot be reached, leaves no row behind. The App's tool catalogue is taken from
+ * that handshake when the Connection becomes the default, or while the App has no catalogue yet: an
+ * Agent pinned to a non-default Connection reads the App's catalogue too.
  */
 export async function createManagedMcpHeaderConnection(input: {
   serverId: string;
@@ -492,8 +493,8 @@ export async function createManagedMcpHeaderConnection(input: {
     await auditSignIn(tx, { serverId: input.serverId, mcpServerId: input.mcpServerId, connectionId: row.id, actorUserId: input.userId, created: true });
     if (input.makeDefault) {
       await setServerDefaultConnection(tx, { serverId: input.serverId, mcpServerId: input.mcpServerId, connectionId: row.id, userId: input.userId, via: "api_key" }, closedCards);
-      await writeCatalogFromHandshake(tx, app, checked);
     }
+    if (input.makeDefault || locked.toolCatalog.length === 0) await writeCatalogFromHandshake(tx, app, checked);
     const [saved] = await tx.select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, row.id));
     return (await serializeConnections(tx, input.serverId, [saved], app))[0]!;
   });
@@ -589,6 +590,7 @@ export async function updateManagedMcpConnection(input: {
   }
   return getDb().transaction(async (tx) => {
     await deps.authorize?.(tx);
+    let appHasCatalog = true;
     if (replacement) {
       // Same fence as the create path: the key is stored as `ready` only for the configuration the
       // handshake ran against. A concurrent endpoint change would otherwise get a key validated for
@@ -597,6 +599,7 @@ export async function updateManagedMcpConnection(input: {
       if (locked.configVersion !== app.configVersion || locked.endpointUrl !== app.endpointUrl || locked.authMode !== app.authMode) {
         throw new ManagedMcpServiceError("MCP server configuration changed during the handshake", "managed_mcp_config_stale");
       }
+      appHasCatalog = locked.toolCatalog.length > 0;
     }
     const [row] = await tx.update(managedMcpCredentials).set({
       ...(input.name !== undefined ? { name: input.name } : {}),
@@ -614,7 +617,7 @@ export async function updateManagedMcpConnection(input: {
     }).where(eq(managedMcpCredentials.id, existing.id)).returning();
     if (!row) throw new ManagedMcpServiceError("MCP connection not found", "managed_mcp_connection_not_found");
     if (replacement) await auditSignIn(tx, { serverId: input.serverId, mcpServerId: input.mcpServerId, connectionId: row.id, actorUserId: input.userId, created: false });
-    if (replacement && row.isServerDefault) await writeCatalogFromHandshake(tx, app, replacement.checked);
+    if (replacement && (row.isServerDefault || !appHasCatalog)) await writeCatalogFromHandshake(tx, app, replacement.checked);
     if (replacement) await resolveAdmittedConnectionCardsForApp(tx, { serverId: input.serverId, mcpServerId: input.mcpServerId, userId: input.userId }, closedCards);
     return (await serializeConnections(tx, input.serverId, [row], app))[0]!;
   });

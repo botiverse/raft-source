@@ -1,9 +1,9 @@
-import { checkSuggestedVersion } from "@botiverse/oar/suggested-versions";
-import type { SuggestedVersionAdvice } from "@botiverse/oar/suggested-versions";
+import type { SuggestedVersionAdvice, SuggestedVersionsManifest } from "@botiverse/oar/suggested-versions";
 import type { runtimeFormV2SourceStatus } from "@botiverse/raft-runtime-form";
 import { runtimeAuthRuntimeFor } from "@botiverse/raft-shared";
 import type { MessageId } from "../../i18n/messages/en";
 import type { RuntimeUpgradeState } from "./runtimeUpgradeOutcomeCopy";
+import { checkSuggestedVersionWithServed } from "./servedSuggestedVersions";
 
 type SourceStatusInfo = NonNullable<ReturnType<typeof runtimeFormV2SourceStatus>>;
 
@@ -70,17 +70,20 @@ export function countUpgradeGatedUnavailableModels(
 }
 
 /**
- * Checks the Computer's installed runtime CLI version against OAR's bundled
- * suggested-versions floor. Maps Raft runtime IDs (e.g. `kimi-sdk` → `kimi`)
- * to OAR's runtime IDs before checking.
+ * Checks the Computer's installed runtime CLI version against OAR's
+ * suggested-versions floor: the server's live copy (`served`, machine list
+ * `suggestedRuntimeVersions`) for a runtime it lists, else the bundled one.
+ * Maps Raft runtime IDs (e.g. `kimi-sdk` → `kimi`) to OAR's runtime IDs
+ * before checking. Display only: the upgrade itself never reads this.
  */
 export function suggestedVersionAdviceForRuntime(
   runtimeId: string | undefined,
   installedVersion: string | null | undefined,
+  served?: SuggestedVersionsManifest | null,
 ): SuggestedVersionAdvice | null {
   if (!runtimeId || !installedVersion) return null;
   const oarRuntimeId = runtimeAuthRuntimeFor(runtimeId) ?? runtimeId;
-  return checkSuggestedVersion(oarRuntimeId, installedVersion);
+  return checkSuggestedVersionWithServed(oarRuntimeId, installedVersion, served);
 }
 
 /**
@@ -93,6 +96,8 @@ export function resolveModelUpgradeHint(input: {
   installedVersion: string | null | undefined;
   sourceStatus: SourceStatusInfo | null;
   unavailableOptions: readonly { reason?: string }[] | undefined;
+  /** The server's live suggested-versions copy; null/absent: the bundled one. */
+  servedSuggestedVersions?: SuggestedVersionsManifest | null;
 }): RuntimeModelUpgradeHint | null {
   if (input.sourceStatus) {
     if (input.sourceStatus.reason === "runtime_outdated" && !input.sourceStatus.stale) {
@@ -104,7 +109,7 @@ export function resolveModelUpgradeHint(input: {
   if (upgradeGatedCount > 0) {
     return { kind: "unavailable_models", tone: "muted", count: upgradeGatedCount };
   }
-  const advice = suggestedVersionAdviceForRuntime(input.runtimeId, input.installedVersion);
+  const advice = suggestedVersionAdviceForRuntime(input.runtimeId, input.installedVersion, input.servedSuggestedVersions);
   if (advice) {
     return {
       kind: "suggested_version",

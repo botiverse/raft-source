@@ -169,6 +169,13 @@ const runtimeModelInfoSchema = z.object({
   supportedReasoningEfforts: z.array(z.string()).optional(),
   defaultReasoningEffort: z.string().optional(),
   reasoningEffortUnavailableReason: z.string().optional(),
+  // The runtime's own copy per level (untrusted text, bounded by the Computer;
+  // the form sanitizes it again before use).
+  reasoningEffortDetails: z.array(z.object({
+    id: z.string(),
+    label: z.string().optional(),
+    description: z.string().optional(),
+  })).optional(),
   serviceTiers: z.array(z.string()).optional(),
   defaultServiceTier: z.string().optional(),
   // #wg-runtime-form:#27: what the Computer can launch by name; the form reads it.

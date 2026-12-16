@@ -38,7 +38,7 @@ import { canonicalJson } from "../lib/canonicalJson";
 import { JointChannelAccessChangedError, lockJointPostingAuthority } from "../lib/channelActorPermissions";
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { createFixedWindowCounter } from "./fixedWindowRateLimit";
-import { logMessageChanged } from "./messageChangeLog";
+import { logInboxRowChanged, logMessageChanged } from "./messageChangeLog";
 import { recordMessageReferences } from "./messageReferences";
 import { buildSearchText } from "./searchTokenizer";
 import type { RaftAuthoredMention } from "./messageService";
@@ -579,6 +579,8 @@ export async function applyMessageCardUpdate(input: {
       createdAt: now,
     });
     await logMessageChanged(tx, { messageId: row.id, channelId: row.channelId });
+    // The card's text is the preview of the Activity rows that may show it (inbox_row capability).
+    await logInboxRowChanged(tx, { channelId: row.channelId, messageId: row.id });
     // RFC 082 §4.6: the intent to edit the Slack copy commits with the update or not at all.
     await recordSlackCardEditIntent(tx, { messageId: row.id, revision: next.revision, now });
     return {

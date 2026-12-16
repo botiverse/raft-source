@@ -36,6 +36,8 @@ import { serverMembers } from "../../db/schema";
 import { getRedis, isRedisAvailable } from "../../redis";
 import { getActivityUnreadTotalsBatch, type ActivityTriggerSnapshot } from "../channelService";
 import { objectActivityUnreadBatch } from "../objectActivity";
+import { errorClassOf } from "../../tracing/semanticTrace";
+import { traceServerIdHash } from "../../tracing/traceIdentity";
 
 export const NOTIFICATION_BADGE_MAX = 9_999;
 const BADGE_CONCURRENCY = 8;
@@ -91,7 +93,17 @@ export { badgeSnapshotBody, type NotificationBadgeSnapshot } from "./badgeSnapsh
  * read with it; on the trigger's server, what that same read saw of the
  * trigger (absent: the source does not lag, the count already has it).
  */
-export type BadgeTerm = { count: number; readSeq: number; trigger?: ActivityTriggerSnapshot };
+export type BadgeTerm = {
+  count: number;
+  readSeq: number;
+  trigger?: ActivityTriggerSnapshot;
+  /** Telemetry only: the Activity-rows part of `count` (RisingWave). */
+  activity?: number;
+  /** Telemetry only: the object-rows part of `count` (Postgres; 0 when that read failed). */
+  object?: number;
+  /** Telemetry only: the object read failed (its error class); `object` is then 0. */
+  objectErrorClass?: string;
+};
 
 /**
  * The message a phone alert is for, for one receiver: its server, its
@@ -149,27 +161,40 @@ export type BadgeLoader = (
   userId: string,
   serverIds: readonly string[],
   trigger?: BadgeTrigger,
+  observeBadgeProgress?: (seq: number) => void,
 ) => Promise<ReadonlyMap<string, number | BadgeTerm>>;
 
-const defaultBadgeLoader: BadgeLoader = async (userId, serverIds, trigger) => {
+const defaultBadgeLoader: BadgeLoader = async (userId, serverIds, trigger, observeBadgeProgress) => {
   const terms = new Map<string, BadgeTerm>();
   if (serverIds.length === 0) return terms;
   const inputs = serverIds.map((serverId) => ({ serverId }));
+  // A failed object read still counts 0 (unchanged); its error class is kept
+  // for telemetry only, so a badge low by that term can be told apart.
+  let objectErrorClass: string | undefined;
   const [totals, objects] = await Promise.all([
     getActivityUnreadTotalsBatch(inputs, userId, {
       withReadSeq: true,
+      ...(observeBadgeProgress ? { observeBadgeProgress } : {}),
       ...(trigger ? { trigger: { serverId: trigger.serverId, targetId: trigger.targetId, seq: trigger.seq } } : {}),
     }),
-    objectActivityUnreadBatch(inputs, userId).catch(() => new Map<string, number>()),
+    objectActivityUnreadBatch(inputs, userId).catch((err: unknown) => {
+      objectErrorClass = errorClassOf(err);
+      return new Map<string, number>();
+    }),
   ]);
   for (const serverId of serverIds) {
-    const activity = totals.get(serverId)?.totalUnreadCount ?? 0;
-    const object = objects.get(serverId) ?? 0;
+    const rawActivity = totals.get(serverId)?.totalUnreadCount ?? 0;
+    const rawObject = objects.get(serverId) ?? 0;
+    const activity = Number.isFinite(rawActivity) && rawActivity > 0 ? rawActivity : 0;
+    const object = Number.isFinite(rawObject) && rawObject > 0 ? rawObject : 0;
     const seen = totals.get(serverId)?.trigger;
     terms.set(serverId, {
-      count: (Number.isFinite(activity) && activity > 0 ? activity : 0) + (Number.isFinite(object) && object > 0 ? object : 0),
+      count: activity + object,
       readSeq: totals.get(serverId)?.readSeq ?? 0,
       ...(seen ? { trigger: seen } : {}),
+      activity,
+      object,
+      ...(objectErrorClass !== undefined ? { objectErrorClass } : {}),
     });
   }
   return terms;
@@ -224,9 +249,119 @@ export interface BadgeLoadDetail {
   recomputeWaitMs?: number;
   /** Set when the badge is undefined on purpose (the trigger stayed unknown). */
   omittedReason?: BadgeOmittedReason;
+  /** Telemetry only: what the (last) read was made of; absent when the read failed. */
+  breakdown?: BadgeBreakdown;
+}
+
+/** How the object-rows term of a read came out (telemetry). */
+export type BadgeObjectTermStatus = "ok_nonzero" | "ok_zero" | "failed";
+
+/**
+ * Telemetry only, never read by the count: the parts of one badge read, so
+ * an alert's badge (dispatcher) and the `/me/badge` reconcile can be compared
+ * term by term. Ids and ints only.
+ */
+export interface BadgeBreakdown {
+  servers: ReadonlyArray<{ serverId: string; term: number; readSeq: number; activity?: number; object?: number }>;
+  /** Sum of the object terms; absent when the loader does not report them. */
+  objectTotal?: number;
+  objectStatus?: BadgeObjectTermStatus;
+  objectErrorClass?: string;
+  /** The trigger's conversation as the read saw it (alert path only). */
+  trigger?: { seq: number; targetLatestSeq: number | null; rowLastReadSeq: number | null; readSeq: number };
+}
+
+function badgeBreakdownOf(
+  serverIds: readonly string[],
+  terms: ReadonlyMap<string, number | BadgeTerm>,
+  byServer: ReadonlyMap<string, number> | undefined,
+  trigger: BadgeTrigger | undefined,
+): BadgeBreakdown {
+  let objectTotal: number | undefined;
+  let objectErrorClass: string | undefined;
+  const servers = serverIds.map((serverId) => {
+    const raw = terms.get(serverId) ?? 0;
+    const term = byServer?.get(serverId) ?? clampBadge(typeof raw === "number" ? raw : raw.count);
+    if (typeof raw === "number") return { serverId, term, readSeq: 0 };
+    if (raw.object !== undefined) objectTotal = (objectTotal ?? 0) + raw.object;
+    objectErrorClass ??= raw.objectErrorClass;
+    return {
+      serverId,
+      term,
+      readSeq: cleanReadSeq(raw.readSeq),
+      ...(raw.activity !== undefined ? { activity: raw.activity } : {}),
+      ...(raw.object !== undefined ? { object: raw.object } : {}),
+    };
+  });
+  const objectStatus: BadgeObjectTermStatus | undefined = objectErrorClass !== undefined
+    ? "failed"
+    : objectTotal === undefined ? undefined : objectTotal > 0 ? "ok_nonzero" : "ok_zero";
+  const triggerRaw = trigger ? terms.get(trigger.serverId) : undefined;
+  const seen = triggerRaw !== undefined && typeof triggerRaw !== "number" ? triggerRaw.trigger : undefined;
+  return {
+    servers,
+    ...(objectTotal !== undefined ? { objectTotal } : {}),
+    ...(objectStatus !== undefined ? { objectStatus } : {}),
+    ...(objectErrorClass !== undefined ? { objectErrorClass } : {}),
+    ...(trigger
+      ? {
+        trigger: {
+          seq: trigger.seq,
+          targetLatestSeq: seen?.targetLatestSeq ?? null,
+          rowLastReadSeq: seen?.rowLastReadSeq ?? null,
+          readSeq: triggerRaw !== undefined && typeof triggerRaw !== "number" ? cleanReadSeq(triggerRaw.readSeq) : 0,
+        },
+      }
+      : {}),
+  };
+}
+
+/** At most this many servers in `badge_by_server` (span attribute, bounded). */
+const BADGE_BY_SERVER_TRACE_MAX = 32;
+
+/**
+ * Trace attributes of a badge read's breakdown, the same names on the alert
+ * path (`badge_path=alert`) and the `/me/badge` reconcile (`badge_path=reconcile`):
+ * - `badge_by_server`: per server `<server_id_hash>=<term>(<activity>+<object>)@<readSeq>`,
+ *   comma-joined in membership order (hash falls back to the position when no key is set);
+ * - `badge_object_total`, `badge_object_status` (ok_nonzero | ok_zero | failed),
+ *   `badge_object_error_class` (error name only);
+ * - with a trigger: `badge_trigger_seq`, `badge_trigger_latest_seq` (the
+ *   conversation's newest seq in that snapshot), `badge_trigger_row_read_seq`
+ *   (the person's read seq there) and `badge_trigger_read_seq` (the server's readSeq).
+ * Span/log attributes only; never metric labels.
+ */
+export function badgeBreakdownAttrs(path: "alert" | "reconcile", breakdown: BadgeBreakdown | undefined): Record<string, string | number | boolean> {
+  if (!breakdown) return { badge_path: path };
+  const shown = breakdown.servers.slice(0, BADGE_BY_SERVER_TRACE_MAX);
+  const byServer = shown.map((server, index) => {
+    const key = traceServerIdHash(server.serverId) ?? `#${index}`;
+    const parts = server.activity !== undefined || server.object !== undefined ? `(${server.activity ?? 0}+${server.object ?? 0})` : "";
+    return `${key}=${server.term}${parts}@${server.readSeq}`;
+  }).join(",");
+  const trigger = breakdown.trigger;
+  return {
+    badge_path: path,
+    badge_server_count: breakdown.servers.length,
+    badge_by_server: byServer,
+    ...(breakdown.servers.length > shown.length ? { badge_by_server_truncated: true } : {}),
+    ...(breakdown.objectTotal !== undefined ? { badge_object_total: breakdown.objectTotal } : {}),
+    ...(breakdown.objectStatus !== undefined ? { badge_object_status: breakdown.objectStatus } : {}),
+    ...(breakdown.objectErrorClass !== undefined ? { badge_object_error_class: breakdown.objectErrorClass } : {}),
+    ...(trigger
+      ? {
+        badge_trigger_seq: trigger.seq,
+        ...(trigger.targetLatestSeq !== null ? { badge_trigger_latest_seq: trigger.targetLatestSeq } : {}),
+        ...(trigger.rowLastReadSeq !== null ? { badge_trigger_row_read_seq: trigger.rowLastReadSeq } : {}),
+        badge_trigger_read_seq: trigger.readSeq,
+      }
+      : {}),
+  };
 }
 
 export interface LoadNotificationBadgesOptions {
+  /** Opt in only on the single-user reconcile path. */
+  observeBadgeProgress?: (seq: number) => void;
   /** Per user, the message their phone alert is for (dispatcher); others get the plain badge. */
   triggers?: ReadonlyMap<string, BadgeTrigger>;
 }
@@ -268,7 +403,7 @@ export async function loadNotificationBadges(
       const trigger = requested && requested.unread > 0 && serverIds.includes(requested.serverId) ? requested : undefined;
       const detail: BadgeLoadDetail = {};
       try {
-        let terms = await badgeLoader(userId, serverIds, trigger);
+        let terms = await badgeLoader(userId, serverIds, trigger, options.observeBadgeProgress);
         let outcome = trigger ? triggerOutcomeOf(terms, trigger) : undefined;
         if (outcome === "unknown") {
           // Read again (one whole statement each time, so the outcome and the
@@ -286,6 +421,7 @@ export async function loadNotificationBadges(
           // Still not in, and what it will add cannot be told: no number
           // rather than a low one (the phone keeps its own badge).
           detail.omittedReason = "rw_behind";
+          detail.breakdown = badgeBreakdownOf(serverIds, terms, undefined, trigger);
           result.set(userId, undefined);
         } else {
           const byServer = new Map<string, number>();
@@ -307,6 +443,7 @@ export async function loadNotificationBadges(
             readSeqByServer.set(serverId, typeof raw === "number" ? 0 : cleanReadSeq(raw.readSeq));
             total += term;
           }
+          detail.breakdown = badgeBreakdownOf(serverIds, terms, byServer, trigger);
           result.set(userId, { computedAt, total: clampBadge(total), byServer, readSeqByServer });
         }
       } catch (err) {
@@ -431,7 +568,8 @@ export type PhonePushKind = "alert" | "sync" | "retract";
  * `badge_version` (its computedAt) and `badge_total` (its total before the
  * alert floor), badge contract §8. With the load's detail: `recompute_wait_ms`
  * when the trigger needed rechecks, and `badge_omitted_reason` when the alert
- * went without a badge (`rw_behind`, `load_error`, `load_timeout`).
+ * went without a badge (`rw_behind`, `load_error`, `load_timeout`). On an
+ * alert with the load's breakdown, badgeBreakdownAttrs (`badge_path=alert`).
  */
 export function badgeTraceAttrs(
   kind: PhonePushKind,
@@ -439,7 +577,7 @@ export function badgeTraceAttrs(
   sent: number | undefined,
   prevSent: number | undefined,
   version?: Pick<NotificationBadge, "computedAt" | "total">,
-  detail?: Pick<BadgeLoadDetail, "recomputeWaitMs" | "omittedReason">,
+  detail?: Pick<BadgeLoadDetail, "recomputeWaitMs" | "omittedReason" | "breakdown">,
 ): Record<string, string | number | boolean> {
   return {
     push_kind: kind,
@@ -450,5 +588,6 @@ export function badgeTraceAttrs(
     ...(version ? { badge_version: version.computedAt, badge_total: version.total } : {}),
     ...(detail?.recomputeWaitMs !== undefined ? { recompute_wait_ms: Math.round(detail.recomputeWaitMs) } : {}),
     ...(detail?.omittedReason !== undefined && sent === undefined ? { badge_omitted_reason: detail.omittedReason } : {}),
+    ...(kind === "alert" && detail?.breakdown ? badgeBreakdownAttrs("alert", detail.breakdown) : {}),
   };
 }

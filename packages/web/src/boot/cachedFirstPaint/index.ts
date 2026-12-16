@@ -11,7 +11,7 @@ import { findStoredChannel } from "../../store/storedChannel";
 import { recallRootConversation } from "../../store/rootConversation";
 import { serversTable, userGeneration } from "../../store/localTables";
 import { BOOT_FETCHES_GLOBAL, BOOT_WINDOW_SKIP_KEY } from "../bootPrefetch";
-import { setBootCachedPaintProvider } from "../bootTiming";
+import { emitBootCachedPaintLate, setBootCachedPaintProvider } from "../bootTiming";
 import { LATEST_PAGE_QUERY } from "../../store/channelPageQuery";
 import { indexedDbCachedFirstPaintStore } from "./store";
 import { createCachedFirstPaint } from "./shadow";
@@ -35,6 +35,7 @@ function cachedFirstPaint(): CachedFirstPaint {
       if (servers.current?.id === serverId) return isCurrentServerConfirmed();
       return servers.servers.some((server) => server.id === serverId);
     },
+    reportLate: emitBootCachedPaintLate,
   });
   return instance;
 }

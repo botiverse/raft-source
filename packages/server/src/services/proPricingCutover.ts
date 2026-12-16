@@ -137,13 +137,14 @@ export type CutoverDecision =
     /** Annual moves wait for --include-annual; listed apart until then. */
     held: boolean;
     /**
-     * Set to end at period end (only ever a cheaper one): the move keeps it
-     * ending, and the invoice checks preview it as if kept. Absent otherwise,
-     * so reports from before 2026-12-01 read the same.
+     * Set to end at period end: the move keeps it ending, and the invoice
+     * checks preview it as if kept. Only a cheaper one until 2026-12-14, any
+     * since. Absent otherwise, so reports from before 2026-12-01 read the same.
      */
     ending?: true;
   }
-  | { kind: "wait"; renewsAt: Date; currentCents: number; newCents: number }
+  /** Dearer and renewing too soon after the notice; `ending` as on a move (since 2026-12-14). */
+  | { kind: "wait"; renewsAt: Date; currentCents: number; newCents: number; ending?: true }
   /** `reason` is the first of `reasons`, every reason that applies, in the order below (older reports had `reason` only). */
   | { kind: "manual"; reason: CutoverManualReason; reasons: CutoverManualReason[] }
   | { kind: "finish_refund"; refundCents: number }
@@ -184,14 +185,16 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
   const currentCents = sub.seatQuantity * sub.unitAmountCents;
   const newCents = newQuantity * price.unitAmountCents;
   const change = newCents < currentCents ? "down" : newCents === currentCents ? "same" : "up";
-  // Only a cheaper one set to end is moved: its letter promised the refund. The same or dearer stays with a person, as before
-  // (the owners decided the cheaper one only, card c9b1c5c1).
-  if (ending && change !== "down") return { kind: "manual", reason: reasons[0], reasons };
+  // One set to end follows the same rules and keeps ending: the move only sets the price its owner pays if they
+  // keep it, which its letter named. Left on the seat Price, an owner who kept it after the last run would stay
+  // there (cindyz 12-14, #proj-commercial:fe9c3c32; until then the cheaper one only, card c9b1c5c1).
+  const endingMark = ending ? { ending: true as const } : {};
   if (change === "up" && options.notified && !options.notified.has(sub.stripeSubscriptionId)) {
-    return { kind: "manual", reason: "not_notified", reasons: ["not_notified"] };
+    // Its cancel stays listed: a dearer one set to end and never mailed is still one that ends.
+    return { kind: "manual", reason: "not_notified", reasons: ["not_notified", ...reasons] };
   }
   if (change === "up" && sub.periodEnd.getTime() < options.noticeAt.getTime() + CUTOVER_NOTICE_DAYS * DAY_MS) {
-    return { kind: "wait", renewsAt: sub.periodEnd, currentCents, newCents };
+    return { kind: "wait", renewsAt: sub.periodEnd, currentCents, newCents, ...endingMark };
   }
   const annual = sub.interval === "annual";
   const refundCents = change === "down" ? remainingShareCents(currentCents - newCents, sub.periodStart, sub.periodEnd, options.now) : 0;
@@ -206,14 +209,14 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
     currentCents,
     newCents,
     held: annual && !options.includeAnnual,
-    ...(ending ? { ending: true as const } : {}),
+    ...endingMark,
   };
 }
 
 /**
  * Every reason a person must look at this subscription, in this order; the
- * first is the report's `reason` (`not_notified`, decided after the price, is
- * only ever alone). All of them are listed so a later reader
+ * first is the report's `reason` (`not_notified`, decided after the price, comes
+ * first, followed only by the cancel of one set to end). All of them are listed so a later reader
  * (the notice emails) never takes a cancelling one for a plain one when it also
  * has a discount or tax.
  */

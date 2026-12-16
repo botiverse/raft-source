@@ -354,6 +354,12 @@ test("D3: a provider-class crash with held deliveries starts again after the cra
 
     await idle(h, 2);
     assert.ok(Date.now() - exitedAt >= 300, `restarted after ${Date.now() - exitedAt}ms`);
+    // #proj-raft-computer:#151: the backoff is the restart's `wait_ms`, inside its `pre_open_ms`; the first start waited for nothing.
+    const started = h.events.filter((event) => event.name === "daemon.agent.oar.started").map((event) => event.attrs);
+    assert.equal(started.length, 2);
+    assert.equal("wait_ms" in started[0]!, false);
+    const waitMs = started[1]!.wait_ms as number;
+    assert.ok(waitMs > 0, `backoff wait_ms ${waitMs}`);
     assert.equal(firstInputs(h)[1]!.carried_deliveries, 1);
     assert.deepEqual(seen.filter((entry) => entry.endsWith(":ack") || entry.endsWith("rejected_no_process")), ["m-mention:ack"], "taken once, never handed back");
     // The provider answered: the streak ended.

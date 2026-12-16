@@ -1,0 +1,193 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_history_cutoff_totals_wait_for_pull",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a row ageing out of the history window is dropped when the cutoff passes it, but the shown totals keep counting it until the next inboxTotals",
+  "why": "Contract §3 and §6.2: a row ageing out of the window gets no change of its own, so the client applies historyCutoff by time and drops a. The answer that moved the cutoff has no inbox_row change, so it carries no totals, and the shown totals still count a until the next inboxTotals (step 2). That is a known gap (knownGaps, client server); a client must not fix it locally by subtracting the dropped row.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "server",
+      "reason": "Known and accepted (contract §6.2): when a row ages out of the history window with no inbox_row change, no answer carries inboxTotals, so the totals the client shows still count it until the next inboxTotals. Clients follow this case as it is and must not correct the totals locally; it is listed so the gap stays in view.",
+      "followUp": "none: accepted (#raft-architecture:#67 §6.2)"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-11-01T10:00:00.000Z",
+          "position": "50",
+          "unreadCount": 1,
+          "group": "earlier"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100",
+          "group": "today"
+        }
+      ],
+      "totals": {
+        "totalCount": 2,
+        "totalUnreadCount": 1,
+        "activeUnreadCount": 1,
+        "groups": [
+          {
+            "key": "today",
+            "count": 1,
+            "unreadCount": 0
+          },
+          {
+            "key": "earlier",
+            "count": 1,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [],
+      "historyCutoff": "2026-11-15T00:00:00.000Z"
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "b",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "105",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ],
+      "historyCutoff": "2026-11-15T00:00:00.000Z",
+      "inboxTotals": {
+        "totalCount": 1,
+        "totalUnreadCount": 1,
+        "activeUnreadCount": 1,
+        "groups": [
+          {
+            "key": "today",
+            "count": 1,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "b"
+          }
+        ],
+        "totals": {
+          "totalCount": 2,
+          "totalUnreadCount": 1,
+          "activeUnreadCount": 1,
+          "groups": [
+            {
+              "key": "today",
+              "count": 1,
+              "unreadCount": 0
+            },
+            {
+              "key": "earlier",
+              "count": 1,
+              "unreadCount": 1
+            }
+          ],
+          "objectCount": 0,
+          "objectUnreadCount": 0
+        },
+        "next": {
+          "request": "pull",
+          "afterMs": 60000
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c3",
+      "rows": [
+        {
+          "id": "b",
+          "position": "105"
+        }
+      ],
+      "totals": {
+        "totalCount": 1,
+        "totalUnreadCount": 1,
+        "activeUnreadCount": 1,
+        "groups": [
+          {
+            "key": "today",
+            "count": 1,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "next": {
+        "request": "pull",
+        "afterMs": 60000
+      }
+    }
+  }
+}

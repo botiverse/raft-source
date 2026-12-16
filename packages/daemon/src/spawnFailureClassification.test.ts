@@ -295,3 +295,43 @@ test("classifyRuntimeStartupConfigFailure splits macOS managed-preferences sync 
   assert.equal(classifyRuntimeStartupConfigFailure("failed to load configuration: expected 200, found 503", "codex"), null);
   assert.equal(classifyRuntimeStartupConfigFailure("generic startup error", "codex"), null);
 });
+
+test("a runner credential mint with no response tells the owner where this Computer's request stopped (#proj-raft-computer:#210)", () => {
+  const mintFailure = (code: string, networkFailure?: unknown) =>
+    Object.assign(new Error(`runner_credential_mint_failed: fetch failed`), {
+      spawnFailureCode: "runner_credential_mint_failed",
+      code,
+      ...(networkFailure ? { networkFailure } : {}),
+    });
+  const layers: Array<{ networkFailure: { host: string; layer: string; code?: string; viaProxy: boolean }; where: string }> = [
+    { networkFailure: { host: "api.raft.build", layer: "dns", code: "ENOTFOUND", viaProxy: false }, where: "DNS error at api.raft.build, ENOTFOUND" },
+    { networkFailure: { host: "api.raft.build", layer: "tcp", code: "ECONNREFUSED", viaProxy: false }, where: "TCP error at api.raft.build, ECONNREFUSED" },
+    { networkFailure: { host: "api.raft.build", layer: "tls", code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE", viaProxy: false }, where: "TLS error at api.raft.build, UNABLE_TO_VERIFY_LEAF_SIGNATURE" },
+    { networkFailure: { host: "api.raft.build", layer: "proxy", code: "UND_ERR_ABORTED", viaProxy: true }, where: "proxy error at api.raft.build, UND_ERR_ABORTED" },
+    { networkFailure: { host: "api.raft.build", layer: "timeout", code: "UND_ERR_CONNECT_TIMEOUT", viaProxy: true }, where: "timeout error at api.raft.build, UND_ERR_CONNECT_TIMEOUT, via proxy" },
+    { networkFailure: { host: "api.raft.build", layer: "other", viaProxy: false }, where: "network error at api.raft.build" },
+  ];
+  for (const { networkFailure, where } of layers) {
+    const result = classifySpawnFailure(mintFailure("runner_credential_mint_network_error", networkFailure));
+    assert.equal(result.reason, "runner_credential_mint_failed", networkFailure.layer);
+    assert.equal(result.userMessage, `This Computer couldn't reach Raft (${where}). Check its network or proxy, then restart the agent.`, networkFailure.layer);
+  }
+  // A network failure without a carrier (an older shape) still says network, not deploy.
+  assert.equal(
+    classifySpawnFailure(mintFailure("runner_credential_mint_network_error")).userMessage,
+    "This Computer couldn't reach Raft. Check its network or proxy, then restart the agent.",
+  );
+  // A malformed carrier is not echoed.
+  assert.equal(
+    classifySpawnFailure(mintFailure("runner_credential_mint_network_error", { host: "x", layer: "bogus", viaProxy: false })).userMessage,
+    "This Computer couldn't reach Raft. Check its network or proxy, then restart the agent.",
+  );
+  // The Server answered: the old text.
+  for (const code of ["runner_credential_mint_http_error", "experimental_surface_disabled", "invalid_agent_credential_payload"]) {
+    assert.equal(
+      classifySpawnFailure(mintFailure(code)).userMessage,
+      "Runner credential mint failed. Ensure the server is deployed and the daemon binary is compatible.",
+      code,
+    );
+  }
+});

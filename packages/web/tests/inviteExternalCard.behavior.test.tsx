@@ -543,12 +543,12 @@ test("leaving the page while the spec's close waits sends it at once, as a reque
   vi.unstubAllGlobals();
 });
 
-// The same frame, an agent:create_external card (#raft-architecture:#63): its spec's Create agent (`open`
-// create_external_agent, schemaVersion 13) is a button this web runs, no longer Reload, and opens the external agent
-// dialog from the card (never the hosted agent dialog), with the consent line.
-test("an agent:create_external card's Create agent opens the external agent dialog from the card", async () => {
+// The same frame, an agent:create_external card (#raft-architecture:#63; schemaVersion 15, #64 50792a74): its spec's
+// Create agent is the card's execute (one tap: POST /execute, the card as proposed), and its secondary
+// (`open` create_external_agent) is a button this web runs, no longer Reload, and opens the external agent dialog
+// from the card (never the hosted agent dialog), with the consent line.
+test("an agent:create_external card's Create agent executes the card; Edit or sign in myself opens the external agent dialog", async () => {
   recordGets(() => ({ data: {} }));
-  recordPosts();
   seed("owner");
   const proposer = "33333333-3333-4333-8333-333333333333";
   const action = { type: "agent:create_external" as const, name: "deploy-bot", runBy: "proposer" as const, channels: [] };
@@ -561,14 +561,25 @@ test("an agent:create_external card's Create agent opens the external agent dial
     action,
     presentation: { ...buildActionCardPresentation(action), card: buildActionCardSpec(action, { requesterAgentId: proposer, names: { agents: { [proposer]: "scout" } } }) as never },
   };
+  const posted = recordPosts(() => ({ data: { messageId, metadata } }));
   const { container } = renderCard(metadata);
-  const create = [...container.querySelectorAll("button")].find((button) => button.textContent === "Create agent");
-  assert.ok(create !== undefined, "Create agent is a button, not Reload");
+  assert.match(container.textContent ?? "", /will run and control this agent and will get its login/, "the consent line on the card");
+  assert.doesNotMatch(container.textContent ?? "", /Uses 1 seat/, "no seat line on the card");
   assert.doesNotMatch(container.textContent ?? "", /Reload/);
-  await act(async () => { fireEvent.click(create!); });
+  const edit = [...container.querySelectorAll("button")].find((button) => button.textContent === "Edit or sign in myself");
+  assert.ok(edit !== undefined, "Edit or sign in myself is a button, not Reload");
+  await act(async () => { fireEvent.click(edit!); });
   const dialog = await screen.findByTestId("external-agent-card-dialog");
   assert.match(dialog.textContent ?? "", /will run and control this agent and will get its login/);
   assert.ok(screen.queryByTestId("create-agent-dialog") === null, "never the hosted agent dialog");
+  const writes = () => posted.filter((post) => !post.url.endsWith("/event")).map((post) => post.url);
+  assert.deepEqual(writes(), [], "opening the dialog sends nothing but its funnel event");
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  const create = [...container.querySelectorAll("button")].find((button) => button.textContent === "Create agent");
+  assert.ok(create !== undefined, "Create agent is a button");
+  await act(async () => { fireEvent.click(create!); });
+  await waitFor(() => assert.deepEqual(writes(), [`/actions/${messageId}/execute`]));
 });
 
 // A member without createAgents (#raft-architecture:#64 staging): the server would refuse the create

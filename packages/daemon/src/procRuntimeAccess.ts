@@ -76,6 +76,6 @@ export function startCodexAccess(running: CodexAccessSide, taken: CodexAccessSid
  * agent around the mode its owner chose.
  */
 export const CODEX_ACCESS_PROC_REFUSALS: Readonly<Record<CodexAccess, string>> = {
-  auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
-  inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+  auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need Full access, which only a person who manages this agent can set.",
+  inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need Full access, which only a person who manages this agent can set.",
 };

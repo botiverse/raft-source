@@ -232,6 +232,13 @@ interface ManagedDaemonWait {
   lockConflicts: LockConflictReason[];
   /** Why each runner still missing was not ready, at the wait's last read. */
   reasons: readonly MachineReadinessReason[];
+  /**
+   * Targets the server terminally rejected during the wait (lateUnlinkedTargets),
+   * dropped from it: not waited for, and not counted in `ready`.
+   */
+  lateUnlinked: string[];
+  /** Of `lateUnlinked`, the deleted servers, with the label `raft-computer detach` takes. */
+  lateDeletedServerLabels: Record<string, string>;
 }
 
 /**
@@ -245,6 +252,7 @@ async function waitForManagedDaemonPids(
   serverIds: string[],
   opts: StartOptions,
   servicePid: number,
+  dropLateUnlinked: boolean,
   observeAbort = true,
 ): Promise<ManagedDaemonWait> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -252,26 +260,95 @@ async function waitForManagedDaemonPids(
   const pollIntervalMs = opts.ensurePollIntervalMs ?? START_ENSURE_POLL_INTERVAL_MS;
   const deadline = Date.now() + timeoutMs;
   let ready = new Map<string, number>();
+  let targets = [...serverIds];
+  const lateUnlinked: string[] = [];
+  const lateDeletedServerLabels: Record<string, string> = {};
   const throwIfAborted = (): void => {
     if (observeAbort) opts.signal?.throwIfAborted?.();
   };
+  const result = (lockConflicts: LockConflictReason[], reasons: readonly MachineReadinessReason[]): ManagedDaemonWait =>
+    ({ ready, lockConflicts, reasons, lateUnlinked, lateDeletedServerLabels });
 
   for (;;) {
     throwIfAborted();
-    const verdict = await readStartReadiness(slockHome, serverIds, opts, servicePid);
+    const verdict = await readStartReadiness(slockHome, targets, opts, servicePid);
     ready = new Map(verdict.runnerPids);
     if (verdict.ready) {
       throwIfAborted();
-      return { ready, lockConflicts: [], reasons: [] };
+      return result([], []);
+    }
+    // A runner whose server was deleted (or that unlinked this Computer) while
+    // it was still connected learns so only at its next connect: during this
+    // wait, when the start restarted it. It stops and writes its terminal
+    // marker; drop it the way selectStartableTargets drops one found before
+    // the start, rather than waiting it out as `runner-absent` (#77: an
+    // upgrade failed on it and rolled back, and the rollback's start skipped it).
+    if (dropLateUnlinked) {
+      const dropped = await lateUnlinkedTargets(slockHome, verdict.reasons.map((reason) => reason.serverId));
+      if (dropped.length > 0) {
+        for (const { serverId, deletedServerLabel } of dropped) {
+          lateUnlinked.push(serverId);
+          if (deletedServerLabel !== null) lateDeletedServerLabels[serverId] = deletedServerLabel;
+        }
+        targets = targets.filter((id) => !lateUnlinked.includes(id));
+        if (targets.length === 0) {
+          const serverId = lateUnlinked[0]!;
+          throw new ComputerServiceError(
+            "COMPUTER_MACHINE_UNLINKED",
+            buildTerminalUnlinkedMessage(slockHome, serverId, serverId, lateDeletedServerLabels[serverId] ?? null),
+          );
+        }
+        continue;
+      }
     }
     const lockConflicts = lockConflictsOf(verdict.reasons);
     if (lockConflicts.length > 0 && (!opts.acceptPartialReady || lockConflicts.length === verdict.reasons.length)) {
-      return { ready, lockConflicts, reasons: verdict.reasons };
+      return result(lockConflicts, verdict.reasons);
     }
     const remaining = deadline - Date.now();
-    if (remaining <= 0) return { ready, lockConflicts, reasons: verdict.reasons };
+    if (remaining <= 0) return result(lockConflicts, verdict.reasons);
     await sleep(Math.min(pollIntervalMs, remaining));
   }
+}
+
+/** Of `serverIds`, those with a valid terminal-unlinked marker (readTerminalUnlinked), deleted servers labelled. */
+async function lateUnlinkedTargets(
+  slockHome: string,
+  serverIds: readonly string[],
+): Promise<Array<{ serverId: string; deletedServerLabel: string | null }>> {
+  const found: Array<{ serverId: string; deletedServerLabel: string | null }> = [];
+  for (const serverId of new Set(serverIds)) {
+    const unlinked = await terminalUnlinkedTarget(slockHome, serverId);
+    if (unlinked) found.push({ serverId, deletedServerLabel: unlinked.deletedServerLabel });
+  }
+  return found;
+}
+
+/** A target's valid terminal-unlinked marker, if any; a deleted server carries the `/<slug>` `raft-computer detach` takes. */
+async function terminalUnlinkedTarget(
+  slockHome: string,
+  serverId: string,
+): Promise<{ deletedServerLabel: string | null } | null> {
+  const attachment = await readServerAttachment(slockHome, serverId);
+  const marker = await readTerminalUnlinked(slockHome, serverId, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null);
+  if (!marker) return null;
+  return { deletedServerLabel: isDeletedServerMarker(marker) ? formatServerSlugDisplay(attachment?.serverSlug ?? null) : null };
+}
+
+/**
+ * Take the targets a wait dropped as late-unlinked out of the start, and say
+ * so the way the start says it for those it skipped up front.
+ */
+function withoutLateUnlinked(
+  options: StartOptions,
+  managedTargets: string[],
+  unlinked: string[],
+  wait: ManagedDaemonWait,
+): string[] {
+  if (wait.lateUnlinked.length === 0) return managedTargets;
+  unlinked.push(...wait.lateUnlinked);
+  emit(options, { kind: "start.skipped_unlinked", serverIds: wait.lateUnlinked, deletedServerLabels: wait.lateDeletedServerLabels });
+  return managedTargets.filter((id) => !wait.lateUnlinked.includes(id));
 }
 
 /** A starting service publishes its pidfile before its version evidence
@@ -400,13 +477,10 @@ async function selectStartableTargets(
   // the `/<slug>` that `raft-computer detach` takes.
   const deletedServerLabels: Record<string, string> = {};
   for (const serverId of serverIds) {
-    const attachment = await readServerAttachment(slockHome, serverId);
-    const marker = await readTerminalUnlinked(slockHome, serverId, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null);
+    const marker = await terminalUnlinkedTarget(slockHome, serverId);
     if (marker) {
       unlinked.push(serverId);
-      if (isDeletedServerMarker(marker)) {
-        deletedServerLabels[serverId] = formatServerSlugDisplay(attachment?.serverSlug ?? null);
-      }
+      if (marker.deletedServerLabel !== null) deletedServerLabels[serverId] = marker.deletedServerLabel;
     } else {
       startable.push(serverId);
     }
@@ -657,13 +731,15 @@ async function startInner(input: StartInput, options: StartOptions = {}): Promis
     foreground: !!input.foreground,
   });
 
-  const { startable: managedTargets, unlinked, deletedServerLabels } = await selectStartableTargets(
+  const { startable, unlinked, deletedServerLabels } = await selectStartableTargets(
     slockHome,
     requestedTargets,
     input,
   );
+  // Narrowed again when a wait drops a target the server rejects meanwhile (withoutLateUnlinked).
+  let managedTargets = startable;
   if (unlinked.length > 0) {
-    emit(options, { kind: "start.skipped_unlinked", serverIds: unlinked, deletedServerLabels });
+    emit(options, { kind: "start.skipped_unlinked", serverIds: [...unlinked], deletedServerLabels });
   }
   options.signal?.throwIfAborted?.();
 
@@ -719,7 +795,8 @@ async function startInner(input: StartInput, options: StartOptions = {}): Promis
       attachedCount: attached.length,
     });
     const waitStartedAtMs = Date.now();
-    const wait = await waitForManagedDaemonPids(slockHome, managedTargets, options, existing);
+    const wait = await waitForManagedDaemonPids(slockHome, managedTargets, options, existing, !input.serverId);
+    managedTargets = withoutLateUnlinked(options, managedTargets, unlinked, wait);
     const { ready, lockConflicts } = wait;
     const notReady = ready.size === managedTargets.length ? null : await acceptsPartialReady(slockHome, options, ready, managedTargets, existing);
     reportStartReadiness(options, managedTargets, wait, {
@@ -906,7 +983,8 @@ async function startInner(input: StartInput, options: StartOptions = {}): Promis
 
   // 7. Wait for all managed daemons to reach ready state.
   const waitStartedAtMs = Date.now();
-  const wait = await waitForManagedDaemonPids(slockHome, managedTargets, options, pid, false);
+  const wait = await waitForManagedDaemonPids(slockHome, managedTargets, options, pid, !input.serverId, false);
+  managedTargets = withoutLateUnlinked(options, managedTargets, unlinked, wait);
   const { ready, lockConflicts } = wait;
   const notReady = ready.size === managedTargets.length ? null : await acceptsPartialReady(slockHome, options, ready, managedTargets, pid);
   reportStartReadiness(options, managedTargets, wait, {

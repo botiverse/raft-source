@@ -1,6 +1,7 @@
 // Tells the person who started a migration that their agent retried it
-// (POST /internal/agent-api/migrations/retry runs on their behalf), and when
-// that retry failed too. The same channel that tells them a hosted migration
+// (POST /internal/agent-api/migrations/retry runs on their behalf). How the
+// retry ended reaches them as any migration's end does, in their DM with the
+// agent (agentMigrationStarterNotice.ts, #triage:#830). The same channel that tells them a hosted migration
 // waits for their review (hostedAgentMigrationImporter
 // notifyHostedMigrationReviewReady): one `system_notice` outbox row, so every
 // device, their server level, quiet hours and preview setting apply. The
@@ -14,21 +15,16 @@ import type { AgentMigrationRow } from "./agentMigrationService";
 import { enqueueNotificationRows } from "./notifications/enqueue";
 import type { NotificationNoticePayload } from "./notifications/envelope";
 
-export type AgentMigrationRetryNoticeKind = "started" | "failed";
+/** "failed" was retired by #triage:#830 (the starter notice in the DM says it); rows written before keep their event key. */
+export type AgentMigrationRetryNoticeKind = "started";
 
-export function agentMigrationRetryNoticeText(kind: AgentMigrationRetryNoticeKind, input: {
+export function agentMigrationRetryNoticeText(_kind: AgentMigrationRetryNoticeKind, input: {
   agentName: string;
   targetMachineName: string;
 }): { title: string; body: string } {
-  if (kind === "started") {
-    return {
-      title: `${input.agentName} is retrying its move to ${input.targetMachineName}`,
-      body: `${input.agentName} trimmed its workspace and started the migration again on your behalf (its one retry).`,
-    };
-  }
   return {
-    title: `${input.agentName}'s retried move to ${input.targetMachineName} failed`,
-    body: `The migration ${input.agentName} retried did not complete. It can't retry again; start the next migration yourself.`,
+    title: `${input.agentName} is retrying its move to ${input.targetMachineName}`,
+    body: `${input.agentName} trimmed its workspace and started the migration again on your behalf (its one retry).`,
   };
 }
 

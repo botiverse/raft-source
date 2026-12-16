@@ -15,7 +15,6 @@ import { getDb } from "../db/index";
 import { agentChannelReadCursors, featureFlags, thirdPartyAgentEvents } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { recordAgentCliInboxItems } from "../services/agentCliInboxItems";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/inboxItemsLaunch";
 import { queueMessageChangeNotices } from "../services/messageChangeNotices";
 import { createMessage } from "../services/messageService";
@@ -29,7 +28,7 @@ afterEach(() => vi.unstubAllEnvs());
 async function seed(baseUrl: string) {
   const f = await seedThreadFixture(baseUrl);
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2025-01-01T00:00:00Z");
-  for (const key of [AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, "message_edit_delete_v0"]) {
+  for (const key of ["message_edit_delete_v0"]) {
     await getDb().insert(featureFlags).values({ key, randomizationUnit: "server", salt: "test", defaultEnabled: true })
       .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
   }

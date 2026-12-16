@@ -35,6 +35,7 @@ import {
 import type { Server as SocketServer } from "socket.io";
 import { asServerId, FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE, FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_BYTES, type ActionCardMetadata, type ServerId } from "@botiverse/raft-shared";
 import * as actionCardsService from "../services/actionCardsService";
+import { ActionCardConfirmationVersionMismatchError } from "../services/actionCardConversionService";
 import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "../services/historyWindow";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
@@ -278,8 +279,16 @@ function feedbackCardRefusal(error: unknown): { status: number; code: string; me
 function sendFeedbackCardRefusal(res: Response, error: unknown): boolean {
   const refusal = feedbackCardRefusal(error);
   if (!refusal) return false;
+  // Not theirs to see, or behind the plan's history window: the card routes' 404 (actionCardsService.assertActionCardUsableByUser).
+  if (error instanceof actionCardsService.ActionCardUnusableError) {
+    refuse(res, 404, { code: error.code, error: error.message });
+    return true;
+  }
   // A card its agent withdrew or a person closed: the card too, as the action routes send it, to redraw from.
-  const metadata = error instanceof actionCardsService.ActionCardEndedError ? { metadata: withStoredActionCardSpec(error.metadata) } : {};
+  // A stale confirmation version: the card as served now, when the route attached it (withCurrentCardOnVersionMismatch).
+  const metadata = error instanceof actionCardsService.ActionCardEndedError
+    ? { metadata: withStoredActionCardSpec(error.metadata) }
+    : error instanceof ActionCardConfirmationVersionMismatchError && error.metadata ? { metadata: error.metadata } : {};
   res.status(refusal.status).json({ error: refusal.message, code: refusal.code, ...metadata });
   return true;
 }
@@ -710,6 +719,7 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
         targetServerId: card.targetServerId,
       };
     } catch (error) {
+      await actionCardsService.withCurrentCardOnVersionMismatch(error, { messageId: cardMessageId, serverId: asServerId(headerServerId), userId });
       if (sendFeedbackCardRefusal(res, error)) return;
       sendJsonServerError(req, res, { error: "Failed to submit feedback", code: "feedback_submit_failed", logPrefix: "[ProductFeedback] Failed to check feedback card", err: error });
       return;

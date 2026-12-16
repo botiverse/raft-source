@@ -10,7 +10,7 @@ import {
   PLAN_CONFIG,
   type ServerId,
 } from "@botiverse/raft-shared";
-import { ATTACHMENT_UPLOAD_MAX_SIZE_BYTES } from "@botiverse/raft-shared/src/attachmentUploadContract";
+import { ATTACHMENT_UPLOAD_MAX_SIZE_BYTES, stickerCapability } from "@botiverse/raft-shared/src/attachmentUploadContract";
 import { getDb } from "../db/index";
 import {
   channels,
@@ -341,6 +341,8 @@ test("enabled fake uses canonical admission and P1 response schemas for the life
         limitBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES,
         remainingBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES,
       },
+      // #proj-mobile:#667: the sticker limits, the client's sign this server takes stickers.
+      stickers: stickerCapability(),
     });
     assert.equal(fake.calls.capabilities, 1);
     const unauthenticated = await fetch(`${app.baseUrl}/api/attachments/upload-sessions`, {
@@ -765,6 +767,7 @@ test("capabilities returns typed disabled response instead of falling through to
       limitBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES,
       remainingBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES,
     },
+    stickers: stickerCapability(),
   });
 });
 
@@ -787,6 +790,7 @@ test("disabled direct upload advertises the legacy-safe limit without applying t
       sessionExpiresInSeconds: null,
       // Pro has no monthly quota.
       monthlyUpload: null,
+      stickers: stickerCapability(),
     });
   } finally {
     await app?.close();

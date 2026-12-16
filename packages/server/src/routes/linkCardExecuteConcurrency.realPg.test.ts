@@ -1,6 +1,6 @@
 // Real PostgreSQL teeth for interactive link-card execute (RFC 076 §5.2, §6.3;
-// protocol v3.2.3 §5.3.2-§5.3.3), required by Tenny before the
-// interactive_link_cards flag is turned on (#10971). PGlite serializes
+// protocol v3.2.3 §5.3.2-§5.3.3), required by Tenny before interactive link
+// cards were turned on (#10971). PGlite serializes
 // transactions on one connection, so linkCardExecute.api.test.ts pins the
 // interleavings with seams and simulates the lock timeout; only a
 // multi-connection Postgres shows that the admission advisory locks, the

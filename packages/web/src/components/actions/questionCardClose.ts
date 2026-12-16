@@ -52,6 +52,8 @@ export interface QuestionCardClose {
   canClose: boolean;
   /** Whether a close is waiting for its Undo. */
   waiting: boolean;
+  /** Shown but not pressable now: another press on the card is on its way (a plain card's header ×, as its row Close was). */
+  disabled?: boolean;
   start: () => void;
   undo: () => void;
 }

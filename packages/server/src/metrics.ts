@@ -225,6 +225,19 @@ export const ssoReviewedDomainVerifiedTotal = new Counter({
   registers: [register],
 });
 
+// The audit row of an agent's Manual read (services/agentKnowledgeService.ts,
+// recordAgentKnowledgeEvent), written after the read: `retried` when the first
+// insert failed and the one retry wrote it, `failed` when both failed (the row
+// is lost, the read was still answered; v1.64.0 audit L8). Both exported at 0
+// from start-up, so increase() sees a task's first one.
+export const agentKnowledgeAuditWriteFailuresTotal = new Counter({
+  name: "slock_agent_knowledge_audit_write_failures_total",
+  help: "Manual read audit inserts that failed once (retried) or twice (failed: row lost)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+for (const outcome of ["retried", "failed"] as const) agentKnowledgeAuditWriteFailuresTotal.inc({ outcome }, 0);
+
 export const agentJwtIssuanceCounter = new Counter({
   name: "slock_agent_jwt_issuance_total",
   help: "Agent audience JWT issuance outcomes by registered App and finite reason",
@@ -327,6 +340,13 @@ export const reconnectAdmissionRefusedTotal = new Counter({
   name: "slock_reconnect_admission_refused_total",
   help: "Reconnects refused with server_busy (web 503, Computer 429); cause slots_full (every admission slot taken) or ip_pending (web: the client IP already holds a slot for a handshake not yet authenticated)",
   labelNames: ["kind", "cause"] as const,
+  registers: [register],
+});
+
+export const attachmentUploadSpoolRefusedTotal = new Counter({
+  name: "slock_attachment_upload_spool_refused_total",
+  help: "Multipart attachment uploads answered 503 ATTACHMENT_UPLOAD_BUSY because the process's upload spool had no room (SLOCK_ATTACHMENT_UPLOAD_SPOOL_MAX_BYTES); route agent (single-file agent/daemon upload) or web (/api/attachments/upload)",
+  labelNames: ["route"] as const,
   registers: [register],
 });
 
@@ -469,6 +489,19 @@ export const fcmReachabilityProbesTotal = new Counter({
 });
 
 /** Total sync:resume attempts and their outcomes */
+/**
+ * A `message` change_log row (messageChangeLog.ts) written after its change
+ * committed failed (actionCardsService emitActionCardMessageUpdated): a
+ * client that was away never re-reads that message through sync. Alert on
+ * any increase.
+ */
+export const messageChangeLogWriteFailedTotal = new Counter({
+  name: "slock_message_change_log_write_failed_total",
+  help: "message change_log rows written after commit that failed",
+  labelNames: ["writer"] as const, // action_card
+  registers: [register],
+});
+
 export const syncResumeTotal = new Counter({
   name: "slock_socketio_sync_resume_total",
   help: "Total sync:resume requests",
@@ -1391,6 +1424,16 @@ export const dbPoolCheckoutQueuedTotal = new Counter({
   registers: [register],
 });
 
+// Same admission test as dbPoolCheckoutQueuedTotal. Observe at settlement,
+// including failed acquisitions, independently of connection span sampling.
+export const dbPoolCheckoutWait = new Histogram({
+  name: "slock_db_pool_checkout_wait_seconds",
+  help: "Elapsed time until a queued primary pool checkout succeeds or fails",
+  labelNames: ["pool"] as const,
+  buckets: [0.001, 0.005, 0.01, 0.015, 0.02, 0.025, 0.05, 0.075, 0.1, 0.125, 0.25, 0.5, 1, 2, 5, 10],
+  registers: [register],
+});
+
 // Time a new connection waited for a connect permit before its handshake
 // started (db/connectGate.ts). Most observations are 0; a non-zero tail means
 // the per-pool cap on concurrent handshakes delayed requests.
@@ -1553,6 +1596,37 @@ export const risingWaveShadowReadsTotal = new Counter({
   registers: [register],
 });
 
+export const risingWaveShadowActivityReadsTotal = new Counter({
+  name: "slock_rw_shadow_activity_reads_total",
+  help: "Temporary RisingWave activity-derivation shadow outcomes by constructed SQL arm shape and server_count bucket (#411)",
+  labelNames: ["sql_shape", "server_count_bucket", "outcome"] as const,
+  registers: [register],
+});
+
+export const risingWaveShadowActivityDurationSeconds = new Histogram({
+  name: "slock_rw_shadow_activity_duration_seconds",
+  help: "Temporary RisingWave activity-derivation shadow query duration in seconds by SQL arm shape, server_count bucket, and outcome (#411)",
+  labelNames: ["sql_shape", "server_count_bucket", "outcome"] as const,
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 2.5],
+  registers: [register],
+});
+
+/** 1 for the RisingWave cluster this task serves main reads from (risingwaveReadTarget.ts), 0 for the other. */
+export const risingWaveReadTarget = new Gauge({
+  name: "slock_risingwave_read_target",
+  help: "RisingWave main-read target in use on this task: env (RISINGWAVE_DATABASE_URL) or alternate (RISINGWAVE_ALTERNATE_DATABASE_URL); 1 = in use",
+  labelNames: ["target"] as const,
+  registers: [register],
+});
+
+/** A read-target refresh that kept the last target: the flag could not be read, or asked for an unconfigured alternate. */
+export const risingWaveReadTargetRefreshFailuresTotal = new Counter({
+  name: "slock_risingwave_read_target_refresh_failures_total",
+  help: "RisingWave read-target refreshes that kept the last known target (flag_read_failed, alternate_unconfigured)",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
 // ---------------------------------------------------------------------------
 // Read-mutation worker metrics
 // ---------------------------------------------------------------------------
@@ -1571,6 +1645,19 @@ export const readMutationWorkerDrainDuration = new Histogram({
   help: "End-to-end duration of read-mutation fair-worker drain cycles",
   labelNames: ["outcome"] as const,
   buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30],
+  registers: [register],
+});
+
+/**
+ * Read-mutation requests refused 429 `read_mutation_busy` because the caller
+ * already had the cap of them in flight on this task (#triage:#824,
+ * routes/readMutationInFlightCap.ts). `route` is a closed list. Nonzero means
+ * one session sends read or Done writes faster than its row lock lets them run.
+ */
+export const readMutationInFlightRefusedTotal = new Counter({
+  name: "slock_read_mutation_in_flight_refused_total",
+  help: "Read-mutation requests refused 429 read_mutation_busy at the per-person in-flight cap on this task",
+  labelNames: ["route"] as const,
   registers: [register],
 });
 
@@ -1623,6 +1710,81 @@ export const attachmentImageDecodePeakRssBytes = new Histogram({
   help: "Largest peak RSS of the native processes of an attachment image decode job, by kind",
   labelNames: ["kind"] as const,
   buckets: [16, 32, 64, 96, 128, 192, 256, 320, 384, 448, 512].map((mib) => mib * 1024 * 1024),
+  registers: [register],
+});
+
+/**
+ * How long an image decode job waited for a slot of the fair decode scheduler
+ * (#raft-architecture:#75), by closed surface (attachment, app_icon, mcp_icon) and class
+ * (interactive: a request waits; background: nobody does). Observed when the
+ * job starts, and when it gives up waiting (queue_timeout); a job refused at
+ * once because the queue is full is not observed.
+ */
+export const imageDecodeQueueWaitSeconds = new Histogram({
+  name: "slock_image_decode_queue_wait_seconds",
+  help: "Time an image decode job waited for a decode slot, by surface and class",
+  labelNames: ["surface", "class"] as const,
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 30],
+  registers: [register],
+});
+
+/** Image decode jobs running in this process, by class. */
+export const imageDecodeInflight = new Gauge({
+  name: "slock_image_decode_inflight",
+  help: "Image decode jobs running in this server process, by class",
+  labelNames: ["class"] as const,
+  registers: [register],
+});
+
+/** Image decode jobs waiting for a slot in this process, by class. */
+export const imageDecodeQueued = new Gauge({
+  name: "slock_image_decode_queued",
+  help: "Image decode jobs waiting for a decode slot in this server process, by class",
+  labelNames: ["class"] as const,
+  registers: [register],
+});
+
+/**
+ * Wall time of one App icon or MCP server icon job in the native decode
+ * process (#raft-architecture:#75 step 2), by closed surface (app_icon,
+ * mcp_icon) and closed outcome: ok, the failure's reason (decode_error,
+ * memory, crash, timeout, output_invalid, over_limit) or the decoder's
+ * (queue_full, queue_timeout, spawn_error, io_error), or error. The run,
+ * not the wait for a slot (one the queue refused: its wait). Separate from slock_attachment_image_decode_*, whose
+ * kind label dashboards read.
+ */
+export const imageDecodeIconDurationSeconds = new Histogram({
+  name: "slock_image_decode_icon_duration_seconds",
+  help: "Wall time of an App or MCP server icon decode job in the native decode process, by surface and outcome",
+  labelNames: ["surface", "outcome"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10],
+  registers: [register],
+});
+
+/** The largest peak RSS of any native process in one icon decode job (GNU time's ru_maxrss), by closed surface. */
+export const imageDecodeIconPeakRssBytes = new Histogram({
+  name: "slock_image_decode_icon_peak_rss_bytes",
+  help: "Largest peak RSS of the native processes of an App or MCP server icon decode job, by surface",
+  labelNames: ["surface"] as const,
+  // Up to the 512 MiB icon limit: the range between 256 and 512 decides whether to lower it again (Tenny #75 24d4270e).
+  buckets: [16, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512].map((mib) => mib * 1024 * 1024),
+  registers: [register],
+});
+
+/**
+ * Runs of the thumbnail worker (#raft-architecture:#75 §3.5), by closed source
+ * (direct: a direct upload's thumbnail; multipart: one a multipart upload lost
+ * to a busy or unrunnable decoder) and closed outcome: done, failed (the
+ * bytes' fault, or its last attempt failed), skipped (nothing to make, or the
+ * attachment went away), busy (the decoder refused it, or the upload's transfer
+ * sweep was deleting its key; no attempt counted) or
+ * retry (the infrastructure failed; tried again later). A run that lost its
+ * lease is not counted.
+ */
+export const attachmentThumbnailRetriesTotal = new Counter({
+  name: "slock_attachment_thumbnail_retries_total",
+  help: "Thumbnail worker runs for attachments made after their upload, by source and outcome",
+  labelNames: ["source", "outcome"] as const,
   registers: [register],
 });
 

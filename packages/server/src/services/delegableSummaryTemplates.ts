@@ -1053,9 +1053,9 @@ export async function agentCreateModel(body: Readonly<Record<string, unknown>>, 
  * on (firstMachineTakingAgents), by id, so each viewer's client names it only
  * if they may see the server's Computers and the confirm compares ids ("—"
  * when there is none, and the agent is created without one); the runtime and
- * model the route's parse of an empty runtime config gives; and the seats it
- * takes, as "used/limit" after it ("/∞" without a limit). Refused when the
- * server has no seat left, as the route would refuse it.
+ * model the route's parse of an empty runtime config gives. No seat line: no
+ * plan charges an agent a whole seat (Till, Tenny b72d507f 5bcfb4e3). Refused
+ * when the server is at its capacity limit, as the route would refuse it.
  */
 async function agentCreateSetup(serverId: string): Promise<{ ok: true; model: PreparedRequestModel } | DelegableRefusal> {
   const shared = await import("@botiverse/raft-shared");
@@ -1073,20 +1073,12 @@ async function agentCreateSetup(serverId: string): Promise<{ ok: true; model: Pr
   if (limit.reached) {
     return { ok: false, status: 409, refusal: { code: "agent_capacity_reached", error: shared.formatBillingCapacityLimitMessage("agent", limit, shared.PLAN_CONFIG[entitlement.plan].displayName, " Upgrade for more.") } };
   }
-  const { capacity, pricing } = entitlement;
-  const addedTenths = shared.PRO_PRICING_RULES[pricing].agentSeatTenths;
-  const seats = capacity.maxAgents !== -1
-    ? `${usage.agents + 1}/${capacity.maxAgents}`
-    : capacity.maxUniversalSeats !== -1 && addedTenths > 0
-      ? `${shared.seatsFromTenths(Math.round(usage.universalSeats * shared.PRO_AGENT_SEAT_BLOCK_SIZE) + addedTenths)}/${capacity.maxUniversalSeats}`
-      : `${usage.agents + 1}/∞`;
   return {
     ok: true,
     model: {
       computer: machineId ? { kind: "computer", id: machineId } : { kind: "text", text: "—" },
       runtime: { kind: "text", text: launch.runtime },
       model: { kind: "text", text: launch.model },
-      seats: { kind: "text", text: seats },
     },
   };
 }
@@ -1094,11 +1086,11 @@ async function agentCreateSetup(serverId: string): Promise<{ ok: true; model: Pr
 /**
  * Creating an agent (POST /api/agents): the person approves its name and
  * description, and what the route then gives it (agentCreateSetup): the
- * Computer it starts on, the runtime, the model and the seats used with it,
- * so a different one at confirm asks again; the copy says the person
- * confirming becomes its creator. Checked here, so at prepare and again at
- * confirm: the body (never a runtime, model, env vars, a Computer, an avatar
- * or anything else) and agentCreateModel, the name still free.
+ * Computer it starts on, the runtime and the model, so a different one at
+ * confirm asks again; the copy says the person confirming becomes its
+ * creator. Checked here, so at prepare and again at confirm: the body (never
+ * a runtime, model, env vars, a Computer, an avatar or anything else) and
+ * agentCreateModel, the name still free.
  */
 const agentCreateTemplate: DelegableSummaryTemplate = {
   display: {
@@ -1110,7 +1102,6 @@ const agentCreateTemplate: DelegableSummaryTemplate = {
       { label: "actionCard.preparedRequest.field.computer", value: "computer" },
       { label: "actionCard.preparedRequest.field.runtime", value: "runtime" },
       { label: "actionCard.preparedRequest.field.model", value: "model" },
-      { label: "actionCard.preparedRequest.field.seatsAfter", value: "seats" },
     ],
   },
   async model(request, ctx) {

@@ -19,6 +19,7 @@ const { useInboxStore } = await import("../src/store/inboxStore");
 const { __setActivityUnreadEmitterForTest } = await import("../src/utils/activityUnreadTrace");
 const { MAX_FLIP_EVENTS_PER_CHANGE, readActivityRowOnOpen, resetInboxUnreadFlipTraceForTests, withInboxUnreadSource } = await import("../src/store/inboxUnreadFlipTrace");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
+const { resetInFlightReadHoldsForTests } = await import("../src/store/inboxInFlightReadHold");
 const { useServerStore } = await import("../src/store/serverStore");
 const { default: api } = await import("../src/api/client");
 
@@ -59,6 +60,8 @@ function makeChannelItem(overrides: Partial<ChannelItem> = {}): ChannelItem {
 
 function resetInbox(items: InboxItem[] = []) {
   triggerServerReset();
+  // A test's read whose ack has not reached the ledger yet would hold the next test's answers read.
+  resetInFlightReadHoldsForTests();
   // loadInbox is server-scoped: a real load always has a current server, and
   // #632 C1 folds the authority union under THAT identity. Without it the
   // adapter correctly reports "no identity" and yields no marker.

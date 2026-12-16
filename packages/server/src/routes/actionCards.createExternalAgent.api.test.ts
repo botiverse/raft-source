@@ -23,8 +23,10 @@ import {
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
+  actionCards,
   agentCredentials,
   agents,
+  channelConversionJobs,
   channelAgents,
   channels,
   externalAgentCardOrigins,
@@ -38,6 +40,7 @@ import {
   users,
 } from "../db/schema";
 import * as channelService from "../services/channelService";
+import * as agentService from "../services/agentService";
 import { createAgent, deleteAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { updateAgentScopes } from "../services/agentScopesService";
@@ -46,7 +49,7 @@ import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { claimExternalAgentLogin } from "../services/externalAgentCardService";
 import { __setAgentCredentialMintRateLimitsForTests, enforceAgentCredentialMintRate } from "../services/agentCredentialMintLimits";
 import { RefusalError } from "../lib/refusal";
-import { cardRow, headers, post, seed, type Fixture } from "../test/actionCardFormFixture";
+import { barrier, cardRow, headers, post, seed, type Fixture } from "../test/actionCardFormFixture";
 import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -130,7 +133,7 @@ async function confirmed(app: { baseUrl: string }, f: World) {
 
 const SPEC_CAPABILITIES_BEFORE_13 = ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== "intent.create_external_agent");
 
-test("prepare: the card names the proposer's consent and a seat; an older reader's button opens the web, never the dialog", async ({ app }) => {
+test("prepare: the card names the proposer's consent above Create agent (execute); an older reader keeps it and opens the dialog's button in web, never the dialog", async ({ app }) => {
   const f = await world(app);
   const card = await prepareExternal(f, { name: "nightly-import" });
   const row = await cardRow(card.messageId);
@@ -141,13 +144,14 @@ test("prepare: the card names the proposer's consent and a seat; an older reader
   const spec = served.presentation!.card as ActionCardSpecReadCard;
   const text = JSON.stringify(spec);
   assert.match(text, /will run and control this agent and will get its login/);
-  // A reader that knows the intent opens the dialog; one before schemaVersion 13 gets "Open in web".
+  assert.doesNotMatch(text, /Uses 1 seat/, "no seat line on the card (schemaVersion 15)");
+  // Create agent executes the card as proposed; a reader that knows the intent opens the dialog from the secondary,
+  // one before schemaVersion 13 keeps the execute and gets "Open in web" for the dialog.
   const current = stripActionCardSpec(spec, ACTION_CARD_SPEC_CAPABILITIES)!;
   const older = stripActionCardSpec(spec, SPEC_CAPABILITIES_BEFORE_13)!;
   const buttons = (rendered: typeof current) => Object.values(rendered.spec.elements).filter((node) => node.type === "Button").map((node) => (node.props as { action: { kind: string; intent?: string } }).action);
-  assert.ok(buttons(current).some((a) => a.kind === "open" && a.intent === "create_external_agent"));
-  assert.ok(buttons(older).some((a) => a.kind === "open_web"));
-  assert.ok(!buttons(older).some((a) => a.kind === "open"));
+  assert.deepEqual(buttons(current), [{ kind: "execute" }, { kind: "open", intent: "create_external_agent" }]);
+  assert.deepEqual(buttons(older), [{ kind: "execute" }, { kind: "open_web" }]);
 });
 
 test("prepare: flag off refuses it as an unknown type; no seat refuses it with the reason; a fourth waiting card is refused", async ({ app }) => {
@@ -208,6 +212,93 @@ test("confirm: one transaction makes the external agent, its channels and a wait
   const again = await confirm(app.baseUrl, f, card.messageId, { name: newName() });
   assert.equal(again.status, 409, again.text);
   assert.equal((await getDb().select().from(externalAgentCardOrigins).where(eq(externalAgentCardOrigins.cardMessageId, card.messageId))).length, 1);
+});
+
+test("execute: Create agent makes the agent exactly as the card proposes, through the dialog's confirm; the session family is recorded and the proposer's claim goes through; a second press (either way) makes nothing more", async ({ app }) => {
+  const f = await world(app);
+  const card = await prepareExternal(f, { name: "one-tap-import" });
+  const row = await cardRow(card.messageId);
+  const done = await post(app.baseUrl, f as unknown as Fixture, "owner", `${card.messageId}/execute`, { expectedConfirmationVersion: row.confirmationVersion });
+  assert.equal(done.status, 200, done.text);
+  assert.equal(done.body.metadata.state, "executed");
+  const result = done.body.metadata.result as Extract<ActionCardMetadata["result"], { kind: "external-agent" }>;
+  assert.equal(result.name, "one-tap-import", "the card's name");
+  assert.equal(result.runBy, "proposer");
+  assert.equal(result.login, "waiting");
+  assert.deepEqual(new Set(result.channelIds), new Set([f.channel.id, f.second.id]), "every channel the card names");
+  assert.equal((done.body as unknown as { agentId: string }).agentId, result.id, "the dialog route's answer");
+  const [made] = await getDb().select({ description: agents.description, runtime: agents.runtime }).from(agents).where(eq(agents.id, result.id));
+  assert.equal(made!.description, "Runs the nightly import");
+  const recorded = await origin(card.messageId);
+  assert.equal(recorded!.confirmedByUserId, f.owner.id);
+  assert.equal(recorded!.runByAgentId, f.agent.id);
+  assert.ok(recorded!.confirmedByWebSessionFamilyId, "the owner's web sign-in, which the claim checks");
+  assert.deepEqual(await credentialsOf(result.id), [], "no key before the claim");
+
+  // A second press: execute replays the done card (200, as execute does for every card), the dialog refuses it; nothing more is made.
+  const again = await post(app.baseUrl, f as unknown as Fixture, "owner", `${card.messageId}/execute`, { expectedConfirmationVersion: row.confirmationVersion });
+  assert.equal(again.status, 200, again.text);
+  assert.equal(again.body.metadata.state, "executed");
+  assert.equal((again.body.metadata.result as { id?: string }).id, result.id, "the same agent");
+  const viaDialog = await confirm(app.baseUrl, f, card.messageId);
+  assert.equal(viaDialog.status, 409, viaDialog.text);
+  assert.equal(viaDialog.body.code, "BAD_STATE");
+  const named = await getDb().select({ id: agents.id }).from(agents).where(and(eq(agents.serverId, f.server.id), eq(agents.name, "one-tap-import")));
+  assert.equal(named.length, 1, "one agent");
+
+  const claimed = await claim(app.baseUrl, f.agentKey, card.messageId);
+  assert.equal(claimed.status, 201, claimed.text);
+  assert.equal((await credentialsOf(result.id)).length, 1);
+});
+
+test("execute: two presses at once make one agent; both answer with the done card", async ({ app }) => {
+  const f = await world(app);
+  const card = await prepareExternal(f);
+  const row = await cardRow(card.messageId);
+  const press = () => post(app.baseUrl, f as unknown as Fixture, "owner", `${card.messageId}/execute`, { expectedConfirmationVersion: row.confirmationVersion });
+  // Both past the preflight (the card still prepared) before either creates: the loser is refused inside the create.
+  const original = agentService.createAgent;
+  const bothIn = barrier(2);
+  const spy = vi.spyOn(agentService, "createAgent").mockImplementation(async (...args) => {
+    await bothIn();
+    return original(...args);
+  });
+  let both: Awaited<ReturnType<typeof press>>[];
+  try {
+    both = await Promise.all([press(), press()]);
+    assert.equal(spy.mock.calls.length, 2, "both reached the create");
+  } finally {
+    spy.mockRestore();
+  }
+  assert.deepEqual(both.map((res) => res.status), [200, 200], JSON.stringify(both.map((res) => res.text)));
+  assert.deepEqual(both.map((res) => res.body.metadata.state), ["executed", "executed"]);
+  const name = (row.payload as { name: string }).name;
+  const named = await getDb().select({ id: agents.id }).from(agents).where(and(eq(agents.serverId, f.server.id), eq(agents.name, name)));
+  assert.equal(named.length, 1, "one agent");
+});
+
+test("execute: a person-run card is made with no handoff; a stale confirmation version is refused", async ({ app }) => {
+  const f = await world(app);
+  const human = await prepareExternal(f, { runBy: "human" });
+  const stale = await post(app.baseUrl, f as unknown as Fixture, "owner", `${human.messageId}/execute`, { expectedConfirmationVersion: (await cardRow(human.messageId)).confirmationVersion + 1 });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.body.code ?? stale.body.errorCode, "CONFIRMATION_VERSION_MISMATCH");
+  assert.equal((await cardRow(human.messageId)).state, "prepared");
+  // Without a version: the card's current one, unless a channel conversion changed the card (as execute's own gate).
+  const converted = await prepareExternal(f);
+  const [job] = await getDb().insert(channelConversionJobs).values({ serverId: f.server.id, sourceChannelId: f.channel.id, sourceChannelType: "channel", status: "done" }).returning();
+  await getDb().update(actionCards).set({ conversionJobId: job!.id, confirmationVersion: 2 }).where(eq(actionCards.messageId, converted.messageId));
+  const unversioned = await post(app.baseUrl, f as unknown as Fixture, "owner", `${converted.messageId}/execute`, {});
+  assert.equal(unversioned.status, 409, unversioned.text);
+  assert.equal(unversioned.body.code, "CONFIRMATION_VERSION_REQUIRED");
+  assert.equal((await cardRow(converted.messageId)).state, "prepared");
+  assert.equal(await origin(converted.messageId), undefined);
+  const done = await post(app.baseUrl, f as unknown as Fixture, "owner", `${human.messageId}/execute`, {});
+  assert.equal(done.status, 200, done.text);
+  const result = done.body.metadata.result as Extract<ActionCardMetadata["result"], { kind: "external-agent" }>;
+  assert.equal(result.runBy, "human");
+  assert.equal(result.login, undefined);
+  assert.equal((await origin(human.messageId))!.runByAgentId, null);
 });
 
 test("confirm only tightens the card: runBy proposer on a person-run card, or a channel the card doesn't name, is refused and nothing is made", async ({ app }) => {
@@ -456,6 +547,28 @@ test("claim refused for the confirmer (lost access, signed out): the proposer ge
   result = (await storedMetadata(messageId)).result as ExternalAgentResult;
   assert.equal(result.login, "claimed");
   assert.equal(result.loginRefusal, undefined);
+});
+
+test("claim fails closed when the confirm recorded no web sign-in (a session that is not a person's own web one): confirmer_signed_out, no key", async ({ app }) => {
+  const f = await world(app);
+  const { messageId, agentId } = await confirmed(app, f);
+  const recorded = (await origin(messageId))!.confirmedByWebSessionFamilyId;
+  assert.ok(recorded, "the owner confirmed from a web sign-in");
+
+  // As a confirm from any other session stores it (sessionService.webSessionFamilyOf: null).
+  await getDb().update(externalAgentCardOrigins).set({ confirmedByWebSessionFamilyId: null }).where(eq(externalAgentCardOrigins.cardMessageId, messageId));
+  const refused = await claim(app.baseUrl, f.agentKey, messageId);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.code, "confirmer_signed_out");
+  assert.equal(refused.body.key, undefined, "no key in the answer");
+  assert.deepEqual(await credentialsOf(agentId), [], "no key minted");
+  assert.equal((await origin(messageId))!.loginClaimedAt, null, "the login still waits");
+
+  // The positive control: with the web sign-in it was confirmed from, the same claim goes through.
+  await getDb().update(externalAgentCardOrigins).set({ confirmedByWebSessionFamilyId: recorded }).where(eq(externalAgentCardOrigins.cardMessageId, messageId));
+  const ok = await claim(app.baseUrl, f.agentKey, messageId);
+  assert.equal(ok.status, 201, ok.text);
+  assert.equal((await credentialsOf(agentId)).length, 1);
 });
 
 test("an agent made from a card carries cardOrigin on GET /api/agents/:id; another agent does not", async ({ app }) => {

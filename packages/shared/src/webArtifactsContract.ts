@@ -1694,7 +1694,7 @@ export const ARTIFACT_WEB_ERROR_CODES = [
   "FILE_NOT_FOUND",
   "INVALID_PATH",
   "FORBIDDEN",
-  // A rename of an Artifact that is a channel's announcement (channel_announcement_v0) by a person
+  // A rename of an Artifact that is a channel's announcement by a person
   // without editChannelMetadata on that channel. details: { channel, title }.
   "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN",
   "HOME_NOT_WIDER",

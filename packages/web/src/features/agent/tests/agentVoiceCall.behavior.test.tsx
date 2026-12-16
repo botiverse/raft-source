@@ -20,7 +20,7 @@ import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { AgentVoiceCallWindow } from "../AgentVoiceCallWindow";
 import { loadAgentVoiceCallCard } from "../agentVoiceCallCardChunk";
 import { useAgentVoiceCallAction } from "../agentVoiceCallEntry";
-import { formatCallClock, useAgentVoiceCallStore, withCaption } from "../agentVoiceCallStore";
+import { MAX_CAPTIONS_KEPT, formatCallClock, useAgentVoiceCallStore, withCaption } from "../agentVoiceCallStore";
 import { codexRealtimeProblemOf, setCodexRealtimeWebrtcDepsForTests } from "../codexRealtimeCallClient";
 
 // Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97; #wg-live:#68):
@@ -212,7 +212,7 @@ test("codexRealtimeProblemOf maps HTTP refusals and failures to plain reasons", 
   assert.equal(codexRealtimeProblemOf(new Error("Network Error")), "failed");
 });
 
-test("formatCallClock and withCaption format duration and keep the last two caption lines", () => {
+test("formatCallClock and withCaption format duration, keep multi-turn history, and cap at MAX_CAPTIONS_KEPT", () => {
   assert.equal(formatCallClock(0), "0:00");
   assert.equal(formatCallClock(192_400), "3:12");
 
@@ -226,7 +226,111 @@ test("formatCallClock and withCaption format duration and keep the last two capt
   assert.equal(lines.length, 1);
   lines = withCaption(lines, { id: "a2", mine: false, text: "Second", final: true });
   lines = withCaption(lines, { id: "u2", mine: true, text: "Third", final: true });
-  assert.deepEqual(lines.map((l) => l.id), ["a2", "u2"]);
+  assert.deepEqual(lines.map((l) => l.id), ["u1", "a2", "u2"]);
+
+  // Bounded at MAX_CAPTIONS_KEPT, dropping only the oldest entries past the cap.
+  let many: typeof lines = [];
+  for (let i = 1; i <= MAX_CAPTIONS_KEPT + 5; i++) {
+    many = withCaption(many, { id: `c-${i}`, mine: i % 2 === 1, text: `Turn ${i}`, final: true });
+  }
+  assert.equal(many.length, MAX_CAPTIONS_KEPT);
+  assert.equal(many[0]!.id, "c-6");
+  assert.equal(many[many.length - 1]!.id, `c-${MAX_CAPTIONS_KEPT + 5}`);
+});
+
+test("Codex Realtime live captions render unclamped history, follow the bottom, pause when scrolled up, and jump back", async () => {
+  createFakeCodexWebrtcHarness();
+  stubCodexPost("cr_call_scroll");
+
+  renderWindow();
+  act(() => {
+    useAgentVoiceCallStore.getState().startCall(AGENT, SERVER, { transport: "codex_realtime" });
+  });
+  await waitFor(() => assert.equal(phase(), "live"));
+
+  // Stream three full turns (more than the legacy 2-line limit).
+  act(() => {
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_done", role: "user", text: "First turn with a very long sentence that should never be line-clamped." },
+    });
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_done", role: "assistant", text: "Second turn replying in detail." },
+    });
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_delta", role: "user", delta: "Third turn still streaming" },
+    });
+  });
+
+  const scroller = screen.getByTestId("agent-voice-call-captions");
+  assert.ok(scroller.textContent?.includes("First turn with a very long sentence"));
+  assert.ok(scroller.textContent?.includes("Second turn replying in detail."));
+  assert.ok(scroller.textContent?.includes("Third turn still streaming"));
+  assert.ok(scroller.querySelector(".line-clamp-2") === null, "captions must not be line-clamped");
+  assert.ok(screen.queryByTestId("agent-voice-call-captions-jump") === null, "jump button hidden at bottom");
+
+  // Stub overflow geometry so we can verify auto-follow vs scroll-up pause in jsdom.
+  let scrollHeightValue = 360;
+  let scrollTopValue = 0;
+  Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 160 });
+  Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => scrollHeightValue });
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    get: () => scrollTopValue,
+    set: (value: number) => {
+      scrollTopValue = value;
+    },
+  });
+
+  // Streaming update while following bottom pins scrollTop to scrollHeight.
+  scrollHeightValue = 420;
+  act(() => {
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_delta", role: "user", delta: " with more words." },
+    });
+  });
+  assert.equal(scrollTopValue, 420);
+  assert.ok(screen.queryByTestId("agent-voice-call-captions-jump") === null, "jump button stays hidden while following");
+
+  // User scrolls up away from the bottom -> pauses auto-follow and surfaces Back to bottom.
+  scrollTopValue = 40;
+  fireEvent.scroll(scroller);
+  const jumpButton = screen.getByTestId("agent-voice-call-captions-jump");
+  assert.ok(jumpButton.textContent?.includes(en["message.chatPanel.backToBottom"]));
+
+  // Incoming caption delta must NOT yank the reader back to the bottom.
+  scrollHeightValue = 500;
+  act(() => {
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_done", role: "user", text: "Third turn still streaming with more words." },
+    });
+  });
+  assert.equal(scrollTopValue, 40);
+  assert.ok(screen.getByTestId("agent-voice-call-captions-jump"));
+
+  // Clicking Back to bottom pins to the end, hides the button, and resumes auto-follow.
+  fireEvent.click(jumpButton);
+  assert.equal(scrollTopValue, 500);
+  assert.ok(screen.queryByTestId("agent-voice-call-captions-jump") === null, "jump button hides after jumping back");
+
+  scrollHeightValue = 560;
+  act(() => {
+    emitSocketCodexEvent({
+      agentId: AGENT.id,
+      callId: "cr_call_scroll",
+      event: { kind: "transcript_delta", role: "assistant", delta: "Fourth turn following again." },
+    });
+  });
+  assert.equal(scrollTopValue, 560);
 });
 
 test("Codex Realtime: useAgentVoiceCallAction gates behind codex_realtime_voice_v0, capability, Codex runtime, and owner/admin/creator", () => {

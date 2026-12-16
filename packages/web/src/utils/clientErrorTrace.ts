@@ -44,6 +44,7 @@
  * MAX_SIGNATURE_BUCKETS. Quantification survives; the pipe does not melt.
  */
 
+import { LeftContextRegExp, notAfter, replaceMatches } from "@botiverse/raft-shared";
 import { emitWebEvent, emitWebEventAndFlushBeforeUnload } from "./webAuthTrace";
 import { isDynamicImportFailure } from "./dynamicImportRecovery";
 
@@ -213,14 +214,15 @@ export function topStackFrame(error: unknown): string {
   return "unknown";
 }
 
+// A quote opens only after a non-letter and closes only before one, so the
+// apostrophes in "can't" and "user's" are not quotes. (The opening condition
+// is a left context, not a lookbehind: Safari < 16.4 cannot parse one.)
+const QUOTED_TEXT = new LeftContextRegExp(notAfter(String.raw`\p{L}\p{N}`), String.raw`(["'${"`"}])(?:(?!\1).)*?\1(?![\p{L}\p{N}])`, "gu");
+
 /** The message with digits and quoted text removed: ids, counts and values go,
  *  the shape of the error stays. Hashed only, never sent. */
 export function normalizeErrorMessageForFingerprint(message: string): string {
-  return message
-    // A quote opens only after a non-letter and closes only before one, so
-    // the apostrophes in "can't" and "user's" are not quotes.
-    .replace(/(?<![\p{L}\p{N}])(["'`])(?:(?!\1).)*?\1(?![\p{L}\p{N}])/gu, "\"\"")
-    .replace(/\d+/g, "");
+  return replaceMatches(message, QUOTED_TEXT, () => "\"\"").replace(/\d+/g, "");
 }
 
 /** FNV-1a 32-bit, as 8 hex chars. Grouping, not security. */

@@ -391,7 +391,7 @@ export function voiceDictationQuotaExhaustedTooltip(
   );
 }
 
-/** Whether any synchronous banner takes precedence over the post-dictation feedback popover. */
+/** Whether any dictation banner (error, notice, countdown, quota, auto-learn) is shown. */
 export function hasVoiceDictationBanner(props: {
   error: VoiceDictationError | null;
   infoNotice?: VoiceDictationInfoNotice | null;

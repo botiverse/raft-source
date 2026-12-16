@@ -372,6 +372,10 @@ test("mapKimiSdkEventToParsedEvents — content-streaming events map to the righ
       },
       expected: [{ kind: "compaction_finished" }],
     },
+    {
+      event: { ...eventBase(), type: "compaction.cancelled" },
+      expected: [{ kind: "compaction_interrupted", outcome: "aborted", reason: "unknown" }],
+    },
   ];
 
   for (const { event, expected } of cases) {
@@ -443,8 +447,9 @@ test("RS-004 invariant — explicit drops (state-only / out-of-band) emit no Par
     { ...eventBase(), type: "subagent.started", subagentId: "sa" },
     { ...eventBase(), type: "subagent.suspended", subagentId: "sa", reason: "x" },
     { ...eventBase(), type: "subagent.completed", subagentId: "never-spawned", resultSummary: "done" },
+    // `compaction.blocked` means the turn paused to await in-flight background
+    // compaction (NOT an interruption), so it stays dropped (#proj-chat:#75).
     { ...eventBase(), type: "compaction.blocked" },
-    { ...eventBase(), type: "compaction.cancelled" },
     { ...eventBase(), type: "task.started", info: {} as never },
     { ...eventBase(), type: "task.terminated", info: {} as never },
     { ...eventBase(), type: "background.task.started", info: {} as never },

@@ -105,6 +105,9 @@ const APPROVAL_GATED_ROUTES: Record<string, { file: string; handler: string }> =
   // `vouched: true` only (every agent of the Server may then use the App); ending the vouch skips the check.
   "PUT /api/integrations/clients/:clientId/server-vouch": { file: "routes/integrations.ts", handler: 'integrationRouter.put("/clients/:clientId/server-vouch"' },
   "PUT /api/mcp/apps/:appId/server-vouch": { file: "routes/managedMcp.ts", handler: 'managedMcpRouter.put("/apps/:appId/server-vouch"' },
+  // Setting an App's private-network grant (agents on the Server's self-hosted Computers may then reach its private
+  // addresses, #proj-apps:#169); removing it skips the check.
+  "PUT /api/integrations/clients/:clientId/private-network-access": { file: "routes/integrations.ts", handler: 'integrationRouter.put("/clients/:clientId/private-network-access"' },
   // `mode: "all"` only (the App then reaches every agent, #proj-apps:#102); narrowing to selected skips the check.
   "PUT /api/integrations/installs/:installId/agent-access": { file: "routes/integrations.ts", handler: 'integrationRouter.put("/installs/:installId/agent-access"' },
 };
@@ -143,6 +146,8 @@ const SENSITIVE_ROUTE_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
   { kind: "approval", pattern: /^PUT \/api\/.*\/server-vouch$/ },
   // An installation's range: opened to all, the App reaches every agent of the Server (#proj-apps:#102).
   { kind: "approval", pattern: /^PUT \/api\/integrations\/installs\/:installId\/agent-access$/ },
+  // An App's private-network grant: agents on self-hosted Computers may reach its private addresses (#proj-apps:#169).
+  { kind: "approval", pattern: /^PUT \/api\/integrations\/clients\/:clientId\/private-network-access$/ },
   // Creating an app (an integration client): it comes with a client secret, though no path word says so.
   { kind: "app registration", pattern: /^POST \/(?:api|internal|oidc)\/(?:.*\/)?(?:clients|apps?)(?:\/register)?$/ },
   // Installing an app (or anything under an install), and what an action card does.

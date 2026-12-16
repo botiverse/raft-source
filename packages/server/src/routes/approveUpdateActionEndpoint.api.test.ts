@@ -12,6 +12,7 @@ import { __resetLinkCardActionLimitsForTests } from "../services/linkCardActionL
 import { __resetLinkCardReadBudgetForTests } from "../services/linkCardReadService";
 import { ALL_CAPABILITIES, appAnswer, cardFixture, clientRequestId, handleFor, post, stubApp, type CardFixture } from "../test/linkCardActionFixture";
 import { UNREVIEWED_APP_CAPABILITY } from "@botiverse/raft-shared/src/appLinkPreview";
+import { ensureCurrentTextRevision } from "../services/appPromptTextService";
 
 // #wg-apps-ux:#16 (cindyz, design v6): an App this Server allowed card
 // buttons for (RFC 076 §17) that then changes its action endpoint is one more
@@ -64,7 +65,9 @@ async function installedElsewhere(db: Database, seed: Seed) {
   const server = await seed.server({ owner: fx.owner });
   const channel = await seed.channel({ server, members: [fx.owner] });
   const message = await seed.message({ channel, author: fx.owner, content: fx.content });
-  const [install] = await db.insert(oauthClientInstalls).values({ clientId: fx.client.id, serverId: server.id, installedByUserId: fx.owner.id }).returning();
+  // Installed as an admin does: the App's current prompt text confirmed.
+  const { revisionId: confirmedTextRevisionId } = await db.transaction((tx) => ensureCurrentTextRevision(tx, fx.client.id));
+  const [install] = await db.insert(oauthClientInstalls).values({ clientId: fx.client.id, serverId: server.id, installedByUserId: fx.owner.id, confirmedTextRevisionId }).returning();
   await db.insert(oauthUserConsents).values({ serverId: server.id, userId: fx.owner.id, clientId: fx.client.id, scopes: ["openid", "profile"] });
   const headers = { ...fx.headers, "X-Server-Id": server.id };
   await db.update(oauthClientInstalls).set({ approvedScopes: (await detail(headers, fx)).requested_scopes }).where(eq(oauthClientInstalls.id, install!.id));

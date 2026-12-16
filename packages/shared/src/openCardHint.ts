@@ -13,6 +13,16 @@
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "./agentOps/hint";
 import { isRaftFrameHandle } from "./agentText/attachedFrames";
 
+/**
+ * Daemon capability, on `ready.capabilities`: this Computer prints the
+ * `open_card_hint` of a delivered message (agentRuntimeInput.ts). The Server
+ * puts the hint on a delivery, and uses up the card's once, only for an asking
+ * agent whose Computer declares this: an older Computer drops the field
+ * unprinted, and the card's one hint would be spent unseen. Versioned like
+ * the other `name@N` tokens.
+ */
+export const OPEN_CARD_HINT_CAPABILITY = "open-card-hint@1";
+
 /** How many cards a hint names; any others are a count. */
 export const OPEN_CARD_HINT_MAX_CARDS = 3;
 

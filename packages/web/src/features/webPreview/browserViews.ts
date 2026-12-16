@@ -203,7 +203,8 @@ function reconcileViews(): void {
 /**
  * A link out of a Raft App's tab (the shell's `open-tab` with `outsideApp`; DS navigation.md, "Keep a place to what it
  * is"), laid out with workspace tabs off: never in the App's tab, which keeps the App's page. A link to an installed
- * App opens as that App's tab, as from every other entry; another site only gets here once the one link decision
+ * App opens as that App's tab, as from every other entry, except that a tab already on that address loads it again:
+ * the page asked for it (`byPage`, #proj-workspace:#518); another site only gets here once the one link decision
  * (pageLinkOpener, #proj-workspace:#506) has sent it to Raft (How web links open, the first-time question): a tab of its
  * own beside the conversation, after the App's (behind it for a background open), and the system browser where no tab
  * has room.
@@ -212,7 +213,8 @@ export function openOutsideApp(conversationId: string, url: string, background: 
   const store = useBrowserTabsStore.getState();
   const app = installedAppFor(url);
   if (app && browserTabsListInShell()) {
-    store.openUrl(conversationId, url, { app });
+    // The page asked for it (byPage): a tab already on that address loads it again, as a browser's new tab would.
+    store.openUrl(conversationId, url, { app, byPage: true });
     trackWebPreviewOpened("page_link", "beside");
     return;
   }

@@ -138,9 +138,10 @@ export const actionWithdrawCommand = defineCommand(
     ],
     helpAfter:
       "\nTakes back a question card (question:ask), a request card (request:prepare), a batch migration card\n" +
-      "(agent:migrate_batch) or a plain action card (channel:create, agent:create, channel:add_member, agent:migrate,\n" +
-      "integration:install_marketplace_app, integration:register_app, integration:recover_app_owner, feedback:submit)\n" +
-      "you posted with raft action prepare: the person can no longer answer, confirm or press it\n" +
+      "(agent:migrate_batch) or a plain action card (channel:create, agent:create, agent:create_external,\n" +
+      "channel:add_member, agent:migrate, integration:install_marketplace_app, integration:register_app,\n" +
+      "integration:recover_app_owner, feedback:submit) you posted with raft action prepare: the person can no longer\n" +
+      "answer, confirm or press it\n" +
       "(a batch card's moves are all skipped; once a person confirmed it, it can't be withdrawn: BATCH_NOT_PENDING).\n" +
       "No reply is posted; the output is your receipt. Withdrawing it again changes nothing and says so.\n" +
       "Only the agent that posted a card can withdraw it, only a card of those types, and only while it is open.\n" +

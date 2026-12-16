@@ -1,4 +1,5 @@
 import { isRuntimeRetired } from "@botiverse/raft-shared";
+import { runtimeNotAllowedReason } from "../allowedRuntimes";
 import type { RuntimeDriver } from "./types";
 import { ClaudeDriver } from "./claude";
 import { CodexDriver } from "./codex";
@@ -126,6 +127,7 @@ const driverFactories: Record<string, () => RuntimeDriver> = {
   bottega: () => new OarOnlyDriver("bottega"),
   muse: () => new OarOnlyDriver("muse"),
   devin: () => new OarOnlyDriver("devin"),
+  "minimax-code": () => new OarOnlyDriver("minimax-code"),
 };
 
 /** Every runtime id `getDriver` accepts. */
@@ -135,7 +137,7 @@ export function registeredRuntimeIds(): string[] {
 
 /** The runtimes that are part of the Computer itself (`RuntimeDriver.shipsWithComputer`). */
 export function runtimeIdsShippedWithComputer(): Set<string> {
-  return new Set(registeredRuntimeIds().filter((id) => getDriver(id).shipsWithComputer === true));
+  return new Set(registeredRuntimeIds().filter((id) => tryGetDriver(id)?.shipsWithComputer === true));
 }
 
 /** Get the driver for a runtime ID, or null if unknown or retired. */
@@ -144,8 +146,14 @@ export function tryGetDriver(runtimeId: string): RuntimeDriver | null {
   return createDriver ? createDriver() : null;
 }
 
-/** Get the driver for a runtime ID. Throws if unknown or retired. */
+/**
+ * Get the driver for a runtime ID. Throws if unknown, retired, or left out by
+ * `RAFT_DAEMON_ALLOWED_RUNTIMES` (allowedRuntimes.ts); `tryGetDriver` is the
+ * lookup that does not apply the allowlist.
+ */
 export function getDriver(runtimeId: string): RuntimeDriver {
+  const notAllowed = runtimeNotAllowedReason(runtimeId);
+  if (notAllowed) throw new Error(notAllowed);
   const driver = tryGetDriver(runtimeId);
   if (!driver) {
     if (isRuntimeRetired(runtimeId)) {

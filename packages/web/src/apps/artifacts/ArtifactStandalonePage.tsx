@@ -16,7 +16,7 @@ import { hostConversationId, hostHeadHeight, hostMenuItems, isChromeless, isHost
 import Tooltip from "../../components/ui/Tooltip";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useArtifactPageDocumentTitle } from "../../utils/browserDocumentTitle";
-import { trackArtifactOpened } from "./artifactAnalytics";
+import { trackArtifactOpened, trackArtifactViewerAction } from "./artifactAnalytics";
 import { useArtifactFindBodyShortcut } from "./artifactFind";
 import { offersForkInRaft, useArtifactForkMarker } from "./artifactForkInRaft";
 import { usePageFile } from "./artifactPageFile";
@@ -33,6 +33,7 @@ import type { ArtifactViewerSeed } from "./artifactSource";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { ArtifactLoadingSplash, ArtifactSplashScope } from "./ArtifactLoadingSplash";
 import { ArtifactHostBack, ArtifactPageLoadingLayout } from "./ArtifactLinkLoading";
+import { ArtifactHostRowExpand } from "./ArtifactHostRowExpand";
 import { HOST_TOOLBAR_ROOM, hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
 import { artifactLinkWaitStarted } from "./artifactLinkWait";
 import { conversationLabel, useLoungeNamedHome } from "./artifactHomeWords";
@@ -369,6 +370,7 @@ function StandaloneShell({ switching, server, phone, talkBar, hostShell, hostHea
   // Legacy hostShell without `ownBar` (no `hostMenu`): native draws the title bar above, so the toolbar row shows
   // original message & presence. Everywhere else (desktop, phone, and `ownBar` hostShell) the header is one line (#375).
   const where = <ArtifactSurfaceMeta testId="artifact-page-meta" />;
+  const trackMaximize = useCallback(() => trackArtifactViewerAction("maximize"), []);
   const actions = (
     <PanelActions data-testid="artifact-page-actions">
       <ArtifactSurfaceActions
@@ -378,6 +380,7 @@ function StandaloneShell({ switching, server, phone, talkBar, hostShell, hostHea
         copyLinkHere={!phone && !hostShell}
         followersInMenu={phone || hostShell}
       />
+      {hostShell ? <ArtifactHostRowExpand onExpand={trackMaximize} /> : null}
     </PanelActions>
   );
 

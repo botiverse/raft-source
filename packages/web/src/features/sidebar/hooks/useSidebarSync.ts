@@ -7,7 +7,7 @@ import { useServerStore } from "../../../store/serverStore";
 import { useMessageStore } from "../../../store/messageStore";
 import { hasOtherServerActivityUnread } from "../../../utils/serverUnreadSummary";
 import { useServerUnreadSummaryTriggers } from "./useServerUnreadSummaryTriggers";
-import { isSidebarDisclosureRestoreState } from "../../../components/layout/sidebarChannelFocus";
+import { conversationFromPathname, isSidebarDisclosureRestoreState } from "../../../components/layout/sidebarChannelFocus";
 import { writeSidebarCollapsedSection, writeSidebarCustomSectionCollapsed } from "../../../components/layout/sidebarCollapsedSections";
 import type { SidebarCollapsedSection } from "../../../components/layout/sidebarCollapsedSections";
 import { capturePointAnchor } from "../../../components/ui/popupAnchor";
@@ -15,7 +15,7 @@ import type { LongPressCoords } from "../../../hooks/useLongPress";
 import { sidebarRowKeyOf } from "../sidebarContextMenu";
 import type { CtxMenu } from "../sidebarContextMenu";
 import { arraysEqual, reconcileOrderIds } from "../sidebarOrderIds";
-import { expandSidebarSections } from "../expandSidebarSections";
+import { expandSidebarSections, sidebarSectionsOpenedByRoute } from "../expandSidebarSections";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import { useShortcutLayer } from "../../../features/shortcuts/useShortcutLayer";
@@ -176,28 +176,12 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
       return;
     }
 
-    const channelMatch = path.match(/\/channel\/(.+)/);
-    const dmMatch = path.match(/\/dm\/([^/]+)/);
-    const agentMatch = path.match(/\/agent\/(.+)/);
-    const machineMatch = path.match(/\/machine\/(.+)/);
-
-    if (channelMatch) {
-      setCollapsed((prev) => expandSidebarSections(prev, ["channels"]));
-      // Reopen a closed Lounge opened on its channel route (a no-op for any
-      // other channel: only DM and Lounge ids are in hiddenDmIds).
-      const channelId = path.match(/\/channel\/([^/]+)/)?.[1];
-      if (channelId) reopenRouteDm(channelId);
-    } else if (dmMatch) {
-      // Expand DMs section (reuses agents collapsed state)
-      setCollapsed((prev) => expandSidebarSections(prev, ["agents"]));
-      // Reopen DM if it was closed (e.g. navigated via Message button)
-      reopenRouteDm(dmMatch[1]);
-    } else if (agentMatch) {
-      // Expand agents in Tab 1 and in Tab 2
-      setCollapsed((prev) => expandSidebarSections(prev, ["agents", "machinesAgents"]));
-    } else if (machineMatch) {
-      setCollapsed((prev) => expandSidebarSections(prev, ["machinesAgents"]));
-    }
+    // A conversation's row is revealed, its own section opened, by
+    // useSidebarProjection; here only the reopen of a closed DM or Lounge.
+    const conversation = conversationFromPathname(path);
+    if (conversation) reopenRouteDm(conversation.id);
+    const sections = sidebarSectionsOpenedByRoute(path);
+    if (sections.length > 0) setCollapsed((prev) => expandSidebarSections(prev, sections));
   }, [location.pathname, location.state, userId]);
 
   // Close context menu on Escape. Outside-click is handled by the overlay

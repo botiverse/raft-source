@@ -1,9 +1,9 @@
 import api from "../../api/client";
-import { fetchVideoFileFrameRate } from "./video/videoFrameRate";
 import { useMediaPreviewStore } from "../../store/mediaPreviewStore";
 import type { MediaPreviewCommentContext, MediaPreviewKind } from "../../store/mediaPreviewStore";
 import type { MessageAttachment } from "../../store/messageStore";
 import { isAttachmentPreviewUnifiedEnabled } from "../../store/attachmentPreviewGate";
+import { dropVideoHandoff } from "./video/videoHandoff";
 
 /**
  * Shared opener for html / video / audio previews — the same contract as
@@ -22,6 +22,7 @@ export async function openMediaPreview(
   options?: { commentContext?: MediaPreviewCommentContext; onFallbackDownload?: (a: MessageAttachment) => void | Promise<void> },
 ): Promise<void> {
   if (!isAttachmentPreviewUnifiedEnabled()) {
+    dropVideoHandoff(attachment.id);
     await options?.onFallbackDownload?.(attachment);
     return;
   }
@@ -29,11 +30,12 @@ export async function openMediaPreview(
   store.setLoadingId(attachment.id);
   try {
     // The frame rate is read alongside the link, so a frame step is right from the first press.
-    if (kind === "video") void fetchVideoFileFrameRate(attachment.id);
+    if (kind === "video") void import("./video/videoFrameRate").then((m) => m.fetchVideoFileFrameRate(attachment.id));
     const { data } = await api.get<{ url: string }>(ENDPOINT[kind](attachment.id));
     useMediaPreviewStore.getState().open({ kind, attachment, url: data.url, commentContext: options?.commentContext });
   } catch (err) {
     console.error(`Failed to open ${kind} attachment preview:`, err);
+    dropVideoHandoff(attachment.id);
     await options?.onFallbackDownload?.(attachment);
   } finally {
     const current = useMediaPreviewStore.getState();

@@ -329,7 +329,10 @@ test("the RW read: one rw_followed_threads_v5 lookup on (server, user), traced a
   assert.deepEqual(result, legacy);
   assert.equal(rwCalls.length, 1, "one rw_followed_threads_v5 read");
   assert.equal(rwCalls[0]!.text, RISINGWAVE_FOLLOWED_THREADS_ROWS_SQL);
-  assert.match(rwCalls[0]!.text, /FROM rw_followed_threads_v5 v\s+WHERE v\.server_id = \$1\s+AND v\.user_id = \$2/);
+  assert.match(
+    rwCalls[0]!.text,
+    /FROM rw_followed_threads_v5 v\s+WHERE v\.server_id = \$1\s+AND v\.user_id = \$2\s+AND \(v\.server_id IS NOT NULL\) = true/,
+  );
   assert.deepEqual(rwCalls[0]!.values, [server.id, owner.id]);
   const rwQuery = events.find((event) => event.attrs?.query_name === "channels.followed_threads_rw_rows");
   assert.equal(rwQuery?.attrs?.backend, "risingwave");

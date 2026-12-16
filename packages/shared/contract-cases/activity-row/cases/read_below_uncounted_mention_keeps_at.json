@@ -1,0 +1,72 @@
+{
+  "formatVersion": 1,
+  "id": "read_below_uncounted_mention_keeps_at",
+  "rule": "position",
+  "title": "A read that reaches the row's position but not a later @ that did not move it clears the count and keeps the @; a read through the @ clears it",
+  "why": "The server lights a member row's @ from a mention of the viewer after the read cursor, and only a read that moves the cursor past that message clears it. A line the unread does not count (a task conversation's assignment receipt) carries the @ without moving the row, so it sits above the row's position. A read through the position covers every counted message, so the count goes; the @ is still after the cursor, so it stays. Seen on iOS: read sent through 26567016, assignment receipt at 26567436, the phone cleared the @ and the server kept it. Decided: Tenny, #raft-architecture:#67, 2026-12-12 (mobile#6786).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow, applyRead: mentionAfterRead)"
+    ],
+    "app": [
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/ActivityRowPosition.kt (applyRead: mentionAfterRead)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 2,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "liveMessage",
+      "seq": "102",
+      "counts": false,
+      "mentionsViewer": true,
+      "moves": false
+    },
+    {
+      "act": "read",
+      "seq": "101"
+    },
+    {
+      "act": "read",
+      "seq": "102"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "row": {
+        "unreadCount": 2,
+        "hasMention": true,
+        "position": "101",
+        "mentionOnly": false
+      },
+      "reread": false
+    },
+    {
+      "afterStep": 2,
+      "row": {
+        "unreadCount": 0,
+        "hasMention": true,
+        "position": "101",
+        "mentionOnly": false
+      },
+      "reread": false
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    },
+    "reread": false
+  }
+}

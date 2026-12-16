@@ -31,6 +31,7 @@ const NOT_A_LAYER = new Map<string, string>([
   ["features/sidebar/hooks/useSidebarSync.ts", "the Sidebar's leftover user-menu close: nothing sets showUserMenu (the account menu is the LeftRail's), so no layer opens; the Sidebar's own menus render DismissBackdrop (features/sidebar/menus)"],
   ["components/task/ChannelSideArea.tsx", "tracks which side section holds the focus, so the cover's tabs keep it when they move the section; dismisses nothing"],
   ["features/composer/useComposerActiveFormats.ts", "follows focus to the composer field whose formats the bar shows pressed; dismisses nothing"],
+  ["features/composer/useComposerVoiceDictation.ts", "prewarms the idle Raft dictation WebSocket when an editable composer gains focus for returning dictation users; dismisses nothing"],
   ["components/layout/paneFocus.ts", "tracks which pane holds the focus for the shell; dismisses nothing"],
   ["workspace/shell/shellDrag.tsx", "a press on an object in a message arms its drag into the panes (the stand-in's sensor), and the next press lets go of the click guard after a drag; dismisses nothing"],
   ["workspace/shell/keepFocus.ts", "remembers the element last focused in each workspace tabs pane, so the focus stays with it when panes merge; dismisses nothing"],

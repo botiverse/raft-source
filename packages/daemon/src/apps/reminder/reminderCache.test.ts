@@ -1057,6 +1057,8 @@ test("crash after item mint but before wake completion replays one item and even
       storage: createInboxStorage(dir),
     });
     const first = new ReminderCache({
+      // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+      fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
       clock,
       storageForAgent: () => createTestReminderStorage(mirrorPath),
       onFire: (fired) => {
@@ -1083,6 +1085,8 @@ test("crash after item mint but before wake completion replays one item and even
     let recoveryMaterializations = 0;
     let recoveryWakes = 0;
     const restarted = new ReminderCache({
+      // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+      fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
       clock,
       storageForAgent: () => createTestReminderStorage(mirrorPath),
       onFire: (fired, context) => {
@@ -1576,6 +1580,8 @@ test("equal-version owner receipts dispatch, retry, consume, and restart indepen
       clock,
       storageForAgent,
       fireRetryDelayMs: 20,
+      // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+      fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
       onFire: (job, context) => {
         attempts.set(job.ownerAgentId, (attempts.get(job.ownerAgentId) ?? 0) + 1);
         if (!context.itemConsumed) mintReminderItem(inboxes.get(job.ownerAgentId)!, job);
@@ -1800,6 +1806,95 @@ test("slow reconciliation persists before outbound and never overlaps an unresol
   } finally { cache.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// #proj-o11y:#69: a slow Server got the same fire request 4 times in 7 s
+// (1/2/4 s backoff), each one more query on the main pool. A sent request now
+// waits for its result until the Server would have given up on it; only a
+// failed send retries on the short backoff. Resends carry up to 20% jitter.
+test("a sent fire request waits out the response timeout before it is sent again; a result in the window ends it", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-await-result-"));
+  const persistencePath = path.join(dir, "mirror.json");
+  const clock = new FakeClock();
+  const identity = createReminderDueIdentity({ ownerAgentId: "agent-a", reminderId: "await-result", version: 1 });
+  let requests = 0;
+  let wakes = 0;
+  const cache = new ReminderCache({
+    clock,
+    storageForAgent: () => createTestReminderStorage(persistencePath),
+    fireRetryDelayMs: 10,
+    fireRequestResponseTimeoutMs: 1_000,
+    reconciliationRandom: () => 0.5,
+    onFire: (_job, context) => {
+      if (context.serverAcked) {
+        wakes += 1;
+        return { wakeEnqueued: true };
+      }
+      requests += 1;
+      return { wakeEnqueued: false, retryStage: "fire_request" };
+    },
+  });
+  try {
+    cache.start();
+    cache.snapshot("agent-a", []);
+    cache.upsert(makeJob({ reminderId: "await-result", ownerAgentId: "agent-a", fireAt: new Date(5).toISOString() }));
+    clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests, 1);
+
+    // 1,000 ms floor x 1.1 jitter: nothing is sent again while the first may still be in flight.
+    clock.advanceBy(1_099);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests, 1, "no resend inside the response window");
+    clock.advanceBy(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests, 2, "unanswered past the window: sent again once");
+
+    // The result arrives while the next resend timer is pending (AndyLok's
+    // boundary): it settles the receipt and no further request goes out.
+    clock.advanceBy(500);
+    assert.equal(acceptPendingFire(cache, identity), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(wakes, 1);
+    clock.advanceBy(10_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests, 2, "an answered request is never sent again");
+    assert.equal(wakes, 1, "the pending resend timer was cleared, not run as a second wake");
+    assert.equal(cache.pendingFireReceipts().length, 0);
+  } finally { cache.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a fire request whose send failed retries on the short backoff, with jitter", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-send-failed-"));
+  const persistencePath = path.join(dir, "mirror.json");
+  const clock = new FakeClock();
+  let attempts = 0;
+  const cache = new ReminderCache({
+    clock,
+    storageForAgent: () => createTestReminderStorage(persistencePath),
+    fireRetryDelayMs: 10,
+    fireRequestResponseTimeoutMs: 1_000,
+    reconciliationRandom: () => 1,
+    onFire: () => {
+      attempts += 1;
+      throw new Error("socket not connected");
+    },
+  });
+  try {
+    cache.start();
+    cache.snapshot("agent-a", []);
+    cache.upsert(makeJob({ reminderId: "send-failed", ownerAgentId: "agent-a", fireAt: new Date(5).toISOString() }));
+    clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(attempts, 1);
+    // 10 ms backoff x 1.2 jitter, not the 1,000 ms response window.
+    clock.advanceBy(11);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(attempts, 1);
+    clock.advanceBy(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(attempts, 2);
+  } finally { cache.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("persistent pre-Server failure exhausts its fast retry cap and retains slow reconciliation", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-retry-cap-"));
   const persistencePath = path.join(dir, "mirror.json");
@@ -1811,6 +1906,8 @@ test("persistent pre-Server failure exhausts its fast retry cap and retains slow
       clock,
       storageForAgent: () => createTestReminderStorage(persistencePath),
       fireRetryDelayMs: 10,
+      // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+      fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
       fireRetryMaxDelayMs: 40,
       fireRetryMaxAttempts: 3,
       fireRetryDeadlineMs: 1_000,
@@ -2106,6 +2203,8 @@ test("restart preserves retry delay, attempt count, and deadline", async () => {
     clock,
     storageForAgent: () => createTestReminderStorage(persistencePath),
     fireRetryDelayMs: 10,
+    // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+    fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
     fireRetryMaxDelayMs: 40,
     fireRetryMaxAttempts: 3,
     fireRetryDeadlineMs: 1_000,
@@ -2165,6 +2264,8 @@ test("absolute retry deadline survives restart and escalates before the attempt 
     clock,
     storageForAgent: () => createTestReminderStorage(persistencePath),
     fireRetryDelayMs: 10,
+    // The plain backoff of an unanswered request; the Server-timeout floor and jitter have their own test.
+    fireRequestResponseTimeoutMs: 0, reconciliationRandom: () => 0,
     fireRetryMaxDelayMs: 40,
     // Keep the count ceiling deliberately out of reach: this tooth must be
     // carried by the absolute deadline, never by the attempt cap.

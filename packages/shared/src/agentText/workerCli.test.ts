@@ -70,8 +70,9 @@ Reach @tenny in these cases, with the text on stdin:
 Besides those cases, keep @tenny current with raft worker report --kind progress: one short line. It does not wake @tenny; each one replaces the one before.
 The test: if @tenny were asked about this work elsewhere right now, would it answer wrong? Then send one. Yes: a person changed their mind, something was decided, the direction changed, you are stuck. No: the ordinary back-and-forth.
 If the brief says how often to report progress, do that.
-When something is ready for @tenny to take now (a commit to merge, a file), say so with raft worker report --kind delivered. Put what it is and the evidence on the first line (the branch and commit or the path, and the check that passed), and deliver it in the form @tenny can take as it is: if you were told to merge something in first, do that before you report. It wakes @tenny; no answer comes, so keep working. If it is the last thing you have to do, end with raft worker end --done instead.
-When you find something that affects more than your own work (the main branch is broken, a tool or the environment fails for everyone), tell @tenny with raft worker report --kind heads_up: what it is, how you know, and the fix if you have one, on the first line. It wakes @tenny; no answer comes, so keep working. It is not for your own progress or for something only you are blocked on.
+When something is ready for @tenny to take now (a commit to merge, a file), say so with raft worker report --kind delivered. Put what it is and the evidence on the first line (the branch and commit or the path, and the check that passed), and deliver it in the form @tenny can take as it is: if you were told to merge something in first, do that before you report. If it is the last thing you have to do, end with raft worker end --done instead.
+When you find something that affects more than your own work (the main branch is broken, a tool or the environment fails for everyone), tell @tenny with raft worker report --kind heads_up: what it is, how you know, and the fix if you have one, on the first line. It is not for your own progress or for something only you are blocked on.
+A delivered or heads_up report wakes @tenny and gets no answer: keep working.
 After a report, keep working on what you can. If nothing is left until @tenny answers, finish your turn and do not run raft worker end: the answer comes to you as a message. --waiting-on is only for someone you asked in ${object}, never @tenny.
 End with one of these, the text on stdin:
   raft worker end --done               the work is finished: what came of it, then a "Worth remembering:" section
@@ -461,7 +462,7 @@ test("start refusals on another runtime the daemon tests do not reach: no OAR la
 
 test("S-8: a start on another runtime refused for the caller's Codex access: why, who can change it, then the command on its own runtime (a start with no conversation and no flags)", () => {
   const start = { target: "<conversation>", runtime: "claude" };
-  const tail = " Workers on other runtimes need All Access, which only a person who manages you can set.\nSend the brief again on stdin or --brief-file.\nNext, run it again without --runtime (the Worker then runs on codex with your Codex access): raft worker start --target <conversation>";
+  const tail = " Workers on other runtimes need Full access: ask a person who manages you to set your Access to Full access.\nSend the brief again on stdin or --brief-file.\nNext, run it again without --runtime (the Worker then runs on codex with your Codex access): raft worker start --target <conversation>";
   assert.equal(workerRuntimeCodexAccessRefusal(start, { runtime: "codex", codexAccess: "auto" }), `Worker not started: you run in Codex Auto mode, which keeps Codex's writes inside its workspace; a Worker on claude would run without that limit, so this Computer won't start it.${tail}`);
   assert.equal(workerRuntimeCodexAccessRefusal(start, { runtime: "codex", codexAccess: "inherit" }), `Worker not started: you run with this Computer's Codex config; a Worker on claude would run outside it, so this Computer won't start it.${tail}`);
 });

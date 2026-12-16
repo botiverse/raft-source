@@ -76,11 +76,10 @@
  * (`storedSystemTextParts`).
  */
 
-import { isRaftFrameTaskRef } from "./agentText/attachedFrames";
+import { isRaftFrameTaskRef } from "./agentText/taskRefParse";
 import { RAFT_FRAME_BREAKS, raftLineTextIsUnsafe } from "./agentText/raftLineText";
 import { isRaftSystemPartKey, type AgentSystemPart, type RaftSystemPartKey } from "./agentText/systemParts";
-import { NAME_MAX_LENGTH } from "./handleValidation";
-import { NAME_REGEX } from "./nameRegex";
+import { NAME_MAX_LENGTH, NAME_REGEX } from "./nameRegex";
 import { validateServerSlugReferenceReason } from "./serverSlugValidation";
 import { parseRaftRefTarget } from "./raftRefs";
 import { EXTERNAL_AGENT_RUNTIME_DISPLAY_NAME, EXTERNAL_AGENT_RUNTIME_ID, RUNTIMES } from "./runtimeCatalog";

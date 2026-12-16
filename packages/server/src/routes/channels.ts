@@ -16,6 +16,7 @@ const AGENT_LOUNGE_HUMAN_ADD_REFUSED = { code: "agent_lounge_not_joinable", erro
 import { projectRuntimeErrorActivityDetail } from "../services/agentRuntimeErrorVisibility";
 import { createChannelCapabilityFor, isRuntimeErrorDetailActivity, runningWorkersPresence } from "@botiverse/raft-shared";
 import { refuse, RefusalError, type RefusalInput } from "../lib/refusal";
+import { assertActionCardDialogCardUsable, refuseUnusableActionCard } from "./actionCardDialog";
 import { isJointHostSideMember } from "../services/jointHumanMembershipAccess";
 import { JointActorUnavailableError } from "../services/jointHumanMembershipMirror";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
@@ -40,6 +41,7 @@ import { deliverChannelMembershipRoleChange } from "../services/channelMembershi
 import { postChannelAdminRoleNotice } from "../services/channelAdminRoleNotice";
 import { archivedNameCollisionBody } from "./archivedNameCollision";
 import { finishHumanChannelListItems, loadHumanChannelList, resolveExternalRelationViewer, withHumanChannelAuthorization } from "../services/channelListItems";
+import { capReadMutationInFlight, refuseReadMutationBusy } from "./readMutationInFlightCap";
 import { noteInboxWriteBeforeReply, readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_AGE_HEADER, STALE_RESPONSE_HEADER } from "./rwStaleRead";
 import { getActiveJointProjectionLocalChannelId, JointChannelLimitError } from "../services/jointChannelLimitService";
 import { AttributedJointChannelLimitError, ExternalChannelLimitError } from "../services/externalChannelLimitService";
@@ -105,7 +107,7 @@ import {
 } from "../services/notifications/settings";
 import { openDirectMessageForUser } from "../services/directMessageOpenService";
 import { joinChannelAsUser } from "../services/channelJoinService";
-import { isActionCardConversionError } from "../services/actionCardConversionService";
+import { ActionCardConfirmationVersionMismatchError, actionCardConversionRefusalBody, isActionCardConversionError } from "../services/actionCardConversionService";
 import {
   actorHasServerCapabilityInServer,
   actorRoleHasServerCapability,
@@ -150,6 +152,7 @@ import {
 } from "../services/channelConversionFenceService";
 import {
   CompatibilityReadMutationPendingError,
+  ReadMutationBusyError,
   isReadMutationFenceRefusal,
   ReadMutationError,
 } from "../services/readMutationSequencer";
@@ -174,6 +177,18 @@ import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services
 /** A removed personal assistant's row: answered as an id that names no agent (agentFindableBy). */
 function isRemovedAssistant(agent: { assistantOwnerUserId?: string | null } | null | undefined): boolean {
   return Boolean(agent?.assistantOwnerUserId);
+}
+
+/**
+ * A card dialog's write refused 409 CONFIRMATION_VERSION_MISMATCH: the card as
+ * served now on the refusal, when this person may see it, to redraw from
+ * (actionCardsService.withCurrentCardOnVersionMismatch). Anything else is left alone.
+ */
+async function withCurrentCardOnVersionMismatch(req: Request, err: unknown): Promise<void> {
+  if (!(err instanceof ActionCardConfirmationVersionMismatchError)) return;
+  const messageId = typeof req.body?.actionCardMessageId === "string" ? req.body.actionCardMessageId : undefined;
+  const { withCurrentCardOnVersionMismatch: attach } = await import("../services/actionCardsService");
+  await attach(err, { messageId, serverId: req.serverId, userId: req.userId });
 }
 
 export const channelRouter: RouterType = Router();
@@ -239,6 +254,11 @@ function sendCompatibilityReadPending(
     // never reach here with a refusal: their read-state side effect swallows it.
     const notFound = !("reason" in error) ? false : error.reason === "not_found";
     res.status(notFound ? 404 : 403).json({ error: error.message, code: "READ_MUTATION_FENCE_REFUSED" });
+    return true;
+  }
+  if (!options.primaryOutcomeCommitted && error instanceof ReadMutationBusyError) {
+    // Admission timed out on a lock: nothing was admitted, the write is safe to send again.
+    refuseReadMutationBusy(res);
     return true;
   }
   if (!(error instanceof CompatibilityReadMutationPendingError)) return false;
@@ -1528,6 +1548,8 @@ channelRouter.post("/", async (req, res) => {
         return;
       }
     }
+    // From a card's dialog: theirs to use (visible, inside the history window) before anything is written.
+    await assertActionCardDialogCardUsable(req);
     const channel = await channelService.createChannel(
       req.serverId!,
       name.trim(),
@@ -1573,6 +1595,8 @@ channelRouter.post("/", async (req, res) => {
       activityMuteSupported,
     });
   } catch (err: any) {
+    await withCurrentCardOnVersionMismatch(req, err);
+    if (await refuseUnusableActionCard(res, err)) return;
     if (err instanceof channelService.ArchivedNameCollisionError) {
       // refusal-ok: the archived-name body: the web reads top-level archivedChannelId/Name/Type and canUnarchiveArchivedChannel (archivedNameCollision.ts)
       res.status(409).json(await humanArchivedNameCollisionBody(req, err));
@@ -1581,7 +1605,7 @@ channelRouter.post("/", async (req, res) => {
     const msg = err?.message || "";
     if (isActionCardConversionError(err)) {
       // The source action card is frozen or needs reconfirmation: an expected 409, not a server fault.
-      res.status(err.status).json({ error: err.message, code: err.code });
+      res.status(err.status).json(actionCardConversionRefusalBody(err));
     } else if (msg.includes("already taken")) {
       // refusal-ok: must stay byte-identical to the hidden archived-name body (archivedNameCollision.ts), no existence oracle (#proj-chat:#19)
       res.status(409).json({ error: msg });
@@ -2122,7 +2146,7 @@ channelRouter.get("/inbox/unfollowed", async (req, res) => {
   }
 });
 
-channelRouter.post("/inbox/done", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/inbox/done", capReadMutationInFlight("inbox_done"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     const { channelId, throughActivitySeq, frontierSpace: requestedFrontierSpace } = req.body;
     if (!channelId) {
@@ -2227,7 +2251,7 @@ channelRouter.post("/inbox/undone", noteInboxWriteBeforeReply, async (req, res) 
   }
 });
 
-channelRouter.post("/inbox/read-all", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/inbox/read-all", capReadMutationInFlight("inbox_read_all"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     // Phase span + pool gauges: the read-all incident showed end-to-end times
     // (avg 7.3s, 30s upstream-timeout p-attempts) with no visibility into
@@ -2821,7 +2845,7 @@ channelRouter.post("/threads/unfollow", noteInboxWriteBeforeReply, async (req, r
 });
 
 // Mark a thread as done (hide from active list, auto-restores on new messages)
-channelRouter.post("/threads/done", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/threads/done", capReadMutationInFlight("thread_done"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     const { threadChannelId, throughActivitySeq, frontierSpace } = req.body;
     if (!threadChannelId) {
@@ -3415,7 +3439,7 @@ channelRouter.patch("/:id", async (req, res) => {
     // signed-out visitors (cindyz, #wg-rbac:#51, msg 4987425b).
     const { name, description, visibility } = req.body;
     const visitorVisibilityRequested = req.body.visitorVisible !== undefined || req.body.guestVisible !== undefined;
-    // Channel announcements (#proj-chat:#29): behind channel_announcement_v0,
+    // Channel announcements (#proj-chat:#29): wherever Artifacts are on,
     // editChannelMetadata like the name, an Artifact homed in this channel
     // (channelAnnouncements.ts; null removes it).
     let announcementArtifactId: string | null | undefined;
@@ -3839,7 +3863,7 @@ channelRouter.patch("/:id/notification-settings", noteInboxWriteBeforeReply, asy
 /**
  * Channel announcements: the channel's announcement as this person sees it
  * (`{ announcement }`: ChannelAnnouncementForPerson, null for none, also
- * while channel_announcement_v0 is off; with `announcementUnavailable` when
+ * while announcements are off (no Artifacts); with `announcementUnavailable` when
  * it can't have one now, ChannelAnnouncementUnavailableReason). What the web's strip reads, without
  * the whole channel payload: GET /channels (the list) doesn't carry it, and
  * it changes with a new version, which changes no channel row.
@@ -4122,7 +4146,7 @@ channelRouter.get("/:id", async (req, res) => {
       await resolveExternalRelationViewer(req.serverId!, req.userId!, requesterRole),
     );
     const [withLevel] = await withNotificationLevels(req.userId!, [channelWithExternalRelation!]);
-    // Channel announcements: `announcement` (an Artifact homed here, null for none) only while channel_announcement_v0 is on.
+    // Channel announcements: `announcement` (an Artifact homed here, null for none) only while announcements are on (Artifacts are).
     const withAnnouncement = await attachChannelAnnouncement({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, withLevel!, { withUnavailable: true });
     res.json(withVisitorVisible(await attachHumanChannelAuthorization(withAnnouncement, req.serverId!, req.userId!)));
   } catch {
@@ -5523,6 +5547,8 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
       return;
     }
 
+    // From a card's dialog: theirs to use (visible, inside the history window) before anything is written.
+    await assertActionCardDialogCardUsable(req);
     // Read before the batch's transaction (never inside it).
     const historyOnlyEnabled = await messageService.systemNoticeHistoryOnlyEnabled(channel.id);
     const applyBatch = async (tx: DatabaseExecutor) => {
@@ -5621,9 +5647,11 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
       },
     });
   } catch (err: unknown) {
+    await withCurrentCardOnVersionMismatch(req, err);
+    if (await refuseUnusableActionCard(res, err)) return;
     if (isActionCardConversionError(err)) {
       // The source action card is frozen or needs reconfirmation: an expected 409, not a server fault.
-      res.status(err.status).json({ error: err.message, code: err.code });
+      res.status(err.status).json(actionCardConversionRefusalBody(err));
     } else if (err instanceof Error && err.message === channelService.GUEST_ALL_CHANNEL_MESSAGE) {
       refuse(res, 403, { code: "all_channel_guest_forbidden", error: err.message });
     } else if (err instanceof Error && err.message === channelService.GUEST_OTHER_CHANNEL_MESSAGE) {
@@ -5690,6 +5718,8 @@ channelRouter.post("/:id/members", async (req, res) => {
       refuse(res, 403, AGENT_LOUNGE_HUMAN_ADD_REFUSED);
       return;
     }
+    // From a card's dialog: theirs to use (visible, inside the history window) before anything is written.
+    await assertActionCardDialogCardUsable(req);
     if (agentId) {
       // Validate agent belongs to this server
       const agent = await agentService.getAgent(agentId);
@@ -5765,9 +5795,11 @@ channelRouter.post("/:id/members", async (req, res) => {
 
     res.json({ ok: true });
   } catch (err: unknown) {
+    await withCurrentCardOnVersionMismatch(req, err);
+    if (await refuseUnusableActionCard(res, err)) return;
     if (isActionCardConversionError(err)) {
       // The source action card is frozen or needs reconfirmation: an expected 409, not a server fault.
-      res.status(err.status).json({ error: err.message, code: err.code });
+      res.status(err.status).json(actionCardConversionRefusalBody(err));
     } else if (err instanceof Error && err.message === channelService.GUEST_ALL_CHANNEL_MESSAGE) {
       refuse(res, 403, { code: "all_channel_guest_forbidden", error: err.message });
     } else if (err instanceof Error && err.message === channelService.GUEST_OTHER_CHANNEL_MESSAGE) {
@@ -6128,7 +6160,7 @@ channelRouter.post("/:id/leave", async (req, res) => {
 });
 
 // Mark a channel as read
-channelRouter.post("/:id/read", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/:id/read", capReadMutationInFlight("channel_read"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     const channel = await channelService.getChannel(req.params.id);
     if (!channel || channel.serverId !== req.serverId) {
@@ -6165,7 +6197,7 @@ channelRouter.post("/:id/read", noteInboxWriteBeforeReply, async (req, res) => {
 });
 
 // Mark a channel as fully read
-channelRouter.post("/:id/read-all", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/:id/read-all", capReadMutationInFlight("channel_read_all"), noteInboxWriteBeforeReply, async (req, res) => {
   let receiver: ReadAllReceiver = { kind: "human", id: req.userId! };
   let delegationBasis: ReadStateDelegationBasis | null = null;
   try {
@@ -6321,7 +6353,7 @@ const CONVERSATION_NOT_FOUND_REFUSAL: RefusalInput = { code: "conversation_not_f
 
 // Explicit sidebar action: channel messages plus active followed threads.
 // The existing /read-all contract remains a single-scope read.
-channelRouter.post("/:id/conversation-read-all", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/:id/conversation-read-all", capReadMutationInFlight("conversation_read_all"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     if (!await channelService.canUserAccessChannel(req.params.id, req.userId!, req.serverId!)) {
       refuse(res, 404, CONVERSATION_NOT_FOUND_REFUSAL);
@@ -6351,7 +6383,7 @@ channelRouter.post("/:id/conversation-read-all", noteInboxWriteBeforeReply, asyn
 });
 
 // Mark a channel as unread
-channelRouter.post("/:id/unread", noteInboxWriteBeforeReply, async (req, res) => {
+channelRouter.post("/:id/unread", capReadMutationInFlight("channel_unread"), noteInboxWriteBeforeReply, async (req, res) => {
   try {
     const channel = await channelService.getChannel(req.params.id)
       ?? await channelService.getChannel(req.params.id, { includeDeleted: true });
@@ -6542,7 +6574,10 @@ channelRouter.post("/:id/threads", async (req, res) => {
 //   required or remove the fallback.
 channelRouter.get("/:id/threads", async (req, res) => {
   try {
-    addTraceEvent("channel_threads.load.started");
+    addTraceEvent("channel_threads.load.started", {
+      // Why the web asked (e.g. followed_not_listed_ask); trace attributes only.
+      ...inboxFetchTriggerTraceAttrs(req.headers[INBOX_FETCH_TRIGGER_HEADER], req.headers[INBOX_FETCH_COALESCED_HEADER]),
+    });
     const channel = await tracePhase(
       () => channelService.getChannel(req.params.id),
       (durationMs, result) => ({

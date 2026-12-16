@@ -17,6 +17,7 @@ import { oarOnlyLaunch } from "../agentHost/oarOnlyLaunch";
 import { oarInstalledSessionCapabilities } from "../oarLoader";
 import { runtimeRouteCapabilities, SUBAGENTS_FROM_EVENTS } from "../runtimeCapabilityReport";
 import type { Runtime } from "@botiverse/oar";
+import { createMiniMaxCodeRuntime } from "@botiverse/oar/community/minimax-code";
 import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
 import { devinRuntime } from "@botiverse/oar/runtimes/devin";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
@@ -38,7 +39,7 @@ import type { SpawnContext } from "./types";
  * Antigravity (`agent_runtime_oar_antigravity` has been on for every server
  * since 2026-11-13).
  */
-const OAR_DEFAULT_RUNTIME_IDS = new Set(["antigravity", "codex", "pi", "qwen", "qoder", "dsh", "bottega", "muse", "devin"]);
+const OAR_DEFAULT_RUNTIME_IDS = new Set(["antigravity", "codex", "pi", "qwen", "qoder", "dsh", "bottega", "muse", "devin", "minimax-code"]);
 
 const ctx = (runtime: string): SpawnContext => ({
   agentId: "agent-1",
@@ -71,7 +72,7 @@ function defaultOarLaunch(runtimeId: string): OarLaunch {
   if (isOarOnlyRuntimeId(runtimeId)) {
     const installation = { kind: "available", via: "executable", command: `/bin/${runtimeId}` } as const;
     // OAR's real capability answer decides busy delivery (oarOnlyLaunchPolicy).
-    const caps = oarInstalledSessionCapabilities({ qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime }[runtimeId], installation);
+    const caps = oarInstalledSessionCapabilities({ qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime, "minimax-code": createMiniMaxCodeRuntime() }[runtimeId], installation);
     return oarOnlyLaunch(runtimeId, ctx(runtimeId), {}, installation, caps, {});
   }
   throw new Error(`No default OAR launch for ${runtimeId}`);
@@ -146,7 +147,7 @@ test("the runtimes whose default host is OAR are hosted there, and the sub-agent
 });
 
 test("OAR-only runtimes' compactionReported stays in lockstep with OAR installedSessionCapabilities().compactionEvents", () => {
-  const runtimes: Record<OarOnlyRuntimeId, Runtime> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime };
+  const runtimes: Record<OarOnlyRuntimeId, Runtime> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime, "minimax-code": createMiniMaxCodeRuntime() };
   for (const [runtimeId, runtime] of Object.entries(runtimes)) {
     const caps = oarInstalledSessionCapabilities(runtime, { kind: "available", via: "executable", command: `/bin/${runtimeId}` });
     const oarCompaction = oarSessionCompactionReporting(caps, "unreported");

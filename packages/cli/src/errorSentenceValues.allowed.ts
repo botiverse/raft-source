@@ -26,7 +26,8 @@ export const ERROR_VALUE_CLASSES = {
 
 export const ALLOWED_ERROR_VALUES: Record<string, Partial<Record<keyof typeof ERROR_VALUE_CLASSES, readonly string[]>>> = {
   "agentApiPath.ts": {
-    O: ["routeKey ×2"],
+    // message: the shared raw client's own transport sentence ("Agent API <route> transport request failed").
+    O: ["message", "routeKey ×2"],
   },
   "apps/reminder/ack.ts": {
     A: ["flagRevision", "id ×5", "parsed.revision", "revision ×3", "revision ? ` revision ${revision}` : \"\"", "selector.id ×3"],
@@ -77,7 +78,7 @@ export const ALLOWED_ERROR_VALUES: Record<string, Partial<Record<keyof typeof ER
     A: ["server"],
   },
   "commands/agent/login.ts": {
-    A: ["asked.server", "options.agent ×2", "options.server", "paths.profileSlug ×3"],
+    A: ["asked.agent ? ` --agent ${asked.agent}` : \"\"", "asked.server ×2", "options.agent ×2", "options.server ×2", "paths.profileSlug ×3"],
     O: ["agentTokenStdinGuidance ×2", "pickAgentHint(serverUrl).replace(/^L/, \"l\")", "what", "where"],
     G: ["credential.agentId"],
     F: ["agentName", "heldBy", "newKey ×3", "startCommandLine(options, paths)"],
@@ -234,7 +235,9 @@ export const ALLOWED_ERROR_VALUES: Record<string, Partial<Record<keyof typeof ER
     T: ["assertionResult.failedPointer ?? \"/\"", "inputFailure.path ?? \"/\"", "outputFailure.path ?? \"/\""],
   },
   "commands/integration/manifestRoute.ts": {
-    N: ["how", "status"],
+    N: ["status ×2", "subject ×4"],
+    // what: literals around the folded resolved address.
+    F: ["what"],
   },
   "commands/integration/privateSecretSink.ts": {
     O: ["retention"],

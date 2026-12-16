@@ -8,6 +8,7 @@ import {
   migrationStatePathSegment,
   validateAgentMigrationControlManifest,
   type AgentMigrationControlManifest,
+  type AgentMigrationCreateSymlink,
   type AgentMigrationExtractedEntry,
 } from "./agentMigrationResumableBundle";
 
@@ -171,6 +172,8 @@ export interface AgentMigrationPrecopyTargetDeps {
   reportFailed(reason: AgentMigrationPrecopyTargetFailureReason, signal: AbortSignal): Promise<{ targetStagedAt: string | null }>;
   /** Traces one pass-1 step (counts and codes only, never a path). */
   trace(outcome: string, attrs?: Record<string, unknown>): void;
+  /** Test seam: creates each extracted symlink (fs `symlink` by default). */
+  createSymlink?: AgentMigrationCreateSymlink;
   nowMs?: () => number;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -254,17 +257,20 @@ export async function stageAgentMigrationPrecopy(
       migrationGeneration: deps.migrationGeneration,
       controlSha256,
     });
+    let skippedLinkCount = 0;
     try {
-      await extractAgentMigrationBundleInto({
+      const extraction = await extractAgentMigrationBundleInto({
         control,
         chunksDirectory,
         workspacePath,
         ...(bundleOpener ? { bundleOpener } : {}),
+        ...(deps.createSymlink ? { createSymlink: deps.createSymlink } : {}),
         onEntry: async (entry) => {
           pass1.signal.throwIfAborted();
           await received.add(entry);
         },
       });
+      skippedLinkCount = extraction.skippedLinks.length;
       await received.finish();
     } finally {
       await received.close();
@@ -289,6 +295,7 @@ export async function stageAgentMigrationPrecopy(
       entry_count: record.entryCount,
       file_bytes: record.fileBytes,
       bundle_encryption: bundleOpener ? "aead-v1" : "none",
+      ...(skippedLinkCount > 0 ? { skipped_link_count: skippedLinkCount } : {}),
       duration_ms: nowMs() - startedAtMs,
     });
 
@@ -418,11 +425,17 @@ export async function readAgentMigrationPrecopyStagedRecord(
   return receivedSha256 === record.receivedSha256 ? record as AgentMigrationPrecopyStagedRecord : null;
 }
 
+/** The received manifest's mark on a symlink this target left out (AgentMigrationPrecopyReceivedWriter). */
+export const AGENT_MIGRATION_PRECOPY_RECEIVED_SKIPPED_LINK = "skipped";
+
 /**
  * The received manifest (§00.6 (1)): a header line, then one JSON array per
  * entry in archive order, `[path, "f", size, sha256, mode]` for a file and
  * `[path, "l", linkTarget]` for a symlink, then a footer with the counts (a
  * file cut short is told from a complete one). 0600 in the 0700 staging.
+ * A symlink this Windows target could not create (EPERM, left out) is
+ * `[path, "l", linkTarget, "skipped"]`: the merge counts it as received, so
+ * the final manifest's compare accepts it, and reports it as skipped.
  */
 export class AgentMigrationPrecopyReceivedWriter {
   private pending: string[] = [];
@@ -458,7 +471,9 @@ export class AgentMigrationPrecopyReceivedWriter {
       this.fileBytes += entry.sizeBytes;
       this.push(`${JSON.stringify([entry.relativePath, "f", entry.sizeBytes, entry.sha256, entry.mode])}\n`);
     } else {
-      this.push(`${JSON.stringify([entry.relativePath, "l", entry.linkTarget])}\n`);
+      this.push(`${JSON.stringify(entry.skipped
+        ? [entry.relativePath, "l", entry.linkTarget, AGENT_MIGRATION_PRECOPY_RECEIVED_SKIPPED_LINK]
+        : [entry.relativePath, "l", entry.linkTarget])}\n`);
     }
     if (this.pendingChars >= WRITE_FLUSH_CHARS) await this.flush();
   }

@@ -1,5 +1,5 @@
 // Activity's "To answer" (#triage:#654; store/toAnswerStore.ts, store/activityFilterPreference.ts):
-// a kept "To answer" choice reads as All while to_answer_list is off; the list is read
+// a kept "To answer" choice shows over the inbox's; the list is read
 // from GET /actions/to-answer; `ended` marks a row, takes it out of the count at once and
 // removes it after the linger; `opened` and reconnects re-read once per burst; a deadline
 // ends a row with no event; an event for another server, or for a list never read, does nothing.
@@ -78,17 +78,15 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-test("the choice: kept per server, shown only while the flag is on; the inbox keeps All under it", () => {
+test("the choice: kept per server, shown over the inbox's; the inbox keeps All under it", () => {
   assert.ok(ACTIVITY_FILTER_CHOICES.includes("toAnswer"));
   assert.equal(parseActivityFilterChoice("toAnswer"), "toAnswer");
   assert.deepEqual(inboxStateForActivityFilter("toAnswer"), { filter: "all", scope: null });
   writeActivityFilterChoice("srv-1", "toAnswer");
   assert.equal(syncToAnswerChoice("srv-1"), true);
   assert.equal(syncToAnswerChoice("srv-2"), false);
-  // Flag off (or not read yet): the kept choice reads as the list under it, All.
-  assert.equal(shownActivityFilter("all", true, false), "all");
-  assert.equal(shownActivityFilter("all", true, true), "toAnswer");
-  assert.equal(shownActivityFilter("mentions", false, true), "mentions");
+  assert.equal(shownActivityFilter("all", true), "toAnswer");
+  assert.equal(shownActivityFilter("mentions", false), "mentions");
   assert.equal(en["thread.filter.toAnswer"], "To answer");
   assert.equal(zhCn["thread.filter.toAnswer"], "待回答");
 });

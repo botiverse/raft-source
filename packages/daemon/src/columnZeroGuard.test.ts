@@ -387,6 +387,9 @@ ROWS.push(
   ...messagePaths("a message: an edited task's current description", (text) => taskMessage({ task_current_projection: { title: "T", description: text, revision: 2, superseded: true, amended_at: T, amended_by_type: "user", amended_by_name: "bob", source: "tasks_current_projection" } })),
   ...messagePaths("a message: the lineage id", (text) => message({ producerFactId: text })),
   ...messagePaths("a message: a card's text", (text) => message({ message_card: { revision: 1, updated_at: T, text } })),
+  // A generated view's marker (#proj-chat:#74): closed words; one outside the grammar prints no frame, and the writing from before prints none of it.
+  ...messagePaths("a message: a generated view's view= word", (text) => message({ message_ui: { view: text, shown: "web" } as never }), { benign: "zqviewzq" }),
+  ...messagePaths("a message: a generated view's shown= word", (text) => message({ message_ui: { view: "local", shown: text } as never }), { benign: "zqshownzq" }),
   ...messagePaths("a message: a Worker's note", (text) => message({ worker_note: { worker: "w1", endedAt: T, text } }), { rows: false }),
   ...messagePaths("a message: the Worker's id on its note", (text) => message({ worker_note: { worker: text, endedAt: T, text: "asked alice" } }), { rows: false }),
   // The Worker lines under a person's message (shared formatWorkerHandedLine, formatWorkerSourceLine, formatWorkerUnansweredLine).
@@ -555,8 +558,10 @@ ROWS.push(
   { name: "a Worker's first input: the task's title", render: (text) => formatWorkerFrame({ parentHandle: "ada", object: "#eng:#7", kind: "task", taskTitle: text, brief: "do it" }) },
   // #40 --cwd: the paths are the caller's (and the Computer's) text.
   { name: "a Worker's first input: where it starts (--cwd) and its own directory", render: (text) => formatWorkerFrame({ parentHandle: "ada", object: "#eng:#7", kind: "task", brief: "do it", cwd: { start: text, own: text, noCommit: true } }) },
-  { name: "--cwd refusals: the path, and the runtime", render: (text) => (["missing", "not_directory", "cannot_enter", "raft_state", "worker_directory", "other_agent_workspace", "contains_raft_state", "runtime_keeps_files", "runtime_trust_prompt"] as const).map((reason) => workerCwdRefusal(reason, { path: text, runtime: text })).join("\n") },
+  { name: "--cwd refusals: the path, the runtime, and (#45) the workspace and the repository", render: (text) => (["missing", "not_directory", "cannot_enter", "raft_state", "worker_directory", "other_agent_workspace", "contains_raft_state", "runtime_keeps_files", "runtime_trust_prompt", "outside_parent_writable", "worktree_repository_outside"] as const).map((reason) => workerCwdRefusal(reason, { path: text, runtime: text, workspace: text, commonDir: text })).join("\n") },
   { name: "a Worker that ended cwd_gone: the path", render: (text) => workerEntry({ head: formatWorkerEndItem({ worker: "w1", object: "#eng:#7", reason: { kind: "cwd_gone", path: text }, handedBack: 0 }) }) },
+  // #45: both paths, the stored one and where it leads now.
+  { name: "a Worker that ended cwd_moved: the path and where it leads", render: (text) => workerEntry({ head: formatWorkerEndItem({ worker: "w1", object: "#eng:#7", reason: { kind: "cwd_moved", path: text, now: text }, handedBack: 0 }) }) },
   // #40 --name: a label from a record is checked again where it is shown; the taken refusal's Worker.
   { name: "a Worker's item head with its name (--name), and the taken refusal", render: (text) => workerEntry({ head: workerNamedHead("w1 (#eng:#7) ended.", "w1", text) }) + workerLabelTakenRefusal(text) },
 );

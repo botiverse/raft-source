@@ -494,8 +494,10 @@ test("agent-api server info and user info show Computers (name, description, onl
   for (const secret of [fixture.machineId, spare.id, fixture.ownerId, "hostname", "\"os\"", "userId", "owner"]) {
     assert.ok(!allowedText.includes(secret), `no ${secret} in the Computer data`);
   }
-  // user info's agent entry is its serverInfo entry.
-  assert.deepEqual(await userInfo("AgentApiAuthBot"), allowed.agents.find((agent) => agent.name === "AgentApiAuthBot"));
+  // user info's agent entry is its serverInfo entry, plus the public runtime and model (#triage:#820).
+  const { runtime, model, ...userInfoEntry } = await userInfo("AgentApiAuthBot");
+  assert.deepEqual(userInfoEntry, allowed.agents.find((agent) => agent.name === "AgentApiAuthBot"));
+  assert.deepEqual({ runtime, model }, { runtime: "claude", model: "sonnet" });
   assert.equal((await userInfo(unplaced.name)).computer, null);
 
   viewMachinesDenied.on = true;

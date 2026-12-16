@@ -1,14 +1,15 @@
 /**
  * "Waiting on you" outside the To answer filter (#raft-architecture:#65,
  * artin's v13): how many of the cards in Activity's To answer list
- * (store/toAnswerStore, behind `to_answer_list`) wait in each conversation,
- * for the marks on threads, tasks, Activity rows and sidebar channels.
+ * (store/toAnswerStore) wait in each conversation,
+ * for the marks on threads, tasks and Activity rows. The sidebar shows none
+ * (#triage:#834).
  *
  * Counted in the browser from the list already loaded: each card names its
  * conversation (a thread's or task's with its parent channel and parent
  * message). A row that ended (answered, withdrawn, closed, expired) is out at
- * once, as it is out of the list's count. Nothing listed (the flag off, the
- * list not read, another server's list) counts nothing.
+ * once, as it is out of the list's count. Nothing listed (the list not read,
+ * another server's list) counts nothing.
  *
  * The list holds the newest TO_ANSWER_LIST_LIMIT cards: a conversation whose
  * waiting cards are all older than those shows no mark (rare; the header's
@@ -25,11 +26,9 @@ export interface ToAnswerWaitingIndex {
   byConversation: ReadonlyMap<string, number>;
   /** Cards waiting in a thread, by the message it hangs off (a task's conversation carries none). */
   byParentMessage: ReadonlyMap<string, number>;
-  /** Cards waiting in a channel and every thread and task in it, by the channel's id. */
-  byChannel: ReadonlyMap<string, number>;
 }
 
-const EMPTY_INDEX: ToAnswerWaitingIndex = { byConversation: new Map(), byParentMessage: new Map(), byChannel: new Map() };
+const EMPTY_INDEX: ToAnswerWaitingIndex = { byConversation: new Map(), byParentMessage: new Map() };
 
 function add(map: Map<string, number>, key: string | undefined): void {
   if (key) map.set(key, (map.get(key) ?? 0) + 1);
@@ -40,7 +39,6 @@ export function toAnswerWaitingIndex(items: readonly ToAnswerItem[], ended: Read
   if (items.length === 0) return EMPTY_INDEX;
   const byConversation = new Map<string, number>();
   const byParentMessage = new Map<string, number>();
-  const byChannel = new Map<string, number>();
   for (const item of items) {
     if (ended[item.messageId]) continue;
     const { conversation } = item;
@@ -48,9 +46,8 @@ export function toAnswerWaitingIndex(items: readonly ToAnswerItem[], ended: Read
     // A Joint conversation's canonical id too: a task names its conversation by it.
     add(byConversation, conversation.canonicalId);
     add(byParentMessage, conversation.parentMessageId);
-    add(byChannel, conversation.parent?.id ?? conversation.id);
   }
-  return { byConversation, byParentMessage, byChannel };
+  return { byConversation, byParentMessage };
 }
 
 // One index per (items, ended) pair: every mark on screen reads the same one.
@@ -86,11 +83,6 @@ export function useToAnswerWaitingInThreadOf(parentMessageId: string | null | un
     if (!parentMessageId) return 0;
     return (threadChannelId ? index.byConversation.get(threadChannelId) : undefined) ?? index.byParentMessage.get(parentMessageId) ?? 0;
   });
-}
-
-/** Cards waiting in a channel, its threads and its tasks together (the sidebar's mark). */
-export function useToAnswerWaitingInChannel(channelId: string | null | undefined): number {
-  return useToAnswerWaiting((index) => (channelId ? index.byChannel.get(channelId) ?? 0 : 0));
 }
 
 /**

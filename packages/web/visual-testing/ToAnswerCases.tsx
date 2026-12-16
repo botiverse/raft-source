@@ -1,18 +1,17 @@
 import { useMemo } from "react";
-import { TO_ANSWER_LIST_FEATURE_FLAG_KEY, currentTimeMs } from "@botiverse/raft-shared";
+import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ToAnswerItem } from "@botiverse/raft-shared";
 import { ThreadsInbox } from "../src/features/thread/ThreadsInbox";
 import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
 import { useInboxStore } from "../src/store/inboxStore";
-import { setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import { useToAnswerStore } from "../src/store/toAnswerStore";
 import fixtureData from "../../visual-testing/shared/fixtureData.json";
 
-// Activity's "To answer" filter (to_answer_list, #triage:#654): the real
-// ThreadsInbox with the flag on and "To answer" chosen, its list primed as GET
+// Activity's "To answer" filter (#triage:#654): the real
+// ThreadsInbox with "To answer" chosen, its list primed as GET
 // /api/actions/to-answer serves it (store/toAnswerStore). A card asked of the
 // reader, a confirm asked of anyone in a thread that was just answered
 // ("Answered by AndyLok", fading), a request card in a DM with its deadline,
@@ -96,7 +95,6 @@ function primeToAnswer(empty: boolean) {
   useChannelStore.setState({ channels: [], dmChannels: [], loungeChannels: [], channelActivity: {} } as never);
   // The inbox under it: All, settled, so ThreadsInbox reads nothing on mount.
   useInboxStore.setState({ items: [], filter: "all", scope: null, loading: false, loaded: true, loadingMore: false, hasMore: false, totalCount: 12, totalUnreadCount: 3 } as never);
-  setServerFeatureFlagForTests(SERVER_ID, TO_ANSWER_LIST_FEATURE_FLAG_KEY, true);
   const items = empty ? [] : ITEMS;
   useToAnswerStore.setState({
     serverId: SERVER_ID,

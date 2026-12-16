@@ -3,7 +3,8 @@
 //
 // Pins: a new agent prepares with its name and description, is confirmed and created by the real route as the owner
 // (its creator is the owner; its runtime is the server's default), the card naming the Computer the route picks (by id),
-// the runtime, the model and the seats it takes, a different Computer at confirm asking again; a name an agent here already has is refused at
+// the runtime and the model (no seat row; a card stored with the old seats row asks again, then confirms), a different Computer
+// at confirm asking again; a name an agent here already has is refused at
 // prepare, and one taken before the confirm is refused then with no second agent; a model, env vars, a Computer and
 // other extra args are refused at prepare; a member without createAgents gets the route's refusal and nothing is made.
 import assert from "node:assert/strict";
@@ -17,8 +18,9 @@ import { registerMachine } from "../services/machineService";
 import { setDelegableCardRegistryForTest } from "../services/delegableCardRegistry";
 import { DELEGABLE_CARD_ROUTES, type DelegableCardRoute, type DelegableRouteKey } from "../services/delegableCardRoutes";
 import { DELEGABLE_SUMMARY_TEMPLATES } from "../services/delegableSummaryTemplates";
-import { cardRow } from "../test/actionCardFormFixture";
-import { decide, prepare, replies, reset, stored, waitFor, world } from "../test/preparedRequestFixture";
+import { cardRow, post } from "../test/actionCardFormFixture";
+import { decide, prepare, replies, reset, stored, tamper, waitFor, world } from "../test/preparedRequestFixture";
+import { preparedRequestDigest } from "../services/preparedRequestCards";
 
 const test = createApiTest();
 
@@ -44,10 +46,9 @@ test("agent:create: prepared for the owner, confirmed, the real route creates th
     assert.deepEqual([action.route, action.params, action.body, action.permission, action.template], [
       "POST /api/agents", {}, { name, description: "Watches the launch checklist." }, "createAgents", "agent.create",
     ]);
-    const { computer, runtime, model, seats, ...asked } = action.summaryModel;
+    const { computer, runtime, model, ...asked } = action.summaryModel;
     assert.deepEqual(asked, { name: { kind: "text", text: name }, description: { kind: "text", text: "Watches the launch checklist." } });
     assert.deepEqual([computer, runtime], [{ kind: "text", text: "—" }, { kind: "text", text: "claude" }], "no Computer here; the default runtime");
-    assert.match((seats as { text: string }).text, /^\d+(\.\d+)?\/(\d+|∞)$/);
     const confirmed = await decide(app.baseUrl, w, "owner", res.body.messageId, "confirm");
     assert.equal(confirmed.status, 200, confirmed.text);
     const [made] = await agentsNamed(w.server.id, name);
@@ -124,6 +125,37 @@ test("agent:create: the card names the Computer the route picks, by id, and a Co
     assert.equal(changed.status, 409, changed.text);
     assert.equal((changed.body as Body).errorCode, "action_card_reconfirmation_required");
     assert.equal((await agentsNamed(w.server.id, other)).length, 0);
+  } finally {
+    reset();
+  }
+});
+
+test("agent:create: a card stored with the old \"Seats used, with it\" row asks to be confirmed again, shows today's rows, then confirms", async ({ app }) => {
+  const w = await setup(app);
+  try {
+    const name = `older-${randomUUID().slice(0, 6)}`;
+    const res = await prepare(app.baseUrl, w, { to: `@${w.owner.name}`, operation: "agent:create", args: { name } });
+    assert.equal(res.status, 201, res.text);
+    // As it was stored before the seats row went away.
+    await tamper(res.body.messageId, (action) => {
+      const old = {
+        ...action,
+        display: { ...action.display, fields: [...action.display.fields, { label: "actionCard.preparedRequest.field.seatsAfter", value: "seats" }] },
+        summaryModel: { ...action.summaryModel, seats: { kind: "text", text: "1/∞" } },
+      } as typeof action;
+      return { ...old, digest: preparedRequestDigest(old) };
+    });
+    const changed = await decide(app.baseUrl, w, "owner", res.body.messageId, "confirm");
+    assert.equal(changed.status, 409, changed.text);
+    assert.equal((changed.body as Body).errorCode, "action_card_reconfirmation_required");
+    const now = (await stored(res.body.messageId)).action;
+    assert.equal(now.summaryModel.seats, undefined);
+    assert.ok(!now.display.fields.some((field) => field.value === "seats"), "today's rows, no seats row");
+    const reopened = await post(app.baseUrl, w, "owner", `${res.body.messageId}/reconfirm`, {});
+    assert.equal(reopened.status, 200, reopened.text);
+    const confirmed = await decide(app.baseUrl, w, "owner", res.body.messageId, "confirm");
+    assert.equal(confirmed.status, 200, confirmed.text);
+    assert.equal((await agentsNamed(w.server.id, name)).length, 1);
   } finally {
     reset();
   }

@@ -89,7 +89,10 @@ function budgetExhausted(budget: RaftDiskWalkBudget): boolean {
   return false;
 }
 
-/** Apparent bytes of regular files under `root`; symlinks are not followed. */
+/**
+ * Apparent bytes of regular files under `root`; symlinks below `root` are not
+ * followed (`root` itself is read even when it is a symlink to a directory).
+ */
 export async function measureDirectoryBytes(root: string, budget: RaftDiskWalkBudget): Promise<number> {
   let bytes = 0;
   const pending = [root];

@@ -6,6 +6,7 @@ import express from "express";
 
 import { observePrimaryError } from "../db/primaryAvailability";
 import { RisingWaveOverloadedError } from "../db/risingwave";
+import { ImageDecodeBusyError } from "../lib/imageDecodeBusy";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
 import { addRouteFailureEvent, globalJsonServerErrorHandler, respondToRisingWaveOverload, routeFailureAttrs, sendJsonServerError } from "./errorResponse";
@@ -35,6 +36,12 @@ async function withErrorBoundaryApp<T>(fn: (baseUrl: string) => Promise<T>): Pro
       if (respondToRisingWaveOverload(err, res)) return;
       res.status(500).json({ error: "Failed to get unread counts" });
     }
+  });
+  app.get("/image-decode-busy", () => {
+    throw new ImageDecodeBusyError();
+  });
+  app.get("/image-decode-busy-handled", (req, res) => {
+    sendJsonServerError(req, res, { error: "Failed to upload OAuth client logo", logPrefix: "test", err: new ImageDecodeBusyError() });
   });
   app.get("/typed-conflict", (_req, res) => {
     res.status(409).json({ error: "Machine has assigned agents", code: "MACHINE_HAS_ASSIGNED_AGENTS" });
@@ -95,6 +102,20 @@ test("a saturated RisingWave pool answers 503 + Retry-After, not 500, on every e
         error: "Temporarily overloaded, retry shortly",
         code: "rw_overloaded",
         retryable: true,
+      }, path);
+    }
+  });
+});
+
+test("a busy image decoder answers 503 + Retry-After to try again, from a route's catch or uncaught", async () => {
+  await withErrorBoundaryApp(async (baseUrl) => {
+    for (const path of ["/image-decode-busy", "/image-decode-busy-handled"]) {
+      const res = await fetch(`${baseUrl}${path}`);
+      assert.equal(res.status, 503, path);
+      assert.equal(res.headers.get("retry-after"), "5", path);
+      assert.deepEqual(await res.json(), {
+        error: "Images can't be processed right now. Try again in a moment.",
+        code: "IMAGE_DECODE_BUSY",
       }, path);
     }
   });

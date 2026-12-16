@@ -29,7 +29,6 @@ import { agents, serverMembers, servers, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent, deleteAgent } from "../services/agentService";
 import { __testRisingWaveInbox, addAgent, addHuman, createChannel, type AgentInboxChainRow } from "../services/channelService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
 import { createMessage } from "../services/messageService";
@@ -100,7 +99,7 @@ async function seedConversations(options: { items: boolean }) {
   const server = await createServer("Latest Sender", `latest-sender-${suffix}`, owner.id);
   const reader = await createAgent(server.id, `reader-${suffix}`, { runtime: "codex" });
   const { apiKey } = await mintAgentCredential({ agentId: reader.id, scopes: ["read", "send"], name: `ls-${suffix}`, issuedVia: "computer", createdByUserId: null });
-  if (options.items) await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  if (!options.items) vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
 
   const person = async (tag: string) => {
     const made = await seedUser(`${tag}-${suffix}@slock.test`, `${tag}-${suffix}`);

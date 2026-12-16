@@ -510,6 +510,24 @@ test("instrumentPool traces pool.query through the same checkout path used by dr
   assert.equal(again.attrs?.first_query_ms, 200);
 });
 
+test("send transactions trace COMMIT separately without including rollbacks or other callers", async () => {
+  const sink = new MemoryTraceSink();
+  setDbTracer(new BasicTracer({ sink }));
+  const pool = new FakePool(new FakeClient()) as unknown as pg.Pool;
+  instrumentPool("primary", pool);
+  const client = await pool.connect();
+  await withDbTraceAttributes({ query_name: "messages.agent_send_transaction" }, async () => {
+    await client.query("ROLLBACK");
+    await client.query({ text: "commit;" });
+  });
+  await client.query("COMMIT");
+  client.release();
+  const commits = sink.getAllSpans().filter(s => s.attrs?.query_name === "messages.commit");
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].attrs?.transaction_name, "messages.agent_send_transaction");
+  assert.equal(commits[0].attrs?.query, undefined);
+});
+
 test("instrumentPool names the connection span after the work statement, not the closing COMMIT", async () => {
   let now = 0;
   Date.now = () => now;

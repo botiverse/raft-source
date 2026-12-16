@@ -1186,6 +1186,8 @@ export async function prepareCliTransport(
       recordSendOutcome: ctx.agentCredentialProxySendOutcome,
       recordInboxRead: ctx.agentCredentialProxyInboxRead,
       getExactSeenSeqs: ctx.agentCredentialProxyExactSeenSeqs,
+      getContextId: ctx.agentCredentialProxyContextId,
+      taskWriteFreshness: ctx.agentCredentialProxyTaskWriteFreshness,
       inboxItems: ctx.agentCredentialProxyInboxItems,
       appInbox: ctx.agentAppInbox,
       tracer: ctx.tracer,

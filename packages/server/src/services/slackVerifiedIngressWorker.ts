@@ -9,6 +9,7 @@ import { enqueueExternalInboundEvent, type ExternalInboundRuntimeAuthority } fro
 import { CONFIRMED_THREAD_ROOT_MISSING } from "./externalProviderPreparation";
 import { lockSlackConversations } from "./slackBridgeRowLocks";
 import { SLACK_REPEAT_FALLBACK_WAIT_MS } from "./slackFallbackPolicy";
+import type { SlackIngressOutcomeDetail } from "./slackIngressOutcomeDetail";
 
 /**
  * Claim the head of one available partition. The same partition lock is taken
@@ -416,9 +417,9 @@ export async function discardSlackVerifiedIngressClaim(input: {
   leaseOwner: string;
   leaseGeneration: number;
   now: () => Date;
-  reason: "no_recoverable_pair" | "destination_deleted";
+  reason: SlackPairDiscardReason;
   proveDefinitiveAbsence: (tx: DatabaseTransaction, partition: typeof slackVerifiedIngressPartitions.$inferSelect,
-    reason: "no_recoverable_pair" | "destination_deleted", at: Date,
+    reason: SlackPairDiscardReason, at: Date,
     event: typeof slackVerifiedIngressEvents.$inferSelect) => Promise<boolean>;
 }): Promise<boolean> {
   const { db, partitionId, eventId, leaseOwner, leaseGeneration, reason, now, proveDefinitiveAbsence } = input;
@@ -480,17 +481,41 @@ export async function discardSlackVerifiedIngressClaim(input: {
   }
 }
 
+/** Discards that prove the conversation has no recoverable pair. */
+export type SlackPairDiscardReason = "no_recoverable_pair" | "destination_deleted";
+
+/**
+ * Whether this receipt was ever quarantined as invalid_event_shape. Its last
+ * isolation reason says so until a later hold overwrites it; a replay audit
+ * keeps the reason it was replayed from for good.
+ */
+export async function wasSlackIngressShapeQuarantined(db: Database,
+  event: Pick<typeof slackVerifiedIngressEvents.$inferSelect, "id" | "lastIsolationReason" | "replayCount">): Promise<boolean> {
+  if (event.lastIsolationReason === "invalid_event_shape") return true;
+  if (event.replayCount === 0) return false;
+  const [audit] = await db.select({ id: slackVerifiedIngressReplayAudits.id }).from(slackVerifiedIngressReplayAudits)
+    .where(and(eq(slackVerifiedIngressReplayAudits.eventId, event.id),
+      eq(slackVerifiedIngressReplayAudits.isolationReason, "invalid_event_shape"))).limit(1);
+  return Boolean(audit);
+}
+
+const SLACK_CLASSIFIED_DISCARD_REASONS = ["provider_loop_suppressed", "provider_self_echo", "provider_bot_sync_disabled",
+  "unsupported_message_subtype", "unsupported_event", "reaction_author_unavailable", "edit_author_unavailable",
+  "message_change_metadata_only"] as const;
+export type SlackClassifiedDiscardReason = typeof SLACK_CLASSIFIED_DISCARD_REASONS[number];
+
 /** Settle a known unsupported signed payload under its original live lease. */
 export async function discardClassifiedSlackIngressClaim(input: {
   db: Database; partitionId: string; eventId: string; rawDigest: string; leaseOwner: string;
   leaseGeneration: number; now: () => Date;
-  reason: "provider_loop_suppressed" | "provider_self_echo" | "provider_bot_sync_disabled" | "unsupported_message_subtype" | "unsupported_event" | "reaction_author_unavailable" | "edit_author_unavailable";
+  reason: SlackClassifiedDiscardReason;
   excludedOriginal?: ReturnType<typeof excludedSlackOriginal>;
   validate?: (tx: DatabaseTransaction, receivedAt: Date, at: Date) => Promise<boolean>;
+  outcomeDetail?: SlackIngressOutcomeDetail;
 }): Promise<boolean> {
   if (!input.leaseOwner.trim() || !Number.isSafeInteger(input.leaseGeneration) || input.leaseGeneration <= 0
     || !/^[0-9a-f]{64}$/u.test(input.rawDigest)
-    || !["provider_loop_suppressed", "provider_self_echo", "provider_bot_sync_disabled", "unsupported_message_subtype", "unsupported_event", "reaction_author_unavailable", "edit_author_unavailable"].includes(input.reason)
+    || !(SLACK_CLASSIFIED_DISCARD_REASONS as readonly string[]).includes(input.reason)
     || ((input.reason === "reaction_author_unavailable" || input.reason === "edit_author_unavailable" || input.reason === "provider_bot_sync_disabled") && !input.validate)) {
     throw new Error("Invalid classified Slack discard");
   }
@@ -531,7 +556,7 @@ export async function discardClassifiedSlackIngressClaim(input: {
         providerConversationId: partition.providerConversationId }, input.excludedOriginal, head.receivedAt, settledAt);
     }
     await tx.update(slackVerifiedIngressEvents).set({ state: "discarded", outcomeReason: input.reason,
-      encryptedPayload: null, envelopeKeyId: null, leaseOwner: null, leaseExpiresAt: null, updatedAt: settledAt })
+      outcomeDetail: input.outcomeDetail ?? null, encryptedPayload: null, envelopeKeyId: null, leaseOwner: null, leaseExpiresAt: null, updatedAt: settledAt })
       .where(eq(slackVerifiedIngressEvents.id, head.id));
     return true;
   } });
@@ -566,6 +591,7 @@ export async function deferUnrecognizedSlackIngressClaim(input: {
   authorHoldUntil?: Date;
   pendingAuthor?: { installId: string; workspaceId: string; bindingId: string; actorId: string };
   validatePendingAuthor?: (tx: DatabaseTransaction, at: Date) => Promise<boolean>;
+  outcomeDetail?: SlackIngressOutcomeDetail;
 }): Promise<"retry" | "held" | "quarantined" | "lease_lost"> {
   const { db, partitionId, eventId, leaseOwner, leaseGeneration, reason, now } = input;
   if (!leaseOwner.trim() || Buffer.byteLength(leaseOwner, "utf8") > 160 || /[\r\n\0]/u.test(leaseOwner)
@@ -638,7 +664,8 @@ export async function deferUnrecognizedSlackIngressClaim(input: {
         pendingAuthorBindingId: pending.bindingId, pendingAuthorActorId: pending.actorId } : {}),
       firstParseFailureAt: head.firstParseFailureAt ?? at, heldAt: held ? at : null,
       ...(held ? { lastIsolationReason: preserveBotPending ? head.lastIsolationReason : reason,
-        lastIsolatedAt: preserveBotPending ? head.lastIsolatedAt : at } : {}), outcomeReason: reason, nextAttemptAt,
+        lastIsolatedAt: preserveBotPending ? head.lastIsolatedAt : at } : {}), outcomeReason: reason,
+      outcomeDetail: input.outcomeDetail ?? null, nextAttemptAt,
       leaseOwner: null, leaseExpiresAt: null, updatedAt: at }).where(eq(slackVerifiedIngressEvents.id, head.id));
     return held ? state as "held" | "quarantined" : "retry";
   } });

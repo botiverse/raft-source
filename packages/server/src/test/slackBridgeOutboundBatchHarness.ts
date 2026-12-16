@@ -39,6 +39,7 @@ import {
   getActiveJointChannelProjectionsByLocalChannel,
   getActiveJointThreadProjectionsByCanonicalThread,
   getJointThreadProjectionForMember,
+  createJointThreadMemberProjectionResolver,
   getOrCreateThread,
 } from "../services/channelService";
 import {
@@ -625,6 +626,7 @@ export async function runSlackBridgeExecutableBatchCase(
     getActiveJointChannelProjectionsByLocalChannel,
     getActiveJointThreadProjectionsByCanonicalThread,
     getJointThreadProjectionForMember,
+    createJointThreadMemberProjectionResolver,
   });
   __setSlackBridgeReconciliationMarkerMinterForTests(({ deliveryId }) =>
     mintSlackBridgeReconciliationMarker("test-only-batch-key", deliveryId)

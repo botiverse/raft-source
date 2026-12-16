@@ -50,8 +50,8 @@
  * A row not listed that a `dm:new`, a live message or a reply asks for (inboxUnlistedRow.ts) is re-read
  * alone and inserted from the answer (requestRowInsert, inboxRowInsert.ts).
  *
- * Not handled here (the list re-read stays): any other row not listed, a joint
- * conversation (its frontiers are in another server's seq space), and the
+ * Not handled here (the list re-read stays): any other row not listed, a joint conversation (global
+ * messages.seq, but its display pair can name another message than the storage-latest one), and the
  * thread-replies rebaseline. #triage:#645: my own message with mentions is
  * handled like any other: the server produces no mention_action rows.
  */
@@ -94,8 +94,11 @@ import { advancedRow, movedFrontiers, unreadFields } from "./inboxRowAdvance";
 import { insertAnsweredRows } from "./inboxRowInsert";
 import { checkRowAnswerDrift, noteInPlaceRow, readPersistedSkipsReread, recordAuditNotJudged } from "./inboxInPlaceUnread";
 import type { AuditNotJudgedCause, InboxLiveUnread } from "./inboxInPlaceUnread";
+import { auditFollowupsNotJudged, clearAuditFollowups, followupDetail, scheduleAuditFollowup } from "./inboxAuditFollowup";
+import type { AuditFollowup, AuditFollowupOrigin } from "./inboxAuditFollowup";
 import { getInboxItemKey } from "./inboxItem";
-import { withInboxUnreadSource } from "./inboxUnreadFlipTrace";
+import { isJointActivityRow } from "./inboxJointLiveKeep";
+import { withInboxAnsweredRows, withInboxUnreadSource } from "./inboxUnreadFlipTrace";
 import { clearLedgerReadFolds, takeLedgerReadEvents } from "./inboxRowReadSeq";
 import { canonicalOrNull, clearRowStates, forgetRowReadFields, forgetRowState, keepRowState, leftOutStateOf, rowPositionStateOf, rowStateOf, scopeOf } from "./inboxRowState";
 import type { RowReadEvent } from "./inboxRowReadSeq";
@@ -125,6 +128,8 @@ type InboxStorePort = {
   holds: ServedRowHolds;
   /** The open-read clock (currentInboxOpenReadClock): a row read captures it when sent. */
   openReadClock: () => number;
+  /** #67: a joint row's answer (a task_waiting / row_undone re-read too) through the list's live keeps (preserveNewer*Activity), by message id. */
+  jointKeep: (current: ConversationRow, served: ConversationRow) => ConversationRow;
   /** The throttled list re-read (requestInboxBackgroundRefresh): a hidden page owes it, a failed row read falls back to it. */
   listReread: (trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal, detail?: InboxInsertRefusal) => void;
 } & RowInsertPort;
@@ -200,9 +205,6 @@ export function rowPositionVerdict(row: ConversationRow, message: Message, live:
   return activityLiveUnread(message as unknown as ActivityUnreadMessage, { type: "user", id: viewer }, scope, { peopleActivityRows: peopleActivityRowsOn() });
 }
 
-function isJoint(row: ConversationRow): boolean {
-  return (row.kind === "thread" ? row.parentChannelType : row.channelType) === "joint";
-}
 
 /**
  * A live message for a listed row, by the per-row rule. True: taken
@@ -217,7 +219,7 @@ export function receiveLiveByPosition(message: Message, live: InboxLiveUnread | 
   const existing = state.items.find((item): item is ConversationRow => kind === "thread"
     ? item.kind === "thread" && item.threadChannelId === message.channelId
     : (item.kind === "channel" || item.kind === "dm") && item.channelId === message.channelId);
-  if (!existing || isJoint(existing)) return false;
+  if (!existing || isJointActivityRow(existing)) return false;
   const scopeId = scopeOf(existing);
   const seq = canonicalOrNull(safeSeqToDecimalString(message.seq));
   // A message the loaded messages' read-state projection already counted
@@ -227,6 +229,7 @@ export function receiveLiveByPosition(message: Message, live: InboxLiveUnread | 
   // lagging answer's merge dropped it, 4 of 4 on staging).
   const preCounted = live.loaded;
   const verdict = rowPositionVerdict(existing, message, { counts: live.counts, loaded: false });
+  foldLedgerReadByPosition(scopeId); // A read accepted before this message (another device's) makes it read (#67).
   const before = rowPositionStateOf(existing);
   const applied = reduceActivityRow(before, { type: "live", seq: seq ?? "", counts: verdict.counts, mentionsViewer: verdict.mention, moves: verdict.moves });
   if (applied.reread) {
@@ -304,7 +307,7 @@ export function readPersistedByPosition(row: ConversationRow): void {
 
 /** A read or Mark as Unread event for the scope's kept state (the listed row's, else the state kept for it). */
 function reduceRowRead(scopeId: string, event: RowReadEvent): void {
-  const listed = port?.store.getState().items.find((item): item is ConversationRow => isConversation(item) && scopeOf(item) === scopeId && !isJoint(item));
+  const listed = port?.store.getState().items.find((item): item is ConversationRow => isConversation(item) && scopeOf(item) === scopeId && !isJointActivityRow(item));
   const kept = rowStateOf(scopeId);
   const state = listed ? rowPositionStateOf(listed) : kept && { ...kept, unreadCount: 0, hasMention: false, mentionOnly: false };
   if (state) keepRowState(scopeId, reduceActivityRow(state, event).row);
@@ -330,9 +333,9 @@ export function markUnreadByPosition(scopeId: string): void {
  * `inbox.inplace.reread=position`, and no list re-read. A row not listed (or
  * a joint one): step 3a's readPersistedSkipsReread (an unlisted row re-reads the list).
  */
-export function readPersistedSkipsListReread(items: readonly InboxItem[], scopeId: string, serverId: string | null, listSettled: boolean): boolean {
+export function readPersistedSkipsListReread(items: readonly InboxItem[], scopeId: string, listSettled: boolean): boolean {
   const row = items.find((item): item is ConversationRow => isConversation(item) && scopeOf(item) === scopeId);
-  if (!row || isJoint(row)) return readPersistedSkipsReread(items, scopeId, serverId, listSettled);
+  if (!row || isJointActivityRow(row)) return readPersistedSkipsReread(items, scopeId, listSettled);
   noteInPlaceRow(row, "read_persisted", undefined, "position");
   readPersistedByPosition(row);
   return true;
@@ -420,6 +423,9 @@ export function mergeAnswerByPosition<T extends { items: InboxItem[]; totalUnrea
   const kept = new Set<InboxItem>();
   const items = merged.items.map((item) => {
     if (!isConversation(item)) return item;
+    // #67: a joint row's served seq is in another space than its live messages': not merged by position
+    // (its live messages are not taken by it either); the legacy keeps judge it by message id.
+    if (isJointActivityRow(item)) return item;
     const key = getInboxItemKey(item);
     if (!servedSeq.has(key)) return item;
     const pa = servedSeq.get(key) ?? null;
@@ -471,7 +477,7 @@ const ROW_IDS_MAX = 50;
  * Rows waiting for a read: the first trigger each was asked for with, how
  * many asks it stands for, and for an audit the row as the patch left it.
  */
-type PendingRow = { trigger: InboxRefreshTrigger; asks: number; audit?: ConversationRow; followup?: boolean; insert?: RowInsertAsk; leftOut?: number };
+type PendingRow = { trigger: InboxRefreshTrigger; asks: number; audit?: ConversationRow; followup?: AuditFollowupOrigin; insert?: RowInsertAsk; leftOut?: number };
 /** A row asked for with requestRowInsert: inserted if answered and not listed; `retries`: answers that left it out so far. */
 type RowInsertAsk = { retries: number };
 /** Answers that may leave an insert ask's row, or a live-moved row (`leftOut`), out (the view behind the write) first. */
@@ -484,15 +490,6 @@ const inFlightRows = new Set<string>();
 export const POSITION_AUDIT_EVERY = 20;
 let liveAppliedCount = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
-/**
- * An audit whose answer was behind its row is read once more this long after
- * that answer (plus the usual ROW_REREAD_DELAY_MS), and judged in full
- * (Tenny, #triage:#244). Its count is how often the view trails a live
- * message by more than the re-read delay.
- */
-export const AUDIT_FOLLOWUP_DELAY_MS = 5_000;
-/** Follow-up audits waiting for their delay: each ends in one check (judged, or not_judged). */
-const followupTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; row: ConversationRow }>();
 let generation = 0;
 
 /** Re-read this one row (`?ids=`), never the list: batched with the rows waiting, never twice in flight. */
@@ -552,28 +549,26 @@ export function auditLiveApplied(scopeId: string, row: ConversationRow): void {
 
 /** The audits among `rows` end not judged, for `cause` (one check each). */
 function notJudged(rows: Iterable<readonly [string, PendingRow]>, cause: AuditNotJudgedCause, backend: string | null = null): void {
-  for (const [, entry] of rows) if (entry.audit) recordAuditNotJudged(entry.audit, cause, backend, entry.followup ? ";followup=1" : "");
+  for (const [, entry] of rows) if (entry.audit) recordAuditNotJudged(entry.audit, cause, backend, followupDetail(entry.followup));
 }
 
-/** The follow-up of an audit whose answer was behind `row`: read it once more, after AUDIT_FOLLOWUP_DELAY_MS. */
-function scheduleAuditFollowup(scopeId: string, row: ConversationRow): void {
-  if (followupTimers.has(scopeId)) return;
-  const timer = setTimeout(() => {
-    followupTimers.delete(scopeId);
-    const current = port?.store.getState().items.find((item) => isConversation(item) && scopeOf(item) === scopeId) as ConversationRow | undefined;
-    if (!current) {
-      recordAuditNotJudged(row, "row_unlisted", null, ";followup=1");
-      return;
-    }
-    // A re-read already waiting for the row stands in for the follow-up.
-    if (pendingRows.has(scopeId)) {
-      recordAuditNotJudged(current, "superseded_by_reread", null, ";followup=1");
-      return;
-    }
-    pendingRows.set(scopeId, { trigger: "position_audit", asks: 1, audit: current, followup: true });
-    scheduleFlush();
-  }, AUDIT_FOLLOWUP_DELAY_MS);
-  followupTimers.set(scopeId, { timer, row });
+/**
+ * A follow-up audit due (scheduleAuditFollowup): the row read once more, as
+ * an audit of the row as listed now, unless it is gone or already waits.
+ */
+function auditFollowupDue(scopeId: string, row: ConversationRow, origin: AuditFollowupOrigin): void {
+  const current = port?.store.getState().items.find((item) => isConversation(item) && scopeOf(item) === scopeId) as ConversationRow | undefined;
+  if (!current) {
+    recordAuditNotJudged(row, "row_unlisted", null, followupDetail(origin));
+    return;
+  }
+  // A re-read already waiting for the row stands in for the follow-up.
+  if (pendingRows.has(scopeId)) {
+    recordAuditNotJudged(current, "superseded_by_reread", null, followupDetail(origin));
+    return;
+  }
+  pendingRows.set(scopeId, { trigger: "position_audit", asks: 1, audit: current, followup: origin });
+  scheduleFlush();
 }
 
 function scheduleFlush(): void {
@@ -684,7 +679,7 @@ function applyRowAnswer(
     .filter((row): row is ServedConversationRow => !!row && typeof row === "object" && (row as InboxItem).kind !== "object")
     .map((row) => normalizeTaskConversationRow(row) as ServedConversationRow);
   const returned = new Set(rows.map(scopeOf));
-  const { store } = port;
+  const { store, jointKeep } = port;
   const listedRows = new Map(store.getState().items.filter(isConversation).map((row) => [scopeOf(row), row]));
   const listed = new Set(listedRows.keys());
   // An asked-for listed row the answer leaves out: one a live message moved forward is asked again while
@@ -709,8 +704,8 @@ function applyRowAnswer(
   const held = port.holds(serverId, items, rows.map((row) => row.readState), sentAt);
   const servedSeq = new Map(rows.map((row) => [getInboxItemKey(row), canonicalOrNull(row.latestActivitySeq)]));
   const judged = new Set<string>();
-  const followups: Array<[string, ConversationRow]> = [];
-  withInboxUnreadSource("background_reread", () => store.setState((state) => {
+  const followups: Array<{ scopeId: string; row: ConversationRow; audited: ConversationRow; asked: AuditFollowup }> = [];
+  withInboxAnsweredRows(items, rows.map((row) => row.readState), backend, () => withInboxUnreadSource("background_reread", () => store.setState((state) => {
     let delta = 0;
     const kept = new Set<InboxItem>();
     const answered = new Map(held.filter(isConversation).map((row) => [getInboxItemKey(row), row]));
@@ -721,9 +716,11 @@ function applyRowAnswer(
       // An audit answer behind the row judges the row once the answer is taken (`merged`).
       const entry = asked.get(scopeOf(item));
       if (entry) judged.add(scopeOf(item));
-      const next = mergeServedRow(item, served, servedSeq.get(getInboxItemKey(item)) ?? null);
-      const audit = entry?.audit ? { moved: auditRowMoved(entry.audit, item), followup: entry.followup === true } : null;
-      if (checkRowAnswerDrift(item, served as ConversationRow, entry?.trigger ?? "ambiguous_seq", backend, audit, next.row, next.note)) followups.push([scopeOf(item), next.row]);
+      // #67: a joint row (seqs in another space) by the list's live keeps, never merged by position.
+      const next = isJointActivityRow(item) ? { row: jointKeep(item, served as ConversationRow), kept: false, note: ";joint_keep=1" } : mergeServedRow(item, served, servedSeq.get(getInboxItemKey(item)) ?? null);
+      const audit = entry?.audit ? { moved: auditRowMoved(entry.audit, item), followup: entry.followup } : null;
+      const asks = checkRowAnswerDrift(item, served as ConversationRow, entry?.trigger ?? "ambiguous_seq", backend, audit, next.row, next.note);
+      if (asks) followups.push({ scopeId: scopeOf(item), row: next.row, audited: item, asked: asks });
       delta += next.row.unreadCount - item.unreadCount;
       // A served row at a newer message than shown moves to its place by time too.
       if (next.row !== item && !next.kept && activityAt(next.row) !== activityAt(item)) kept.add(next.row);
@@ -735,12 +732,16 @@ function applyRowAnswer(
       totalUnreadCount: Math.max(0, state.totalUnreadCount + delta),
       activeUnreadCount: Math.max(0, state.activeUnreadCount + delta),
     };
-  }));
+  })));
   insertAnsweredRows(port, held.filter((row): row is ConversationRow => isConversation(row) && !listed.has(scopeOf(row)) && asked.get(scopeOf(row))?.insert !== undefined).map((row) => [row, asked.get(scopeOf(row))!.trigger]));
   for (const [scopeId, entry] of asked) {
-    if (entry.audit && !judged.has(scopeId)) recordAuditNotJudged(entry.audit, returned.has(scopeId) ? "row_unlisted" : "row_missing", backend, entry.followup ? ";followup=1" : "");
+    if (entry.audit && !judged.has(scopeId)) recordAuditNotJudged(entry.audit, returned.has(scopeId) ? "row_unlisted" : "row_missing", backend, followupDetail(entry.followup));
   }
-  for (const [scopeId, row] of followups) scheduleAuditFollowup(scopeId, row);
+  // A follow-up already waiting for the row (an earlier audit's): a moved audit, which sent nothing yet, ends
+  // not judged now so it is still one check; a behind one has already sent its check.
+  for (const { scopeId, row, audited, asked: { origin, detail } } of followups) {
+    if (!scheduleAuditFollowup(scopeId, row, origin, auditFollowupDue) && origin === "moved") recordAuditNotJudged(audited, "moved", backend, `${detail};followup_dropped=1`);
+  }
 }
 
 /**
@@ -771,7 +772,7 @@ function removeLeftOutRows(scopes: ReadonlySet<string>): void {
 /** A server switch: the audits still waiting are not judged (one in flight records itself on its answer). */
 function resetRowPosition(): void {
   notJudged(pendingRows, "server_switched");
-  for (const { row } of followupTimers.values()) recordAuditNotJudged(row, "server_switched", null, ";followup=1");
+  auditFollowupsNotJudged("server_switched");
   clearRowPosition();
 }
 
@@ -782,8 +783,7 @@ function clearRowPosition(): void {
   pendingRows.clear();
   inFlightRows.clear();
   liveAppliedCount = 0;
-  for (const { timer } of followupTimers.values()) clearTimeout(timer);
-  followupTimers.clear();
+  clearAuditFollowups();
   if (flushTimer !== null) clearTimeout(flushTimer);
   flushTimer = null;
 }

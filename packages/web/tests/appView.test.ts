@@ -20,7 +20,7 @@ import type { MarketplaceOAuthClientRecord, OAuthClientRecord } from "../src/fea
 // The App view model (features/apps/appView.ts): one shape for a card and a
 // detail, mapped from the records the web already loads.
 const HERE = "server-here";
-const manager: AppViewContext = { serverId: HERE, canManage: true, promptTextConsent: true };
+const manager: AppViewContext = { serverId: HERE, canManage: true };
 const member: AppViewContext = { ...manager, canManage: false };
 
 // Another Server's published Raft App, installed here (GET /integrations/marketplace).
@@ -195,12 +195,6 @@ test("an update that waits for approval is the manager's state", () => {
   const quiet = raftAppView(installed(), manager);
   assert.equal(quiet.state, "normal");
   assert.equal(quiet.needsAttention, false);
-});
-
-test("a text confirmation doesn't count while its flag is off", () => {
-  const off = { ...manager, promptTextConsent: false };
-  assert.equal(raftAppView(installed({ promptTextConfirmationRequired: true }), off).state, "normal");
-  assert.equal(raftAppView(installed({ permissionApprovalRequired: true }), off).state, "updateNeedsApproval");
 });
 
 const status = (over: Partial<McpAppListItem["status"]> = {}): McpAppListItem["status"] =>

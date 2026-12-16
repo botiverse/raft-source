@@ -17,6 +17,7 @@
 import sharp from "sharp";
 import type { ObjectFileContentType } from "../db/schema";
 import { withImageDecodeSlot } from "../lib/imageDecodeLimit";
+import { ImageDecodeBusyError } from "../lib/imageDecodeBusy";
 
 /** The most pixels (width × height of the header) an image core keeps may have. */
 export const OBJECT_FILE_MAX_PIXELS = 40_000_000;
@@ -193,6 +194,8 @@ async function reencode(bytes: Buffer, type: "image/jpeg" | "image/webp"): Promi
         .toBuffer();
     });
   } catch (error) {
+    // No decode slot in time is the server's (503 "try again"), not the image's.
+    if (error instanceof ImageDecodeBusyError) throw error;
     throw new ImageRefusedError(isPixelLimitError(error) ? "too_many_pixels" : "unsupported_type");
   }
 }

@@ -1,0 +1,36 @@
+-- RBAC #73: parallel generation. One object per execution step.
+-- No serving switch or old-object drop in this build.
+-- Production: reviewed DDL window, fresh capacity/watch baseline, clean checkout.
+-- Before next object: rw_ddl_progress empty, this object catalog-visible,
+-- direct dependencies bind, receipt records artifact SHA and Git commit.
+--
+-- #raft-architecture:#76 (Tenny, #raft-architecture:#67 msg 73332cf1): the
+-- unread kind columns of messages, so the arms read the Postgres rule
+-- (messageCountsAsUnreadActivitySql, inboxUnreadEligibility.ts):
+--   counts_unread     false for a `skip` notice and, where
+--                     system_messages_history_only is on, a `history-only` one;
+--   agent_only        an agents-audience system message (not for people);
+--   quiet_for_people  a people-quiet task line (counts for agents only).
+-- One object (the existing CDC table rw_messages), three columns: the same
+-- in-place ADD COLUMN as 063's send-verdict columns and 078's rw_channels
+-- columns. No re-snapshot: rows that already exist read NULL until Postgres
+-- next changes them (accepted by Tenny); every reader COALESCEs NULL to the
+-- Postgres column default (counts_unread TRUE, agent_only FALSE,
+-- quiet_for_people FALSE), which is what today's arms already assume.
+--
+-- Prerequisite, Postgres side (pg-source-prepare/09 and 10): the three
+-- columns are readable by the CDC role and in slock_rw_publication's
+-- messages column list. Until then CDC delivers NULL for them and the arms
+-- behave exactly as before. Check before and after with
+-- `SELECT column_name FROM information_schema.columns WHERE table_name =
+-- 'rw_messages'`; stop if a column already exists (inspect, do not retry).
+-- A cluster built from scratch declares them in the CREATE TABLE instead
+-- (the local bootstrap, scripts/dev/raftdev-risingwave-bootstrap.ts), so the
+-- local bootstrap does not apply this file.
+--
+-- Catalog-only change on the table; no backfill, no new actors. Run the
+-- three statements in one session, in order, each after the previous one
+-- returned.
+ALTER TABLE rw_messages ADD COLUMN counts_unread BOOLEAN;
+ALTER TABLE rw_messages ADD COLUMN agent_only BOOLEAN;
+ALTER TABLE rw_messages ADD COLUMN quiet_for_people BOOLEAN;

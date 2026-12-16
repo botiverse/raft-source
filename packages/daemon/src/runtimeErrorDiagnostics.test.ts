@@ -499,6 +499,16 @@ test("formatRuntimeLoginRequiredMessage gives action-oriented runtime copy", () 
     "Pi's model provider rejected the API key, or no key is set for it on this machine. Check the API key for this agent's provider, then retry starting this agent.",
   );
   assert.equal(
+    formatRuntimeLoginRequiredMessage("pi", "anthropic/claude-opus-4-6"),
+    "Pi's model provider rejected the API key, or no key is set for it on this machine. Check the API key for this agent's provider, then retry starting this agent.",
+  );
+  // #proj-runtime:#163: Google AI Ultra on external Pi is OAuth-only and must ask to sign in again without guessing expiry/revocation/corruption.
+  const piUltraMsg = formatRuntimeLoginRequiredMessage("pi", "google-ai-ultra/gemini-4-neon");
+  assert.match(piUltraMsg, /Google AI Ultra/);
+  assert.match(piUltraMsg, /sign in again/i);
+  assert.doesNotMatch(piUltraMsg, /API key|expired|revoked|corrupt/i);
+  assert.equal(classifyRuntimeErrorCode({ message: piUltraMsg }), "auth_required");
+  assert.equal(
     formatRuntimeLoginRequiredMessage("builtin"),
     "Built-in provider authentication failed. Check this agent's provider API key and region/provider selection, then retry starting this agent.",
   );

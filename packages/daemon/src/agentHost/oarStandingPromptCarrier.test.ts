@@ -9,6 +9,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Runtime } from "@botiverse/oar";
+import { createMiniMaxCodeRuntime } from "@botiverse/oar/community/minimax-code";
 import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
 import { claudeRuntime } from "@botiverse/oar/runtimes/claude";
 import { createCursorRuntime } from "@botiverse/oar/runtimes/cursor";
@@ -60,6 +61,9 @@ const OAR_ONLY_LAUNCH_RUNTIMES: Record<OarOnlyRuntimeId, Pick<Runtime, "refusedS
   bottega: bottegaRuntime,
   muse: museRuntime,
   devin: devinRuntime,
+  // OAR 0.150 carries MiniMax Code's standing prompt natively (`appendSystemPrompt`,
+  // `mcode acp --append-system-prompt-file`): not carrier-less, so no exception below.
+  "minimax-code": createMiniMaxCodeRuntime(),
 };
 
 /**

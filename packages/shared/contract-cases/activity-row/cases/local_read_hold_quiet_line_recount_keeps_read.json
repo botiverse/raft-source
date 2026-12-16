@@ -1,0 +1,26 @@
+{
+  "formatVersion": 1,
+  "id": "local_read_hold_quiet_line_recount_keeps_read",
+  "rule": "position",
+  "title": "A re-count during a local read hold judges the newest message it counted, not a quiet line loaded past the read",
+  "why": "The row at 100 is read here; the read is not persisted yet, so a client re-counting its loaded messages still counts 100 under the old cursor. A quiet line at 105 (quietForPeople) then loads: it neither counts nor moves the row. The re-count's newest COUNTED message is 100, which the read covers, so the row stays read. Judging by the newest LOADED message (105) released web's hold and showed the just-read row unread again (#raft-architecture:#67, Tenny 8d7b996f: inboxInFlightReadHold.ts compared projection.throughSeq).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxInFlightReadHold.ts (inFlightReadKeepsRead: newestCountedMessage.seq)",
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: recount)"
+    ],
+    "app": [
+      "none: the app does not re-count from loaded messages; it skips `recount` (Lagoon 6ddbf85a)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "localRead", "seq": "100" },
+    { "act": "recount", "seq": "100", "throughSeq": "105", "unreadCount": 1, "hasMention": false }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 0, "position": "100" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false }, "reread": false }
+}

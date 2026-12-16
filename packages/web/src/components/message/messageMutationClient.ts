@@ -1,7 +1,7 @@
 import axios from "axios";
 import api from "../../api/client";
 import { parseRetryAfterMs } from "../../api/overloadRetry";
-import { sendKeepalive } from "../actions/actionCardKeepaliveExecute";
+import { sendKeepalive } from "../../api/keepaliveRequest";
 import { bodyRevisionOf } from "./messageMutation";
 import { readHiddenForMe } from "./messageHiddenForMe";
 import type { HiddenForMe } from "./messageHiddenForMe";

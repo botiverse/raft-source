@@ -18,7 +18,7 @@ export type LoginClientSummary = {
   /** Data groups the app reads; installing approves them with its login scopes. */
   appNotificationGroups?: string[];
   whenToUse?: string | null;
-  /** The text revision name / description / whenToUse are (app_prompt_text_consent); installing confirms it. */
+  /** The text revision name / description / whenToUse are in; installing confirms it. */
   promptTextRevisionId?: string | null;
   scopeValidation?: {
     allowed: boolean;

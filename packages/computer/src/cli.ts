@@ -897,7 +897,7 @@ async function runCli(): Promise<void> {
       await core.verifyBundledPiBedrock();
       process.stdout.write("bedrock-bundle-ok\n");
     } else if (process.argv[2] === "__verify-bundled-oar") {
-      // RFC 060: the OAR host's runtimes (grok, qwen, qoder, dsh, bottega, muse, devin), their session paths and the observe entry, from the bundle.
+      // RFC 060: the OAR host's runtimes (grok, qwen, qoder, dsh, bottega, muse, devin, minimax-code), their session paths and the observe entry, from the bundle.
       await core.verifyBundledOarHost();
       process.stdout.write("oar-bundle-ok\n");
     } else {

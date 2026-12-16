@@ -618,6 +618,25 @@ model V1NotFoundResponse {
   @body body: V1ErrorBody;
 }
 
+/**
+ * The caller already has the server's cap of read writes in flight on the task
+ * that answered (#triage:#824): refused before anything was admitted, so
+ * nothing was written. Retry-After carries `retryAfterSeconds`. Unlike the 202,
+ * the write is not kept: a client that still wants it sends it again.
+ */
+model V1ReadMutationBusyBody {
+  error: string;
+  code: "read_mutation_busy";
+  errorCode: "read_mutation_busy";
+  @minValue(1) retryAfterSeconds: int32;
+}
+
+@error
+model V1TooManyRequestsResponse {
+  @statusCode statusCode: 429;
+  @body body: V1ReadMutationBusyBody;
+}
+
 @error
 model V1InternalErrorResponse {
   @statusCode statusCode: 500;
@@ -751,6 +770,7 @@ op markInboxReadAll():
   | V1BadRequestResponse
   | V1UnauthorizedResponse
   | V1ForbiddenResponse
+  | V1TooManyRequestsResponse
   | V1InternalErrorResponse;
 
 @route("/{channelId}/read-all")
@@ -769,6 +789,7 @@ op markChannelReadAll(@path channelId: OpaqueId):
   | V1UnauthorizedResponse
   | V1ForbiddenResponse
   | V1NotFoundResponse
+  | V1TooManyRequestsResponse
   | V1InternalErrorResponse;
 
 @route("/inbox/done")
@@ -788,6 +809,7 @@ op markInboxDone(@body request: V1MarkInboxDoneRequest):
   | V1UnauthorizedResponse
   | V1ForbiddenResponse
   | V1NotFoundResponse
+  | V1TooManyRequestsResponse
   | V1InternalErrorResponse;
 
 @route("/threads/done")
@@ -807,4 +829,5 @@ op markThreadDone(@body request: V1MarkThreadDoneRequest):
   | V1UnauthorizedResponse
   | V1ForbiddenResponse
   | V1NotFoundResponse
+  | V1TooManyRequestsResponse
   | V1InternalErrorResponse;

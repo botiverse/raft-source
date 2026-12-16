@@ -29,7 +29,7 @@ export interface TaskAmendFold {
 
 /** As the stored line shortens it (the Server's summarizeForSystemMessage): one line, at most 80 characters. */
 const TITLE_MAX = 80;
-function shortTitle(title: string): string {
+export function shortTitle(title: string): string {
   const single = title.replace(/\s+/g, " ").trim();
   return single.length <= TITLE_MAX ? single : `${single.slice(0, TITLE_MAX - 1).trimEnd()}…`;
 }

@@ -45,8 +45,8 @@ export interface OAuthClientRecord {
   monochromeIconUrl?: string | null;
   humanMarketplaceVisible: boolean;
   /**
-   * Marketplace rows (app_prompt_text_consent): the text revision this row's
-   * name / description / whenToUse are; Install confirms it.
+   * Marketplace rows: the text revision this row's name / description /
+   * whenToUse are; Install confirms it.
    */
   promptTextRevisionId?: string | null;
   enableBot: boolean;
@@ -105,8 +105,8 @@ export interface MarketplaceOAuthClientRecord extends OAuthClientRecord {
   appNotificationPendingGroups: AppNotificationSelection["groups"];
   appNotificationPendingEvents: AppNotificationSelection["events"];
   /**
-   * app_prompt_text_consent: installed here, and this Server hasn't confirmed
-   * the app's current agent prompt text. Absent from an older server.
+   * Installed here, and this Server hasn't confirmed the app's current agent
+   * prompt text. Absent from an older server.
    */
   promptTextConfirmationRequired?: boolean;
   /** Added login/data permissions awaiting this Server's approval; absent on older servers. */

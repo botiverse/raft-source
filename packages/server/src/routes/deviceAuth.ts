@@ -32,7 +32,10 @@
  * Without `grant`, this login does NOT mint `sk_computer_*` / `sk_agent_*`
  * (contract §5): it establishes a device session; `raft-computer attach` /
  * external-agent bootstrap later consume that identity under their own
- * principal contract (the legacy path, kept for older clients).
+ * principal contract (the legacy path). Authorize refuses it (426
+ * `device_login_upgrade_required`) unless the rollout switch is off
+ * (services/deviceLoginGrantRequired.ts); every grantless authorize is
+ * counted on the span either way.
  *
  * With `grant` (device-auth design v2, deviceLoginGrantService) it is a
  * one-time grant instead: describe lists what the person may pick, approve
@@ -78,6 +81,14 @@ import {
   type DeviceLoginGrantRequest,
 } from "../services/deviceLoginGrantService";
 import { listAttachableServers, listKeyableAgents } from "../services/deviceLoginGrantChoices";
+import {
+  GRANTLESS_ALLOWED_TRACE_EVENT,
+  GRANTLESS_REFUSAL,
+  GRANTLESS_REFUSAL_STATUS,
+  GRANTLESS_REFUSED_TRACE_EVENT,
+  grantlessAuthorizeTraceAttrs,
+  isGrantlessDeviceLoginRefused,
+} from "../services/deviceLoginGrantRequired";
 import { looksLikeComputerRevokeToken, revokeComputerByLink } from "../services/computerKeyRevocation";
 import { noticeOwnersOfDetachedComputer } from "../services/computerDetachedNotices";
 import { describeHandoverGrant, handoverBindable } from "../services/computerHandoverService";
@@ -182,6 +193,15 @@ deviceAuthRouter.post("/authorize", async (req, res) => {
         return;
       }
       loopback = parsed.loopback;
+    }
+    if (!grantRequest) {
+      // A grantless login ends in a full user session; current clients all ask for a grant.
+      const refused = await isGrantlessDeviceLoginRefused();
+      addTraceEvent(refused ? GRANTLESS_REFUSED_TRACE_EVENT : GRANTLESS_ALLOWED_TRACE_EVENT, grantlessAuthorizeTraceAttrs(req, clientName));
+      if (refused) {
+        refuse(res, GRANTLESS_REFUSAL_STATUS, GRANTLESS_REFUSAL);
+        return;
+      }
     }
     const verification = buildVerificationUri();
     if (!verification) {

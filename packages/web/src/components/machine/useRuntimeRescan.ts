@@ -14,7 +14,10 @@ import type { MachineRuntimeDetection } from "../../store/machineStore";
  * Exits:
  * - 403 → `forbidden`, 409 → `offline`, no HTTP response → `not_sent`, any
  *   other HTTP failure → `failed`, straight away;
- * - 200 but no answer within RESCAN_NO_RESULT_MS → `no_result`.
+ * - 200 but no answer within RESCAN_NO_RESULT_MS → `no_result`; from a
+ *   Computer that never reports detection (`answers: false`, an older one:
+ *   no `runtimeDetection`) no answer can come, so the wait ends `idle`
+ *   instead: done, not a failure.
  * An answer clears a failure too (an offline Computer that comes back reports
  * its new state). State is never written after unmount.
  */
@@ -44,6 +47,7 @@ export function runtimeDetectionAnswerKey(detection: Pick<MachineRuntimeDetectio
 export function useRuntimeRescan(
   answerKey: string,
   request: () => Promise<unknown>,
+  { answers = true }: { answers?: boolean } = {},
 ): { state: RuntimeRescanState; rescan: () => void } {
   // What the press saw: a different answer since then is the Computer's
   // answer, so whatever was running or failed is over (derived, not stored).
@@ -74,12 +78,12 @@ export function useRuntimeRescan(
         if (!mounted.current || attempt.current !== mine) return;
         timer.current = setClockTimeout(() => {
           timer.current = null;
-          set({ status: "failed", error: "no_result" });
+          set(answers ? { status: "failed", error: "no_result" } : { status: "idle" });
         }, RESCAN_NO_RESULT_MS);
       },
       (error: unknown) => set({ status: "failed", error: describeRescanError(error) }),
     );
-  }, [answerKey, request]);
+  }, [answerKey, answers, request]);
 
   const state: RuntimeRescanState = pressed && pressed.answerKey === answerKey ? pressed.state : { status: "idle" };
   return { state, rescan };

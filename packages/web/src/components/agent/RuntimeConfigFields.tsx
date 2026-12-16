@@ -28,6 +28,7 @@ import { mergeCopiedEnvVars } from "./copyAgentEnvVars";
 import type { CopyableAgentEnvVars } from "./copyAgentEnvVars";
 import { RuntimeEnvVarRow } from "./RuntimeEnvVarRow";
 import { RuntimeFormV2FieldControl } from "./RuntimeFormV2FieldControl";
+import { useRuntimeFormRescan } from "./useRuntimeFormRescan";
 import { RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
 import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
 import type { RuntimeUpgradeTarget } from "../../features/computer/runtimeUpgradeTarget";
@@ -488,9 +489,6 @@ interface RuntimeConfigFieldsProps {
   runtimeBelowDescription?: ReactNode;
   /** Inside the runtime select's list, after the options: Show All Supported. */
   runtimeListAction?: RuntimeSelectListAction;
-  /** Re-ask the computer which runtimes are installed. Omit to hide the control. */
-  onRescanRuntimes?: () => void;
-  runtimesRescanning?: boolean;
   /**
    * The selected runtime's protocol v2 form. Anything but a ready form (loading,
    * a failed load, a form this build cannot render, a runtime without a v2 form)
@@ -521,11 +519,18 @@ interface RuntimeConfigFieldsProps {
    */
   showValidationErrors?: boolean;
   /**
-   * The server, Computer, installed CLI version, and viewer permission for
-   * Upgrade hints on the model field. Omit where no Computer is chosen.
+   * The chosen Computer, required so every form decides it. The runtime
+   * field's ↻ (re-detect its runtimes, useRuntimeFormRescan) comes from it,
+   * shown while it is online to a viewer the rescan route lets ask, and it is
+   * the Upgrade hints' target. `null` where no Computer is chosen (no ↻, no
+   * Upgrade hints).
+   */
+  machineId: string | null;
+  /**
+   * The server, installed CLI version, and viewer permission for Upgrade hints
+   * on the model field (with `machineId`).
    */
   upgradeServerId?: string | null;
-  upgradeMachineId?: string | null;
   upgradeRuntimeVersion?: string | null;
   upgradeComputerVersion?: string | null;
   upgradeCanManage?: boolean;
@@ -544,27 +549,26 @@ export default function RuntimeConfigFields({
   reserveRuntimeMessage = true,
   runtimeBelowDescription,
   runtimeListAction,
-  onRescanRuntimes,
-  runtimesRescanning = false,
   runtimeFormV2,
   showValidationErrors = true,
+  machineId,
   upgradeServerId = null,
-  upgradeMachineId = null,
   upgradeRuntimeVersion = null,
   upgradeComputerVersion = null,
   upgradeCanManage,
   envVarsCopy = null,
 }: RuntimeConfigFieldsProps) {
-  const upgradeContext = useMemo<RuntimeUpgradeTarget | null>(() => (upgradeServerId && upgradeMachineId && runtime
+  const { rescan: rescanRuntimes, rescanning: runtimesRescanning } = useRuntimeFormRescan(machineId, runtimeFormV2?.state);
+  const upgradeContext = useMemo<RuntimeUpgradeTarget | null>(() => (upgradeServerId && machineId && runtime
     ? {
         serverId: upgradeServerId,
-        machineId: upgradeMachineId,
+        machineId,
         runtimeId: runtime,
         runtimeVersion: upgradeRuntimeVersion,
         computerVersion: upgradeComputerVersion,
         canManage: upgradeCanManage,
       }
-    : null), [runtime, upgradeCanManage, upgradeComputerVersion, upgradeMachineId, upgradeRuntimeVersion, upgradeServerId]);
+    : null), [machineId, runtime, upgradeCanManage, upgradeComputerVersion, upgradeRuntimeVersion, upgradeServerId]);
   const { formatMessage } = useIntl();
   const effectiveRuntimeLabel = runtimeLabel ?? formatMessage({ id: "agent.runtimeConfig.runtime" });
   // The chosen runtime's hint is the field's description, which the trigger's
@@ -587,12 +591,12 @@ export default function RuntimeConfigFields({
         hint={runtimeHint}
         reserveMessage={reserveRuntimeMessage}
         belowDescription={runtimeBelowDescription}
-        labelAccessory={onRescanRuntimes ? (
+        labelAccessory={rescanRuntimes ? (
           <Tooltip content={formatMessage({ id: "agent.runtimeConfig.rescanRuntimesTitle" })}>
             <FieldAction
               tone="icon"
               type="button"
-              onClick={onRescanRuntimes}
+              onClick={rescanRuntimes}
               disabled={runtimesRescanning}
               aria-label={formatMessage({ id: "agent.runtimeConfig.rescanRuntimesAria" })}
             >

@@ -27,6 +27,7 @@ import {
 } from "./runtimeAccountUsage";
 import { runtimeAuthRuntimeFor, type RuntimeAuthRuntime } from "./runtimeAuth";
 import {
+  CODEX_NO_MODEL_DEFAULT_MODEL,
   NON_BUILTIN_RUNTIME_MODELS,
   STATIC_RUNTIME_MODEL_SOURCE_IDS,
   STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION,
@@ -52,6 +53,7 @@ import {
   type KnownReasoningEffort,
   type ReasoningEffort,
   type RuntimeReasoningEffort,
+  isPassthroughReasoningEffort,
 } from "./runtimeConfigPrimitives";
 import type {
   BuiltInRuntimeGatewayBaseUrlHostClass,
@@ -177,6 +179,8 @@ export function getDefaultModel(runtimeId: string): string {
     const providerDefault = defaultProvider ? PI_BUILTIN_PROVIDER_DEFAULT_MODELS[defaultProvider] : undefined;
     if (providerDefault) return providerDefault;
   }
+  // Not the catalog's first entry: see CODEX_NO_MODEL_DEFAULT_MODEL.
+  if (runtimeId === "codex") return CODEX_NO_MODEL_DEFAULT_MODEL;
   const models = RUNTIME_MODELS[runtimeId];
   return models?.[0]?.id ?? "sonnet";
 }
@@ -564,6 +568,7 @@ function isKnownReasoningEffort(value: unknown): value is KnownReasoningEffort {
     || value === "xhigh"
     || value === "max"
     || value === "ultra"
+    || value === "persistent"
   );
 }
 
@@ -757,7 +762,9 @@ function parseStrictReasoningEffortConfig(runtime: string, value: unknown): Reas
     || value.includes("\0")
     // Kimi Code owns its effort strings (its own "off" among them); every other
     // runtime uses the shared set, where off/minimal are Pi-only.
-    || (runtime !== "kimi-sdk" && (!isKnownReasoningEffort(value) || !isReasoningEffortOfferedOnRuntime(runtime, value)))
+    || (runtime !== "kimi-sdk"
+      && !isPassthroughReasoningEffort(runtime, value)
+      && (!isKnownReasoningEffort(value) || !isReasoningEffortOfferedOnRuntime(runtime, value)))
   ) {
     return { ok: false, error: `Invalid reasoning effort: ${value}` };
   }
@@ -1214,6 +1221,9 @@ const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly 
   // Devin CLI keeps its native sign-in under $XDG_DATA_HOME/devin/credentials.toml
   // (~/.local/share/devin by default) and reads WINDSURF_API_KEY directly.
   devin: ["XDG_DATA_HOME", "WINDSURF_API_KEY"],
+  // MiniMax Code keeps its sign-in in its data dir, ~/.minimax (or
+  // ~/.minimax-<profile> when MINIMAX_PROFILE names another profile).
+  "minimax-code": ["MINIMAX_PROFILE"],
 };
 
 /**

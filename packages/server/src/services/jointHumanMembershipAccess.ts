@@ -292,16 +292,25 @@ export async function filterJointPendingRemovalEntries(
  * The validated channels_parent_message_requires_channel CHECK plus the
  * derivation/move triggers guarantee a parent cache for every parent message.
  * Deploy validates before new code starts; offline tools check that gate too.
- * No deleted/type filter: detached and soft-deleted descendants remain in scope.
- * OFFSET 0 keeps the child probe parameterized; flattening it into a recursive
- * hash join can scan all channels at every depth despite the parent index. */
+ * No deleted/type/status filter: detached and soft-deleted descendants, and
+ * disconnected faces, remain in scope.
+ * Each step adds a channel's children (by parent_channel_id) and, when the
+ * channel is the canonical of a sub-conversation joint, that joint's local
+ * faces: a joint thread's local faces carry no parent pointer (they have no
+ * parent message), so only their joint reaches them.
+ * OFFSET 0 keeps each probe parameterized; flattening it into a recursive
+ * hash join can scan all channels at every depth despite the indexes. */
 export function jointConversationFamilySql(jointId: string) {
   return sql`WITH RECURSIVE joint_family(id) AS (
     SELECT local_channel_id FROM joint_channel_servers WHERE joint_channel_id=${jointId}::uuid
     UNION SELECT canonical_channel_id FROM joint_channels WHERE id=${jointId}::uuid
-    UNION SELECT child.id FROM joint_family f CROSS JOIN LATERAL (
-      SELECT c.id FROM channels c WHERE c.parent_channel_id=f.id OFFSET 0
-    ) child
+    UNION SELECT next.id FROM joint_family f CROSS JOIN LATERAL (
+      (SELECT c.id FROM channels c WHERE c.parent_channel_id=f.id OFFSET 0)
+      UNION ALL
+      (SELECT face.local_channel_id FROM joint_channels sub
+        JOIN joint_channel_servers face ON face.joint_channel_id=sub.id
+        WHERE sub.canonical_channel_id=f.id OFFSET 0)
+    ) next
   ) SELECT id FROM joint_family`;
 }
 

@@ -1,6 +1,7 @@
 import { resolveAgentHandleAliases } from "./agentHandleAliases";
 import { hiddenUserRooms, visibleOnPersonalTimeline, visibleAfterPersonalHides } from "./personalMessageVisibility";
 import { plainSystemText, projectInlineQuoteContent, quoted, storedSystemTextParts, systemText, type SystemText, type StoredSystemTextPart } from "@botiverse/raft-shared";
+import type { AttachmentPresentation } from "@botiverse/raft-shared/src/attachmentPresentation";
 import { MESSAGE_MUTATION_WINDOW_MS } from "../config/messageMutationWindow";
 import { recordFeishuMentionFacts } from "./feishuBridgeMentionFacts";
 import { currentImMemberNameKeys, recordImMemberMentionsAtSend, type ImMemberMentionOutcome } from "./imMemberMentionService";
@@ -65,6 +66,7 @@ import { DEPRECATED_GRAVATAR_HASH,
   stripLeadingBom,
   failpoints,
   FORWARDED_RESOLVE_CAPABILITY,
+  OPEN_CARD_HINT_CAPABILITY,
   messageRef,
   messageRepliesDiscussion,
   renderThirdPartyInertText,
@@ -83,7 +85,6 @@ import { DEPRECATED_GRAVATAR_HASH,
 } from "@botiverse/raft-shared";
 import {
   CHANNEL_MUTE_HINT_CHANNEL_TYPES,
-  channelMuteHintEnabled,
   countsForChannelMuteHint,
   planChannelMuteHints,
   recordChannelMuteHintThreadPost,
@@ -138,6 +139,7 @@ import { messageWithoutAgentHiddenActionCardSpec, withStoredActionCardSpec } fro
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { AgentSendIdempotencyConflictError, createOrReplayAgentSend, __hasAgentSendReplayDbOverrideForTests, type AgentSendInsertedTransactionInput } from "./agentSendReplayService";
 import { agentMessageCardFieldNamed, insertMessageCardRevision } from "./messageCardService";
+import { agentMessageUiField } from "./messageUi/agentMessageUiField";
 import { agentSystemPartsField, agentSystemPartsFields, agentSystemPartsFieldsAsStored } from "./agentSystemParts";
 import { agentMessageChangeFields, withMessageEditedAt, type AgentMessageChangeRow } from "./agentMessageChangeFields";
 export { AgentSendIdempotencyConflictError } from "./agentSendReplayService";
@@ -145,6 +147,7 @@ import { messageFailureAttrs, traceQuerySpan } from "../tracing/queryTrace";
 import {
   AttachmentLinkError,
   linkAttachmentsToMessageWithExecutor as linkAttachmentRowsToMessageWithExecutor,
+  type AttachmentPresentations,
 } from "./attachmentLinkingService";
 import { emitTaskCreated } from "./taskRealtimeEvents";
 import { projectRichMessageSocketPayload, type StorageOnlyMessageSocketKey } from "./messageRealtimeEvents";
@@ -598,6 +601,7 @@ type MessageServiceDeps = {
   getActiveJointChannelProjectionsByLocalChannel: typeof channelService.getActiveJointChannelProjectionsByLocalChannel;
   getActiveJointThreadProjectionsByCanonicalThread: typeof channelService.getActiveJointThreadProjectionsByCanonicalThread;
   getJointThreadProjectionForMember: typeof channelService.getJointThreadProjectionForMember;
+  createJointThreadMemberProjectionResolver: typeof channelService.createJointThreadMemberProjectionResolver;
   getJointThreadProjectionsForMember: typeof channelService.getJointThreadProjectionsForMember;
   renderAgentReadablePermalinks: typeof agentPermalinkRenderService.renderAgentReadablePermalinks;
   listAgents: typeof agentService.listAgents;
@@ -755,6 +759,7 @@ const defaultMessageServiceDeps: MessageServiceDeps = {
   getActiveJointChannelProjectionsByLocalChannel: channelService.getActiveJointChannelProjectionsByLocalChannel,
   getActiveJointThreadProjectionsByCanonicalThread: channelService.getActiveJointThreadProjectionsByCanonicalThread,
   getJointThreadProjectionForMember: channelService.getJointThreadProjectionForMember,
+  createJointThreadMemberProjectionResolver: channelService.createJointThreadMemberProjectionResolver,
   getJointThreadProjectionsForMember: channelService.getJointThreadProjectionsForMember,
   renderAgentReadablePermalinks: agentPermalinkRenderService.renderAgentReadablePermalinks,
   listAgents: agentService.listAgents,
@@ -793,6 +798,7 @@ function resolveMessageServiceDeps(): MessageServiceDeps {
       getActiveJointChannelProjectionsByLocalChannel: async () => [],
       getActiveJointThreadProjectionsByCanonicalThread: async () => [],
       getJointThreadProjectionForMember: async () => null,
+      createJointThreadMemberProjectionResolver: () => async () => null,
       ...(usesMockPersistence || persistenceUnavailable ? {
         listAgentHandleAliases: async () => new Map<string, string>(),
         getServerIdentity: async () => null,
@@ -1277,6 +1283,9 @@ export type SystemMessageInboxFactProducer =
   | "agent.migration_canceled_receipt"
   | "agent.migration_failed_receipt"
   | "agent.migration_aborted_receipt"
+  | "agent.migration_completed_starter_notice"
+  | "agent.migration_failed_starter_notice"
+  | "agent.migration_canceled_starter_notice"
   | "app.agent_reminder"
   | "action_card.carrier"
   | "action_card.result_reply"
@@ -1524,6 +1533,8 @@ async function recordJointThreadAuthoredFollowsForReply(input: {
   }
 }
 
+type JointThreadMemberProjectionResolver = ReturnType<typeof channelService.createJointThreadMemberProjectionResolver>;
+
 async function recordInboxFactsForPersistedMessage(opts: {
   channel: typeof channels.$inferSelect;
   message: typeof messages.$inferSelect;
@@ -1595,7 +1606,7 @@ async function recordInboxFactsForPersistedMessage(opts: {
     serverId: string,
     sourceThreadChannelId: string,
     parentChannelId: string,
-    optsForCandidates: { useJointProjectionResolver?: boolean; parentIsDm?: boolean; parentIsPrivate?: boolean } = {},
+    optsForCandidates: { jointMemberProjection?: JointThreadMemberProjectionResolver; parentIsDm?: boolean; parentIsPrivate?: boolean } = {},
   ) => {
     // Facts must be complete for this send before later thread-follow side effects
     // run, so include deterministic same-send eligibility here.
@@ -1626,13 +1637,8 @@ async function recordInboxFactsForPersistedMessage(opts: {
           .limit(1);
         if (!membership) return;
       }
-      if (optsForCandidates.useJointProjectionResolver) {
-        const projection = await opts.deps.getJointThreadProjectionForMember(
-          opts.message.channelId,
-          actorType,
-          actorId,
-          executor,
-        );
+      if (optsForCandidates.jointMemberProjection) {
+        const projection = await optsForCandidates.jointMemberProjection(actorType, actorId);
         if (projection?.localThreadChannelId !== sourceThreadChannelId) return;
       }
       addReceiver(actorType, actorId, serverId, subConversationKind, sourceThreadChannelId, receiverOpts);
@@ -1701,7 +1707,7 @@ async function recordInboxFactsForPersistedMessage(opts: {
     serverId: string,
     sourceThreadChannelId: string,
     parentChannelId: string,
-    optsForCandidates: { useJointProjectionResolver?: boolean; parentIsDm?: boolean; parentIsPrivate?: boolean } = {},
+    optsForCandidates: { jointMemberProjection?: JointThreadMemberProjectionResolver; parentIsDm?: boolean; parentIsPrivate?: boolean } = {},
   ) => runPostPersistThreadRead({
     purpose: "inbox_notification_facts",
     queryName: "thread_follows.same_send_candidates",
@@ -1736,6 +1742,10 @@ async function recordInboxFactsForPersistedMessage(opts: {
         senderId: opts.senderId,
         executor,
       });
+      // Each projection's same-send candidates ask which projection a
+      // receiver is a member of; one resolver answers for the whole send
+      // (#triage:#861: per projection and receiver, it re-read every face).
+      const jointMemberProjection = opts.deps.createJointThreadMemberProjectionResolver(projections, executor);
       for (const projection of projections) {
         const { humanFollowerIds, agentFollowers } = await getPostPersistThreadFollowerCandidates(
           opts.deps,
@@ -1751,7 +1761,7 @@ async function recordInboxFactsForPersistedMessage(opts: {
           projection.localServerId,
           projection.localThreadChannelId,
           projection.localParentChannelId,
-          { useJointProjectionResolver: true },
+          { jointMemberProjection },
         );
       }
     } else {
@@ -2060,8 +2070,6 @@ export async function recordInboxFactsForPersistedMessages(
         ),
         getActiveJointThreadProjectionsByCanonicalThread: (channelId) =>
           channelService.getActiveJointThreadProjectionsByCanonicalThread(channelId, executor),
-        getJointThreadProjectionForMember: (channelId, followerType, followerId) =>
-          channelService.getJointThreadProjectionForMember(channelId, followerType, followerId, executor),
       }
     : baseDeps;
   const mentionsByMessage = opts.targetVisibleMentionsByMessageId
@@ -3520,6 +3528,8 @@ async function createOrReplayUserRandomSend(opts: {
   /** A voice call's question, posted as its caller (agentVoiceCallService askThroughWorker). */
   voiceCallId?: string | null;
   attachmentIds?: string[];
+  /** #proj-mobile:#667: which of attachmentIds the message shows as stickers. */
+  attachmentPresentations?: AttachmentPresentations;
   actionMetadata?: unknown | null;
   channel: typeof channels.$inferSelect | null | undefined;
   mentionHandles?: string[] | null;
@@ -3624,6 +3634,9 @@ async function createOrReplayUserRandomSend(opts: {
             replayedMessage.id,
             opts.senderId,
             "replay",
+            undefined,
+            undefined,
+            opts.attachmentPresentations,
           ),
           getMentionFactsForMessagesWithExecutor(tx, [replayedMessage.id]),
         ]),
@@ -3677,6 +3690,10 @@ async function createOrReplayUserRandomSend(opts: {
         opts.attachmentIds ?? [],
         insertedMessage.id,
         opts.senderId,
+        "new",
+        undefined,
+        undefined,
+        opts.attachmentPresentations,
       ),
       { preserveError: isMessageRouteDomainError },
     )).map(toLinkedMessageAttachment);
@@ -5477,6 +5494,8 @@ export async function deliverMessagesToAgents(
         ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(channel.serverId), senderIdentity.origin ?? null, originConversation)),
         sender_timezone: message.senderTimezone ?? null,
         ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
+        // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+        ...agentMessageUiField((message as { actionMetadata?: unknown }).actionMetadata),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
         // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -5820,6 +5839,8 @@ export async function deliverMessageToAgent(
       ...senderOriginWireField(senderOrigin),
       sender_timezone: message.senderTimezone ?? null,
       ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
+      // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+      ...agentMessageUiField((message as { actionMetadata?: unknown }).actionMetadata),
       // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
       ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
       // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -6560,6 +6581,8 @@ async function buildResumeCatchupBatch(
         ...senderOriginWireField(row.senderOrigin),
         sender_timezone: row.senderTimezone ?? null,
         ...(await agentAuthorshipFields(row as AgentAuthorshipRow)),
+        // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+        ...agentMessageUiField((row as { actionMetadata?: unknown }).actionMetadata),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((row as { actionMetadata?: unknown }).actionMetadata)),
         // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -8737,6 +8760,7 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
       height: a.height,
       thumbnailUrl: resolveAttachmentThumbnailUrl(a.thumbnailKey),
       ...(a.thumbnailKey ? { hasThumbnail: true } : {}),
+      ...(a.presentation ? { presentation: a.presentation } : {}),
       commentCount: commentCountMap.get(a.id) ?? 0,
     })),
     }), receiptRetractable);
@@ -9226,6 +9250,8 @@ export async function getMessageContext(
   historyCutoff?: Date,
   opts: MessageQueryTraceOptions = {},
 ) {
+  // Not a uuid (e.g. a short id): no row can match, and the cast would be a 22P02.
+  if (!UUID_RE.test(messageId)) return null;
   const db = getDb();
   const peopleOnly = opts.includeAgentOnly ? [] : [messageVisibleToPeopleSql(messages.systemSubtype)];
   const personal = (opts.includeHiddenThreadRoots ? visibleOnPersonalTimeline : visibleAfterPersonalHides)(opts.forwardedBundleViewerUserId, messages.id);
@@ -10444,6 +10470,18 @@ const syncMessageReadSelectList = sql.join(
   sql`, `,
 );
 
+let syncLateRowsFirst = true;
+
+/**
+ * Tests only: read the late arm inline (the shape before #proj-o11y:#73) to
+ * compare with (syncMessagesLateRows.test.ts); null restores it. Remove with
+ * the inline arm once a release of prod traces (late_candidates,
+ * horizon_age_xids, statement_ms) has confirmed the new shape.
+ */
+export function __setSyncLateRowsFirstForTests(on: boolean | null): void {
+  syncLateRowsFirst = on ?? true;
+}
+
 /**
  * One statement: the snapshot horizon, the page and (with a since-horizon) the
  * late rows, so the horizon describes exactly the snapshot the rows were read
@@ -10458,10 +10496,21 @@ const syncMessageReadSelectList = sql.join(
  * carries instead the largest seq this statement's snapshot sees
  * ("syncMaxSeq", idx_messages_seq read backward), the furthest the caller may
  * move its cursor. The horizon and the late arm are unchanged.
+ * The late arm reads its candidates once (#proj-o11y:#73): sync_late_rows
+ * takes every message inserted since the since-horizon at or below sinceSeq
+ * (idx_messages_insert_xid, one range for every server) as (id, channel_id,
+ * seq), MATERIALIZED so the planner cannot fold that range into a per-
+ * conversation loop; `lateFrom` (the same tables as `from`, driven by
+ * sync_late_rows `lr`) then applies the visibility and filters to those rows
+ * only. Inlined, the planner ran the insert_xid range once per visible
+ * conversation (a BitmapAnd with idx_messages_channel_seq on each), which
+ * took seconds on a server with hundreds of conversations.
  */
 function syncMessagesStatement(input: {
   selectList: SQL;
   from: SQL;
+  /** `from` for the late arm: sync_late_rows `lr` joined to messages (and whatever else `from` joins). */
+  lateFrom: SQL;
   filters: SQL;
   sinceSeq: number;
   limit: number;
@@ -10482,7 +10531,7 @@ function syncMessagesStatement(input: {
   const finishedOnly = sinceHorizon
     ? sql`AND (${messagesInsertXid} IS NULL OR ${messagesInsertXid} < (SELECT xmin FROM sync_horizon))`
     : sql``;
-  const lateArm = sinceHorizon
+  const lateArm = sinceHorizon && !syncLateRowsFirst
     ? sql`,
     sync_late AS (
       SELECT ${selectList}, TRUE AS "syncLate"${heldColumn}
@@ -10494,8 +10543,34 @@ function syncMessagesStatement(input: {
       ORDER BY ${messages.seq}
       LIMIT ${input.lateCap + 1 + heldIds.length}
     )`
+    : sinceHorizon
+    ? sql`,
+    sync_late_rows AS MATERIALIZED (
+      SELECT m.id, m.channel_id, m.seq
+      FROM ${messages} m
+      WHERE m.insert_xid >= ${sinceHorizon}::xid8
+        AND m.insert_xid < (SELECT xmin FROM sync_horizon)
+        AND m.seq <= ${sinceSeq}
+      -- idx_messages_insert_xid holds insert_xid alone: every row in the
+      -- range is fetched to test seq, so this read follows the horizon's age
+      -- (the trace's horizon_age_xids), as the inline arm's hash plan did.
+    ),
+    sync_late AS (
+      SELECT ${selectList}, TRUE AS "syncLate"${heldColumn}
+      ${input.lateFrom}
+      WHERE TRUE
+        ${filters}
+      ORDER BY ${messages.seq}
+      LIMIT ${input.lateCap + 1 + heldIds.length}
+    )`
     : sql``;
   const lateRows = sinceHorizon ? sql`UNION ALL SELECT * FROM sync_late` : sql``;
+  // Telemetry on the head row: the late candidates read (sync_late_rows) and
+  // the time of the cursor's message (the last at or below sinceSeq, any
+  // server; one idx_messages_seq probe).
+  const headTelemetry = sql`,
+      ${sinceHorizon && syncLateRowsFirst ? sql`(SELECT count(*) FROM sync_late_rows)::int` : sql`NULL::int`} AS "syncLateCandidates",
+      (SELECT m.created_at FROM ${messages} m WHERE m.seq <= ${sinceSeq} ORDER BY m.seq DESC LIMIT 1) AS "syncCursorAt"`;
   if (omitPage) {
     // The late arm alone (or no rows at all): the horizon row still comes.
     const lateJoin = sinceHorizon ? sql`LEFT JOIN (SELECT * FROM sync_late) r ON TRUE` : sql``;
@@ -10506,7 +10581,7 @@ function syncMessagesStatement(input: {
       FROM (SELECT pg_current_snapshot() AS snap) s
     )${lateArm}
     SELECT h.xmin::text AS "syncHorizon", h.xmax::text AS "syncSnapshotXmax",
-      (SELECT max(m.seq) FROM ${messages} m)::text AS "syncMaxSeq"${lateColumns}
+      (SELECT max(m.seq) FROM ${messages} m)::text AS "syncMaxSeq"${headTelemetry}${lateColumns}
     FROM sync_horizon h
     ${lateJoin}
   `;
@@ -10525,7 +10600,7 @@ function syncMessagesStatement(input: {
       ORDER BY ${messages.seq}
       LIMIT ${limit}
     )${lateArm}
-    SELECT h.xmin::text AS "syncHorizon", h.xmax::text AS "syncSnapshotXmax", r.*
+    SELECT h.xmin::text AS "syncHorizon", h.xmax::text AS "syncSnapshotXmax"${headTelemetry}, r.*
     FROM sync_horizon h
     LEFT JOIN (SELECT * FROM sync_page ${lateRows}) r ON TRUE
   `;
@@ -10537,6 +10612,8 @@ type SyncStatementRow = Record<string, unknown> & {
   syncHorizon?: unknown;
   syncSnapshotXmax?: unknown;
   syncMaxSeq?: unknown;
+  syncLateCandidates?: unknown;
+  syncCursorAt?: unknown;
   syncLate?: unknown;
   syncHeld?: unknown;
 };
@@ -10556,7 +10633,10 @@ function splitSyncStatementRows(rows: readonly SyncStatementRow[], lateCap: numb
   let held = 0;
   for (const row of rows) {
     if (row.id === null || row.id === undefined) continue; // the horizon row of an empty read
-    const { syncHorizon: _horizon, syncSnapshotXmax: _xmax, syncMaxSeq: _maxSeq, syncLate, syncHeld, ...message } = row;
+    const {
+      syncHorizon: _horizon, syncSnapshotXmax: _xmax, syncMaxSeq: _maxSeq,
+      syncLateCandidates: _lateCandidates, syncCursorAt: _cursorAt, syncLate, syncHeld, ...message
+    } = row;
     const isLate = syncLate === true || syncLate === "t";
     if (isLate && (syncHeld === true || syncHeld === "t")) {
       held += 1;
@@ -10577,7 +10657,33 @@ function splitSyncStatementRows(rows: readonly SyncStatementRow[], lateCap: numb
     heldSkipped: horizonReset ? 0 : held,
     snapshotXidSpan: span,
     snapshotMaxSeq: syncSeqFromDatabase(head?.syncMaxSeq),
+    telemetry: {
+      lateCandidates: typeof head?.syncLateCandidates === "number" ? head.syncLateCandidates : undefined,
+      cursorAt: syncTimestampFromDatabase(head?.syncCursorAt),
+    },
   };
+}
+
+/** A raw timestamptz (a Date, or node-postgres text) as a Date; undefined when absent or unreadable. */
+function syncTimestampFromDatabase(value: unknown): Date | undefined {
+  const parsed = typeof value === "string" ? parsePgTimestampText(value) : value;
+  return parsed instanceof Date && !Number.isNaN(parsed.getTime()) ? parsed : undefined;
+}
+
+/** Fill the read's trace from the statement's head row (telemetry only). */
+function recordSyncStatementTelemetry(
+  trace: SyncMessagesTrace | undefined,
+  telemetry: { lateCandidates?: number; cursorAt?: Date },
+  horizon: SyncHorizon,
+  sinceHorizon: SyncHorizon | null,
+): void {
+  if (!trace) return;
+  if (telemetry.lateCandidates !== undefined) trace.lateCandidates = telemetry.lateCandidates;
+  if (telemetry.cursorAt) trace.cursorAgeS = Math.max(0, Math.round((Date.now() - telemetry.cursorAt.getTime()) / 1000));
+  if (sinceHorizon) {
+    const age = BigInt(horizon) - BigInt(sinceHorizon);
+    trace.horizonAgeXids = age < 0n ? 0 : Number(age);
+  }
 }
 
 /** Await the main sync statement, recording its wall time on `trace` whether it answers or fails. */
@@ -10664,6 +10770,18 @@ export type SyncMessagesTrace = {
    * page arm reads, which is what moves the planner between its two plans.
    */
   maxSeqAtStart?: number;
+  /** Wall time from the read's start to its main statement (role, Guest scope, joint ids, max seq), ms. */
+  preStatementMs?: number;
+  /**
+   * With a since-horizon: the messages (every server) inserted since it at or
+   * below sinceSeq, the late arm's candidates before visibility
+   * (sync_late_rows); what the late arm's cost follows.
+   */
+  lateCandidates?: number;
+  /** The read's snapshot xmin minus the since-horizon, in transaction ids: how old the horizon is. */
+  horizonAgeXids?: number;
+  /** Seconds between the cursor's message (the last at or below sinceSeq, any server) and the read. */
+  cursorAgeS?: number;
 };
 
 export type SyncMessagesWithHorizonResult<T> = {
@@ -10725,6 +10843,7 @@ export async function syncMessagesWithHorizon(
   // state, not the writer's in-flight transactions, so the horizon would be
   // wrong for rows a primary transaction has not committed yet.
   const db = getDb();
+  const readStartedAt = performance.now();
   const enrichOptions: MessageQueryTraceOptions = {
     attachmentCommentViewerUserId: userId ?? null,
     forwardedBundleViewerUserId: userId ?? null,
@@ -10867,6 +10986,7 @@ export async function syncMessagesWithHorizon(
       const maxSeq = await readMessagesSeqLastValue();
       if (maxSeq !== null) options.trace.maxSeqAtStart = maxSeq;
     }
+    if (options.trace) options.trace.preStatementMs = Math.round(performance.now() - readStartedAt);
     const rows = await timedSyncStatement(options.trace, () => db.execute(syncMessagesStatement({
       selectList: sql`
         ${messages.id},
@@ -10896,6 +11016,14 @@ export async function syncMessagesWithHorizon(
       FROM ${messages}
       INNER JOIN ${channels}
         ON ${messages.channelId} = ${channels.id}`,
+      // The late candidates' channel first, so their visibility is decided
+      // before their message rows are read.
+      lateFrom: sql`
+      FROM sync_late_rows lr
+      INNER JOIN ${channels}
+        ON ${channels.id} = lr.channel_id
+      INNER JOIN ${messages}
+        ON ${messages.id} = lr.id AND ${messages.channelId} = ${channels.id}`,
       filters: sql`
         ${baseFilters}
         AND ${channels.serverId} = ${serverId}
@@ -10909,7 +11037,8 @@ export async function syncMessagesWithHorizon(
       heldIds,
       omitPage: options.omitPage,
     })));
-    const { rows: syncRows, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
+    const { rows: syncRows, telemetry, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
+    recordSyncStatementTelemetry(options.trace, telemetry, horizonFields.horizon, sinceHorizon);
 
     return {
       ...horizonFields,
@@ -10920,6 +11049,7 @@ export async function syncMessagesWithHorizon(
   const rows = await db.execute(syncMessagesStatement({
     selectList: syncMessageReadSelectList,
     from: sql`FROM ${messages}`,
+    lateFrom: sql`FROM sync_late_rows lr INNER JOIN ${messages} ON ${messages.id} = lr.id`,
     filters: baseFilters,
     sinceSeq,
     limit,
@@ -10928,7 +11058,8 @@ export async function syncMessagesWithHorizon(
     heldIds,
     omitPage: options.omitPage,
   }));
-  const { rows: syncRows, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
+  const { rows: syncRows, telemetry, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
+  recordSyncStatementTelemetry(options.trace, telemetry, horizonFields.horizon, sinceHorizon);
 
   return {
     ...horizonFields,
@@ -11386,6 +11517,8 @@ async function handleJointThreadPostBroadcastSideEffects(input: {
           ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(projection.localServerId), senderOrigin, originConversation)),
           sender_timezone: message.senderTimezone ?? null,
           ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
+          // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+          ...agentMessageUiField((message as { actionMetadata?: unknown }).actionMetadata),
           // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
           ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
           // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -11775,6 +11908,7 @@ type LinkedMessageAttachment = {
   height: number | null;
   thumbnailUrl: string | null;
   hasThumbnail?: boolean;
+  presentation?: AttachmentPresentation;
 };
 
 function toLinkedMessageAttachment(
@@ -11789,6 +11923,7 @@ function toLinkedMessageAttachment(
     height: attachment.height,
     thumbnailUrl: resolveAttachmentThumbnailUrl(attachment.thumbnailKey),
     ...(attachment.thumbnailKey ? { hasThumbnail: true } : {}),
+    ...(attachment.presentation ? { presentation: attachment.presentation } : {}),
   };
 }
 
@@ -12707,10 +12842,17 @@ export async function lockSendRouteAndResolveStorage(tx: DatabaseExecutor, input
   senderType: ActorContextType;
   senderId: string;
 }): Promise<string> {
-  if (input.jointPostingAuthorityChannelId) {
-    await lockJointPostingAuthority(input.jointPostingAuthorityChannelId, input.senderType, input.senderId, tx, { forSend: true });
-  }
-  return channelService.lockAndResolveMessageStorage(tx, input.requestedChannelId);
+  return traceQuerySpan({
+    queryName: "messages.route_lock",
+    phase: "message_persist",
+    dbSystem: "postgresql",
+    attrs: { sender_type: input.senderType, joint_authority: Boolean(input.jointPostingAuthorityChannelId) },
+  }, async () => {
+    if (input.jointPostingAuthorityChannelId) {
+      await lockJointPostingAuthority(input.jointPostingAuthorityChannelId, input.senderType, input.senderId, tx, { forSend: true });
+    }
+    return channelService.lockAndResolveMessageStorage(tx, input.requestedChannelId);
+  });
 }
 
 /**
@@ -12744,6 +12886,11 @@ export type BroadcastAndDeliverOptions = {
    * behavior-compatible v1 contract. */
   mentionContract?: "v1" | "v2";
   attachmentIds?: string[];
+  /**
+   * #proj-mobile:#667: which of attachmentIds the message shows as stickers
+   * (people's sends only; the agent send path never sets it).
+   */
+  attachmentPresentations?: AttachmentPresentations;
   agentSendKey?: string;
   /**
    * With `agentSendKey`: refuse a replay whose target, content or attachments
@@ -12897,7 +13044,7 @@ async function runBroadcastAndDeliver(
   // transaction and fence. Side-effect-only dependency overrides remain
   // compatible with the focused pipeline fixtures and never alter production.
   const useAtomicMessageTransaction = !messageServiceDepsOverride?.createMessage;
-  const { channelId, senderType, senderId, senderName, mentions, attachmentIds, agentSendKey, randomId, actionMetadata, asTask } = opts;
+  const { channelId, senderType, senderId, senderName, mentions, attachmentIds, attachmentPresentations, agentSendKey, randomId, actionMetadata, asTask } = opts;
   // A leading U+FEFF (Windows piped text) is not content: mentions, replay
   // comparison, delivery and storage all see the body without it.
   const content = stripLeadingBom(opts.content);
@@ -13320,6 +13467,7 @@ async function runBroadcastAndDeliver(
         senderTimezone,
         voiceCallId: opts.voiceCallId ?? null,
         attachmentIds,
+        attachmentPresentations,
         actionMetadata: actionMetadata ?? null,
         channel,
         mentionHandles,
@@ -13379,6 +13527,10 @@ async function runBroadcastAndDeliver(
           attachmentIds,
           createdMessage.id,
           senderId,
+          "new",
+          undefined,
+          undefined,
+          attachmentPresentations,
         )
         : [];
       const facts = executor && useAtomicMessageTransaction
@@ -13897,6 +14049,8 @@ async function runBroadcastAndDeliver(
             ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(projection.serverId), senderOrigin, originConversation)),
             sender_timezone: message.senderTimezone ?? null,
             ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
+            // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+            ...agentMessageUiField((message as { actionMetadata?: unknown }).actionMetadata),
             // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
             ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
             // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -14182,6 +14336,8 @@ async function runBroadcastAndDeliver(
         ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(channel.serverId), senderOrigin, LOCAL_ORIGIN_CONVERSATION)),
         sender_timezone: message.senderTimezone ?? null,
         ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
+        // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+        ...agentMessageUiField((message as { actionMetadata?: unknown }).actionMetadata),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
         // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -14233,15 +14389,14 @@ async function runBroadcastAndDeliver(
     dmPrepared.deliveryPayload = { ...dmPrepared.deliveryPayload, content: withDmMainTimelineDeliveryNote(dmPrepared.deliveryPayload.content) };
   }
 
-  // Channel mute hint (#wg-ax:#51, flag channel_mute_hint_v0; services/channelMuteHint.ts):
+  // Channel mute hint (#wg-ax:#51; services/channelMuteHint.ts):
   // a top-level message in a regular channel is counted, its agent sender's
   // count starts again, and a member's delivery may carry the hint (never a
   // DM, thread, task conversation or joint channel). An agent's reply in a
   // thread or task conversation starts its parent channel's count again.
-  // Flag off: nothing is read or written and every payload is as before.
   if (
     !isThread && !isDM && CHANNEL_MUTE_HINT_CHANNEL_TYPES.has(channel.type)
-    && countsForChannelMuteHint(message) && await channelMuteHintEnabled(channel.serverId)
+    && countsForChannelMuteHint(message)
   ) {
     const memberIds = new Set(channelAgentList.map((agent) => agent.id));
     const muteHints = await planChannelMuteHints({
@@ -14267,7 +14422,6 @@ async function runBroadcastAndDeliver(
   } else if (
     isThread && senderType === "agent" && parentChannelId && parentChannelType
     && CHANNEL_MUTE_HINT_CHANNEL_TYPES.has(parentChannelType) && countsForChannelMuteHint(message)
-    && await channelMuteHintEnabled(channel.serverId)
   ) {
     await recordChannelMuteHintThreadPost({ agentId: senderId, parentChannelId });
   }
@@ -14292,6 +14446,9 @@ async function runBroadcastAndDeliver(
       // The sender's handle from their own row; a person with no live handle is not named.
       senderHandle: senderIdentity.noCurrentHandle === false ? senderIdentity.uniqueName : null,
       recipientAgentIds: preparedDeliveries.map((prepared) => prepared.agentId),
+      // Only to a Computer that prints the line; any other keeps the card's once.
+      // Null (no replica holds the Computer now) is told apart for the checked event, and gets no hint either.
+      computerPrintsHint: (machineId) => agentOrchestrator.machineCapabilityIfKnown(machineId, OPEN_CARD_HINT_CAPABILITY),
     });
     for (const prepared of preparedDeliveries) {
       const hint = openCardHints.get(prepared.agentId);

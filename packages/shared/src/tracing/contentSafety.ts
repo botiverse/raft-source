@@ -34,16 +34,42 @@ const VOICE_DICTATION_DROP_KEYS_LOWER: ReadonlySet<string> = new Set(
   TRACE_VOICE_DICTATION_DROP_FIELD_KEYS.map((key) => key.toLowerCase()),
 );
 
-function matchesKeySet(key: string, lowerSet: ReadonlySet<string>): boolean {
+const MAX_KEY_MATCH_CACHE_ENTRIES = 1024;
+const MAX_KEY_MATCH_CACHE_KEY_LENGTH = 128;
+
+interface KeySetMatcher {
+  readonly lowerSet: ReadonlySet<string>;
+  readonly cache: Map<string, boolean>;
+}
+
+const DROP_KEYS_MATCHER: KeySetMatcher = {
+  lowerSet: DROP_KEYS_LOWER,
+  cache: new Map(),
+};
+
+const VOICE_DICTATION_DROP_KEYS_MATCHER: KeySetMatcher = {
+  lowerSet: VOICE_DICTATION_DROP_KEYS_LOWER,
+  cache: new Map(),
+};
+
+function matchesKeySet(key: string, matcher: KeySetMatcher): boolean {
+  const cached = matcher.cache.get(key);
+  if (cached !== undefined) return cached;
   const lower = key.toLowerCase();
-  if (lowerSet.has(lower)) return true;
-  const dot = lower.lastIndexOf(".");
-  return dot >= 0 && lowerSet.has(lower.slice(dot + 1));
+  let matched = matcher.lowerSet.has(lower);
+  if (!matched) {
+    const dot = lower.lastIndexOf(".");
+    matched = dot >= 0 && matcher.lowerSet.has(lower.slice(dot + 1));
+  }
+  if (key.length <= MAX_KEY_MATCH_CACHE_KEY_LENGTH && matcher.cache.size < MAX_KEY_MATCH_CACHE_ENTRIES) {
+    matcher.cache.set(key, matched);
+  }
+  return matched;
 }
 
 /** True when `key` (or its dotted leaf) is a content-safety drop attribute. */
 export function isDroppedTraceContentSafetyKey(key: string): boolean {
-  return matchesKeySet(key, DROP_KEYS_LOWER);
+  return matchesKeySet(key, DROP_KEYS_MATCHER);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -54,7 +80,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function sanitizeNestedValue(
   value: unknown,
-  lowerSet: ReadonlySet<string>,
+  matcher: KeySetMatcher,
   ancestors: WeakSet<object>,
 ): { value: unknown; changed: boolean } {
   if (value === null || typeof value !== "object") {
@@ -69,7 +95,7 @@ function sanitizeNestedValue(
       let changed = false;
       const out = new Array<unknown>(value.length);
       for (let i = 0; i < value.length; i += 1) {
-        const item = sanitizeNestedValue(value[i], lowerSet, ancestors);
+        const item = sanitizeNestedValue(value[i], matcher, ancestors);
         out[i] = item.value;
         if (item.changed) changed = true;
       }
@@ -85,14 +111,20 @@ function sanitizeNestedValue(
   try {
     let changed = false;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (matchesKeySet(k, lowerSet)) {
+    for (const k in value) {
+      if (!Object.hasOwn(value, k)) continue;
+      if (matchesKeySet(k, matcher)) {
         changed = true;
         continue;
       }
-      const nested = sanitizeNestedValue(v, lowerSet, ancestors);
-      if (nested.changed) changed = true;
-      out[k] = nested.value;
+      const v = value[k];
+      if (v !== null && typeof v === "object") {
+        const nested = sanitizeNestedValue(v, matcher, ancestors);
+        if (nested.changed) changed = true;
+        out[k] = nested.value;
+      } else {
+        out[k] = v;
+      }
     }
     return { value: changed ? out : value, changed };
   } finally {
@@ -102,27 +134,51 @@ function sanitizeNestedValue(
 
 function sanitizeAttrsWithSet(
   attrs: TraceAttributes | undefined,
-  lowerSet: ReadonlySet<string>,
+  matcher: KeySetMatcher,
 ): TraceAttributes | undefined {
   if (!attrs) return attrs;
-  let changed = false;
-  const ancestors = new WeakSet<object>();
-  ancestors.add(attrs);
-  const out: TraceAttributes = {};
+  let ancestors: WeakSet<object> | undefined;
+  let out: TraceAttributes | undefined;
+
+  const ensureOut = (stopBeforeKey: string): TraceAttributes => {
+    if (out) return out;
+    out = {};
+    for (const prevKey in attrs) {
+      if (!Object.hasOwn(attrs, prevKey)) continue;
+      if (prevKey === stopBeforeKey) break;
+      out[prevKey] = attrs[prevKey];
+    }
+    return out;
+  };
+
   try {
-    for (const [key, value] of Object.entries(attrs)) {
-      if (matchesKeySet(key, lowerSet)) {
-        changed = true;
+    for (const key in attrs) {
+      if (!Object.hasOwn(attrs, key)) continue;
+      if (matchesKeySet(key, matcher)) {
+        ensureOut(key);
         continue;
       }
-      const nested = sanitizeNestedValue(value, lowerSet, ancestors);
-      if (nested.changed) changed = true;
-      out[key] = nested.value;
+      const value = attrs[key];
+      if (value !== null && typeof value === "object") {
+        if (!ancestors) {
+          ancestors = new WeakSet<object>();
+          ancestors.add(attrs);
+        }
+        const nested = sanitizeNestedValue(value, matcher, ancestors);
+        if (nested.changed) {
+          const target = ensureOut(key);
+          target[key] = nested.value;
+          continue;
+        }
+      }
+      if (out) {
+        out[key] = value;
+      }
     }
   } finally {
-    ancestors.delete(attrs);
+    ancestors?.delete(attrs);
   }
-  if (!changed) return attrs;
+  if (!out) return attrs;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -135,7 +191,7 @@ function sanitizeAttrsWithSet(
 export function sanitizeTraceContentSafetyAttrs(
   attrs: TraceAttributes | undefined,
 ): TraceAttributes | undefined {
-  return sanitizeAttrsWithSet(attrs, DROP_KEYS_LOWER);
+  return sanitizeAttrsWithSet(attrs, DROP_KEYS_MATCHER);
 }
 
 /**
@@ -146,7 +202,7 @@ export function sanitizeTraceContentSafetyAttrs(
 export function sanitizeVoiceDictationTraceAttrs(
   attrs: TraceAttributes | undefined,
 ): TraceAttributes | undefined {
-  return sanitizeAttrsWithSet(attrs, VOICE_DICTATION_DROP_KEYS_LOWER);
+  return sanitizeAttrsWithSet(attrs, VOICE_DICTATION_DROP_KEYS_MATCHER);
 }
 
 function withSanitizedAttrs<T extends { attrs?: TraceAttributes }>(item: T): T {

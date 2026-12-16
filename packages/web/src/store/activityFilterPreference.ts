@@ -57,10 +57,9 @@ export function activityFilterOf(filter: InboxFilter, scope: InboxScope | null):
 }
 
 /**
- * The choice Activity shows: a kept "To answer" only while `to_answer_list` is
- * on for the server; off (or not yet read), the list under it, All. Every
+ * The choice Activity shows: a kept "To answer" over the inbox store's; every
  * other choice is the inbox store's own (activityFilterOf).
  */
-export function shownActivityFilter(inboxChoice: ActivityFilterChoice, toAnswerChosen: boolean, toAnswerOn: boolean): ActivityFilterChoice {
-  return toAnswerChosen && toAnswerOn ? "toAnswer" : inboxChoice;
+export function shownActivityFilter(inboxChoice: ActivityFilterChoice, toAnswerChosen: boolean): ActivityFilterChoice {
+  return toAnswerChosen ? "toAnswer" : inboxChoice;
 }

@@ -38,13 +38,14 @@ test("notification copy: key sets 1 and 2 are the redacted-preview keys, as befo
   const mcpRevoked = KEYS.filter((key) => key.includes(".mcp_agent_") || key.includes(".mcp_account_request_")).sort();
   const removedByMaker = KEYS.filter((key) => key.includes(".app_removed_by_maker")).sort();
   const signInAgain = KEYS.filter((key) => key.includes("sign_in_again")).sort();
+  const migrationCompleted = KEYS.filter((key) => key.includes(".agent_migration_completed")).sort();
   // Set 4 (the App permission update notice) is new: an app that ships set 3 gets those parts as English.
-  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 3)).sort(), KEYS.filter((key) => key.includes(".app_permission_update") || lounge.includes(key) || mcpRevoked.includes(key) || removedByMaker.includes(key) || signInAgain.includes(key)).sort());
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 3)).sort(), KEYS.filter((key) => key.includes(".app_permission_update") || lounge.includes(key) || mcpRevoked.includes(key) || removedByMaker.includes(key) || signInAgain.includes(key) || migrationCompleted.includes(key)).sort());
   assert.equal(notificationCopyKeyInSet("push.title.app_permission_update", 3), false);
   // Set 5 (the Agent Lounge labels) is new: an app that ships set 4 gets those parts as English.
-  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 4)).sort(), [...lounge, ...mcpRevoked, ...removedByMaker, ...signInAgain].sort());
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 4)).sort(), [...lounge, ...mcpRevoked, ...removedByMaker, ...signInAgain, ...migrationCompleted].sort());
   // Set 6 (an Agent's MCP App or account revoked) is new: an app that ships set 5 gets those parts as English.
-  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 5)).sort(), [...mcpRevoked, ...removedByMaker, ...signInAgain].sort());
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 5)).sort(), [...mcpRevoked, ...removedByMaker, ...signInAgain, ...migrationCompleted].sort());
   assert.deepEqual(mcpRevoked, [
     "push.body.mcp_account_request_declined",
     "push.body.mcp_agent_account_removed",
@@ -55,11 +56,14 @@ test("notification copy: key sets 1 and 2 are the redacted-preview keys, as befo
     "push.title.mcp_agent_app_revoked",
   ]);
   // Set 7 (the App removed-by-its-maker notice) is new: an app that ships set 6 gets those parts as English.
-  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 6)).sort(), [...removedByMaker, ...signInAgain].sort());
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 6)).sort(), [...removedByMaker, ...signInAgain, ...migrationCompleted].sort());
   assert.deepEqual(removedByMaker, ["push.body.app_removed_by_maker", "push.title.app_removed_by_maker"]);
   // Set 8 (a shared MCP App connection needs signing in again) is new: an app that ships set 7 gets those parts as English.
-  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 7)).sort(), signInAgain);
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 7)).sort(), [...signInAgain, ...migrationCompleted].sort());
   assert.deepEqual(signInAgain, ["push.body.mcp_shared_sign_in_again", "push.title.mcp_sign_in_again"]);
+  // Set 9 (a completed migration's title) is new: an app that ships set 8 gets it as English.
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 8)).sort(), migrationCompleted);
+  assert.deepEqual(migrationCompleted, ["push.title.agent_migration_completed"]);
   assert.deepEqual(lounge, ["push.subtitle.lounge", "push.subtitle.lounge_server", "push.title.lounge", "push.title.task_in_lounge", "push.title.thread_in_lounge"]);
   assert.equal(notificationCopyKeyInSet("push.title.unknown", 99), false);
   assert.equal(isNotificationCopyKey("push.title.thread"), true);

@@ -592,10 +592,12 @@ test("an update writes one message change in the channel's scope; /api/sync/chan
   const outsiderRound = await sync(app.baseUrl, fixture.outsider, fixture.server.id, outsiderStart.cursor);
   assert.equal(outsiderRound.changes.some((c) => c.entity === "message"), false);
 
-  // A reaction count changing is not a message change: no trigger on messages.
+  // A reaction is logged by its writer (#triage:#853); a bare write to the
+  // row logs nothing: there is no trigger on messages.
   await mutateMessageReaction({ channelId: fixture.channel.id, messageId, emoji: "👀", actor: { kind: "user", id: fixture.owner.id }, operation: "add" });
+  assert.equal((await messageChangeRows(messageId)).length, 2);
   await getDb().update(messages).set({ taskStatus: null, updatedAt: new Date() }).where(eq(messages.id, messageId));
-  assert.equal((await messageChangeRows(messageId)).length, 1);
+  assert.equal((await messageChangeRows(messageId)).length, 2);
 });
 
 test("a thread reply's change row names its parent channel, and reaches the parent channel's members", async ({ app }) => {
@@ -612,6 +614,30 @@ test("a thread reply's change row names its parent channel, and reaches the pare
   assert.ok(change && change.op === "upsert", JSON.stringify(round.changes));
   assert.equal((change.row as { channelId: string; content: string }).channelId, reply.channelId);
   assert.equal((change.row as { content: string }).content, fallbackOf("Ready for testing"));
+});
+
+async function inboxRowChangeRows(channelIds: readonly string[]) {
+  const result = await getDb().execute(sql`
+    SELECT scope_id::text AS scope_id, parent_id::text AS parent_id, entity_id, op
+    FROM public.change_log WHERE entity = 'inbox_row' AND scope_kind = 'channel'
+      AND entity_id = ANY(${`{${channelIds.join(",")}}`}::text[]) ORDER BY seq`);
+  return result.rows as Array<{ scope_id: string; parent_id: string | null; entity_id: string; op: string }>;
+}
+
+test("#triage:#859: an update logs the Activity rows that may show the card (inbox_row): its conversation's, and a thread opened on it (its parent preview)", async ({ app }) => {
+  const fixture = await seedFixture();
+  const messageId = await sendCard(app.baseUrl, fixture);
+  const reply = await sendV2(app.baseUrl, fixture.apiKey, { target: `#${fixture.channel.name}:${messageId.slice(0, 8)}`, content: "a reply under the card" });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  const threadId = (await messageRow(reply.body.messageId as string)).channelId;
+  assert.notEqual(threadId, fixture.channel.id, "control: the reply opened a thread on the card");
+  assert.deepEqual(await inboxRowChangeRows([fixture.channel.id, threadId]), [], "control: nothing logged yet");
+
+  assert.equal((await updateCard(app.baseUrl, fixture.apiKey, messageId, { card: buildCard("Ready for testing") })).status, 200);
+  assert.deepEqual(await inboxRowChangeRows([fixture.channel.id, threadId]), [
+    { scope_id: fixture.channel.id, parent_id: null, entity_id: fixture.channel.id, op: "upsert" },
+    { scope_id: threadId, parent_id: fixture.channel.id, entity_id: threadId, op: "upsert" },
+  ]);
 });
 
 test("revisions: a member reads every version from the message; an owner outside a private channel, an App token and an agent key cannot", async ({ app }) => {

@@ -32,7 +32,7 @@ type CliExecutionManifest = {
 };
 
 const expectedCliCaseCounts = new Map([
-  ["src/client.test.ts", 35],
+  ["src/client.test.ts", 36],
   ["src/commands/action/prepare.test.ts", 43],
   ["src/commands/message/_format.test.ts", 83],
   ["src/commands/task/_format.test.ts", 37],

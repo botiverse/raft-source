@@ -625,6 +625,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       localStorage.removeItem("slock_access_token");
       localStorage.removeItem("slock_refresh_token");
+      sessionStorage.removeItem("slock_sync_cursor"); // syncPageLoadCursor.ts SYNC_CURSOR_STORAGE_KEY (#proj-deploy:#102)
     } catch { /* storage blocked: continue clearing in-memory session state */ }
     authTokenSync.publishCleared();
     clearSignupCampaign(); // however they signed in: the next account in this tab is not their campaign link's

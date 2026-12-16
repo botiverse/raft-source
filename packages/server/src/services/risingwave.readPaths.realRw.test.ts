@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { ServerId, SyncConversationDoneState } from "@botiverse/raft-shared";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import {
@@ -36,6 +36,7 @@ import {
   queryRisingWave,
   UNIFIED_CHAIN_VIEWS,
 } from "../db/risingwave";
+import { __testRisingWaveReadTarget } from "../db/risingwaveReadTarget";
 import type { DbQueryTracer } from "../tracing/dbQueryTrace";
 import * as tracing from "../tracing/semanticTrace";
 import { AGENT_INBOX_WAITING_EVENT, readAgentInboxWaiting } from "./agentInboxWaiting";
@@ -56,6 +57,7 @@ import {
   readAgentInboxChainTargetSeqs,
   selectAgentInboxChainRows,
 } from "./channelService";
+import { messageCountsAsUnreadActivitySql } from "./inboxUnreadEligibility";
 import { uninstallRisingWaveReadReferences } from "../test/risingWaveReadReference";
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { parseSyncChangesCursor, readSyncChanges } from "./syncChanges";
@@ -96,13 +98,31 @@ afterAll(async () => {
 
 test.skipIf(!configured)("the RisingWave catalog carries every view the server reads", async () => {
   const pool = getRisingWavePool()!;
-  const expected = [...new Set([...Object.values(UNIFIED_CHAIN_VIEWS), CONVERSATION_UNREAD_VIEW])];
+  const expected = [
+    ...new Set([
+      ...Object.values(UNIFIED_CHAIN_VIEWS),
+      CONVERSATION_UNREAD_VIEW,
+      "rw_user_server_read_seq_v1",
+      "rw_activity_thread_parents_v1",
+    ]),
+  ];
   const read = await queryRisingWave<{ name: string }>(
     pool,
     "SELECT name FROM rw_catalog.rw_materialized_views WHERE name = ANY($1)",
     [expected],
   );
   assert.deepEqual(read.result.rows.map((row) => row.name).sort(), [...expected].sort());
+
+  const expectedIndexes = [
+    "idx_rw_inbox_serving_v9_activity",
+    "idx_rw_activity_thread_parents_v1_receiver",
+  ];
+  const indexRead = await queryRisingWave<{ name: string }>(
+    pool,
+    "SELECT name FROM rw_catalog.rw_indexes WHERE name = ANY($1)",
+    [expectedIndexes],
+  );
+  assert.deepEqual(indexRead.result.rows.map((row) => row.name).sort(), [...expectedIndexes].sort());
 });
 
 test.skipIf(!configured)("sidebar readers: unread count, mention flag, joint mention on the receiver's projection", async () => {
@@ -195,6 +215,25 @@ test.skipIf(!configured)("Activity readers: items, mentions, scoped channel, uni
   assert.ok(jointSeen?.targetLatestSeq !== null && jointSeen!.targetLatestSeq! >= Number(f.jointMessage.seq), "the local face has the canonical message's seq");
   assert.ok(jointSeen?.rowLastReadSeq !== null && jointSeen!.rowLastReadSeq! < Number(f.jointMessage.seq), "the receiver's Activity row is on the local face");
   assert.equal(jointSeen?.rowExcluded, false);
+
+  // Also exercise the "alternate" read target against real RisingWave so CI proves
+  // 084 narrow views (rw_activity_thread_parents_v1 + rw_user_server_read_seq_v1)
+  // return identical totals, readSeq, and trigger snapshots as "env" inline SQL.
+  const prevAltUrl = process.env.RISINGWAVE_ALTERNATE_DATABASE_URL;
+  process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = risingWaveUrl;
+  __testRisingWaveReadTarget.set("alternate");
+  try {
+    const altTriggered = await getActivityUnreadTotalsBatch(
+      [{ serverId: f.receiverServer.id }, { serverId: f.senderServer.id }],
+      f.receiver.id,
+      { withReadSeq: true, trigger: { serverId: f.receiverServer.id, targetId: f.general.id, seq: Number(f.generalMessage.seq) } },
+    );
+    assert.deepEqual(altTriggered, triggered);
+  } finally {
+    __testRisingWaveReadTarget.reset();
+    if (prevAltUrl === undefined) delete process.env.RISINGWAVE_ALTERNATE_DATABASE_URL;
+    else process.env.RISINGWAVE_ALTERNATE_DATABASE_URL = prevAltUrl;
+  }
 });
 
 test.skipIf(!configured)("Activity DMs scope: RisingWave serves the same DMs and DM threads as canonical Postgres", async () => {
@@ -1376,3 +1415,151 @@ test.skipIf(!configured)("rows-only Activity read: the ids read's rows, with eac
   const asked = new Set(ids.map((id) => id.toLowerCase()));
   for (const id of [...states.suppression.keys(), ...states.mute.keys()]) assert.ok(asked.has(id), `${id} is an asked row`);
 });
+
+// #raft-architecture:#76: the 081 generation's arms read the messages unread
+// kind columns (counts_unread, agent_only, quiet_for_people) through
+// rw_message_target_v5, and rw_followed_threads_v6 for followed threads. The
+// server still reads the live generation, so these assert on the 081 views
+// directly, against the Postgres rule (messageCountsAsUnreadActivitySql) over
+// the same rows. Last in the file: the agent and receiver gain unread rows.
+test.skipIf(!configured)("081 arms read the unread kind columns: history-only, agents-only, quiet for people, a mention on a history-only line", async () => {
+  const db = getDb();
+  const pool = getRisingWavePool()!;
+  const system = { senderType: "user" as const, senderId: "system", messageType: "system" as const };
+  const kinds = {
+    historyOnly: { ...system, systemSubtype: "channel.rename", countsUnread: false },
+    agentOnly: { ...system, systemSubtype: "agent.server_role_hint", agentOnly: true },
+    quiet: { ...system, systemSubtype: "task.lifecycle_thread", quietForPeople: true },
+    mentionedHistoryOnly: { ...system, systemSubtype: "channel.rename", countsUnread: false },
+  };
+  type Case = keyof typeof kinds;
+  const cases = Object.keys(kinds) as Case[];
+  // One channel per case: the kind line first, then a peer's chat message, so
+  // first_unread_seq shows whether the kind line counted.
+  const seeded = new Map<Case, { channelId: string; kindSeq: number; chatSeq: number }>();
+  for (const name of cases) {
+    const [channel] = await db.insert(channels).values({
+      serverId: f.receiverServer.id, name: `rwreal-kind-${name}-${f.tag}`, type: "channel",
+    }).returning();
+    await db.insert(channelHumans).values([
+      { channelId: channel.id, userId: f.sender.id },
+      { channelId: channel.id, userId: f.receiver.id },
+    ]);
+    await db.insert(channelAgents).values({ channelId: channel.id, agentId: f.agent.id });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const [line] = await db.insert(messages).values({ channelId: channel.id, content: `${name} line ${f.tag}`, ...kinds[name] }).returning();
+    if (name === "mentionedHistoryOnly") {
+      await db.insert(messageMentions).values({
+        messageId: line.id, messageSeq: line.seq, serverId: f.receiverServer.id, channelId: channel.id,
+        handleAtSendTime: "receiver", targetType: "user", targetId: f.receiver.id, notifiableAtSend: true,
+      });
+    }
+    const [chat] = await db.insert(messages).values({
+      channelId: channel.id, senderType: "user", senderId: f.sender.id, content: `${name} chat ${f.tag}`,
+    }).returning();
+    seeded.set(name, { channelId: channel.id, kindSeq: line.seq, chatSeq: chat.seq });
+  }
+  // A followed thread holding all three kinds before a peer's reply, under a
+  // channel of its own (its parent message would add to a case's count).
+  const [threadParentChannel] = await db.insert(channels).values({
+    serverId: f.receiverServer.id, name: `rwreal-kind-thread-${f.tag}`, type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values([
+    { channelId: threadParentChannel.id, userId: f.sender.id },
+    { channelId: threadParentChannel.id, userId: f.receiver.id },
+  ]);
+  const [parent] = await db.insert(messages).values({
+    channelId: threadParentChannel.id, senderType: "user", senderId: f.sender.id, content: `kind thread parent ${f.tag}`,
+  }).returning();
+  const [thread] = await db.insert(channels).values({
+    serverId: f.receiverServer.id, name: `thread-${parent.id.slice(0, 8)}`, type: "thread", parentMessageId: parent.id,
+  }).returning();
+  await db.insert(threadFollows).values({
+    threadChannelId: thread.id, parentMessageId: parent.id, reason: "manual", followerType: "user", followerId: f.receiver.id,
+  });
+  for (const name of ["historyOnly", "agentOnly", "quiet"] as const) {
+    await db.insert(messages).values({ channelId: thread.id, content: `${name} thread line ${f.tag}`, ...kinds[name] });
+  }
+  const [threadReply] = await db.insert(messages).values({
+    channelId: thread.id, senderType: "user", senderId: f.sender.id, content: `kind thread reply ${f.tag}`,
+  }).returning();
+
+  type ArmRow = { receiver_type: string; receiver_id: string; target_id: string; unread_count: string; first_unread_seq: string | null; latest_seq: string | null };
+  const targetIds = cases.map((name) => seeded.get(name)!.channelId);
+  const readArms = async () => (await queryRisingWave<ArmRow>(
+    pool,
+    "SELECT receiver_type, receiver_id, target_id, unread_count, first_unread_seq, latest_seq FROM rw_inbox_normal_jcm_v1 WHERE target_id = ANY($1)",
+    [targetIds],
+  )).result.rows;
+  const timeoutMs = Number(process.env.RISINGWAVE_REAL_CDC_TIMEOUT_MS ?? 120_000);
+  const deadline = Date.now() + timeoutMs;
+  let arms: ArmRow[] = [];
+  let followed: Array<{ unread_count: string | number; first_unread_message_id: string | null; reply_count: string | number }> = [];
+  do {
+    arms = await readArms();
+    followed = (await queryRisingWave<{ unread_count: string | number; first_unread_message_id: string | null; reply_count: string | number }>(
+      pool,
+      "SELECT unread_count, first_unread_message_id, reply_count FROM rw_followed_threads_v6 WHERE server_id = $1 AND user_id = $2 AND thread_channel_id = $3",
+      [f.receiverServer.id, f.receiver.id, thread.id],
+    )).result.rows;
+    // Every case's person and agent row, each having seen its chat message
+    // (latest_seq is in the same row, so its counts are of the same input).
+    const caughtUp = cases.every((name) => {
+      const { channelId, chatSeq } = seeded.get(name)!;
+      return ["user", "agent"].every((type) => arms.some((row) => row.target_id === channelId && row.receiver_type === type
+        && Number(row.latest_seq) === chatSeq));
+    });
+    if (caughtUp && Number(followed[0]?.reply_count ?? 0) === 4) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  } while (Date.now() < deadline);
+
+  // The Postgres rule over the same rows: not own, not self-caused, of a kind that counts for the reader.
+  const postgresUnread = async (channelId: string, reader: { type: "user" | "agent"; id: string }) => {
+    const read = await db.execute<{ n: string; first_seq: string | null }>(sql`
+      SELECT count(*) AS n, min(m.seq) AS first_seq FROM messages m
+      WHERE m.channel_id = ${channelId}
+        AND NOT (m.sender_type = ${reader.type} AND m.sender_id = ${reader.id})
+        AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = ${reader.type} AND m.causal_actor_id = ${reader.id}, FALSE)
+        AND ${messageCountsAsUnreadActivitySql(sql`m`, reader.type)}`);
+    return { unread: Number(read.rows[0]!.n), firstSeq: read.rows[0]!.first_seq === null ? null : Number(read.rows[0]!.first_seq) };
+  };
+  const expected: Record<Case, { user: number; agent: number }> = {
+    historyOnly: { user: 1, agent: 1 },
+    agentOnly: { user: 1, agent: 2 },
+    quiet: { user: 1, agent: 2 },
+    mentionedHistoryOnly: { user: 1, agent: 1 },
+  };
+  for (const name of cases) {
+    const { channelId, kindSeq, chatSeq } = seeded.get(name)!;
+    for (const reader of [{ type: "user" as const, id: f.receiver.id }, { type: "agent" as const, id: f.agent.id }]) {
+      const row = arms.find((r) => r.target_id === channelId && r.receiver_type === reader.type && r.receiver_id === reader.id);
+      assert.ok(row, `${name}: rw_inbox_normal_jcm_v1 has the ${reader.type}'s row`);
+      const want = expected[name][reader.type];
+      assert.equal(Number(row.unread_count), want, `${name}: ${reader.type} unread in RisingWave`);
+      assert.equal(Number(row.first_unread_seq), want === 2 ? kindSeq : chatSeq, `${name}: ${reader.type} first unread in RisingWave`);
+      const postgres = await postgresUnread(channelId, reader);
+      assert.deepEqual({ unread: Number(row.unread_count), firstSeq: Number(row.first_unread_seq) }, postgres, `${name}: ${reader.type} RisingWave equals the Postgres rule`);
+    }
+  }
+
+  // The mention arm still counts the personal mention on the history-only line.
+  const mentionChannel = seeded.get("mentionedHistoryOnly")!.channelId;
+  const mention = (await queryRisingWave<{ mention_unread: string }>(
+    pool,
+    "SELECT mention_unread FROM rw_inbox_mention_jcm_v1 WHERE receiver_type = 'user' AND receiver_id = $1 AND target_id = $2",
+    [f.receiver.id, mentionChannel],
+  )).result.rows;
+  assert.equal(Number(mention[0]?.mention_unread ?? 0), 1, "the mentioned person's @ counts through the mention arm");
+  const conversation = (await queryRisingWave<{ unread_count: string; mention_unread: string }>(
+    pool,
+    "SELECT unread_count, mention_unread FROM rw_conversation_unread_jcm_v1 WHERE receiver_type = 'user' AND receiver_id = $1 AND target_id = $2",
+    [f.receiver.id, mentionChannel],
+  )).result.rows;
+  assert.deepEqual(conversation.map((r) => [Number(r.unread_count), Number(r.mention_unread)]), [[1, 1]], "conversation unread: the chat message plus the @");
+
+  // Followed threads v6: only the peer's reply is unread for the follower.
+  assert.equal(followed.length, 1, "rw_followed_threads_v6 lists the followed thread");
+  assert.equal(Number(followed[0]!.reply_count), 4, "reply count is every message, unfiltered");
+  assert.equal(Number(followed[0]!.unread_count), 1, "history-only, agents-only and quiet replies are not unread for the person");
+  assert.equal(followed[0]!.first_unread_message_id, threadReply.id);
+}, 180_000);

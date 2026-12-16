@@ -1,0 +1,1080 @@
+{
+  "contract": "system-notice.v1",
+  "notes": "Shared contract for the generic system notice (actionMetadata.kind \"system-notice\", version 1): docs/contracts/system-notice.md; botiverse/slock packages/shared/src/systemNotice.ts (readSystemNotice, renderSystemNoticeLine). A refused case is one a client shows the row's `content` for. `rendered` gives, per reader locale, each line's segments: {text}, {ref} (an EntityRef: the client names it), {value} (a duration or time the client formats in its own locale; formatting is not part of the vectors). Compare as JSON values. Pinned by systemNotice.v1.vector.sha256.",
+  "cases": [
+    {
+      "name": "plain_string_param",
+      "note": "A string param; a locale the line lacks (ja) and one that is no display locale (fr) read English.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "已从 Old Box 迁移。"
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "two_lines",
+      "note": "Line i is content line i.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.ref",
+            "text": {
+              "en": "Support ref: {ref}",
+              "zh-cn": "支持编号：{ref}"
+            },
+            "params": {
+              "ref": "mig_ref"
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.ref",
+            "text": {
+              "en": "Support ref: {ref}",
+              "zh-cn": "支持编号：{ref}"
+            },
+            "params": {
+              "ref": "mig_ref"
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ],
+          [
+            {
+              "text": "Support ref: mig_ref"
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "已从 Old Box 迁移。"
+            }
+          ],
+          [
+            {
+              "text": "支持编号：mig_ref"
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ],
+          [
+            {
+              "text": "Support ref: mig_ref"
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ],
+          [
+            {
+              "text": "Support ref: mig_ref"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "entity_ref_and_duration",
+      "note": "An agent reference (the client names it as the reader knows it, else fallback) and a duration the client formats.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.duration",
+            "text": {
+              "en": "{agent} moved in {duration}.",
+              "zh-cn": "{agent} 已迁移，用时 {duration}。"
+            },
+            "params": {
+              "agent": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              },
+              "duration": {
+                "type": "duration",
+                "ms": 960000
+              }
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.duration",
+            "text": {
+              "en": "{agent} moved in {duration}.",
+              "zh-cn": "{agent} 已迁移，用时 {duration}。"
+            },
+            "params": {
+              "agent": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              },
+              "duration": {
+                "type": "duration",
+                "ms": 960000
+              }
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "ref": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              }
+            },
+            {
+              "text": " moved in "
+            },
+            {
+              "value": {
+                "type": "duration",
+                "ms": 960000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "ref": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              }
+            },
+            {
+              "text": " 已迁移，用时 "
+            },
+            {
+              "value": {
+                "type": "duration",
+                "ms": 960000
+              }
+            },
+            {
+              "text": "。"
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "ref": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              }
+            },
+            {
+              "text": " moved in "
+            },
+            {
+              "value": {
+                "type": "duration",
+                "ms": 960000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "ref": {
+                "kind": "agent",
+                "id": "3f2a1c4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+                "fallback": "Ada"
+              }
+            },
+            {
+              "text": " moved in "
+            },
+            {
+              "value": {
+                "type": "duration",
+                "ms": 960000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "time_param",
+      "note": "A time the client formats in the reader's locale and time zone.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.time",
+            "text": {
+              "en": "Resets at {at}."
+            },
+            "params": {
+              "at": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.time",
+            "text": {
+              "en": "Resets at {at}."
+            },
+            "params": {
+              "at": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Resets at "
+            },
+            {
+              "value": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "Resets at "
+            },
+            {
+              "value": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Resets at "
+            },
+            {
+              "value": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Resets at "
+            },
+            {
+              "value": {
+                "type": "time",
+                "epochMs": 1784548800000
+              }
+            },
+            {
+              "text": "."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "integer_param_and_braces",
+      "note": "An integer is base-10 digits; {{ and }} are literal braces.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.count",
+            "text": {
+              "en": "{{n}} = {n}"
+            },
+            "params": {
+              "n": 42
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.count",
+            "text": {
+              "en": "{{n}} = {n}"
+            },
+            "params": {
+              "n": 42
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "{n} = 42"
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "{n} = 42"
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "{n} = 42"
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "{n} = 42"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "unknown_locale_dropped",
+      "note": "A locale key that is no display locale is dropped (the reader shows English for it).",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "fr": "Déplacé depuis {source}."
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}."
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "unfillable_locale_dropped",
+      "note": "A non-English template naming a param the line lacks is dropped; that locale reads English.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {target} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}."
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "unknown_keys_ignored",
+      "note": "Keys the reader does not know, on the metadata and on a line, are ignored.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            },
+            "extra": true
+          }
+        ],
+        "future": 1
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "已从 Old Box 迁移。"
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Moved from Old Box."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "no_params",
+      "note": "A line without params.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.static",
+            "text": {
+              "en": "Start the next migration yourself."
+            }
+          }
+        ]
+      },
+      "verdict": "accept",
+      "parsed": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.static",
+            "text": {
+              "en": "Start the next migration yourself."
+            }
+          }
+        ]
+      },
+      "rendered": {
+        "en": [
+          [
+            {
+              "text": "Start the next migration yourself."
+            }
+          ]
+        ],
+        "zh-cn": [
+          [
+            {
+              "text": "Start the next migration yourself."
+            }
+          ]
+        ],
+        "ja": [
+          [
+            {
+              "text": "Start the next migration yourself."
+            }
+          ]
+        ],
+        "fr": [
+          [
+            {
+              "text": "Start the next migration yourself."
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "name": "refuse_version",
+      "note": "Another version: show content.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 2,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_kind",
+      "note": "Another kind is not a system notice.",
+      "metadata": {
+        "kind": "delivery-hold-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_no_lines",
+      "note": "At least one line.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": []
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_too_many_lines",
+      "note": "At most 8 lines.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          },
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_english_missing_param",
+      "note": "English names a param the line lacks.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {}
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_unknown_typed_param",
+      "note": "A typed param this reader does not know refuses the notice (it cannot say it).",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "{size}"
+            },
+            "params": {
+              "size": {
+                "type": "size",
+                "bytes": 10
+              }
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_key",
+      "note": "Keys are systemNotice.<...>.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "actionCard.reason",
+            "text": {
+              "en": "Moved from {source}.",
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_uppercase_uuid",
+      "note": "Entity ids are lowercase UUIDs.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "{agent}"
+            },
+            "params": {
+              "agent": {
+                "kind": "agent",
+                "id": "3F2A1C4E-5B6D-4E7F-8A9B-0C1D2E3F4A5B",
+                "fallback": "Ada"
+              }
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_fraction",
+      "note": "A number param is an integer.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "{n}"
+            },
+            "params": {
+              "n": 1.5
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_negative_duration",
+      "note": "A duration is a non-negative integer of ms.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "{d}"
+            },
+            "params": {
+              "d": {
+                "type": "duration",
+                "ms": -1
+              }
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_bad_brace",
+      "note": "A lone brace is not a template.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "en": "a } b"
+            },
+            "params": {}
+          }
+        ]
+      },
+      "verdict": "refuse"
+    },
+    {
+      "name": "refuse_no_english",
+      "note": "English is required.",
+      "metadata": {
+        "kind": "system-notice",
+        "version": 1,
+        "lines": [
+          {
+            "key": "systemNotice.test.plain",
+            "text": {
+              "zh-cn": "已从 {source} 迁移。"
+            },
+            "params": {
+              "source": "Old Box"
+            }
+          }
+        ]
+      },
+      "verdict": "refuse"
+    }
+  ]
+}

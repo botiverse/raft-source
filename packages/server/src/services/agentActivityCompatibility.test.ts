@@ -254,3 +254,13 @@ test("Redis activity cache decodes a mirrored credentialHold carrier and drops u
   assert.equal(idle({ credentialHold: { reason: "quota" } }), undefined, "an unknown reason is dropped, not propagated");
   assert.equal(idle({ credentialHold: "user_reauth" }), undefined, "a non-object value is dropped");
 });
+
+// #proj-o11y:#47: so is the refused Raft credential; an unknown reason is no hold.
+test("Redis activity cache decodes a mirrored raftCredentialHold carrier", () => {
+  const idle = (carriers: unknown) => projectAgentActivityFromRedisHash({
+    activity: "online", detail: "refused", detailKind: "idle", updatedAt: "1", carriers: JSON.stringify(carriers),
+  })?.carriers;
+  assert.deepEqual(idle({ raftCredentialHold: { reason: "raft_credential_refused", code: "unknown" } }), { raftCredentialHold: { reason: "raft_credential_refused" } }, "reason only: the refusal code never reaches viewers");
+  assert.deepEqual(idle({ raftCredentialHold: { reason: "raft_credential_refused", code: "later" } }), { raftCredentialHold: { reason: "raft_credential_refused" } });
+  assert.equal(idle({ raftCredentialHold: { reason: "other" } }), undefined);
+});

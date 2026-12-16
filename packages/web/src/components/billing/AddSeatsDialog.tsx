@@ -13,6 +13,7 @@ import {
   TextLink,
   TextLinkExternalIcon,
   ScrollArea,
+  helperText,
 } from "@botiverse/raft-ui";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, SEAT_REQUEST_REASON_MAX_LENGTH, seatTenths } from "@botiverse/raft-shared";
 import { billingPricing } from "../../store/billingInfo";
@@ -347,6 +348,12 @@ function OwnerSeatsPart({
   const amount = price ? formatBillingAmount(price.prorationAmount, price.currency, locale) : null;
   const periodEnd = billing?.subscription?.currentPeriodEnd ? new Date(billing.subscription.currentPeriodEnd) : null;
   const annual = billing?.subscription?.billingInterval === "annual";
+  // Set to end at the period's close: adding seats withdraws that end (the server
+  // reactivates the subscription), so the owner is told before paying (#proj-commercial:#43).
+  // The date reads as Plan & Billing's "Pro ends on".
+  const endingOn = billing?.subscription?.cancelAtPeriodEnd === true && periodEnd && Number.isFinite(periodEnd.getTime())
+    ? formatDate(periodEnd, { month: "short", day: "numeric", year: "numeric" })
+    : null;
 
   let right: ReactNode;
   let action: ReactNode = null;
@@ -385,6 +392,11 @@ function OwnerSeatsPart({
               {formatMessage({ id: "addSeats.previewRetry" })}
             </TextLink>
             <ErrorTraceId traceId={previewErrorTraceId} />
+          </Banner>
+        ) : null}
+        {endingOn ? (
+          <Banner intent="info" live={false} data-testid={`${TEST_ID}-ending`}>
+            {helperText(formatMessage({ id: "addSeats.endingKeepsPro" }, { date: endingOn }), { why: "consequence", about: "subscription" })}
           </Banner>
         ) : null}
         <div className="flex items-center gap-4">

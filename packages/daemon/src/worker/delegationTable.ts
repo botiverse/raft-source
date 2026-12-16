@@ -787,19 +787,23 @@ export class DelegationTable {
    * `removeLeftover`, after its hand-back is written, so a crash in between
    * loses none of it. A Worker without a full holding held no messages: its
    * record comes in `holdingless` (its git dirs, its shutdown's end report),
-   * with its post holdings' targets (`also`, for its end item).
+   * with its post holdings' targets (`also`, for its end item). The agents
+   * dir is shared by every server's runner: the caller takes only its own
+   * server's (#200, WorkerHost). `parentAgentId`: that parent's only.
    */
-  leftovers(): Array<{ parentAgentId: string; delegations: Delegation[]; holdingless: HoldinglessWorker[] }> {
+  leftovers(parentAgentId?: string): Array<{ parentAgentId: string; delegations: Delegation[]; holdingless: HoldinglessWorker[] }> {
     const stateRoot = path.join(this.agentsDir, AGENT_STATE_DIR_NAME);
     if (!existsSync(stateRoot)) return [];
     const found: Array<{ parentAgentId: string; delegations: Delegation[]; holdingless: HoldinglessWorker[] }> = [];
-    for (const entry of readdirSync(stateRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const file = path.join(stateRoot, entry.name, TABLE_FILE);
+    const parents = parentAgentId !== undefined
+      ? [parentAgentId]
+      : readdirSync(stateRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => decodeURIComponent(entry.name));
+    for (const parent of parents) {
+      const file = agentStateFile(this.agentsDir, parent, TABLE_FILE);
       if (!existsSync(file)) continue;
       const workers = readTable(file);
       found.push({
-        parentAgentId: decodeURIComponent(entry.name),
+        parentAgentId: parent,
         delegations: workers.flatMap((worker) => viewOf(worker) ?? []),
         holdingless: workers.filter((worker) => !worker.holdings.some(isFull)).map((worker) => {
           const also = worker.holdings.flatMap((holding) => (holding.mode === "post" ? [holding.object.target] : []));

@@ -14,7 +14,7 @@ import { __resetAgentSendReplayDbForTests, __setAgentSendReplayDbForTests } from
 import { CompatibilityReadMutationPendingError } from "./readMutationSequencer";
 import { recordInboxNotificationFacts } from "./inboxNotificationService";
 import { ensureMentionDeliveryOccurrences, listRecoverableMentionDeliveriesForAgent } from "./mentionDeliveryOccurrenceService";
-import { getActiveJointThreadProjectionsByCanonicalThread, getAgentLegacyReadCursor, getAgentUnreadCounts, markAgentLegacyAckCheckpoint, type AgentInboxChainRow, getJointThreadProjectionForMember, getOrCreateThread } from "./channelService";
+import { getActiveJointThreadProjectionsByCanonicalThread, getAgentLegacyReadCursor, getAgentUnreadCounts, markAgentLegacyAckCheckpoint, type AgentInboxChainRow, getJointThreadProjectionForMember, createJointThreadMemberProjectionResolver, getOrCreateThread } from "./channelService";
 import { recordAgentChannelUnmuteWindow } from "./channelUnmuteWindow";
 import { buildCatchupBatch, raiseCatchupObligation } from "../terminalFailureBreaker";
 import * as taskService from "./taskService";
@@ -869,6 +869,7 @@ test("broadcastAndDeliver repairs same-send mentioned agent follow when inbox fa
     renderAgentReadablePermalinks: async (content: string) => content,
     recordInboxNotificationFacts,
     getJointThreadProjectionForMember,
+    createJointThreadMemberProjectionResolver,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
       noCurrentHandle: false,
@@ -4782,6 +4783,7 @@ test("broadcastAndDeliver records same-send thread facts and reactivates a direc
     renderAgentReadablePermalinks: async (content: string) => content,
     recordInboxNotificationFacts,
     getJointThreadProjectionForMember,
+    createJointThreadMemberProjectionResolver,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
       noCurrentHandle: false,
@@ -4902,6 +4904,7 @@ test("broadcastAndDeliver suppresses ordinary facts until a direct mention react
     renderAgentReadablePermalinks: async (content: string) => content,
     recordInboxNotificationFacts,
     getJointThreadProjectionForMember,
+    createJointThreadMemberProjectionResolver,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
       noCurrentHandle: false,
@@ -5191,6 +5194,7 @@ test("broadcastAndDeliver keeps followed joint-thread agent delivery independent
       recordInboxNotificationFacts,
       getActiveJointThreadProjectionsByCanonicalThread,
       getJointThreadProjectionForMember,
+      createJointThreadMemberProjectionResolver,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
         noCurrentHandle: false,
@@ -5347,6 +5351,7 @@ test("broadcastAndDeliver keeps followed joint-thread agent delivery independent
       recordInboxNotificationFacts,
       getActiveJointThreadProjectionsByCanonicalThread,
       getJointThreadProjectionForMember,
+      createJointThreadMemberProjectionResolver,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
         noCurrentHandle: false,

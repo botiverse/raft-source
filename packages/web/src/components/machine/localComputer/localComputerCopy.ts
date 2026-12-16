@@ -28,7 +28,8 @@ function sharedMessage(code: string, detail: string | null, { formatMessage }: I
     case "busy": return formatMessage({ id: "computerHost.errorBusy" });
     case "capability_missing": return formatMessage({ id: "computerHost.errorCapabilityMissing" });
     case "migration_failed": return formatMessage({ id: "computerHost.errorMigration" });
-    case "cli_failed": return formatMessage({ id: "computerHost.errorCli" });
+    // Disconnect refused: other people's agents run on it there (the web's remove gate).
+    case "cli_failed": return formatMessage({ id: detail === "DETACH_OTHERS_AGENTS" ? "computerHost.errorDetachOthersAgents" : "computerHost.errorCli" });
     case "server_unsupported": return formatMessage({ id: "computerHost.errorServerUnsupported" });
     // This machine is managed with buttons: never a command.
     case "duplicate_key": return formatMessage({ id: "computerHost.errorDuplicateKeyNoCommand" });

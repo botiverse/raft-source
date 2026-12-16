@@ -1,3 +1,4 @@
+import { mentionAnchorQuery } from "./risingWaveMentionAnchors";
 import { resolveAgentHandleAlias } from "./agentHandleAliases";
 import { personallyHiddenIds, visibleAfterPersonalHides } from "./personalMessageVisibility";
 import { attachResolvedInlineQuotesForViewer } from "./quoteReplyService";
@@ -15,7 +16,7 @@ import { assertJointReconnectReady } from "./jointMembershipDeparture";
 import { filterJointActiveEntries, filterJointHostSidesEmpty, filterJointPendingRemovalEntries, jointMembershipRemovalPendingSql } from "./jointHumanMembershipAccess";
 import { channelActorHasCapability, JointChannelAccessChangedError, jointAuthorityManagesChannel, jointRemovesAnyMember, resolveChannelActorContext, lockComputedJointActor, managedBotCanUseJointEntry, resolveChannelActorContextsMany, type ChannelActorContext } from "../lib/channelActorPermissions";
 import { channelRemovalAudit, isJointMember, jointOfLocalChannel, recordChannelMembershipsEnded, removalActorContext, removalActorUserId, type ChannelRemovalActor } from "./channelMembershipAudit";
-import { jointConversationFamilySql, resolveJointHumanMembershipScopes, filterJointHumanMemberEntries } from "./jointHumanMembershipAccess";
+import { jointConversationFamilySql, resolveJointHumanMembershipScopes, filterJointHumanMemberEntries, type JointHumanMembershipScope } from "./jointHumanMembershipAccess";
 import { filterChannelsHumanJoined, filterHumanChannelMembers, humanChannelJoinedIdsSql, humanChannelJoinedSql, resolveHumanChannelMemberSql, type HumanChannelMemberSql } from "./humanChannelMembership";
 import { assertJointUsersLocked, JointActorUnavailableError, lockJointActorFirst, lockJointHumanAdmissionSource, lockJointUsersFirst, lockJointHumanMembershipChannel, prepareJointHumanMembershipMirror, withJointUsersGuessed } from "./jointHumanMembershipMirror";
 import { newAuditOperationId, recordIntegrationAuditEvents, serverAuditContextMetadata } from "./integrationAuditService";
@@ -38,8 +39,11 @@ import {
   getRisingWaveInboxItemsServingVersion,
   getRisingWavePool,
   getRisingWavePoolState,
+  getRisingWavePoolWithTarget,
+  getRisingWaveReadTarget,
   RisingWaveNotConfiguredError,
   queryRisingWave,
+  isMissingRelationError,
   RISINGWAVE_UNREAD_INBOX_CONTRACT_VERSION,
   UNIFIED_CHAIN_VIEWS,
   CONVERSATION_UNREAD_VIEW,
@@ -51,7 +55,13 @@ import {
   isRisingWaveOverloadedError,
   asRisingWaveReadError,
 } from "../db/risingwave";
+import type { RisingWaveReadTarget } from "../db/risingwaveReadTarget";
 import { isPoolAcquireTimeoutError, observeStatement, recordStatementError } from "../db/statementMetrics";
+import {
+  runWithShadowQueryMetadata,
+  type ShadowSqlShape,
+  type ShadowSqlVariant,
+} from "../db/risingwaveShadowContext";
 import {
   getConversationUnreadSourceOverride,
   type ConversationUnreadRow,
@@ -82,7 +92,7 @@ import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import { MESSAGE_SHORT_ID_RE, UUID_RE as UUID_SHAPE_RE, uuidShortIdRange } from "../lib/messageId";
 import { createConcurrencyLimiter } from "../lib/mapWithConcurrency";
 import { sqlUuidOrNull } from "../db/sqlUuid";
-import { addTraceEvent, errorClassOf, withTraceChildSpan } from "../tracing/semanticTrace";
+import { addTraceEvent, errorClassOf, recordTraceEvent, withTraceChildSpan } from "../tracing/semanticTrace";
 import { queryFailureReason, queryFailureTraceAttrs } from "../tracing/queryTrace";
 import {
   risingWaveInboxFailureAttrs,
@@ -143,7 +153,7 @@ import { onlineMoveCanonicalForRootSql, onlineMoveOtherChannelSql, onlineMoveSou
 import { announceJointInvitesChanged, announceJointInvitesForJoints, coalesceListChanges } from "./listChangedRealtime";
 import { ActionCardConversionFrozenError, assertActionCardWritableInTransaction } from "./actionCardConversionService";
 import { truncateThreadReplyPreview } from "./threadReplyPreview";
-import { heartbeatFromRow, readLatestPostgresHeartbeat, READ_MODEL_HEARTBEAT_COLUMNS, readModelHeartbeatCte, withReadModelHeartbeatView, type ReadModelHeartbeat } from "./readModelHeartbeat";
+import { heartbeatFromRow, readLatestPostgresHeartbeat, READ_MODEL_HEARTBEAT_COLUMNS, readModelHeartbeatCte, withBadgeProgress, withReadModelHeartbeatView, type ReadModelHeartbeat } from "./readModelHeartbeat";
 import { taskWaitingForReader, type TaskWaitingRowRef } from "./taskWaitingOnYou";
 import { AGENT_INBOX_WAITING_SCAN_MAX, bestEffortAgentInboxWaiting, isAgentInboxDmRow, orderAgentInboxWaitingRows, readAgentInboxWaiting, type AgentInboxWaiting } from "./agentInboxWaiting";
 
@@ -3862,6 +3872,76 @@ export async function getJointThreadProjectionForMember(
   return null;
 }
 
+/**
+ * getJointThreadProjectionForMember for many members of one thread, as one
+ * send asks it (the same-send candidates of every projection, #triage:#861):
+ * the caller's projection list, the parent faces' types, their Joint scopes
+ * (with the host's flag) and their live entries are read once; each member's
+ * membership rows once, for every face together. Same answer per member as
+ * isChannelHuman / isChannelAgent tried face by face in `projections` order.
+ * Answers are kept for the resolver's life; a failed read is not kept.
+ */
+export function createJointThreadMemberProjectionResolver(
+  projections: readonly JointThreadProjection[],
+  executor: DatabaseExecutor = getDb(),
+): (followerType: "user" | "agent", followerId: string) => Promise<JointThreadProjection | null> {
+  const parentIds = [...new Set(projections.map((projection) => projection.localParentChannelId))];
+  const remember = <T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> => {
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = read();
+      cache.set(key, pending);
+      pending.catch(() => cache.delete(key));
+    }
+    return pending;
+  };
+  type SharedFaces = {
+    parentTypes: Map<string, string>;
+    scopes: Map<string, JointHumanMembershipScope>;
+    activeEntries: Set<string>;
+  };
+  let shared: Promise<SharedFaces> | undefined;
+  const readShared = () => shared ??= (async (): Promise<SharedFaces> => {
+    const typeRows = await executor
+      .select({ id: channels.id, type: channels.type })
+      .from(channels)
+      .where(inArray(channels.id, parentIds));
+    const scopes = await resolveJointHumanMembershipScopes({ localChannelIds: parentIds }, executor);
+    const activeEntries = await filterJointActiveEntries([...scopes.values()], executor);
+    return { parentTypes: new Map(typeRows.map((row) => [row.id, row.type])), scopes, activeEntries };
+  })().catch((error: unknown) => {
+    shared = undefined;
+    throw error;
+  });
+  const answers = new Map<string, Promise<JointThreadProjection | null>>();
+  return (followerType, followerId) => remember(answers, `${followerType}:${followerId}`, async () => {
+    if (parentIds.length === 0) return null;
+    const { parentTypes, scopes, activeEntries } = await readShared();
+    const scopeList = [...scopes.values()];
+    const rowChannelIds = new Set((followerType === "user"
+      ? await executor.select({ channelId: channelHumans.channelId }).from(channelHumans)
+        .where(and(inArray(channelHumans.channelId, parentIds), eq(channelHumans.userId, followerId)))
+      : await executor.select({ channelId: channelAgents.channelId }).from(channelAgents)
+        .where(and(inArray(channelAgents.channelId, parentIds), eq(channelAgents.agentId, followerId)))
+    ).map((row) => row.channelId));
+    const pendingRemoval = await filterJointPendingRemovalEntries(scopeList, followerType, followerId, executor);
+    const jointMemberEntries = followerType === "user"
+      ? await filterJointHumanMemberEntries(scopeList, followerId, executor)
+      : new Set<string>();
+    const isMember = (parentId: string) => {
+      const scope = scopes.get(parentId);
+      const liveScope = () => activeEntries.has(parentId) && !pendingRemoval.has(parentId);
+      if (followerType === "agent") return rowChannelIds.has(parentId) && (!scope || liveScope());
+      // isChannelHuman: a missing channel is no one's; a Joint face with a
+      // scope answers by Joint membership, any other by its channel_humans row.
+      if (!parentTypes.has(parentId)) return false;
+      if (parentTypes.get(parentId) === "joint" && scope) return liveScope() && jointMemberEntries.has(parentId);
+      return rowChannelIds.has(parentId);
+    };
+    return projections.find((projection) => isMember(projection.localParentChannelId)) ?? null;
+  });
+}
+
 export async function canUserSeeAgentThroughJointChannel(serverId: string, userId: string, agentId: string): Promise<boolean> {
   const db = getDb();
   const permission = await resolveJointHumanEntrySql({ serverId }, db);
@@ -6423,7 +6503,7 @@ export async function listChannelsForAgent(serverId: string, agentId: string, op
   // `taskNumberHighWater` is the task number allocator's bookkeeping; keep both
   // out of the agent-facing directory so its shape is unchanged. So is the
   // stored announcement id: the serverInfo route adds the resolved
-  // `announcement` (channelAnnouncements.ts) while channel_announcement_v0 is on.
+  // `announcement` (channelAnnouncements.ts) while announcements are on.
   const visibleChannels = listed
     .map(({ taskId: _taskId, taskNumberHighWater: _taskNumberHighWater, announcementArtifactId: _announcementArtifactId, ...ch }) => {
       const jointContext = jointContexts.get(ch.id);
@@ -13389,6 +13469,7 @@ export const RISINGWAVE_FOLLOWED_THREADS_ROWS_SQL = `
       FROM ${RISINGWAVE_FOLLOWED_THREADS_VIEW} v
       WHERE v.server_id = $1
         AND v.user_id = $2
+        AND (v.server_id IS NOT NULL) = true
     `;
 
 /**
@@ -15522,8 +15603,13 @@ type InboxBackendSelection = {
 // not grow back here.
 let risingWaveInboxTestOverrides: {
   getPool?: typeof getRisingWavePool;
+  getPoolWithTarget?: typeof getRisingWavePoolWithTarget;
   query?: typeof queryRisingWave;
+  now?: () => number;
 } = {};
+
+const ACTIVITY_NARROW_VIEW_MISSING_MEMO_MS = 60_000;
+const activityNarrowViewMissingUntil = new Map<string, number>();
 
 export const __testRisingWaveInbox = {
   set(overrides: typeof risingWaveInboxTestOverrides) {
@@ -15531,11 +15617,23 @@ export const __testRisingWaveInbox = {
   },
   reset() {
     risingWaveInboxTestOverrides = {};
+    activityNarrowViewMissingUntil.clear();
   },
 };
 
+function getRisingWaveInboxPoolWithTarget(): ReturnType<typeof getRisingWavePoolWithTarget> {
+  if (risingWaveInboxTestOverrides.getPoolWithTarget) {
+    return risingWaveInboxTestOverrides.getPoolWithTarget();
+  }
+  if (risingWaveInboxTestOverrides.getPool) {
+    const pool = risingWaveInboxTestOverrides.getPool();
+    return { pool, target: pool ? getRisingWaveReadTarget() : "env" };
+  }
+  return getRisingWavePoolWithTarget();
+}
+
 function getRisingWaveInboxPool() {
-  return (risingWaveInboxTestOverrides.getPool ?? getRisingWavePool)();
+  return getRisingWaveInboxPoolWithTarget().pool;
 }
 
 /**
@@ -15609,12 +15707,14 @@ function recordInboxBackendSelected(
 }
 
 function getRisingWavePoolTraceAttrs(): TraceAttributes {
-  const state = getRisingWavePoolState(getRisingWaveInboxPool());
+  const { pool, target } = getRisingWaveInboxPoolWithTarget();
+  const state = getRisingWavePoolState(pool);
   const timeoutMs = getRisingWaveConnectionTimeoutMillis();
   return {
     "rw.pool.total_count": state.rw_pool_total,
     "rw.pool.idle_count": state.rw_pool_idle,
     "rw.pool.waiting_count": state.rw_pool_waiting,
+    "rw.read_target": target,
     "rw.timeout_ms": timeoutMs,
     "rw.pool.connection_timeout_ms": timeoutMs,
     timeout_ms: timeoutMs,
@@ -15977,14 +16077,14 @@ export function buildRisingWaveInboxItemsServingQuery(
   const sourceStates = rowsOnly && opts.sourceStateIdsParam !== undefined;
   const sourceStateCtes = sourceStates
     ? `    source_suppression AS (
-      SELECT array_agg(s.target_channel_id::varchar || '|' || s.target_kind::varchar || '|' || COALESCE(s.done_through_seq::varchar, '')) AS "sourceSuppression"
+      SELECT array_agg(s.target_channel_id::varchar || '|' || s.target_kind::varchar || '|' || COALESCE(s.done_through_seq::varchar, '') ORDER BY s.target_channel_id, s.target_kind) AS "sourceSuppression"
       FROM rw_inbox_suppression_states s
       WHERE s.receiver_type = 'user' AND s.receiver_id = $2
         AND s.target_kind IN (${INBOX_SOURCE_SUPPRESSION_KINDS_SQL})
         AND s.target_channel_id = ANY($${opts.sourceStateIdsParam}::varchar[])
     ),
     source_mute AS (
-      SELECT array_agg(mu.source_channel_id::varchar || '|' || CASE WHEN mu.activity_muted THEN 't' ELSE 'f' END || '|' || COALESCE(mu.mute_from_seq::varchar, '')) AS "sourceMute"
+      SELECT array_agg(mu.source_channel_id::varchar || '|' || CASE WHEN mu.activity_muted THEN 't' ELSE 'f' END || '|' || COALESCE(mu.mute_from_seq::varchar, '') ORDER BY mu.source_channel_id) AS "sourceMute"
       FROM rw_inbox_target_mute_states_v2 mu
       WHERE mu.receiver_type = 'user' AND mu.receiver_id = $2 AND mu.source_channel_id = ANY($${opts.sourceStateIdsParam}::varchar[])
     ),
@@ -15992,15 +16092,15 @@ export function buildRisingWaveInboxItemsServingQuery(
     : "";
   const threadParentsCte = rowsOnly
     ? `thread_parents AS (
-      SELECT array_agg(DISTINCT "parentChannelId") AS "threadParentChannelIds"
+      SELECT array_agg(DISTINCT "parentChannelId" ORDER BY "parentChannelId") AS "threadParentChannelIds"
       FROM selected
       WHERE "kind" IN ('thread', 'task')
         AND "parentChannelId" IS NOT NULL
     ),
     target_latest AS (
       SELECT
-        array_agg(tl.target_id::varchar) AS "targetLatestIds",
-        array_agg(tl.latest_seq::text) AS "targetLatestSeqs"
+        array_agg(tl.target_id::varchar ORDER BY tl.target_id) AS "targetLatestIds",
+        array_agg(tl.latest_seq::text ORDER BY tl.target_id) AS "targetLatestSeqs"
       FROM rw_target_latest_v4 tl
       WHERE tl.target_id = ANY($${opts.rowIdsParam}::varchar[])
     ),
@@ -16009,7 +16109,7 @@ ${sourceStateCtes}`
     -- Every thread parent this receiver's rows hang below, whatever the filter,
     -- so one Postgres check covers the rows, the groups and both totals.
     thread_parents AS (
-      SELECT array_agg(DISTINCT i.parent_channel_id) AS "threadParentChannelIds"
+      SELECT array_agg(DISTINCT i.parent_channel_id ORDER BY i.parent_channel_id) AS "threadParentChannelIds"
       FROM ${inboxItems} i
       WHERE i.server_id = $1
         AND ${inboxReceiverExpr} = $2
@@ -16039,6 +16139,7 @@ ${sourceStateCtes}`
   return `
     WITH filtered AS (
       SELECT
+        ${inboxReceiverExpr} AS "inboxReceiverId",
         i.kind AS "kind",
         i.channel_id AS "channelId",
         i.channel_name AS "channelName",
@@ -16079,19 +16180,9 @@ ${sourceStateCtes}`
         ${mentionDoneThroughSeqExpr} AS "mentionDoneThroughSeq",
         ${mentionOnlyExpr} AS "mentionOnly",
         i.last_read_seq AS "materializedLastReadSeq",
-        -- NULL-preserving on purpose: presence is the structural "readCursorPresent"
-        -- JOIN fact below; value columns stay NULL for absent/corrupt rows and the
-        -- shared constructor classifies (never COALESCE-pad to 0). maxReadSeq is
-        -- text so the int8 domain reaches the mapper as a canonical decimal string.
-        cursor_v2.last_read_seq::text AS "maxReadSeq",
-        cursor_v2.read_state_version AS "readStateVersion",
-        cursor_v2.user_id IS NOT NULL AS "readCursorPresent",
         i.activity_at AS "activityAt",
         i.has_any_mention AS "hasAnyMention"
       FROM ${inboxItems} i
-      LEFT JOIN rw_user_channel_read_cursors_v2 cursor_v2
-        ON cursor_v2.user_id = ${inboxReceiverExpr}
-       AND cursor_v2.channel_id = COALESCE(i.channel_id, i.thread_channel_id)
       ${latestActivityJoin}
       WHERE i.server_id = $1
         AND ${inboxReceiverExpr} = $2
@@ -16192,11 +16283,21 @@ ${activeTotalsCte}${threadParentsCte}${opts.readModelHeartbeat ? `    ${readMode
         -- shared result mapper reads that name, and the RW path never fed it.
         p."mentionOnly" AS "servedMentionOnly",
         p."materializedLastReadSeq",
-        p."maxReadSeq",
-        p."readStateVersion",
-        p."readCursorPresent",
+        -- Joined here after page's LIMIT/OFFSET so totals and group_counts do not
+        -- inline redundant BatchLookupJoins against rw_user_channel_read_cursors_v2,
+        -- and page looks up cursors only for its <= limit rows (#411).
+        -- NULL-preserving on purpose: presence is the structural "readCursorPresent"
+        -- JOIN fact below; value columns stay NULL for absent/corrupt rows and the
+        -- shared constructor classifies (never COALESCE-pad to 0). maxReadSeq is
+        -- text so the int8 domain reaches the mapper as a canonical decimal string.
+        cursor_v2.last_read_seq::text AS "maxReadSeq",
+        cursor_v2.read_state_version AS "readStateVersion",
+        cursor_v2.user_id IS NOT NULL AS "readCursorPresent",
         p."activityAt"
       FROM page p
+      LEFT JOIN rw_user_channel_read_cursors_v2 cursor_v2
+        ON cursor_v2.user_id = p."inboxReceiverId"
+       AND cursor_v2.channel_id = COALESCE(p."channelId", p."threadChannelId")
     )
     SELECT
       page_enriched.*,
@@ -16458,6 +16559,7 @@ function readTargetLatestSeqs(row: QueryResultRow | undefined): Map<string, stri
 }
 
 type RisingWaveMentionOnlyAnchorRow = {
+  channelType?: string | null;
   servedMentionOnly?: unknown;
   channelId?: unknown;
   threadChannelId?: unknown;
@@ -16497,7 +16599,7 @@ async function resolveRisingWaveMentionOnlyAnchors(
     const doneThroughSeq = typeof row.mentionDoneThroughSeq === "string" || typeof row.mentionDoneThroughSeq === "number"
       ? BigInt(row.mentionDoneThroughSeq)
       : 0n;
-    return [{ row, targetId, doneThroughSeq }];
+    return [{ row, targetId, doneThroughSeq, channelType: row.channelType }];
   });
   if (targets.length === 0) return;
   // One row per conversation of the page: each target's own Done position goes in
@@ -16505,48 +16607,14 @@ async function resolveRisingWaveMentionOnlyAnchors(
   // plus a subscript pairs them), and the anchor is aggregated in SQL, so the read
   // returns at most the page's mention-only rows however many mentions the user has.
   const byTarget = new Map(targets.map((target) => [target.targetId, target] as const));
-  const targetIds = [...byTarget.keys()];
-  const doneThroughSeqs = targetIds.map((targetId) => byTarget.get(targetId)!.doneThroughSeq.toString());
-  const minDoneThroughSeq = targets.reduce((min, target) => target.doneThroughSeq < min ? target.doneThroughSeq : min, targets[0]!.doneThroughSeq);
+  const query = mentionAnchorQuery(userId, [...byTarget.values()]);
   const read = await traceQuery(
     "channels.inbox_mention_only_anchors",
-    () => queryRisingWaveInbox<{ target_id: string; message_id: string | null }>(client, `
-      WITH proj AS (
-        SELECT s.local_channel_id, j.canonical_channel_id
-        FROM rw_joint_channel_servers AS s
-        JOIN rw_joint_channels AS j ON j.id = s.joint_channel_id
-        WHERE s.status = 'active' AND j.status = 'active'
-      ), req AS (
-        SELECT t.target_id, ($3::bigint[])[CAST(t.ord AS INT)] AS done_through_seq
-        FROM unnest($2::varchar[]) WITH ORDINALITY AS t(target_id, ord)
-      ), targets AS (
-        SELECT r.target_id, r.done_through_seq, COALESCE(p.canonical_channel_id, r.target_id) AS storage_id
-        FROM req AS r
-        LEFT JOIN proj AS p ON p.local_channel_id = r.target_id
-      ), storage_channels AS (
-        SELECT storage_id AS channel_id FROM targets
-        UNION
-        SELECT p.local_channel_id FROM proj AS p JOIN targets AS t ON p.canonical_channel_id = t.storage_id
-      ), mm AS (
-        SELECT CAST(m.message_id AS VARCHAR) AS message_id, m.message_seq,
-               COALESCE(pj.canonical_channel_id, m.channel_id) AS storage_id
-        FROM rw_message_mentions_v2 AS m
-        LEFT JOIN proj AS pj ON pj.local_channel_id = m.channel_id
-        WHERE m.target_type = 'user'
-          AND m.target_id = $1
-          AND m.channel_id IN (SELECT channel_id FROM storage_channels)
-          AND (m.notifiable_at_send OR m.notified_at IS NOT NULL)
-          AND m.message_seq > $4::bigint
-      )
-      SELECT t.target_id, first_value(mm.message_id ORDER BY mm.message_seq) AS message_id
-      FROM targets AS t
-      JOIN mm ON mm.storage_id = t.storage_id AND mm.message_seq > t.done_through_seq
-      GROUP BY t.target_id
-    `, [userId, targetIds, doneThroughSeqs, minDoneThroughSeq.toString()]),
+    () => queryRisingWaveInbox<{ target_id: string; message_id: string | null }>(client, query.text, query.values),
     (queryRead) => ({
       backend: "risingwave",
       db_system: "risingwave",
-      target_count: targetIds.length,
+      target_count: byTarget.size,
       row_count: queryRead.result.rows.length,
       "rw.acquire_wait_ms": Math.round(queryRead.acquireWaitMs),
       "rw.pool.total_count": queryRead.poolState.rw_pool_total,
@@ -16778,6 +16846,7 @@ export async function getActivityUnreadTotalsBatch(
      * the server-list summary does not pay it.
      */
     withReadSeq?: boolean;
+    observeBadgeProgress?: (seq: number) => void;
     /**
      * The message that caused this read (a phone alert's), on one of the
      * servers asked: the same statement also reports whether its snapshot
@@ -16803,6 +16872,7 @@ export async function getActivityUnreadTotalsBatch(
     traceQuery,
     opts.withReadSeq === true,
     trigger,
+    opts.observeBadgeProgress,
   );
 }
 function recordInboxServingRowsRead(
@@ -16990,14 +17060,255 @@ const isActivityReadSeqRow = (row: ActivityTotalsArmRow) => row.arm === "read_se
 const isActivityTotalRow = (row: ActivityTotalsArmRow) => !isActivityReadSeqRow(row) && row.parentChannelId == null;
 const isActivityThreadParentRow = (row: ActivityTotalsArmRow) => !isActivityReadSeqRow(row) && row.parentChannelId != null;
 
+export const ACTIVITY_THREAD_PARENTS_VIEW = "rw_activity_thread_parents_v1";
+export const USER_SERVER_READ_SEQ_VIEW = "rw_user_server_read_seq_v1";
+export const MAX_INLINE_ACTIVITY_SERVER_PARAMS = 2000;
+
+export interface BuiltActivityUnreadTotalsDerivationQuery {
+  readonly sql: string;
+  readonly params: unknown[];
+  readonly sqlShape: ShadowSqlShape;
+  readonly serverCount: number;
+  readonly threadParentsSource: string;
+  readonly readSeqSource: string | null;
+}
+
+export function buildActivityUnreadTotalsDerivationQuery(opts: {
+  readonly totalsView?: string;
+  readonly servingView?: string;
+  readonly useThreadParentsView?: boolean;
+  readonly useReadSeqView?: boolean;
+  readonly userId: string;
+  readonly serverIds: readonly string[];
+  readonly withReadSeq: boolean;
+  readonly trigger?: ActivityUnreadTrigger;
+}): BuiltActivityUnreadTotalsDerivationQuery {
+  const totalsView = opts.totalsView ?? UNIFIED_CHAIN_VIEWS.totals;
+  const servingView = opts.servingView ?? UNIFIED_CHAIN_VIEWS.serving;
+  const useThreadParentsView = opts.useThreadParentsView ?? true;
+  const useReadSeqView = opts.useReadSeqView ?? true;
+  const serverCount = opts.serverIds.length;
+  // RisingWave 3.0.3 (Cloud) folds `col IN ($2, $3, ...)` into multi-point
+  // BatchScan `scan_ranges` (`state_store_iter_init = 0`, covering
+  // `rw_user_server_read_seq_v1`'s `(user_id, server_id)` distribution key as
+  // well as `total` and `parent` index prefixes), whereas `col = ANY($2)` is
+  // only folded in RisingWave >= 3.1.0 (#411). Keep this query an unnamed
+  // statement (default `pg` text+values call, never a `name` prepared query)
+  // and reuse the same `$2..$(1+K)` placeholders across all server-filtered
+  // arms, falling back to `= ANY($2)` only above MAX_INLINE_ACTIVITY_SERVER_PARAMS
+  // to stay well under PostgreSQL's 16-bit bind-parameter wire limit.
+  const useInlineServerIn = serverCount > 0 && serverCount <= MAX_INLINE_ACTIVITY_SERVER_PARAMS;
+  const serverPlaceholders = useInlineServerIn
+    ? opts.serverIds.map((_, idx) => `$${idx + 2}`).join(", ")
+    : "";
+  const serverPredicate = (col: string): string => {
+    if (serverCount === 0) return "FALSE";
+    if (useInlineServerIn) return `${col} IN (${serverPlaceholders})`;
+    return `${col} = ANY($2)`;
+  };
+  const baseParams: unknown[] =
+    serverCount === 0
+      ? [opts.userId]
+      : useInlineServerIn
+        ? [opts.userId, ...opts.serverIds]
+        : [opts.userId, opts.serverIds];
+  const triggerTargetIdx = baseParams.length + 1;
+  const triggerServerIdx = baseParams.length + 2;
+  // The trigger_row arm's mention-only flag; the other arms carry a NULL one (one shape).
+  const noMentionOnly = opts.trigger ? `,
+         CAST(NULL AS BOOLEAN) AS "mentionOnly"` : "";
+  const parentArm = useThreadParentsView
+    ? `SELECT
+         'parent' AS "arm",
+         p.server_id AS "serverId",
+         p.parent_channel_id AS "parentChannelId",
+         p.unread_count AS "unreadCount",
+         CAST(NULL AS BIGINT) AS "readSeq"${noMentionOnly}
+       FROM ${ACTIVITY_THREAD_PARENTS_VIEW} p
+       WHERE p.receiver_id = $1
+         AND p.receiver_type = 'user'
+         AND ${serverPredicate("p.server_id")}`
+    : `SELECT
+         'parent' AS "arm",
+         i.server_id AS "serverId",
+         i.parent_channel_id AS "parentChannelId",
+         CAST(SUM(i.unread_count) AS INT) AS "unreadCount",
+         CAST(NULL AS BIGINT) AS "readSeq"${noMentionOnly}
+       FROM ${servingView} i
+       WHERE i.receiver_id = $1
+         AND i.receiver_type = 'user'
+         AND ${serverPredicate("i.server_id")}
+         AND i.kind IN ('thread', 'task')
+         AND NOT i.mention_only
+         AND i.unread_count > 0
+         AND i.parent_channel_id IS NOT NULL
+       GROUP BY i.server_id, i.parent_channel_id`;
+  const arms: string[] = [
+    `SELECT
+         'total' AS "arm",
+         t.server_id AS "serverId",
+         CAST(NULL AS VARCHAR) AS "parentChannelId",
+         t.total_unread_count AS "unreadCount",
+         CAST(NULL AS BIGINT) AS "readSeq"${noMentionOnly}
+       FROM ${totalsView} t
+       WHERE t.receiver_id = $1
+         AND t.receiver_type = 'user'
+         AND ${serverPredicate("t.server_id")}`,
+    parentArm,
+  ];
+  if (opts.withReadSeq) {
+    arms.push(useReadSeqView
+      ? `SELECT
+         'read_seq' AS "arm",
+         r.server_id AS "serverId",
+         CAST(NULL AS VARCHAR) AS "parentChannelId",
+         CAST(NULL AS INT) AS "unreadCount",
+         r.read_seq AS "readSeq"${noMentionOnly}
+       FROM ${USER_SERVER_READ_SEQ_VIEW} r
+       WHERE r.user_id = $1
+         AND ${serverPredicate("r.server_id")}`
+      : `SELECT
+         'read_seq' AS "arm",
+         ch.server_id AS "serverId",
+         CAST(NULL AS VARCHAR) AS "parentChannelId",
+         CAST(NULL AS INT) AS "unreadCount",
+         CAST(MAX(c.last_applied_authority_seq) AS BIGINT) AS "readSeq"${noMentionOnly}
+       FROM rw_user_channel_read_cursors_v2 c
+       JOIN rw_channels ch ON ch.id = c.channel_id
+       WHERE c.user_id = $1
+         AND ${serverPredicate("ch.server_id")}
+       GROUP BY ch.server_id`);
+  }
+  if (opts.trigger) {
+    arms.push(
+      `SELECT
+         'trigger_latest' AS "arm",
+         CAST(NULL AS VARCHAR) AS "serverId",
+         CAST(NULL AS VARCHAR) AS "parentChannelId",
+         CAST(NULL AS INT) AS "unreadCount",
+         CAST(tl.latest_seq AS BIGINT) AS "readSeq"${noMentionOnly}
+       FROM rw_target_latest_v4 tl
+       WHERE tl.target_id = $${triggerTargetIdx}`,
+      `SELECT
+         'trigger_row' AS "arm",
+         CAST(NULL AS VARCHAR) AS "serverId",
+         CASE WHEN i.kind IN ('thread', 'task') THEN i.parent_channel_id ELSE CAST(NULL AS VARCHAR) END AS "parentChannelId",
+         CAST(NULL AS INT) AS "unreadCount",
+         CAST(COALESCE(i.last_read_seq, 0) AS BIGINT) AS "readSeq",
+         i.mention_only AS "mentionOnly"
+       FROM ${servingView} i
+       WHERE i.receiver_id = $1
+         AND i.receiver_type = 'user'
+         AND i.server_id = $${triggerServerIdx}
+         AND COALESCE(i.thread_channel_id, i.channel_id) = $${triggerTargetIdx}
+         AND (i.kind IN ('thread', 'task') OR i.channel_type IN ('channel', 'private', 'joint', 'dm'))`,
+    );
+  }
+  const sqlShape: ShadowSqlShape =
+    arms.length === 2
+      ? "2arm"
+      : arms.length === 3
+        ? "3arm"
+        : arms.length === 4
+          ? "4arm"
+          : "5arm";
+  return {
+    sql: arms.join("\n       UNION ALL\n       "),
+    params: opts.trigger
+      ? [...baseParams, opts.trigger.targetId, opts.trigger.serverId]
+      : baseParams,
+    sqlShape,
+    serverCount,
+    threadParentsSource: useThreadParentsView ? ACTIVITY_THREAD_PARENTS_VIEW : servingView,
+    readSeqSource: opts.withReadSeq
+      ? (useReadSeqView ? USER_SERVER_READ_SEQ_VIEW : "rw_user_channel_read_cursors_v2")
+      : null,
+  };
+}
+
+function isMissingActivityNarrowView(error: unknown, relation: string): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 4; depth += 1) {
+    if (isMissingRelationError(current, relation)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+async function withActivityNarrowViews<T>(
+  withReadSeq: boolean,
+  target: RisingWaveReadTarget,
+  run: (selection: {
+    useThreadParentsView: boolean;
+    useReadSeqView: boolean;
+    target: RisingWaveReadTarget;
+    primarySqlVariant: ShadowSqlVariant;
+  }) => Promise<T>,
+  onFallback: (missingViews: string[], fallbackOutcome: "success" | "error") => void = () => {},
+  now: () => number = risingWaveInboxTestOverrides.now ?? Date.now,
+): Promise<T> {
+  // Keep "env" (RisingWave Cloud 3.0.3 and instant rollback target) unconditionally
+  // on the inline arms so primary reads never depend on 084 objects existing on Cloud
+  // and never pay a failed round-trip or emit fallback noise; the shadow harness still
+  // mirrors the narrow 084 query against the self-hosted shadow pool via shadowQueryOverride.
+  if (target === "env") {
+    return run({
+      useThreadParentsView: false,
+      useReadSeqView: false,
+      target,
+      primarySqlVariant: "inline",
+    });
+  }
+  const threadParentsKey = `${target}:${ACTIVITY_THREAD_PARENTS_VIEW}`;
+  const readSeqKey = `${target}:${USER_SERVER_READ_SEQ_VIEW}`;
+  const newlyMissingThisRead: string[] = [];
+  let fallbackOutcome: "success" | "error" = "error";
+  try {
+    for (;;) {
+      const at = now();
+      const useThreadParentsView = (activityNarrowViewMissingUntil.get(threadParentsKey) ?? 0) <= at;
+      const useReadSeqView = !withReadSeq || (activityNarrowViewMissingUntil.get(readSeqKey) ?? 0) <= at;
+      const primarySqlVariant: ShadowSqlVariant =
+        useThreadParentsView && (!withReadSeq || useReadSeqView) ? "narrow" : "fallback";
+      try {
+        const result = await run({
+          useThreadParentsView,
+          useReadSeqView,
+          target,
+          primarySqlVariant,
+        });
+        fallbackOutcome = "success";
+        return result;
+      } catch (error) {
+        if (isRisingWaveOverloadedError(error)) throw error;
+        const detected: string[] = [];
+        if (useThreadParentsView && isMissingActivityNarrowView(error, ACTIVITY_THREAD_PARENTS_VIEW)) {
+          activityNarrowViewMissingUntil.set(threadParentsKey, at + ACTIVITY_NARROW_VIEW_MISSING_MEMO_MS);
+          detected.push(ACTIVITY_THREAD_PARENTS_VIEW);
+        }
+        if (withReadSeq && useReadSeqView && isMissingActivityNarrowView(error, USER_SERVER_READ_SEQ_VIEW)) {
+          activityNarrowViewMissingUntil.set(readSeqKey, at + ACTIVITY_NARROW_VIEW_MISSING_MEMO_MS);
+          detected.push(USER_SERVER_READ_SEQ_VIEW);
+        }
+        if (detected.length === 0) throw error;
+        newlyMissingThisRead.push(...detected);
+      }
+    }
+  } finally {
+    if (newlyMissingThisRead.length > 0) {
+      onFallback(newlyMissingThisRead, fallbackOutcome);
+    }
+  }
+}
+
 async function getActivityUnreadTotalsBatchFromRisingWave(
   serverIds: string[],
   userId: string,
   traceQuery: DbQueryTracer,
   withReadSeq: boolean,
   trigger?: ActivityUnreadTrigger,
+  observeBadgeProgress?: (seq: number) => void,
 ): Promise<Map<string, ActivityUnreadTotals>> {
-  const client = getRisingWaveInboxPool();
+  const { pool: client, target: activeTarget } = getRisingWaveInboxPoolWithTarget();
   if (!client) throw new RisingWaveNotConfiguredError("Activity unread totals");
   // Point lookup on the totals MV stacked on the serving view: every serving
   // predicate (mention-only zeroing, target kinds, watermark, free-tier
@@ -17009,15 +17320,18 @@ async function getActivityUnreadTotalsBatchFromRisingWave(
     totals.set(serverId, { totalUnreadCount: 0, activeUnreadCount: 0 });
   }
   const totalsView = UNIFIED_CHAIN_VIEWS.totals;
-  // The trigger_row arm's mention-only flag; the other arms carry a NULL one (one shape).
-  const noMentionOnly = trigger ? `,
-         CAST(NULL AS BOOLEAN) AS "mentionOnly"` : "";
   // The second arm lists the unread each thread parent contributes to the
-  // total (what the totals view sums for threads), so threads below a parent
-  // the receiver can no longer see can be taken back out, as the Activity list
-  // leaves them out (getInboxItemsFromRisingWave). The third arm is the
-  // person's per-server read revision (readSeq, badge contract §2). One
-  // statement, so the totals and readSeq come from the same snapshot.
+  // total (what the totals view sums for threads, pre-aggregated in 084's
+  // rw_activity_thread_parents_v1 on the "alternate" self-hosted cluster), so
+  // threads below a parent the receiver can no longer see can be taken back
+  // out, as the Activity list leaves them out (getInboxItemsFromRisingWave).
+  // The third arm is the person's per-server read revision (readSeq, badge
+  // contract §2, pre-aggregated in 084's rw_user_server_read_seq_v1 on
+  // "alternate"). One statement, so the totals and readSeq come from the same
+  // snapshot. While serving from "env" (RisingWave Cloud and instant rollback),
+  // primary reads stay on the inline arms while shadow reads compare against
+  // the narrow 084 query via shadowQueryOverride; on "alternate", any missing
+  // narrow view falls back for 60 s to its inline SQL arm.
   //
   // With a trigger (the message a phone alert is for), two more arms read, in
   // that same snapshot, whether the totals already count it: the
@@ -17025,97 +17339,164 @@ async function getActivityUnreadTotalsBatchFromRisingWave(
   // lookup on rw_target_latest_v4; at or past the trigger's seq means the
   // message is in, since every view of one statement reads the same epoch),
   // and the person's read position on the Activity row of that conversation
-  // (trigger_row: the rows and channel filter of the totals view, over the
-  // receiver index the parent arm already scans). Both carry their seq in the
-  // "readSeq" column; trigger_row also carries the row's thread parent (for
-  // the subtractions below) and whether it is mention-only (summed as 0), in
-  // a "mentionOnly" column every arm has only when a trigger is asked for.
-  const read = await traceQuery(
-    "channels.activity_unread_totals_batch_by_user.derivation",
-    () => queryRisingWaveInbox<{ arm?: "total" | "parent" | "read_seq" | "trigger_latest" | "trigger_row"; serverId: string; parentChannelId: string | null; unreadCount: number | null; readSeq: number | string | null; mentionOnly?: boolean | null }>(
-      client,
-      `SELECT
-         'total' AS "arm",
-         t.server_id AS "serverId",
-         CAST(NULL AS VARCHAR) AS "parentChannelId",
-         t.total_unread_count AS "unreadCount",
-         CAST(NULL AS BIGINT) AS "readSeq"${noMentionOnly}
-       FROM ${totalsView} t
-       WHERE t.receiver_id = $1
-         AND t.receiver_type = 'user'
-         AND t.server_id = ANY($2)
-       UNION ALL
-       SELECT
-         'parent' AS "arm",
-         i.server_id AS "serverId",
-         i.parent_channel_id AS "parentChannelId",
-         CAST(SUM(i.unread_count) AS INT) AS "unreadCount",
-         CAST(NULL AS BIGINT) AS "readSeq"${noMentionOnly}
-       FROM ${UNIFIED_CHAIN_VIEWS.serving} i
-       WHERE i.receiver_id = $1
-         AND i.receiver_type = 'user'
-         AND i.server_id = ANY($2)
-         AND i.kind IN ('thread', 'task')
-         AND NOT i.mention_only
-         AND i.unread_count > 0
-         AND i.parent_channel_id IS NOT NULL
-       GROUP BY i.server_id, i.parent_channel_id${withReadSeq ? `
-       UNION ALL
-       SELECT
-         'read_seq' AS "arm",
-         ch.server_id AS "serverId",
-         CAST(NULL AS VARCHAR) AS "parentChannelId",
-         CAST(NULL AS INT) AS "unreadCount",
-         CAST(MAX(c.last_applied_authority_seq) AS BIGINT) AS "readSeq"${noMentionOnly}
-       FROM rw_user_channel_read_cursors_v2 c
-       JOIN rw_channels ch ON ch.id = c.channel_id
-       WHERE c.user_id = $1
-         AND ch.server_id = ANY($2)
-       GROUP BY ch.server_id` : ""}${trigger ? `
-       UNION ALL
-       SELECT
-         'trigger_latest' AS "arm",
-         CAST(NULL AS VARCHAR) AS "serverId",
-         CAST(NULL AS VARCHAR) AS "parentChannelId",
-         CAST(NULL AS INT) AS "unreadCount",
-         CAST(tl.latest_seq AS BIGINT) AS "readSeq"${noMentionOnly}
-       FROM rw_target_latest_v4 tl
-       WHERE tl.target_id = $3
-       UNION ALL
-       SELECT
-         'trigger_row' AS "arm",
-         CAST(NULL AS VARCHAR) AS "serverId",
-         CASE WHEN i.kind IN ('thread', 'task') THEN i.parent_channel_id ELSE CAST(NULL AS VARCHAR) END AS "parentChannelId",
-         CAST(NULL AS INT) AS "unreadCount",
-         CAST(COALESCE(i.last_read_seq, 0) AS BIGINT) AS "readSeq",
-         i.mention_only AS "mentionOnly"
-       FROM ${UNIFIED_CHAIN_VIEWS.serving} i
-       WHERE i.receiver_id = $1
-         AND i.receiver_type = 'user'
-         AND i.server_id = $4
-         AND COALESCE(i.thread_channel_id, i.channel_id) = $3
-         AND (i.kind IN ('thread', 'task') OR i.channel_type IN ('channel', 'private', 'joint', 'dm'))` : ""}`,
-      trigger ? [userId, serverIds, trigger.targetId, trigger.serverId] : [userId, serverIds],
-    ),
-    (queryRead) => {
-      const totalRows = queryRead.result.rows.filter(isActivityTotalRow).length;
-      const parentRowCount = queryRead.result.rows.filter(isActivityThreadParentRow).length;
-      return {
+  // (trigger_row: point lookup on 084's idx_rw_inbox_serving_v9_activity). Both
+  // carry their seq in the "readSeq" column; trigger_row also carries the row's
+  // thread parent (for the subtractions below) and whether it is mention-only
+  // (summed as 0), in a "mentionOnly" column every arm has only when a trigger
+  // is asked for.
+  let activePrimarySqlVariant: ShadowSqlVariant = activeTarget === "env" ? "inline" : "narrow";
+  const shadowCorrelationId = randomUUID();
+  let built = buildActivityUnreadTotalsDerivationQuery({
+    totalsView,
+    servingView: UNIFIED_CHAIN_VIEWS.serving,
+    useThreadParentsView: false,
+    useReadSeqView: false,
+    userId,
+    serverIds,
+    withReadSeq,
+    trigger,
+  });
+  const primaryStartMs = Date.now();
+  let read: Awaited<ReturnType<typeof queryRisingWaveInbox<{
+    arm?: "total" | "parent" | "read_seq" | "trigger_latest" | "trigger_row";
+    serverId: string;
+    parentChannelId: string | null;
+    unreadCount: number | null;
+    readSeq: number | string | null;
+    mentionOnly?: boolean | null;
+  }>>>;
+  try {
+    read = await traceQuery(
+      "channels.activity_unread_totals_batch_by_user.derivation",
+      () =>
+        withActivityNarrowViews(
+          withReadSeq,
+          activeTarget,
+          ({ useThreadParentsView, useReadSeqView, target, primarySqlVariant }) => {
+            activePrimarySqlVariant = primarySqlVariant;
+            built = buildActivityUnreadTotalsDerivationQuery({
+              totalsView,
+              servingView: UNIFIED_CHAIN_VIEWS.serving,
+              useThreadParentsView,
+              useReadSeqView,
+              userId,
+              serverIds,
+              withReadSeq,
+              trigger,
+            });
+            const shadowBuilt =
+              target === "env"
+                ? buildActivityUnreadTotalsDerivationQuery({
+                    totalsView,
+                    servingView: UNIFIED_CHAIN_VIEWS.serving,
+                    useThreadParentsView: true,
+                    useReadSeqView: true,
+                    userId,
+                    serverIds,
+                    withReadSeq,
+                    trigger,
+                  })
+                : undefined;
+            return runWithShadowQueryMetadata(
+              {
+                sqlShape: built.sqlShape,
+                serverCount: built.serverCount,
+                primaryReadTarget: target,
+                primarySqlVariant,
+                shadowSqlVariant: shadowBuilt ? "narrow" : primarySqlVariant,
+                shadowCorrelationId,
+                ...(shadowBuilt
+                  ? { shadowQueryOverride: { text: shadowBuilt.sql, values: shadowBuilt.params } }
+                  : {}),
+              },
+              () => withBadgeProgress(built.sql, observeBadgeProgress, (text) =>
+                queryRisingWaveInbox<{ arm?: "total" | "parent" | "read_seq" | "trigger_latest" | "trigger_row"; serverId: string; parentChannelId: string | null; unreadCount: number | null; readSeq: number | string | null; mentionOnly?: boolean | null }>(
+                  client,
+                  text,
+                  built.params,
+                )),
+            );
+          },
+          (missingViews, fallbackOutcome) => {
+            const joinedMissing = missingViews.join(",");
+            addTraceEvent("inbox.rw.activity_narrow_view_fallback", {
+              backend: "risingwave",
+              rw_read_target: activeTarget,
+              missing_views: joinedMissing,
+              fallback_outcome: fallbackOutcome,
+              shadow_correlation_id: shadowCorrelationId,
+            });
+            recordTraceEvent("db.risingwave.activity_narrow_view_fallback", {
+              event_kind: "db_activity_narrow_view_fallback",
+              query_name: "channels.activity_unread_totals_batch_by_user.derivation",
+              rw_read_target: activeTarget,
+              missing_views: joinedMissing,
+              fallback_outcome: fallbackOutcome,
+              shadow_correlation_id: shadowCorrelationId,
+            });
+          },
+        ),
+      (queryRead) => {
+        const totalRows = queryRead.result.rows.filter(isActivityTotalRow).length;
+        const parentRowCount = queryRead.result.rows.filter(isActivityThreadParentRow).length;
+        return {
+          ...inboxTraceAttrs("rw_mv", "activity_totals", "none"),
+          sql_shape: built.sqlShape,
+          server_count: serverIds.length,
+          primary_sql_variant: activePrimarySqlVariant,
+          shadow_correlation_id: shadowCorrelationId,
+          row_count: totalRows,
+          primary_row_count: queryRead.result.rows.length,
+          thread_parent_row_count: parentRowCount,
+          // Every (user, server) membership has a totals row, so a missing row is not
+          // an ordinary zero: the membership has not reached RisingWave. Counted, not
+          // hidden; the badge still reads 0 for it.
+          missing_row_count: serverIds.length - totalRows,
+          trigger_asked: trigger !== undefined,
+          rw_inbox_items_serving_view: totalsView,
+          rw_activity_thread_parents_view: built.threadParentsSource,
+          ...(built.readSeqSource ? { rw_user_server_read_seq_view: built.readSeqSource } : {}),
+          rw_inbox_items_derivation_chain: true,
+          rw_inbox_unified_chain: true,
+        };
+      },
+      () => ({
         ...inboxTraceAttrs("rw_mv", "activity_totals", "none"),
+        sql_shape: built.sqlShape,
         server_count: serverIds.length,
-        row_count: totalRows,
-        thread_parent_row_count: parentRowCount,
-        // Every (user, server) membership has a totals row, so a missing row is not
-        // an ordinary zero: the membership has not reached RisingWave. Counted, not
-        // hidden; the badge still reads 0 for it.
-        missing_row_count: serverIds.length - totalRows,
-        trigger_asked: trigger !== undefined,
-        rw_inbox_items_serving_view: totalsView,
-        rw_inbox_items_derivation_chain: true,
-        rw_inbox_unified_chain: true,
-      };
-    },
-  );
+        primary_sql_variant: activePrimarySqlVariant,
+        shadow_correlation_id: shadowCorrelationId,
+      }),
+    );
+    recordTraceEvent("db.risingwave.activity_primary_read", {
+      event_kind: "db_activity_primary_read",
+      query_name: "channels.activity_unread_totals_batch_by_user.derivation",
+      outcome: "success",
+      rw_read_target: activeTarget,
+      primary_sql_variant: activePrimarySqlVariant,
+      sql_shape: built.sqlShape,
+      server_count: built.serverCount,
+      primary_row_count: read.result.rows.length,
+      duration_ms: Math.max(0, Date.now() - primaryStartMs),
+      trigger_asked: trigger !== undefined,
+      shadow_correlation_id: shadowCorrelationId,
+    });
+  } catch (error) {
+    recordTraceEvent("db.risingwave.activity_primary_read", {
+      event_kind: "db_activity_primary_read",
+      query_name: "channels.activity_unread_totals_batch_by_user.derivation",
+      outcome: "error",
+      error_class: errorClassOf(error),
+      rw_read_target: activeTarget,
+      primary_sql_variant: activePrimarySqlVariant,
+      sql_shape: built.sqlShape,
+      server_count: built.serverCount,
+      duration_ms: Math.max(0, Date.now() - primaryStartMs),
+      trigger_asked: trigger !== undefined,
+      shadow_correlation_id: shadowCorrelationId,
+    });
+    throw error;
+  }
   const totalRows = read.result.rows.filter(isActivityTotalRow);
   const parentRows = read.result.rows.filter(isActivityThreadParentRow);
   // The third arm: the person's read revision per server, from the same

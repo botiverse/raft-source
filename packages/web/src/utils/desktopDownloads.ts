@@ -11,7 +11,11 @@
 // the file is still where main saved it, the card offers Open / Show in folder instead of Download
 // (useSavedDownload: main finds it by the key the web named it with and checks the file; the web never sees a path).
 import { useEffect, useSyncExternalStore } from "react";
+import { createIntl, createIntlCache } from "react-intl";
 import type { DesktopDownloadId, DesktopDownloadKey, DesktopDownloadPhase, DesktopDownloadState, DesktopDownloadsBridge, DesktopSavedDownload } from "@botiverse/raft-shared";
+import { DEFAULT_LOCALE } from "../i18n/locale";
+import { shownLocaleMessages } from "../i18n/messages";
+import { showToast } from "../components/toastBridge";
 import { getDesktopBridge } from "./desktopBridge";
 
 /** The desktop app's in-app downloads, or null (a browser, the phone app, a desktop that predates them). */
@@ -184,12 +188,43 @@ export async function openSavedDownload(key: DesktopDownloadKey): Promise<void> 
   if (!opened) askSaved(key);
 }
 
-/** Shows the saved file of `key` in its folder (main checks it is still there). */
-export function showSavedDownloadInFolder(key: DesktopDownloadKey): void {
+// --- Show in folder (#customer-support:#294) ---
+
+const revealIntlCache = createIntlCache();
+
+/**
+ * Every Show in folder / Show in Finder (the Downloads panel, a download's toast, a card's saved file): main shows the
+ * file (on macOS Finder comes to the front), and when it can't, the click is not silent: "This file was moved or
+ * deleted" (a warning toast), or "Couldn't show this file" (an error toast). A shell that predates `reveal` doesn't
+ * answer: its showInFolder, saying nothing, as before.
+ */
+export async function revealDownload(downloads: Pick<DesktopDownloadsBridge, "showInFolder" | "reveal">, id: DesktopDownloadId): Promise<void> {
+  if (typeof downloads.reveal !== "function") {
+    downloads.showInFolder(id);
+    return;
+  }
+  let result: string;
+  try {
+    result = await downloads.reveal(id);
+  } catch {
+    result = "failed";
+  }
+  if (result === "shown") return;
+  const { locale, messages } = shownLocaleMessages();
+  const intl = createIntl({ locale, defaultLocale: DEFAULT_LOCALE, messages }, revealIntlCache);
+  const missing = result === "missing";
+  showToast({
+    type: missing ? "warning" : "error",
+    title: intl.formatMessage({ id: missing ? "desktop.download.revealMissing" : "desktop.download.revealFailed" }),
+  });
+}
+
+/** Shows the saved file of `key` in its folder (main checks it is still there; when it isn't, the card goes back to Download). */
+export async function showSavedDownloadInFolder(key: DesktopDownloadKey): Promise<void> {
   const found = saved.get(key);
   const downloads = desktopDownloads();
   if (!found || !downloads) return;
-  downloads.showInFolder(found.id);
+  await revealDownload(downloads, found.id);
   askSaved(key);
 }
 

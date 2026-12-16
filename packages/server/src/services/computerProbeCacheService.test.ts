@@ -152,6 +152,32 @@ test("a cached list keeps the runtime's unavailable models", async () => {
   assert.deepEqual(cached.state === "stale" && cached.value, listed);
 });
 
+test("a cached list keeps the runtime's per-level copy; a field this server does not know is dropped, not a refusal (#oar-raft:#117)", async () => {
+  const backend = memoryBackend();
+  const service = new ComputerProbeCacheService(backend, { clock: manualClock() });
+  const listed: RuntimeModelSourceOutcome = {
+    kind: "live",
+    value: {
+      models: [{
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3 Astra",
+        supportedReasoningEfforts: ["high", "turbo"],
+        reasoningEffortDetails: [{ id: "high", description: "Deeper" }, { id: "turbo", label: "Turbo" }],
+      }],
+    },
+  };
+  await service.probeModels("machine-1", "codex", async () => listed);
+  const cached = await service.cachedModels("machine-1", "codex");
+  assert.deepEqual(cached.state === "stale" && cached.value, listed);
+
+  // What a newer Computer may add later (an older server reading a newer record works the same way).
+  const record = JSON.parse(backend.values.get(MODELS_KEY)!.value) as { value: { value: { models: Array<Record<string, unknown>> } } };
+  record.value.value.models[0]!.futureField = { anything: true };
+  backend.values.set(MODELS_KEY, { value: JSON.stringify(record), ttlSeconds: 600 });
+  const read = await service.cachedModels("machine-1", "codex");
+  assert.deepEqual(read.state === "stale" && read.value, listed);
+});
+
 test("failures are never cached, and an orchestrator timeout answers from the cache", async () => {
   const backend = memoryBackend();
   const service = new ComputerProbeCacheService(backend, { clock: manualClock() });

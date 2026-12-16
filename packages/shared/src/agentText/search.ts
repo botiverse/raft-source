@@ -45,7 +45,7 @@ export interface AgentSearchData {
   hasMore?: boolean;
   /** The search stopped at its scan budget before the page filled: not all the matches. */
   incomplete?: boolean;
-  /** Pass back as the cursor to continue (recent-sort text search). */
+  /** Pass back as the cursor to continue (recent-sort text search, or a text-free search in a channel). */
   nextCursor?: string;
   nextOffset?: number;
   /** incomplete only: the oldest message time searched. */
@@ -279,7 +279,8 @@ export function formatAgentSearchResults(
   const flag = (name: string) => formatHintFlag(name, name, style);
   const oldestShown = data.results?.length ? data.results[data.results.length - 1]?.createdAt : undefined;
   // The server's cursor continues this exact search; the command carries it once, at the end.
-  const continueCommand = data.nextCursor && trimmedQuery && (data.incomplete === true || data.hasMore === true)
+  // Without a query the cursor continues a channel's text-free search, so it needs the channel.
+  const continueCommand = data.nextCursor && (trimmedQuery || filters.target) && (data.incomplete === true || data.hasMore === true)
     ? formatHint(RAFT_HINTS.messageSearch({ query: trimmedQuery, ...filters, limit, cursor: data.nextCursor }), style)
     : null;
   const narrowFlags = [

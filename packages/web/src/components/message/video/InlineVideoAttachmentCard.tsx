@@ -36,6 +36,7 @@ import { setPendingVideoSeek } from "../attachmentCommentAnchors";
 import { VideoScrubber } from "./VideoScrubber";
 import { VideoSpeedMenu } from "./VideoSpeedMenu";
 import { useKeepPlaybackRate, useSettledSeek } from "./videoSeek";
+import { handOffInlineVideo } from "./videoHandoff";
 import { readVideoMoment, VIDEO_MOMENT_PARAM, VIDEO_MOMENT_TIME_PARAM } from "./videoMoment";
 
 type Attachment = NonNullable<Message["attachments"]>[number];
@@ -83,6 +84,12 @@ export function InlineVideoAttachmentCard({
   const handleOpenPreview = useCallback(() => {
     if (!isOptimistic) void onOpenPreview(attachment);
   }, [onOpenPreview, attachment, isOptimistic]);
+  // The expand buttons: the preview goes on from this video's time and this one pauses (#triage:#858).
+  const handleExpand = useCallback(() => {
+    if (isOptimistic) return;
+    if (element) handOffInlineVideo(attachment.id, element);
+    void onOpenPreview(attachment);
+  }, [attachment, element, isOptimistic, onOpenPreview]);
   const { downloading, progress: downloadProgress, cancel: cancelDownload } = useAttachmentDownload(attachment.id);
   // A press while it runs cancels it (Raft Desktop, #triage:#786).
   const handleDownload = useCallback(() => {
@@ -229,7 +236,7 @@ export function InlineVideoAttachmentCard({
             <VideoControlsSpacer />
             <VideoSpeedMenu rate={playback.playbackRate} onRateChange={playback.setPlaybackRate} />
             <Tooltip content={openLabel}>
-              <VideoControlsButton aria-label={openLabel} data-message-affordance="inline-video-expand" onClick={handleOpenPreview}>
+              <VideoControlsButton aria-label={openLabel} data-message-affordance="inline-video-expand" onClick={handleExpand}>
                 <Expand />
               </VideoControlsButton>
             </Tooltip>
@@ -254,7 +261,7 @@ export function InlineVideoAttachmentCard({
         </Tooltip>
         {ready ? null : (
           <Tooltip content={openLabel}>
-          <MessageVideoPreviewAction onClick={handleOpenPreview} aria-label={openLabel} data-message-affordance="inline-video-expand">
+          <MessageVideoPreviewAction onClick={handleExpand} aria-label={openLabel} data-message-affordance="inline-video-expand">
             <Expand size={12} />
           </MessageVideoPreviewAction>
           </Tooltip>

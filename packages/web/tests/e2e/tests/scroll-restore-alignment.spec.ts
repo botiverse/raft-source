@@ -72,8 +72,7 @@ async function captureTopmostVisible(page: Page) {
 //   (ii)  the correct id was persisted but had not been restored yet,
 //   (iii) the measurement ran before the window settled.
 //
-// This probe only READS state. It does not change the action sequence, the
-// 600ms wait, either assertion, or any product code. It reports only the
+// This probe only reads state for diagnostics. It reports only the
 // state this scenario needs — never the whole storage, and never credentials.
 //
 // The storage contract is taken from the product, not assumed:
@@ -233,8 +232,13 @@ test.describe("message list scroll restore alignment", () => {
     const probeAfterReload = await probeScrollState(page, channelId);
     console.log(`[scroll-restore-probe] phase=after-reload ${JSON.stringify(probeAfterReload)}`);
 
-    // Wait for the timeline to settle on its initial position pick.
-    await page.waitForTimeout(600);
+    // The context page can contain the saved row but too few rows below it
+    // to put it at the top. Wait for pagination to move us off the tail
+    // within the timeline's five-second hold, then check the actual alignment.
+    await expect.poll(async () => (await readMetrics(page)).bottomGap, {
+      timeout: 5000,
+      message: "restore should leave the live tail as the pages around the saved row load",
+    }).toBeGreaterThan(150);
 
     // Probe #3 — at the measurement moment, i.e. the state the assertions see.
     const probeAtMeasure = await probeScrollState(page, channelId);

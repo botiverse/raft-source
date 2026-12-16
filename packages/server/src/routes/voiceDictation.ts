@@ -55,13 +55,6 @@ voiceDictationRouter.post("/dictation/permits", async (req, res) => {
       refuse(res, 404, { code: "voice_dictation_disabled", error: "Voice dictation is not enabled on this Server." });
       return;
     }
-    if (result.code === "voice_dictation_http_fallback_disabled") {
-      refuse(res, 404, {
-        code: "voice_dictation_http_fallback_disabled",
-        error: "Voice dictation HTTP fallback is not enabled on this Server.",
-      });
-      return;
-    }
     if (result.code === "voice_dictation_reusable_disabled") {
       refuse(res, 404, {
         code: "voice_dictation_reusable_disabled",
@@ -105,8 +98,8 @@ voiceDictationRouter.post("/dictation/permits", async (req, res) => {
 
 // Composer voice dictation quality metrics & feedback proxy (#wg-call:#6).
 // Session ownership (`sessionId` = server-minted `permit.jti`), authoritative
-// `trace_id`, `stream_url_source`, and `voice_feedback_sample_v0` sample
-// stripping are all enforced server-side before forwarding to holt-live.
+// `trace_id`, `stream_url_source`, and stripping of any legacy `sample`
+// field are all enforced server-side before forwarding to holt-live.
 voiceDictationRouter.post("/dictation/feedback", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const parsed = voiceDictationFeedbackRequestSchema.safeParse(req.body ?? {});
@@ -125,7 +118,7 @@ voiceDictationRouter.post("/dictation/feedback", async (req, res) => {
       ...(parsed.data.tags ? { tags: parsed.data.tags } : {}),
       ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
       ...(parsed.data.clientMetrics ? { clientMetrics: parsed.data.clientMetrics } : {}),
-      ...(parsed.data.sample ? { sample: parsed.data.sample } : {}),
+      // A legacy `sample` (retired voice_feedback_sample_v0) is dropped here, never forwarded.
       client: getVoiceDictationClient(),
     });
     if (result.ok) {

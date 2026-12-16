@@ -265,7 +265,7 @@ test("the vector file matches its recorded SHA-256 (the Kotlin App pins it)", ()
   assert.equal(createHash("sha256").update(vectorBytes).digest("hex"), recorded[0],
     "actionCard.v1.vector.json changed: re-record with `shasum -a 256 actionCard.v1.vector.json > actionCard.v1.vector.sha256` in packages/shared/src and tell the App owner (Lagoon) to re-sync.");
   assert.equal(vectors.contract, "action-card.v1");
-  assert.equal(vectors.schemaVersion, 14);
+  assert.equal(vectors.schemaVersion, 15);
   assert.deepEqual(vectors.capabilitySets.all, [...ACTION_CARD_SPEC_CAPABILITIES]);
 });
 

@@ -10,7 +10,7 @@
       "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
     ],
     "server": [
-      "packages/server/src/routes/sync.ts (state ok once the rows flag is on); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+      "packages/server/src/routes/sync.ts (state ok once the rows are served for the viewer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
     ]
   },
   "knownGaps": [

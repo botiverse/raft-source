@@ -100,10 +100,14 @@ export const RUNTIMES: RuntimeInfo[] = [
   // server flag `agent_runtime_oar_devin` (default off). Signs in natively on
   // the Computer (`devin auth login` or `WINDSURF_API_KEY`).
   { id: "devin", displayName: "Devin CLI", abbreviation: "DV", binary: "devin", supported: true, experimental: true, flagGated: true },
+  // MiniMax Code (OAR's community `minimax-code`, `mcode acp`; #oar-raft:#116):
+  // admitted only behind server flag `agent_runtime_oar_minimax_code` (default
+  // off). Signs in from the web (device code) or with `mcode login` locally.
+  { id: "minimax-code", displayName: "MiniMax Code", abbreviation: "MM", binary: "mcode", supported: true, experimental: true, flagGated: true },
 ];
 
 /** Runtimes that run only on the Computer's OAR host: there is no legacy driver to fall back to. */
-export const OAR_ONLY_RUNTIME_IDS: readonly string[] = ["qwen", "qoder", "dsh", "bottega", "muse", "devin"];
+export const OAR_ONLY_RUNTIME_IDS: readonly string[] = ["qwen", "qoder", "dsh", "bottega", "muse", "devin", "minimax-code"];
 
 /**
  * True when `runtime` declares a strict closed model catalog (`RuntimeInfo.closedModelCatalog`).
@@ -263,6 +267,7 @@ export const RUNTIME_DEFAULT_CAPABILITY_HOST: Readonly<Record<string, RuntimeCap
   bottega: "oar",
   muse: "oar",
   devin: "oar",
+  "minimax-code": "oar",
 };
 
 /**
@@ -661,6 +666,27 @@ export const RUNTIME_RAFT_CAPABILITIES_BY_HOST: Readonly<Record<string, Partial<
   devin: {
     oar: {
       midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "none",
+        quotaResetTime: "none",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  // OAR createMiniMaxCodeRuntime (`mcode acp`; #oar-raft:#116): no steer
+  // (OAR declares `steer: false`; input waits for the turn to end), no
+  // subagent task events, no manual/reported compaction, structured ACP auth
+  // failures. Models are asked of the Computer (not a static source), but OAR
+  // 0.150 has no `listModels` for it: the Computer answers `unsupported` and
+  // the form offers the bundled "default" plus a typed model id.
+  "minimax-code": {
+    oar: {
+      midTurnSteering: false,
       subagents: false,
       compactionReported: false,
       internal: {

@@ -102,7 +102,7 @@ export function MessageRows({ from = "bottom" }: { from?: "bottom" | "top" }) {
 
 function HeaderRow() {
   return (
-    <div className="flex h-(--header-height) shrink-0 items-center border-b border-line-seam px-4">
+    <div className="flex h-(--header-height) shrink-0 items-center border-b border-line-seam px-4 short-head:h-(--header-height-short)">
       <Skeleton variant="line" className="h-[18px] w-36" />
     </div>
   );

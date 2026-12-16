@@ -86,6 +86,8 @@ export const RUNTIME_BRAND_ICON_IDS: Readonly<Record<string, AiBrandIconId>> = {
   muse: "meta",
   codebuddy: "codebuddy",
   devin: "devin",
+  // MiniMax Code: the MiniMax mark (the vendor's own; @pika-lab/icons has no separate MiniMax Code mark).
+  "minimax-code": "minimax",
   factory: "factory",
 };
 

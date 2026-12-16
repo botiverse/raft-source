@@ -174,11 +174,12 @@ checks imports:
     record, lease and result) and their attributes, never content, names,
     links or ids of content;
   - `platform/channelAnnouncements`: channel announcements
-    (#proj-chat:#29, `channel_announcement_v0`; core's
+    (#proj-chat:#29, on wherever Artifacts are; core's
     `services/channelAnnouncements.ts` owns `channels.announcement_artifact_id`
-    and who may set it): `channelAnnouncementAudience` (the agent members of
-    the live channels that have an Artifact as their announcement, flag on
-    there; notices.ts `noticeChannelAnnouncement` queues them a
+    and who may set it; the retired `channel_announcement_v0` key is answered
+    by `deployment.ts` for old App builds): `channelAnnouncementAudience` (the
+    agent members of the live channels that have an Artifact as their
+    announcement; notices.ts `noticeChannelAnnouncement` queues them a
     `subscribed` notice with `channelAnnouncement` on a new version, never
     pushed), `channelAnnouncementPushRefusal` (while it is a channel's
     announcement, publish.ts refuses a push, a new version or title, by an

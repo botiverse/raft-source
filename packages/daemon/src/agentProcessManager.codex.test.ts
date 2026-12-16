@@ -1470,6 +1470,7 @@ async function withRunnerCredentialMintFailure(fn: () => Promise<void>): Promise
 
 async function withRunnerCredentialMintNetworkFailure(
   fn: (ctx: { getCredentialFetchCount: () => number }) => Promise<void>,
+  failure: () => Error = () => new Error("fetch failed"),
 ): Promise<void> {
   const originalFetch = globalThis.fetch;
   let credentialFetchCount = 0;
@@ -1478,7 +1479,7 @@ async function withRunnerCredentialMintNetworkFailure(
     const method = init?.method ?? (input instanceof Request ? input.method : "GET");
     if (url.includes("/internal/computer/runners/") && method === "POST") {
       credentialFetchCount += 1;
-      throw new Error("fetch failed");
+      throw failure();
     }
     return originalFetch(input, init);
   }) as typeof fetch);
@@ -12575,6 +12576,157 @@ for (const passiveAx of [true, false]) {
   });
 }
 
+test("#proj-chat:#75: on_finish compaction rotation preserves context id and seen evidence on cancel, rotates on finish, and falls back on stale watchdog", async () => {
+  const thread = "#general:abcd1234";
+  const makeWake = () => makeMessage("trigger", {
+    message_id: "trigger-30",
+    seq: 30,
+    channel_type: "thread",
+    channel_name: "abcd1234",
+    parent_channel_name: "general",
+    parent_channel_type: "channel",
+    thread_join_context: {
+      reason: "mentioned",
+      parent_target: "#general",
+      thread_target: thread,
+      suggested_read_history_target: thread,
+      parent_message: { message_id: "parent-10", sender_name: "alice", sender_type: "human", content: "parent", timestamp: "2026-05-13T08:00:00.000Z", seq: 10 },
+      recent_messages: [{ message_id: "recent-20", sender_name: "bob", sender_type: "agent", content: "recent", timestamp: "2026-05-13T08:01:00.000Z", seq: 20 }],
+      history_truncated: false,
+    },
+  });
+  const makeOnFinishDriver = () => {
+    const driver = new FakeCodexDriver({ id: "kimi-sdk", supportsStdinNotification: true, busyDeliveryMode: "direct" });
+    (driver as any).session = { ...driver.session, compaction: "reported", compactionContextRotation: "on_finish" };
+    return driver;
+  };
+
+  // 1. Cancelled speculative compaction: contextId stays unchanged and previously seen evidence stays valid.
+  {
+    const driver = makeOnFinishDriver();
+    const { sink, tracer } = makeDeterministicTracer();
+    await withManager(async ({ manager }) => {
+      await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId: "session-1", passiveAx: true }), makeWake());
+      const ap = (manager as any).agents.get("agent-1");
+      await mkdir(ap.cliTransportDir, { recursive: true });
+      const coordinator = (manager as any).createAgentProxyInboxCoordinator("agent-1");
+      const startContext = ap.contextId;
+      assert.ok(startContext);
+      assert.equal(coordinator.getBoundary(thread), 20);
+      assert.equal(coordinator.isMessageModelSeen({ target: thread, message: { message_id: "trigger-30", seq: 30 } }), true);
+
+      driver.parsedLines.set("c-start", [{ kind: "compaction_started" }]);
+      driver.parsedLines.set("mid-text", [{ kind: "text", text: "continuing turn while compacting" }]);
+      driver.parsedLines.set("c-cancel", [{ kind: "compaction_interrupted", outcome: "aborted", reason: "unknown" }]);
+      driver.processes[0].stdout.emit("data", Buffer.from("c-start\nmid-text\nc-cancel\n"));
+      await flush();
+
+      assert.equal(ap.contextId, startContext, "cancelled compaction must not rotate context id");
+      assert.equal(ap.pendingCompactionContextRotation, undefined, "cancel disarms stale rotation watchdog");
+      assert.equal(coordinator.getBoundary(thread), 20, "seen boundary stays valid after cancelled compaction");
+      assert.equal(coordinator.isMessageModelSeen({ target: thread, message: { message_id: "trigger-30", seq: 30 } }), true);
+
+      const allEvents = sink.getAllSpans().flatMap((span) => span.events).concat(ap.runtimeTraceSpan?.events ?? []);
+      const startedEv = allEvents.find((e: any) => e.name === "runtime.context_compaction.started");
+      const interruptedEv = allEvents.find((e: any) => e.name === "runtime.context_compaction.interrupted");
+      assert.equal(startedEv?.attrs?.context_id_action, "deferred_to_finish");
+      assert.equal(interruptedEv?.attrs?.context_id_action, "preserved_on_cancel");
+    }, { driver, tracer });
+  }
+
+  // 2. Completed compaction: contextId rotates on finish (including when late/idle after turn_end), invalidating old seen evidence.
+  {
+    const driver = makeOnFinishDriver();
+    const { sink, tracer } = makeDeterministicTracer();
+    await withManager(async ({ manager }) => {
+      await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId: "session-1", passiveAx: true }), makeWake());
+      const ap = (manager as any).agents.get("agent-1");
+      await mkdir(ap.cliTransportDir, { recursive: true });
+      const coordinator = (manager as any).createAgentProxyInboxCoordinator("agent-1");
+      const startContext = ap.contextId;
+
+      driver.parsedLines.set("c-start", [{ kind: "compaction_started" }]);
+      driver.parsedLines.set("c-done", [{ kind: "compaction_finished" }]);
+      driver.processes[0].stdout.emit("data", Buffer.from("c-start\n"));
+      await flush();
+      assert.equal(ap.contextId, startContext, "still unchanged until completion");
+
+      driver.processes[0].stdout.emit("data", Buffer.from("c-done\n"));
+      await flush();
+      assert.notEqual(ap.contextId, startContext, "completed compaction rotates context id");
+      assert.equal(readContextGeneration(ap.cliTransportDir)?.contextId, ap.contextId, "published for CLI");
+      assert.equal(coordinator.getBoundary(thread), undefined, "pre-compaction seen evidence invalidated after completion");
+      assert.equal(coordinator.isMessageModelSeen({ target: thread, message: { message_id: "trigger-30", seq: 30 } }), false);
+
+      const allEvents = sink.getAllSpans().flatMap((span) => span.events).concat(ap.runtimeTraceSpan?.events ?? []);
+      const finishedEv = allEvents.find((e: any) => e.name === "runtime.context_compaction.finished");
+      assert.equal(finishedEv?.attrs?.context_id_action, "rotated_on_finish");
+    }, { driver, tracer });
+  }
+
+  // 3. Neither completed nor cancelled: stale watchdog conservatively rotates contextId even after concurrent turn output.
+  {
+    const driver = makeOnFinishDriver();
+    const { sink, tracer } = makeDeterministicTracer();
+    await withManager(async ({ manager }) => {
+      await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId: "session-1", passiveAx: true }), makeWake());
+      const ap = (manager as any).agents.get("agent-1");
+      await mkdir(ap.cliTransportDir, { recursive: true });
+      const coordinator = (manager as any).createAgentProxyInboxCoordinator("agent-1");
+      const startContext = ap.contextId;
+
+      driver.parsedLines.set("c-start", [{ kind: "compaction_started" }]);
+      driver.parsedLines.set("mid-text", [{ kind: "text", text: "concurrent turn output must not disarm watchdog" }]);
+      driver.processes[0].stdout.emit("data", Buffer.from("c-start\nmid-text\n"));
+      await flush();
+      assert.equal(ap.contextId, startContext, "still unchanged before watchdog fires");
+      assert.ok(ap.pendingCompactionContextRotation, "stale rotation watchdog remains armed after concurrent text");
+
+      (manager as any).rotateCompactionContextIdOnStale("agent-1", ap.pendingCompactionContextRotation.startedAt);
+      assert.notEqual(ap.contextId, startContext, "stale watchdog conservatively rotates context id");
+      assert.equal(readContextGeneration(ap.cliTransportDir)?.contextId, ap.contextId, "published for CLI on stale fallback");
+      assert.equal(coordinator.getBoundary(thread), undefined, "seen evidence invalidated on stale fallback");
+
+      const allEvents = sink.getAllSpans().flatMap((span) => span.events).concat(ap.runtimeTraceSpan?.events ?? []);
+      const staleEv = allEvents.find((e: any) => e.name === "runtime.context_compaction.stale");
+      assert.equal(staleEv?.attrs?.context_id_action, "rotated_on_stale");
+    }, { driver, tracer });
+  }
+
+  // 4. Repeat finish on an already-ended afterRunEnd cycle (and cycle-id mismatch) still rotates context id and disarms watchdog.
+  {
+    const driver = makeOnFinishDriver();
+    const { sink, tracer } = makeDeterministicTracer();
+    await withManager(async ({ manager }) => {
+      await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId: "session-1", passiveAx: true }), makeWake());
+      const ap = (manager as any).agents.get("agent-1");
+      await mkdir(ap.cliTransportDir, { recursive: true });
+      const startContext = ap.contextId;
+
+      driver.parsedLines.set("c-after-start", [{ kind: "compaction_started", cycleId: 1, afterRunEnd: true }]);
+      driver.parsedLines.set("c-after-done", [{ kind: "compaction_finished", cycleId: 1 }]);
+      driver.parsedLines.set("c-after-repeat", [{ kind: "compaction_finished", cycleId: 1 }]);
+      driver.processes[0].stdout.emit("data", Buffer.from("c-after-start\nc-after-done\n"));
+      await flush();
+      const firstFinishContext = ap.contextId;
+      assert.notEqual(firstFinishContext, startContext, "first finish rotates context id");
+
+      // Simulate a second finish arriving while afterRunEnd is already ended (and a pending watchdog re-armed).
+      (manager as any).armPendingCompactionContextRotation("agent-1", ap);
+      driver.processes[0].stdout.emit("data", Buffer.from("c-after-repeat\n"));
+      await flush();
+      assert.notEqual(ap.contextId, firstFinishContext, "repeat finish still rotates context id");
+      assert.equal(ap.pendingCompactionContextRotation, undefined, "repeat finish disarms pending rotation watchdog");
+
+      const allEvents = sink.getAllSpans().flatMap((span) => span.events).concat(ap.runtimeTraceSpan?.events ?? []);
+      const finishEvents = allEvents.filter((e: any) => e.name === "runtime.context_compaction.finished");
+      assert.equal(finishEvents.length, 2);
+      assert.equal(finishEvents[1]?.attrs?.stray, true);
+      assert.equal(finishEvents[1]?.attrs?.context_id_action, "rotated_on_finish");
+    }, { driver, tracer });
+  }
+});
+
 test("Agent API pending projection retains seq-less stable-id inbox rows and excludes runtime controls", async () => {
   await withManager(async ({ manager }) => {
     await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
@@ -13052,6 +13204,76 @@ test("spawn-fail backoff: runner credential network failure arms cooldown after 
       ));
     });
   });
+});
+
+test("runner credential mint with no response names the host, layer and code in its error and traces (#proj-raft-computer:#210)", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  // No env proxy: through one, a refused connection is the proxy's.
+  const proxyEnvKeys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const;
+  const savedProxyEnv = proxyEnvKeys.map((key) => [key, process.env[key]] as const);
+  for (const key of proxyEnvKeys) delete process.env[key];
+  try {
+    await withManager(async ({ manager, sent }) => {
+      (manager as any).lifecycleRecords.idleRestartSnapshots.set("agent-1", {
+        config: makeConfig({ sessionId: "s1", agentCredentialKey: undefined, agentCredentialId: undefined }),
+        sessionId: "s1",
+        launchId: "launch-1",
+      });
+      await withRunnerCredentialMintNetworkFailure(async ({ getCredentialFetchCount }) => {
+        const accepted = await manager.deliverMessage("agent-1", makeMessage("mint-network-cause"));
+        assert.equal(accepted, false);
+        assert.equal(getCredentialFetchCount(), 3);
+      }, () => new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect ECONNREFUSED 203.0.113.7:443"), { code: "ECONNREFUSED", syscall: "connect" }),
+      }));
+
+      const failed = sent.find((msg) =>
+        msg.type === "agent:activity" && msg.agentId === "agent-1" && msg.detail.includes("runner_credential_mint_failed"));
+      assert.ok(failed && failed.type === "agent:activity");
+      assert.match(failed.detail, /runner_credential_mint_failed: fetch failed: TCP error at daemon\.example\.com, ECONNREFUSED\. No response from the server: check this Computer's network or proxy\./);
+      assert.doesNotMatch(failed.detail, /deploy server first/);
+
+      const rows = traceRows(sink);
+      const retries = rows.filter((span) => span.name === "daemon.runner_credential_mint.retry");
+      assert.equal(retries.length, 3);
+      for (const span of retries) {
+        assert.equal(span.attrs?.code, "runner_credential_mint_network_error");
+        assert.equal(span.attrs?.network_layer, "tcp");
+        assert.equal(span.attrs?.network_code, "ECONNREFUSED");
+        assert.equal(span.attrs?.network_host, "daemon.example.com");
+        assert.equal(span.attrs?.network_via_proxy, false);
+        assert.equal(span.attrs?.reason, "fetch failed: TCP error at daemon.example.com, ECONNREFUSED");
+      }
+      const exhausted = rows.find((span) => span.name === "daemon.runner_credential_mint.failed");
+      assert.ok(exhausted);
+      assert.equal(exhausted.attrs?.network_layer, "tcp");
+      assert.equal(exhausted.attrs?.network_code, "ECONNREFUSED");
+      assert.doesNotMatch(JSON.stringify(rows), /internal\/computer\/runners|Bearer/);
+    }, { tracer });
+  } finally {
+    for (const [key, value] of savedProxyEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("a runner credential mint error with no response classifies as this Computer's network, an HTTP one keeps the deploy text", () => {
+  const network = new RunnerCredentialMintError("runner_credential_mint_failed: fetch failed: DNS error at api.raft.build, ENOTFOUND", {
+    code: "runner_credential_mint_network_error",
+    retryable: true,
+    networkFailure: { host: "api.raft.build", layer: "dns", code: "ENOTFOUND", viaProxy: false },
+  });
+  const networkResult = classifySpawnFailure(network);
+  assert.equal(networkResult.reason, "runner_credential_mint_failed", "the Server keys on the reason, unchanged");
+  assert.equal(networkResult.userMessage, "This Computer couldn't reach Raft (DNS error at api.raft.build, ENOTFOUND). Check its network or proxy, then restart the agent.");
+
+  const http = new RunnerCredentialMintError("runner_credential_mint_failed: HTTP 503 server_restarting", {
+    code: "server_restarting",
+    retryable: true,
+    status: 503,
+  });
+  assert.equal(classifySpawnFailure(http).userMessage, "Runner credential mint failed. Ensure the server is deployed and the daemon binary is compatible.");
 });
 
 test("spawn-fail backoff: first generic failure gates subsequent deliveries (no startAgent re-attempt during cooldown)", async () => {

@@ -102,7 +102,12 @@ export interface ReminderRuntimeOptions {
   clock?: Clock;
   getInbox(agentId: string): AgentAppInboxStore;
   notifyInbox(agentId: string, item: AgentInboxAppItem): Promise<boolean>;
-  send(message: MachineToServerMessage): void;
+  /**
+   * The connection's outcome: "dropped" means no socket took the frame. A
+   * fire request that was dropped retries on the short backoff instead of
+   * waiting for a result that cannot come (#proj-o11y:#69).
+   */
+  send(message: MachineToServerMessage): "sent" | "held" | "dropped" | void;
   /**
    * Single tracing entry point. Owns the `daemon.app_source.fire` span (the
    * fire body runs with that span active so the inbox mint and the wake notice
@@ -440,7 +445,7 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
       fireRequestTraces.set(context.requestId, requestSpan.context);
     }
     try {
-      options.send({
+      const sent = options.send({
         type: "reminder.fire_request",
         agentId: job.ownerAgentId,
         reminderId: job.reminderId,
@@ -449,6 +454,7 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
         firedAtClient: context.firedAtClient,
         traceparent: formatTraceparent(requestSpan.context),
       });
+      if (sent === "dropped") throw new Error("fire request dropped: no connection");
       logger.info(`[Reminder] fire request sent ${job.reminderId} v${job.version} requestId=${context.requestId}`);
       runWithActiveSpan(requestSpan, () => {
         trace("daemon.app_source.receipt", {

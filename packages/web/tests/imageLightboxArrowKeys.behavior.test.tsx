@@ -27,6 +27,7 @@ import { appShortcutPhase } from "./helpers/shortcutAppPhase";
 import ImageLightbox from "../src/components/ImageLightbox";
 import { VideoAttachmentPreviewModal } from "../src/components/message/attachmentPreviewSurfaces";
 import { VideoPreviewBody } from "../src/components/message/video/VideoPreviewBody";
+import { InlineVideoAttachmentCardLoadingPlaceholder } from "../src/components/message/video/DeferredInlineVideoAttachmentCard";
 import { fetchVideoFileFrameRate, resetVideoFileFrameRatesForTests } from "../src/components/message/video/videoFrameRate";
 import { useShortcut } from "../src/features/shortcuts/useShortcut";
 import { useShortcutLayer } from "../src/features/shortcuts/useShortcutLayer";
@@ -590,5 +591,21 @@ describe("paused, the frame the picture shows", () => {
     } finally {
       frames.restore();
     }
+  });
+});
+
+describe("deferred inline video attachment placeholder", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("reuses MessageVideoPreview box and Play icon so loading the chunk never shifts the list", () => {
+    const { getByTestId } = render(<InlineVideoAttachmentCardLoadingPlaceholder attachmentId="att-vid-1" />);
+    const box = getByTestId("inline-video-attachment-loading");
+    assert.equal(box.getAttribute("data-slot"), "message-video-preview");
+    assert.equal(box.getAttribute("data-attachment-id"), "att-vid-1");
+    assert.match(box.className, /\baspect-video\b/);
+    assert.match(box.className, /rounded-container/);
+    assert.ok(box.querySelector("svg") !== null, "placeholder shows the same Play icon as pre-load card");
   });
 });

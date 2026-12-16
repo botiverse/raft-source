@@ -55,11 +55,6 @@ export type LocalizedToastData = {
    */
   progress?: { value: number | null; label: string };
   /**
-   * A link under the text to where more of the same is (a finished download's "View downloads": the Downloads panel,
-   * #triage:#786). Not a second action: the toast's one action stays its own (Show in Finder).
-   */
-  moreLink?: { label: string; onClick: () => void };
-  /**
    * Called when a newer toast replaces this one (the provider shows one at a time), as opposed to its timeout, a
    * swipe or Esc: a running download's toast comes back once nothing else shows (DesktopDownloadToasts).
    */
@@ -208,17 +203,6 @@ function LocalizedToastList() {
                   <ProgressIndicator className="inset-ring-0" />
                 </ProgressTrack>
               </Progress>
-            ) : null}
-            {toastObject.data?.moreLink ? (
-              <TextLink
-                nativeButton={false}
-                variant="strong"
-                className="mt-0.5 self-start text-footnote !text-foreground-on-hud underline"
-                onClick={toastObject.data.moreLink.onClick}
-                data-testid="localized-toast-more-link"
-              >
-                {toastObject.data.moreLink.label}
-              </TextLink>
             ) : null}
             {traceId ? <TraceIdNote traceId={traceId} surface="dark" /> : null}
           </ToastBody>

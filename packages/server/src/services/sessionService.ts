@@ -25,7 +25,7 @@ import {
   type SessionScope,
   type RequestSessionScope,
 } from "../db/schema";
-import { SESSION_FAMILY_PASSKEY_IDS_CUTOFF } from "../db/sessionFamilyPasskeyIds";
+import { sessionFamilyPasskeyIdsCutoff } from "../db/sessionFamilyPasskeyIds";
 import { getRedis, isRedisAvailable } from "../redis";
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import { revokeKeysOfRevokedDeviceSessions } from "./deviceSessionKeys";
@@ -1027,7 +1027,7 @@ export async function revokeOtherWebSessionFamiliesInTransaction(
  * (secondFactor/passkeyManagement.ts removePasskey):
  *   - signed in with it (`sign_in_passkey_id`), or last stepped up with it
  *     (`step_up_passkey_id`);
- *   - or "old": created before SESSION_FAMILY_PASSKEY_IDS_CUTOFF with no
+ *   - or "old": created before sessionFamilyPasskeyIdsCutoff with no
  *     recorded sign-in passkey (it may have signed in with this one), and
  *     last verified with a passkey or stepped up with one since, unless that
  *     verification was before the passkey was registered (read from its row
@@ -1042,7 +1042,7 @@ export function webFamiliesThatUsedPasskey(passkeyId: string): SQL {
     eq(sessionFamilies.stepUpPasskeyId, passkeyId),
     and(
       isNull(sessionFamilies.signInPasskeyId),
-      lt(sessionFamilies.createdAt, SESSION_FAMILY_PASSKEY_IDS_CUTOFF),
+      sql`${sessionFamilies.createdAt} < ${sessionFamilyPasskeyIdsCutoff()}`,
       or(eq(sessionFamilies.secondFactorMethod, "passkey"), isNotNull(sessionFamilies.stepUpPasskeyId)),
       sql`NOT (${sessionFamilies.secondFactorVerifiedAt} < ${registeredAt})`,
     ),

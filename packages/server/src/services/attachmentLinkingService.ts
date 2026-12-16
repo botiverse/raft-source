@@ -15,6 +15,12 @@ import {
 import { UUID_RE } from "../lib/messageId";
 import type { RefusalInput } from "../lib/refusal";
 import { type ResolvedAttachment, withAttachmentObjectMetadata } from "./attachmentRecord";
+import {
+  stickerRefusal,
+  stickerRefusalMessage,
+  type AttachmentPresentation,
+  type StickerRefusalCode,
+} from "@botiverse/raft-shared/src/attachmentPresentation";
 
 export type AttachmentLinkErrorCode =
   | "attachment_id_invalid"
@@ -24,15 +30,17 @@ export type AttachmentLinkErrorCode =
   | "attachment_not_linked"
   | "attachment_replay_conflict"
   | "attachment_expired"
-  | "attachment_canceled";
+  | "attachment_canceled"
+  | "attachment_presentation_invalid"
+  | StickerRefusalCode;
 
 export class AttachmentLinkError extends Error {
   readonly code: AttachmentLinkErrorCode;
-  readonly status: 400 | 410;
+  readonly status: 400 | 410 | 422;
   /** The fix, when it names how to send (a CLI flag, an API field): the refusal's step, never its sentence. */
   readonly suggestedNextAction?: string;
 
-  constructor(code: AttachmentLinkErrorCode, message: string, status: 400 | 410 = 400, suggestedNextAction?: string) {
+  constructor(code: AttachmentLinkErrorCode, message: string, status: 400 | 410 | 422 = 400, suggestedNextAction?: string) {
     super(message);
     this.name = "AttachmentLinkError";
     this.code = code;
@@ -50,6 +58,48 @@ export type AttachmentLinkMode = "new" | "replay";
 export type AttachmentLinkHooks = Readonly<{
   afterObjectAndReservationLocks?: () => Promise<void>;
 }>;
+
+/**
+ * How the message shows some of its attachments (#proj-mobile:#667), keyed by
+ * attachment ID; an ID not named is an ordinary attachment. Every key must
+ * also be in the send's attachmentIds.
+ */
+export type AttachmentPresentations = Readonly<Record<string, AttachmentPresentation>>;
+
+/**
+ * Keys lowercased: a UUID is the same ID in either case, and rows come back
+ * from Postgres lowercase, so a lookup by row ID can never miss a marker
+ * (and so skip the sticker rules) because of case.
+ */
+function normalizePresentations(presentations: AttachmentPresentations | undefined): AttachmentPresentations | undefined {
+  if (!presentations) return undefined;
+  return Object.fromEntries(Object.entries(presentations).map(([id, value]) => [id.toLowerCase(), value]));
+}
+
+/**
+ * A send's `attachmentPresentations` checked against its `attachmentIds`
+ * (case-insensitively) before anything is written; an empty map is the same as none.
+ */
+export function assertAttachmentPresentationsMatchIds(
+  attachmentIds: readonly string[],
+  presentations: AttachmentPresentations | undefined,
+): void {
+  if (!presentations) return;
+  const ids = new Set(attachmentIds.map((id) => id.toLowerCase()));
+  const stray = Object.keys(presentations).find((id) => !ids.has(id.toLowerCase()));
+  if (stray === undefined) return;
+  throw new AttachmentLinkError(
+    "attachment_presentation_invalid",
+    "Not sent: attachmentPresentations names an attachment that is not in attachmentIds.",
+  );
+}
+
+function presentationsMatch(
+  rows: ReadonlyArray<Pick<typeof attachments.$inferSelect, "id" | "presentation">>,
+  presentations: AttachmentPresentations | undefined,
+): boolean {
+  return rows.every((row) => (row.presentation ?? null) === (presentations?.[row.id.toLowerCase()] ?? null));
+}
 
 /** Names the entry by position only; the rejected value is never echoed. */
 export function attachmentIdInvalidMessage(entryNumber: number): string {
@@ -163,13 +213,16 @@ export async function linkAttachmentsToMessageWithExecutor(
   mode: AttachmentLinkMode = "new",
   now?: Date,
   hooks: AttachmentLinkHooks = {},
+  requestedPresentations?: AttachmentPresentations,
 ): Promise<ResolvedAttachment[]> {
   assertWellFormedAttachmentIds(attachmentIds);
   assertNoDuplicateAttachmentIds(attachmentIds);
+  assertAttachmentPresentationsMatchIds(attachmentIds, requestedPresentations);
+  const presentations = normalizePresentations(requestedPresentations);
 
   if (mode === "replay") {
     const linked = await getAttachmentsForMessageWithExecutor(executor, messageId);
-    if (attachmentOrderMatches(linked, attachmentIds, uploaderId)) return linked;
+    if (attachmentOrderMatches(linked, attachmentIds, uploaderId) && presentationsMatch(linked, presentations)) return linked;
     throw new AttachmentLinkError(
       "attachment_replay_conflict",
       "This idempotent send was already committed with a different ordered attachment set.",
@@ -237,10 +290,12 @@ export async function linkAttachmentsToMessageWithExecutor(
     );
   }
 
+  await assertStickerRulesWithExecutor(executor, rows, presentations);
+
   for (const [messagePosition, attachmentId] of attachmentIds.entries()) {
     const updated = await executor
       .update(attachments)
-      .set({ messageId, messagePosition, pendingChannelId: null })
+      .set({ messageId, messagePosition, pendingChannelId: null, presentation: presentations?.[attachmentId.toLowerCase()] ?? null })
       .where(and(
         eq(attachments.id, attachmentId),
         eq(attachments.uploaderId, uploaderId),
@@ -286,11 +341,44 @@ export async function linkAttachmentsToMessageWithExecutor(
   await consumeAttachmentReservationsWithExecutor(executor, reservations, messageId, now);
 
   const linked = await getAttachmentsForMessageWithExecutor(executor, messageId);
-  if (!attachmentOrderMatches(linked, attachmentIds, uploaderId)) {
+  if (!attachmentOrderMatches(linked, attachmentIds, uploaderId) || !presentationsMatch(linked, presentations)) {
     throw new AttachmentLinkError(
       "attachment_not_linked",
       "One or more attachments could not be attached to this message. Re-upload the file and send the new attachment ID.",
     );
   }
   return linked;
+}
+
+/**
+ * The sticker rules (shared `stickerRefusal`: WebP/PNG, byte cap, stored
+ * long edge) for every row the send marks as a sticker, read from the
+ * object the row is locked onto. Unknown stored dimensions refuse: the send
+ * route fills them from the file header before its transaction
+ * (stickerDimensionsService), so a NULL here means the header was unreadable.
+ */
+async function assertStickerRulesWithExecutor(
+  executor: DatabaseExecutor,
+  rows: ReadonlyArray<{ id: string; objectId: string }>,
+  presentations: AttachmentPresentations | undefined,
+): Promise<void> {
+  const stickerRows = rows.filter((row) => presentations?.[row.id.toLowerCase()] === "sticker");
+  if (stickerRows.length === 0) return;
+  const objects = await executor
+    .select({
+      id: attachmentObjects.id,
+      mimeType: attachmentObjects.mimeType,
+      sizeBytes: attachmentObjects.sizeBytes,
+      width: attachmentObjects.width,
+      height: attachmentObjects.height,
+    })
+    .from(attachmentObjects)
+    .where(inArray(attachmentObjects.id, [...new Set(stickerRows.map((row) => row.objectId))]));
+  const byId = new Map(objects.map((object) => [object.id, object]));
+  for (const row of stickerRows) {
+    const object = byId.get(row.objectId);
+    const refusal = object ? stickerRefusal(object) : "sticker_dimensions_unknown";
+    // 422, as POST /attachments/{id}/reuse answers: the request is well formed, the file is no sticker.
+    if (refusal) throw new AttachmentLinkError(refusal, stickerRefusalMessage(refusal), 422);
+  }
 }

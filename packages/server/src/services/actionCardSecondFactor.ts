@@ -95,8 +95,9 @@ export const ACTION_CARD_SECOND_FACTOR: { readonly [T in StoredActionCardActionT
   },
   "agent:create_external": {
     // Hands the new agent's login to the proposing agent (runBy proposer): the step-up a person's key for an
-    // agent takes (POST /api/agents/:id/credentials). Its confirm route (POST
-    // /api/actions/:messageId/create-external-agent) applies the same rule; execute answers 409 DIALOG_REQUIRED.
+    // agent takes (POST /api/agents/:id/credentials). Both presses apply it through one confirm
+    // (routes/actions.ts confirmExternalAgentCardRoute): the card's Create agent (execute, schemaVersion 15) and
+    // the external agent dialog (POST /api/actions/:messageId/create-external-agent).
     secondFactor: "step_up",
     reason: "hands a new external agent's login to the agent that proposed it, as minting a key for an agent (POST /api/agents/:id/credentials)",
     action: "agent_credential_mint",

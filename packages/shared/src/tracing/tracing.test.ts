@@ -13,6 +13,7 @@ import {
   createTraceContext,
   eventsForSpan,
   formatTraceparent,
+  isDroppedTraceContentSafetyKey,
   isTraceEventRowV2CompatibleSchemaFingerprint,
   isSpanId,
   isTraceFlags,
@@ -21,6 +22,8 @@ import {
   noopTracer,
   parseTraceparent,
   projectTraceScopeAttrs,
+  sanitizeTraceContentSafetyAttrs,
+  sanitizeVoiceDictationTraceAttrs,
   spanNames,
   traceEventRowForRecord,
   traceEventRowsForSpan,
@@ -1154,4 +1157,43 @@ test("B0 content-safety drop list includes draft_before/draftBefore/draft_after/
   assert.equal("draft_before" in rows[0]!, false);
   assert.equal("draft_after" in rows[0]!, false);
   assert.equal("contact_hints" in rows[0]!, false);
+});
+
+test("content-safety key matcher caches verdicts cleanly and preserves exact redaction past cache cap", () => {
+  const cleanAttrs = {
+    agent_id: "a1",
+    server_id: "s1",
+    "slock.surface": "daemon",
+    nested: { ok: 1, list: ["x", { safe: true }] },
+  };
+  assert.equal(sanitizeTraceContentSafetyAttrs(cleanAttrs), cleanAttrs, "clean attrs must return original reference");
+  assert.equal(sanitizeVoiceDictationTraceAttrs(cleanAttrs), cleanAttrs, "clean voice attrs must return original reference");
+
+  assert.equal(sanitizeTraceContentSafetyAttrs({ token: "secret" }), undefined, "all-dropped attrs must return undefined");
+  assert.equal(
+    sanitizeTraceContentSafetyAttrs(JSON.parse('{"__proto__":{"a":1},"token":"secret"}') as Record<string, unknown>),
+    undefined,
+    "dirty attrs with no own enumerable surviving keys must return undefined",
+  );
+  assert.deepEqual(
+    sanitizeTraceContentSafetyAttrs({ keep_before: 1, "auth.TOKEN": "secret", keep_after: 2 }),
+    { keep_before: 1, keep_after: 2 },
+  );
+  assert.deepEqual(
+    sanitizeVoiceDictationTraceAttrs({ token: "allowed-for-voice-only-set", "voice.DraftBefore": "secret", ok: 1 }),
+    { token: "allowed-for-voice-only-set", ok: 1 },
+  );
+
+  // Overlong keys (>128 chars) still classify accurately without being pinned in cache.
+  const longPrefix = "k".repeat(160);
+  assert.equal(isDroppedTraceContentSafetyKey(`${longPrefix}.token`), true);
+  assert.equal(isDroppedTraceContentSafetyKey(`${longPrefix}.safe`), false);
+
+  // Fill key match cache past the 1,024-entry bound and verify uncached drop keys still match.
+  for (let i = 0; i < 1200; i += 1) {
+    assert.equal(isDroppedTraceContentSafetyKey(`dynamic_safe_key_${i}`), false);
+  }
+  assert.equal(isDroppedTraceContentSafetyKey("late_prefix.Token"), true);
+  assert.equal(isDroppedTraceContentSafetyKey("late_prefix.raw_payload"), true);
+  assert.equal(isDroppedTraceContentSafetyKey("late_prefix.safe_leaf"), false);
 });

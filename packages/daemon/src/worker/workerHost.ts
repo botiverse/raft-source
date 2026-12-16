@@ -31,7 +31,7 @@
 // stop word end or interrupt it.
 
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { FailedTurn, Session } from "@botiverse/oar";
 import {
@@ -54,7 +54,7 @@ import { AgentVisibleDeliveryLedger, canonicalVisibleTarget, formatAgentMessageT
 import { getDriver } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import { logger } from "../logger";
-import { restrictingCodexAccess } from "../procRuntimeAccess";
+import { restrictingCodexAccess, runtimeRunsWithFullAccess } from "../procRuntimeAccess";
 import { resolveRaftHome } from "../raftHome";
 import { isGrokUnsupportedEffortError, openOarSession, prepareOarLaunch, withOarRecordRetention, type AgentRelease, type OpenOarSession, type WorkerParentLaunch } from "../agentHost/oarAgentHost";
 import {
@@ -111,7 +111,7 @@ import { WorkerEventLog, type WorkerEventLogDeps } from "./workerEventLog";
 import { gitDirsOfInput, hasRepoUnder, rememberGitDirs, type RunGit } from "./workerWorkState";
 import { WorkerObservedHub, type WorkerObserved, type WorkerObservedComputer, type WorkerObservedView } from "./workerObserved";
 import { WorkerNoOutputWatch, type WorkerNoOutputFire } from "./workerNoOutput";
-import { checkWorkerCwd } from "./workerCwd";
+import { checkWorkerCwd, workerCwdStill } from "./workerCwd";
 import {
   formatWorkerNoOutputItem,
   workerNoOutputSummary,
@@ -247,6 +247,12 @@ export type WorkerEndReason = "exited" | "stopped" | "parent_restarted" | "daemo
    * on the wire it is `stopped`, as `parent_moved`.
    */
   | "cwd_gone"
+  /**
+   * #45 (Tenny ecf3fa74): the directory it started in still exists but no longer resolves to the path the start
+   * checked, or (a limited parent) no longer passes the workspace rule, before a launch or a new turn: its end item
+   * says where it leads now; on the wire it is `stopped`, as `cwd_gone`.
+   */
+  | "cwd_moved"
   /** It never took its brief (telemetry; its caller got `WorkerStartFailed`). */
   | "start_failed"
   /** Phase 2c: it ended itself (`raft worker end --done / --waiting-on / --stopped-by`). */
@@ -422,6 +428,18 @@ export interface WorkerEnded {
 export interface WorkerHostDeps {
   /** The agents dir (`<agents dir>/<agent id>` is an agent's workspace). */
   dataDir: string;
+  /**
+   * #200: whether an agent's daemon state is this daemon's to take at its
+   * start (core.ts: the agent's workspace owner marker names this runner's
+   * server). The agents dir is shared by every server's runner on a
+   * Computer, each starting its own WorkerHost: the delegations, Worker
+   * directories and Worker events a previous run left are handed back, kept
+   * or removed only by the runner of their agent's server. One not known as
+   * this daemon's is left alone, and taken at its agent's first launch here
+   * (`parentLaunching`), if that ever comes. Absent: every agent's (a host
+   * of one server, as in tests).
+   */
+  ownsAgentState?(agentId: string): boolean;
   slockHome?: string;
   slockCliPath: string;
   daemonApiKey: string;
@@ -565,6 +583,10 @@ export interface HostedWorker {
   deliveries: WorkerDeliveryQueue;
   /** The signal that ended its process, when it was killed by one (`SIGKILL`). */
   exitSignal: string | null;
+  /** #45: the parent's workspace when its writes were limited at the start (`parentLimitedTo`); its `--cwd` is checked against it again when the parent's own is unknown. */
+  cwdLimitedTo: string | null;
+  /** #45 `cwd_moved`: where its `--cwd` led when it was found changed (the end item names it). */
+  cwdMovedTo: string | null;
   /** Per task conversation it holds (its target): whether the last status line it was handed there closed the task (done or cancelled). */
   lastStatusLineClosed: Map<string, boolean>;
   /** Per full holding (its target): its last message there asked this person something (`WorkerInfo.waitingFor` is the newest). */
@@ -754,7 +776,18 @@ export class WorkerHost {
     });
     this.startChecks = new WorkerStartChecks(deps);
     this.envModels = new WorkerEnvModelCache(() => this.now());
-    this.events = new WorkerEventLog({ ...deps.eventLog, dataDir: deps.dataDir, ...(deps.now ? { now: deps.now } : {}), ...(deps.recordEvent ? { recordEvent: deps.recordEvent } : {}) });
+    // #200: only the agents of this daemon's server (`ownsAgentState`); another's is decided once, here.
+    const ownership = new Map<string, boolean>();
+    const owns = (agentId: string): boolean => {
+      if (!deps.ownsAgentState) return true;
+      let mine = ownership.get(agentId);
+      if (mine === undefined) {
+        mine = deps.ownsAgentState(agentId);
+        ownership.set(agentId, mine);
+      }
+      return mine;
+    };
+    this.events = new WorkerEventLog({ ...deps.eventLog, dataDir: deps.dataDir, owns, ...(deps.now ? { now: deps.now } : {}), ...(deps.recordEvent ? { recordEvent: deps.recordEvent } : {}) });
     // A daemon start: what Workers a crashed daemon left on disk (their processes go with the orphan sweep)
     // is read for its repos, then kept or removed, in `leftoversHandled` (git is not run in a constructor).
     const leftoverDirs = listLeftoverWorkers(deps.dataDir);
@@ -794,9 +827,90 @@ export class WorkerHost {
     // (below). What the Worker left in git is read after the constructor
     // (`leftoversHandled`) and added to the item, which (with its hand-back)
     // is held until then.
+    // #200: another server's agent (or one not known as this one's) is not touched: its runner takes it, or this
+    // daemon does at the agent's first launch here (`parentLaunching`).
+    const leftovers = this.delegations.leftovers();
+    const found = [...leftovers.map((each) => each.parentAgentId), ...leftoverDirs.map((each) => each.parentAgentId), ...this.events.notLoadedAgents()];
+    for (const parentAgentId of new Set(found)) {
+      if (owns(parentAgentId)) continue;
+      this.leftoversNotTaken.add(parentAgentId);
+      deps.recordEvent?.("daemon.worker.leftovers_not_owned", { agentId: parentAgentId });
+    }
+    this.leftoversHandled = this.takeLeftovers(
+      leftovers.filter((each) => owns(each.parentAgentId)),
+      leftoverDirs.filter((each) => owns(each.parentAgentId)),
+      null,
+      owns,
+    );
+  }
+
+  /** #200: parents whose leftovers this daemon's start left alone (not known as its server's): `parentLaunching` takes them. */
+  private readonly leftoversNotTaken = new Set<string>();
+
+  /**
+   * #200: the parent is launching on this daemon (oarAgentHost.ts, once its
+   * workspace is checked as this server's and marked so): the leftovers its
+   * start left alone, not knowing the agent as its own, are taken now, before
+   * the parent can start a Worker, as a start takes them. Resolves once they
+   * are handled (at once when there were none). Never throws or rejects: one
+   * that fails is taken again at the agent's next launch here.
+   */
+  parentLaunching(parentAgentId: string): Promise<void> {
+    return this.takeLeftoversOf(parentAgentId, "launch");
+  }
+
+  /**
+   * #200: this daemon's server became known after its start (a raw daemon
+   * learns it from `machine:context`): the leftovers its start left alone of
+   * the agents now known as its own (`ownsAgentState`) are taken, as at a
+   * start. One launched here first was taken then. Never throws or rejects.
+   */
+  serverKnown(): Promise<void> {
+    const mine = [...this.leftoversNotTaken].filter((agentId) => {
+      try {
+        return this.deps.ownsAgentState?.(agentId) ?? true;
+      } catch {
+        return false;
+      }
+    });
+    return Promise.all(mine.map((agentId) => this.takeLeftoversOf(agentId, "server_known"))).then(() => undefined);
+  }
+
+  private takeLeftoversOf(parentAgentId: string, when: "launch" | "server_known"): Promise<void> {
+    if (!this.leftoversNotTaken.delete(parentAgentId)) return Promise.resolve();
+    try {
+      const leftovers = this.delegations.leftovers(parentAgentId);
+      const dirs = listLeftoverWorkers(this.deps.dataDir).filter((each) => each.parentAgentId === parentAgentId);
+      this.deps.recordEvent?.("daemon.worker.leftovers_taken_late", { agentId: parentAgentId, when, delegations_count: leftovers.reduce((count, each) => count + each.delegations.length + each.holdingless.length, 0), dirs_count: dirs.length });
+      return this.takeLeftovers(leftovers, dirs, [parentAgentId], (agentId) => agentId === parentAgentId).catch((error: unknown) => {
+        logger.warn(`[Worker ${parentAgentId}] leftovers not completed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    } catch (error) {
+      // Its records stay on disk (each goes only after its hand-back is written): taken again at its next launch here.
+      this.leftoversNotTaken.add(parentAgentId);
+      this.deps.recordEvent?.("daemon.worker.leftovers_taken_late", { agentId: parentAgentId, when, failed: true }, "error");
+      logger.warn(`[Worker ${parentAgentId}] leftovers not taken: ${error instanceof Error ? error.message : String(error)}`);
+      return Promise.resolve();
+    }
+  }
+
+  /**
+   * A daemon start's leftovers (or, #200, one parent's at its first launch
+   * here): no Worker survived the last run (a crash, or the shutdown that
+   * kept their records), so neither does any delegation. `parents`: whose
+   * Worker events are ended (null: every agent the event log loaded at the
+   * start); `sweep`: whose ended Worker directories are swept.
+   */
+  private takeLeftovers(
+    leftovers: ReturnType<DelegationTable["leftovers"]>,
+    leftoverDirs: ReadonlyArray<{ parentAgentId: string; name: WorkerName }>,
+    parents: readonly string[] | null,
+    sweep: (agentId: string) => boolean,
+  ): Promise<void> {
+    const deps = this.deps;
     const ended: LeftoverDelegation[] = [];
     const holdingless: LeftoverWithoutConversation[] = [];
-    for (const { parentAgentId, delegations, holdingless: records } of this.delegations.leftovers()) {
+    for (const { parentAgentId, delegations, holdingless: records } of leftovers) {
       // A Worker it left holding no conversation: no message to hand back. Its directory is read with its own
       // git dirs (handleLeftovers); its end item says it held none (#22), held until then, and a trace records it.
       for (const record of records) {
@@ -849,8 +963,8 @@ export class WorkerHost {
       });
     }
     // Every person's message a Worker of the last run held went back with the rest: the parent holds it now.
-    this.events.workersGone();
-    this.leftoversHandled = this.handleLeftovers(leftoverDirs, ended, holdingless);
+    this.events.workersGone(parents ?? undefined);
+    return this.handleLeftovers(leftoverDirs, ended, holdingless, sweep);
   }
 
   /**
@@ -873,7 +987,7 @@ export class WorkerHost {
    */
   readonly leftoversHandled: Promise<void>;
 
-  private async handleLeftovers(dirs: ReadonlyArray<{ parentAgentId: string; name: WorkerName }>, ended: readonly LeftoverDelegation[], holdingless: readonly LeftoverWithoutConversation[] = []): Promise<void> {
+  private async handleLeftovers(dirs: ReadonlyArray<{ parentAgentId: string; name: WorkerName }>, ended: readonly LeftoverDelegation[], holdingless: readonly LeftoverWithoutConversation[] = [], sweep: (agentId: string) => boolean = () => true): Promise<void> {
     // The constructor returns first (its owner wires the callbacks the items call).
     await Promise.resolve();
     const read = new Map<string, WorkerWorkState | null>();
@@ -932,7 +1046,7 @@ export class WorkerHost {
       });
     }
     try {
-      sweepEndedWorkerDirectories(this.deps.dataDir, this.now());
+      sweepEndedWorkerDirectories(this.deps.dataDir, this.now(), undefined, sweep);
     } catch {
       // Swept again at the next start.
     }
@@ -1200,10 +1314,25 @@ export class WorkerHost {
     return live ? live.info.label : workerLabelOrNull(this.delegations.workerOf(parentAgentId, name)?.label);
   }
 
+  /**
+   * #45: the parent's workspace when its own writes are limited to it, null when it runs with full access. Limited: a
+   * Codex access choice it runs with or has taken (Auto, or this Computer's Codex config, whose roots Raft cannot
+   * know), or a runtime, running or taken, not known to run with full access (RUNTIME_FULL_ACCESS: fail closed).
+   * Whatever runtime the Worker runs on: the limit is the parent's.
+   */
+  private parentLimitedTo(parent: WorkerParentLaunch): string | null {
+    const takenRuntime = parent.taken.runtime;
+    const limited = this.startChecks.startCodexAccess(parent) !== null
+      || !runtimeRunsWithFullAccess(parent.runtimeId)
+      || (typeof takenRuntime === "string" && !runtimeRunsWithFullAccess(takenRuntime));
+    // The workspace every launch gives the agent (oarAgentHost `agentWorkingDirectory`).
+    return limited ? path.join(this.deps.dataDir, parent.agentId) : null;
+  }
+
   /** #40 `--cwd`: the real path the Worker starts in (null without one), or refused with Sage's text (workerCwd.ts). Synchronous. */
-  private checkedCwd(parentAgentId: string, request: WorkerStartRequest, runtimeId: string): string | null {
+  private checkedCwd(parent: WorkerParentLaunch, request: WorkerStartRequest, runtimeId: string): string | null {
     if (request.cwd === undefined) return null;
-    const checked = checkWorkerCwd(request.cwd, { agentsDir: this.deps.dataDir, raftHome: this.deps.slockHome ?? null, parentAgentId, runtimeId });
+    const checked = checkWorkerCwd(request.cwd, { agentsDir: this.deps.dataDir, raftHome: this.deps.slockHome ?? null, parentAgentId: parent.agentId, parentLimitedTo: this.parentLimitedTo(parent), runtimeId });
     if (!checked.ok) throw new WorkerStartRefused("worker_cwd_refused", { text: checked.text });
     return checked.cwd;
   }
@@ -1261,7 +1390,9 @@ export class WorkerHost {
     const choice = this.startChecks.workerChoice(base, request, startObject?.target ?? "<conversation>");
     const launchConfig = workerLaunchConfig(base.launchConfig, choice);
     // #40 --cwd: checked on its real path, then the runtime's (synchronous: nothing awaits before the delegation below).
-    const cwd = this.checkedCwd(parent.agentId, request, base.runtimeId);
+    const cwd = this.checkedCwd(parent, request, base.runtimeId);
+    // #45: the limit it was checked against, for the checks again before its launch and each turn.
+    const cwdLimitedTo = cwd !== null ? this.parentLimitedTo(parent) : null;
     // #40 --name: the pattern, not reserved, and free among its live Workers (the CLI checked the first two).
     const label = this.checkedLabel(parent.agentId, request);
     if (base.cross) {
@@ -1335,6 +1466,8 @@ export class WorkerHost {
       }),
       answerWatch: new Map(),
       exitSignal: null,
+      cwdLimitedTo,
+      cwdMovedTo: null,
       lastStatusLineClosed: new Map(),
       waitingFor: new Map(),
       longTurnSince: null,
@@ -3029,8 +3162,27 @@ export class WorkerHost {
     return [...this.workers.values()].filter((worker) => worker.info.parentAgentId === parentAgentId);
   }
 
+  /**
+   * #45 (Tenny ecf3fa74): its `--cwd` checked again where it is used, since the start's check ran once and the
+   * directory can be replaced afterwards (by a link to anywhere): the same real path, and for a parent whose writes
+   * are limited (as `parentLimitedTo` decides now; the start's limit when the parent is not running), still inside
+   * its workspace. False: it is ending, `cwd_gone` (nothing there) or `cwd_moved`.
+   */
+  private cwdStillChecked(worker: HostedWorker): boolean {
+    const stored = worker.info.cwd;
+    if (!stored || worker.ending) return !worker.ending;
+    const parent = this.deps.parent(worker.info.parentAgentId);
+    const still = workerCwdStill(stored, (parent ? this.parentLimitedTo(parent) : null) ?? worker.cwdLimitedTo);
+    if (still.kind === "ok") return true;
+    if (still.kind === "moved") worker.cwdMovedTo = still.now;
+    void this.ending.end(worker, { kind: "other", reason: still.kind === "gone" ? "cwd_gone" : "cwd_moved" });
+    return false;
+  }
+
   private async launch(worker: HostedWorker, parent: WorkerParentLaunch, brief: string): Promise<void> {
     const { signal } = worker.abort;
+    // #45: never a session in a --cwd that changed since the start's check (the gap before its first launch).
+    if (!this.cwdStillChecked(worker)) throw new Error("its --cwd changed before its launch");
     // What it holds as it launches: its start's conversation, or none (#22).
     const launchHeld = this.fullHeld(worker);
     // `RAFT_CONVERSATION` (Stamp records it on a PR it opens): its only full holding. The runtime's environment
@@ -3091,6 +3243,8 @@ export class WorkerHost {
     const open = (targetLaunch: typeof launch) => {
       const attempt = () => {
         this.checkpoint(worker);
+        // #45: again as the session opens (after the awaits above, and on each retry of the open).
+        if (!this.cwdStillChecked(worker)) throw new Error("its --cwd changed before its launch");
         return this.openSession(targetLaunch);
       };
       return targetLaunch.openGate ? targetLaunch.openGate(attempt, signal) : attempt();
@@ -3504,10 +3658,8 @@ export class WorkerHost {
       return "held";
     }
     // #40: a new turn in a --cwd that is gone (the parent removed the worktree) would fail every tool: it ends instead.
-    if (worker.info.cwd && !existsSync(worker.info.cwd)) {
-      void this.ending.end(worker, { kind: "other", reason: "cwd_gone" });
-      return "held";
-    }
+    // #45: so does one in a --cwd that now leads somewhere else, or (a limited parent) outside its workspace.
+    if (!this.cwdStillChecked(worker)) return "held";
     const runtimeInput = this.runtimeInput(worker);
     // What became of it is handled in `onLanded`, synchronously after the queue's `land`: no end comes in between.
     return worker.deliveries.drain<"prompted" | "steered" | "held">(session, runtimeInput.input, () => Boolean(worker.ending), (drained) => {
@@ -3602,7 +3754,7 @@ export class WorkerHost {
       recordHeldWriteSpan: (input) => this.ledger.recordHeldWriteSpan(key, input),
       recordCutPreviewsShown: (input) => this.ledger.recordCutPreviewShown(key, input),
       heldCutPreviewUnseen: () => parent.launchConfig.heldCutPreviewUnseen === true,
-      getHeldWriteSpan: ({ target, writeKey }) => this.ledger.getHeldWriteSpan(key, undefined, target, writeKey),
+      getHeldWriteSpan: ({ target, writeKey }) => this.ledger.getHeldWriteSpan(key, target, writeKey),
       getThreadTargetOfMessage: ({ parentTarget, messageId }) => this.ledger.threadTargetOfMessage(key, parentTarget, messageId),
       recordTrace: (name, attrs, status) => this.deps.recordEvent?.(name, { ...attrs, worker: worker.info.name }, status),
       // A Worker reports no activity to the Server.

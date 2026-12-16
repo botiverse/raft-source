@@ -81,6 +81,14 @@
 // migrate_agent_batch_progress was added in 11: a reader without it opens the
 // button in web, one that does not know the intent reads it as unsupported,
 // which a result allows. Only in a result.
+//
+// schemaVersion 15 (#raft-architecture:#64, Tenny 50792a74): no grammar
+// change. The agent:create_external card's Create agent becomes its execute
+// (the card exactly as proposed, through the dialog's confirm and its second
+// step), and create_external_agent moves to a secondary button beside it. A
+// reader keeps the execute (card.v1) and, without the intent, strips the
+// secondary to Open in web. A spec still holds at most two buttons, so
+// withPlainCardClose adds no Close to it.
 
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
@@ -521,8 +529,13 @@ export interface ActionCardSpecIssue { path: (string | number)[]; message: strin
 // ---------------------------------------------------------------------------
 // Templates.
 
-type TemplateToken = { text: string } | { param: string };
-/** Left to right, no backtracking: `{{` / `}}` are literal braces, `{name}` a placeholder, any other brace invalid (null). */
+export type ActionCardTemplateToken = { text: string } | { param: string };
+type TemplateToken = ActionCardTemplateToken;
+/**
+ * Left to right, no backtracking: `{{` / `}}` are literal braces, `{name}` a
+ * placeholder, any other brace invalid (null). Also the template syntax of a
+ * system notice's lines (systemNotice.ts, as actionCardTemplateTokens).
+ */
 function templateTokens(template: string): TemplateToken[] | null {
   const tokens: TemplateToken[] = [];
   const placeholder = /\{([a-zA-Z][a-zA-Z0-9_]{0,31})\}/y;
@@ -547,6 +560,8 @@ function templateTokens(template: string): TemplateToken[] | null {
   if (text) tokens.push({ text });
   return tokens;
 }
+
+export const actionCardTemplateTokens = templateTokens;
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const notReserved = (name: string) => !CARD_RESERVED_IDS.includes(name);

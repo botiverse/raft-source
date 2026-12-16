@@ -102,7 +102,7 @@ export interface VoiceDictationState {
   durationWarning: VoiceDictationDurationWarning | null;
   /** Weak-network HTTP whole-utterance fallback notice (State A slow upload / State B retry). */
   fallbackNotice: VoiceDictationFallbackNotice | null;
-  /** Most recent completed dictation eligible for internal-only opt-in bad-case reporting. */
+  /** Most recent completed dictation, used for silent outcome reporting and dictionary auto-learning. */
   recentFeedbackTarget: VoiceDictationFeedbackTarget | null;
   /** True during the bounded <= 700 ms tail flush triggered by submitting while speech is in flight (#wg-live:#71). */
   isSubmitFlushing: boolean;

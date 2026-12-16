@@ -11,7 +11,7 @@ import type { YoursAppsSources, YoursServiceRow } from "../src/features/apps/you
 // Yours (features/apps/yoursApps.ts): today's Installed and Developer lists as
 // one list of App views, and the scope's name mapping and filter.
 const HERE = "server-here";
-const manager: AppViewContext = { serverId: HERE, canManage: true, promptTextConsent: true };
+const manager: AppViewContext = { serverId: HERE, canManage: true };
 
 const client = (id: string, over: Partial<OAuthClientRecord> = {}): OAuthClientRecord => ({
   id,

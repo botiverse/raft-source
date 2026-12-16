@@ -286,8 +286,6 @@ export function buildDictationRouteClientPolicy(
   options: {
     version: 1 | 2;
     quotaWarning: VoiceDictationQuotaWarningLevel;
-    opusEnabled?: boolean;
-    httpFallbackEnabled?: boolean;
     reusablePermitEnabled?: boolean;
   },
 ): VoiceDictationClientPolicy {
@@ -304,8 +302,9 @@ export function buildDictationRouteClientPolicy(
     stopPostRollMs: base.stopPostRollMs,
     preReadyBufferMs,
     quotaWarning: options.quotaWarning,
-    audioCodecs: options.opusEnabled === true ? ["opus", "pcm16"] : ["pcm16"],
-    httpFallback: options.version === 2 && options.httpFallbackEnabled === true,
+    audioCodecs: ["opus", "pcm16"],
+    // HTTP whole-utterance fallback (`mode: "http"`) exists only on v2 permits.
+    httpFallback: options.version === 2,
     reusablePermit: options.version === 2 && options.reusablePermitEnabled === true,
   };
 }

@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
 import { act } from "react";
-import { cleanup, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
-import { createIntl } from "react-intl";
+import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { TestIntlProvider } from "./helpers/intl";
 import { resetUploadCapability, withUploadCapability } from "./helpers/uploadCapability";
 import api from "../src/api/client";
-import { mergedMessages } from "../src/i18n/messages";
-import { DEFAULT_LOCALE } from "../src/i18n/locale";
 import { MessageInput } from "../src/features/composer/MessageInput";
-import { markDeadAttachmentsForReupload } from "../src/features/composer/deadAttachmentSend";
-import type { PendingFile } from "../src/features/composer/composerTypes";
+import { __resetFailedSendsForTest, dropDeadAttachmentIds, retryFailedSend } from "../src/features/composer/failedSendRetry";
 import { clearDraftPendingFilesForTests, clearFailedSendMentionsForTests } from "../src/features/composer/draftPendingFilesCache";
 import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
@@ -19,10 +15,7 @@ import type { SendMessageResult } from "../src/store/messageStore";
 import { useServerStore } from "../src/store/serverStore";
 
 const render: typeof rtlRender = (ui, options) => rtlRender(ui, { wrapper: TestIntlProvider, ...options });
-const fmt = createIntl({ locale: DEFAULT_LOCALE, messages: mergedMessages(DEFAULT_LOCALE) }).formatMessage;
 const CHANNEL_ID = "channel-dead-attachment";
-const NEEDS_REUPLOAD = "This file needs to be uploaded again.";
-const COMPOSER_REUPLOAD = "An attachment is no longer available. Upload it again or remove it, then send.";
 const originalApiGet = api.get;
 const originalApiPost = api.post;
 const originalApiDelete = api.delete;
@@ -33,6 +26,7 @@ afterEach(() => {
   cleanup();
   clearDraftPendingFilesForTests();
   clearFailedSendMentionsForTests();
+  __resetFailedSendsForTest();
   api.get = originalApiGet;
   api.post = originalApiPost;
   api.delete = originalApiDelete;
@@ -154,76 +148,73 @@ test.each([
   await waitFor(() => assert.ok(screen.queryByRole("button", { name: "Remove draft.txt" }) === null));
 });
 
-test("a dead attachment id comes back as a failed upload that blocks send until it is re-uploaded", async () => {
+function failedRow() {
+  const [row] = useMessageStore.getState().channelMessages[CHANNEL_ID] ?? [];
+  assert.ok(row?.sendFailure, "the send's row stays in the list, Not sent");
+  return row;
+}
+
+// #customer-support:#276: a failed send stays on its row; Retry sends it again.
+test("a dead attachment id leaves the row Not sent; Retry uploads that file again and sends the new id", async () => {
   const sendMessage = makeSendSpy();
   sendMessage.rejections.push({ response: { status: 410, data: { code: "attachment_expired", error: "raw expired text" } } });
   const composer = await attachAndSend(["retry.txt"], sendMessage);
   assert.deepEqual(sendMessage.calls[0]!.attachmentIds, ["attachment-1"]);
 
-  const banner = (await screen.findByText(NEEDS_REUPLOAD)).closest('[role="alert"]') as HTMLElement;
-  assert.ok(within(banner).getByText("retry.txt"));
-  assert.ok(screen.getByText(COMPOSER_REUPLOAD));
-  assert.ok(screen.queryByText("raw expired text") === null);
-  assert.equal(composer.textarea.value, "with file");
-  const blocked = screen.getByRole("button", { name: "Retry or remove failed attachments" }) as HTMLButtonElement;
-  assert.equal(blocked.getAttribute("aria-disabled"), "true");
-  await submitForm(composer.form);
-  assert.equal(sendMessage.calls.length, 1);
+  const row = await waitFor(failedRow);
+  // Retry can mend it (a new upload), so no server text on the row.
+  assert.deepEqual(row.sendFailure, { reason: null });
+  assert.equal(composer.textarea.value, "");
+  assert.ok(screen.queryByText("retry.txt") === null, "the file does not come back into the composer");
 
-  fireEvent.click(within(banner).getByRole("button", { name: "Retry uploading retry.txt" }));
-  await waitFor(() => assert.ok(screen.queryByText(NEEDS_REUPLOAD) === null));
-  assert.equal(screen.queryByText(COMPOSER_REUPLOAD) === null, true, "retrying answers the composer error");
+  await act(async () => {
+    await retryFailedSend(row);
+  });
   assert.equal(composer.uploadCount(), 2);
-  await waitFor(() => assert.notEqual((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).getAttribute("aria-disabled"), "true"));
-  await submitForm(composer.form);
-  await waitFor(() => assert.equal(sendMessage.calls.length, 2));
-  assert.deepEqual(sendMessage.calls[1]!.attachmentIds, ["attachment-2"]);
+  assert.equal(sendMessage.calls.length, 2);
+  assert.deepEqual(sendMessage.calls[1], { content: "with file", attachmentIds: ["attachment-2"] });
 });
 
-test("a dead-id error that names one attachment marks only that file", async () => {
+test("a dead-id error that names one attachment uploads only that file again", async () => {
   const sendMessage = makeSendSpy();
   sendMessage.rejections.push({
     response: { status: 400, data: { code: "attachment_already_linked", error: "Attachment attachment-2 is already attached to another message." } },
   });
-  await attachAndSend(["one.txt", "two.txt"], sendMessage);
-  await waitFor(() => assert.equal(screen.getAllByText(NEEDS_REUPLOAD).length, 1));
-  const banner = screen.getByText(NEEDS_REUPLOAD).closest('[role="alert"]') as HTMLElement;
-  assert.ok(within(banner).getByText("two.txt"));
-  assert.ok(screen.getByText("one.txt"));
+  const composer = await attachAndSend(["one.txt", "two.txt"], sendMessage);
+  const row = await waitFor(failedRow);
+  await act(async () => {
+    await retryFailedSend(row);
+  });
+  assert.equal(composer.uploadCount(), 3);
+  assert.deepEqual(sendMessage.calls[1]!.attachmentIds, ["attachment-1", "attachment-3"]);
 });
 
-test("other send errors keep the restored attachments sendable and show the server text", async () => {
+test("other send errors show the server text on the row; Retry sends the same attachment ids", async () => {
   const sendMessage = makeSendSpy();
   sendMessage.rejections.push({ response: { status: 409, data: { code: "attachment_replay_conflict", error: "raw conflict text" } } });
-  await attachAndSend(["keep.txt"], sendMessage);
-  await waitFor(() => assert.ok(screen.getByText("raw conflict text")));
-  assert.ok(screen.getByText("keep.txt"));
-  assert.ok(screen.queryByText(NEEDS_REUPLOAD) === null);
-  assert.ok(screen.queryByText(COMPOSER_REUPLOAD) === null);
-  assert.notEqual((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).getAttribute("aria-disabled"), "true");
+  const composer = await attachAndSend(["keep.txt"], sendMessage);
+  const row = await waitFor(failedRow);
+  assert.deepEqual(row.sendFailure, { reason: "raw conflict text" });
+  assert.equal(composer.textarea.value, "");
+  await act(async () => {
+    await retryFailedSend(row);
+  });
+  assert.equal(composer.uploadCount(), 1);
+  assert.deepEqual(sendMessage.calls[1]!.attachmentIds, ["attachment-1"]);
 });
 
-test("markDeadAttachmentsForReupload gives a fresh upload identity and no Retry without a blob", () => {
-  const base = {
-    preview: null,
-    uploadStatus: "ready" as const,
-    uploadProgress: 100,
-    uploadClientRequestId: "old-request",
-    directUploadSession: { uploadId: "old-session" },
-  };
+test("dropDeadAttachmentIds clears the named id, else every id, and nothing for another error", () => {
   const files = [
-    { ...base, id: "with-blob", file: new File(["a"], "a.txt"), attachmentId: "att-a" },
-    { ...base, id: "no-blob", file: { name: "b.txt" } as unknown as File, attachmentId: "att-b" },
-    { ...base, id: "no-id", file: new File(["c"], "c.txt"), uploadStatus: "queued" as const, attachmentId: undefined },
-  ] as PendingFile[];
-  const marked = markDeadAttachmentsForReupload(files, { code: "attachment_not_found", error: "One or more attachments are no longer stored." }, fmt);
-  assert.equal(marked[0]!.uploadStatus, "error");
-  assert.equal(marked[0]!.uploadCanRetry, true);
-  assert.equal(marked[0]!.attachmentId, undefined);
-  assert.equal(marked[0]!.directUploadSession, undefined);
-  assert.notEqual(marked[0]!.uploadClientRequestId, "old-request");
-  assert.equal(marked[0]!.uploadError, NEEDS_REUPLOAD);
-  assert.equal(marked[1]!.uploadCanRetry, false);
-  assert.equal(marked[2], files[2]);
-  assert.equal(markDeadAttachmentsForReupload(files, { code: "peer_not_member", error: "x" }, fmt), files);
+    { attachmentId: "att-a", file: new File(["a"], "a.txt") },
+    { attachmentId: "att-b", file: new File(["b"], "b.txt") },
+  ];
+  assert.deepEqual(
+    dropDeadAttachmentIds(files, { response: { status: 400, data: { code: "attachment_already_linked", error: "Attachment att-b is already attached." } } }).map((file) => file.attachmentId),
+    ["att-a", null],
+  );
+  assert.deepEqual(
+    dropDeadAttachmentIds(files, { response: { status: 410, data: { code: "attachment_not_found", error: "One or more attachments are no longer stored." } } }).map((file) => file.attachmentId),
+    [null, null],
+  );
+  assert.equal(dropDeadAttachmentIds(files, { response: { status: 403, data: { code: "peer_not_member", error: "x" } } }), files);
 });

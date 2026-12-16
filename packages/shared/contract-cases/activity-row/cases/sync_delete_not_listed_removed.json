@@ -18,11 +18,6 @@
       "client": "web",
       "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before RisingWave's read-model heartbeat view (rw_read_model_heartbeat_latest, the RisingWave side of #raft-architecture:#70) is built on both clusters: the server gates every re-read on that heartbeat (#70), and until the view exists every re-read is held and then resets held_too_long (Tenny, #raft-architecture:#69 msg 28c3e601). Nor before the gate's cost is measured on staging with a v2 test client (it stops the whole log: share of pulls gated, extra pulls per change, added delay) and Tenny accepts it (#raft-architecture:#70 msg 68af37cf).",
       "followUp": "#raft-architecture:#70 RisingWave view on both clusters, then #raft-architecture:#68 consumers"
-    },
-    {
-      "client": "app",
-      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer. No client may request inbox_row.v2 before RisingWave's read-model heartbeat view (rw_read_model_heartbeat_latest, the RisingWave side of #raft-architecture:#70) is built on both clusters: the server gates every re-read on that heartbeat (#70), and until the view exists every re-read is held and then resets held_too_long (Tenny, #raft-architecture:#69 msg 28c3e601). Nor before the gate's cost is measured on staging with a v2 test client (it stops the whole log: share of pulls gated, extra pulls per change, added delay) and Tenny accepts it (#raft-architecture:#70 msg 68af37cf).",
-      "followUp": "#raft-architecture:#70 RisingWave view on both clusters, then #raft-architecture:#68 consumers"
     }
   ],
   "given": {

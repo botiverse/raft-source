@@ -39,6 +39,8 @@ import {
   primaryReadRetryDelayMs,
 } from "./primaryUnavailable";
 import type { PrimaryReadRetryState } from "./primaryUnavailable";
+import { isReadMutationBusyError, readMutationBusyRetryDelayMs } from "./readMutationBusy";
+import type { ReadMutationBusyRetryState } from "./readMutationBusy";
 import { parseRetryAfterMs, waitUnlessAborted } from "./retryAfter";
 import { notePrimaryUnavailable, noteServiceAnswered } from "../store/serviceNotice";
 
@@ -155,7 +157,12 @@ export async function clearAuthAndRedirect() {
   }
 }
 
-type PrimaryRetryConfig = InternalAxiosRequestConfig & { _primaryRetry?: PrimaryReadRetryState; _retry?: boolean; _primaryProbe?: boolean };
+type PrimaryRetryConfig = InternalAxiosRequestConfig & {
+  _primaryRetry?: PrimaryReadRetryState;
+  _readMutationBusyRetry?: ReadMutationBusyRetryState;
+  _retry?: boolean;
+  _primaryProbe?: boolean;
+};
 
 /**
  * A read answered `503 primary_unavailable` (api/primaryUnavailable.ts) is
@@ -178,11 +185,48 @@ function retryPrimaryUnavailableRead(config: PrimaryRetryConfig | undefined, err
   config._primaryRetry = { retries: state.retries + 1, waitedMs: state.waitedMs + delayMs };
   return waitUnlessAborted(delayMs, signal).then(
     () => {
+      // Another person signed in during the wait: the caller gets the 503.
+      if (!storedTokenIsSentPerson(config)) return Promise.reject(error);
       config._retry = false;
       return api(config);
     },
     // Aborted while waiting: what the caller would have seen had the request itself been aborted.
     () => Promise.reject(new CanceledError(undefined, config)),
+  );
+}
+
+/**
+ * A read write answered `429 read_mutation_busy` (api/readMutationBusy.ts):
+ * nothing was written, so it is sent again after `Retry-After` plus jitter, up
+ * to the retry and total-wait caps, whatever its method. Null when it is not
+ * resent (no config, aborted, the caps reached); the caller then sees the 429.
+ */
+function retryReadMutationBusy(config: PrimaryRetryConfig | undefined, error: unknown): Promise<unknown> | null {
+  if (!config) return null;
+  const signal = config.signal as AbortSignal | undefined;
+  if (signal?.aborted) return null;
+  const state = config._readMutationBusyRetry ?? { retries: 0, waitedMs: 0 };
+  const delayMs = readMutationBusyRetryDelayMs(error, state);
+  if (delayMs === null) return null;
+  config._readMutationBusyRetry = { retries: state.retries + 1, waitedMs: state.waitedMs + delayMs };
+  // Still an unsent write while it waits: a reload onto a new release would drop it (utils/reloadSafety).
+  noteWriteSent(config, config.method);
+  return waitUnlessAborted(delayMs, signal).then(
+    () => {
+      // Another person signed in during the wait: the caller gets the 429.
+      if (!storedTokenIsSentPerson(config)) {
+        noteWriteSettled(config);
+        return Promise.reject(error);
+      }
+      config._retry = false;
+      // The resend is a new request config, counted on its own when it goes out.
+      noteWriteSettled(config);
+      return api(config);
+    },
+    () => {
+      noteWriteSettled(config);
+      return Promise.reject(new CanceledError(undefined, config));
+    },
   );
 }
 
@@ -197,6 +241,21 @@ function bearerTokenFromHeaders(headers: unknown): string | null {
   if (typeof raw !== "string") return null;
   const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
   return match?.[1] ?? null;
+}
+
+/**
+ * Whether a resend of `config` would go out as the person it was sent as. The
+ * request interceptor stamps the access token stored at the resend, and tokens
+ * are shared by every tab: after another tab signs in as someone else, a resend
+ * would make the request as them, on the server it was made for
+ * (#triage:#826). Then it is not resent; nothing is cleared, as their session
+ * is valid. A stored token with no readable subject counts as another person's;
+ * a request sent with none (an opaque token, or no token) can't be compared and
+ * is resent as before.
+ */
+function storedTokenIsSentPerson(config: InternalAxiosRequestConfig): boolean {
+  const sentSubject = accessTokenSubject(bearerTokenFromHeaders(config.headers));
+  return sentSubject === null || accessTokenSubject(localStorage.getItem("slock_access_token")) === sentSubject;
 }
 
 // Response interceptor — handle 401 with deduplicated token refresh
@@ -242,6 +301,11 @@ api.interceptors.response.use(
       if (!isReplicaConflictError(error)) notePrimaryUnavailable(Date.now(), parseRetryAfterMs(error.response?.headers));
       return retryPrimaryUnavailableRead(error.config, error) ?? Promise.reject(error);
     }
+    // A read write the server refused before writing anything (429
+    // `read_mutation_busy`): sent again after Retry-After, silently.
+    if (isReadMutationBusyError(error)) {
+      return retryReadMutationBusy(error.config, error) ?? Promise.reject(error);
+    }
 
     // Don't retry auth endpoints or already-retried requests. A wrong password
     // sent inline (POST /me/account/deletion's `password`) is a 401 too, but
@@ -275,6 +339,10 @@ api.interceptors.response.use(
 
       try {
         const { accessToken: newToken } = await refreshTokensWithDedupe();
+        // The refresh answers with whoever is signed in by then: a session
+        // another tab stored meanwhile wins (utils/refreshCoordinator.ts).
+        // Another person's: the caller gets this request's 401, nothing cleared.
+        if (!storedTokenIsSentPerson(originalRequest)) return Promise.reject(error);
 
         originalRequest.headers.Authorization = `Bearer ${newToken}`;
         return api(originalRequest);

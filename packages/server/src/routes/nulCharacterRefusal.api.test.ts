@@ -80,12 +80,11 @@ test("an agent's send, task create and task reply with a NUL character are refus
   });
   const marker = `nul-${randomUUID().slice(0, 8)}`;
 
-  // Authentication comes first: a caller without a key is told that, not about the body.
-  const anonymous = await post(`${app.baseUrl}/internal/agent-api/send`, {
+  // The check is at the request edge, before authentication: a caller without a key gets the same 400.
+  assertNulRefusal(await post(`${app.baseUrl}/internal/agent-api/send`, {
     headers: { "Content-Type": "application/json" },
     body: { target: "#parent-room", content: `x${NUL}` },
-  });
-  assert.equal(anonymous.status, 401, JSON.stringify(anonymous.body));
+  }), "content");
 
   assertNulRefusal(await agentApi("send", { target: "#parent-room", content: `${marker}${NUL}` }), "content");
   assert.equal((await storedMessagesLike(f.parentChannelId, marker)).length, 0);
@@ -112,7 +111,7 @@ test("an agent's send, task create and task reply with a NUL character are refus
 });
 
 test("an external runtime's /activity frame with a NUL in a tool's text is still accepted, turn end included", async ({ app }) => {
-  // /activity is left out of the check (NUL_CHECK_EXCLUDED_ROUTES): a 400 there
+  // /activity is left out of the check (NUL_CHECK_EXCLUSIONS): a 400 there
   // would drop the whole frame, turn end and all, and the agent would look stuck.
   (app as unknown as { app: { set: (key: string, value: unknown) => void } }).app.set("agentOrchestrator", new AgentOrchestrator());
   const f = await seedThreadFixture(app.baseUrl);
@@ -139,4 +138,48 @@ test("an external runtime's /activity frame with a NUL in a tool's text is still
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.notEqual(res.body.code, "content_contains_nul");
   assert.ok(res.body.turnEnded, `the turn end was read: ${JSON.stringify(res.body)}`);
+});
+
+// One check at the request edge (#triage:#816): a NUL in the query, a route
+// param or any JSON body string is a 400 on every route, not only the ones
+// that once mounted their own check; raw webhook bodies are never read by it.
+test("the edge check refuses a NUL in the query, a route param and a nested body string on any route", async ({ app }) => {
+  const f = await seedThreadFixture(app.baseUrl);
+  const asOwner = headers(f.ownerToken, f.serverId);
+  const get = async (path: string, init: Record<string, string> = asOwner) => {
+    const res = await fetch(`${app.baseUrl}${path}`, { headers: init });
+    return { status: res.status, body: await res.json() as Record<string, unknown> };
+  };
+
+  assertNulRefusal(await get("/api/notification-levels?view=a%00b"), "Query parameter view");
+  assertNulRefusal(await get(`/api/agents/${f.agentAId}%00`), "The request path");
+  // The machine API's Manual read, which had no check of its own.
+  assertNulRefusal(await get(`/internal/agent/${f.agentAId}/knowledge?topic=a%00b`, {}), "Query parameter topic");
+
+  const patch = await fetch(`${app.baseUrl}/api/agents/${f.agentAId}`, {
+    method: "PATCH",
+    headers: asOwner,
+    body: JSON.stringify({ description: "fine", extra: { deep: [{ text: `x${NUL}` }] } }),
+  });
+  assertNulRefusal({ status: patch.status, body: await patch.json() as Record<string, unknown> }, "extra.deep[0].text");
+
+  // Ordinary Unicode passes: accents, CJK, emoji, a zero-width space, right-to-left text.
+  const marker = `nul-${randomUUID().slice(0, 8)}`;
+  const content = `${marker} héllo 你好 👋🏽 a\u200Bb שלום`;
+  const ok = await post(`${app.baseUrl}/api/messages?note=${encodeURIComponent("你好 👋")}`, {
+    headers: asOwner,
+    body: { channelId: f.parentChannelId, content },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal((await storedMessagesLike(f.parentChannelId, marker)).length, 1);
+});
+
+test("a raw webhook body is not read by the edge check", async ({ app }) => {
+  const res = await fetch(`${app.baseUrl}/api/webhooks/stripe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Stripe-Signature": "t=1,v1=bogus" },
+    body: `{"id":"evt_x","type":"a${"\\u0000"}b","data":"raw${NUL}bytes"}`,
+  });
+  const text = await res.text();
+  assert.doesNotMatch(text, /content_contains_nul/, `status ${res.status}: ${text}`);
 });

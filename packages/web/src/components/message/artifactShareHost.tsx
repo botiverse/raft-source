@@ -5,10 +5,10 @@ import type { ChannelId, ChannelLoungeAgent, MessageId } from "@botiverse/raft-s
 import { Button, Text } from "@botiverse/raft-ui";
 import { X } from "lucide-react";
 import { useIntl } from "react-intl";
-import { requestArtifactHostOpen, setArtifactShareHost } from "../../apps/artifacts";
+import { requestArtifactHostOpen, requestArtifactHostOpenPerson, setArtifactShareHost } from "../../apps/artifacts";
 import type { ArtifactAgentFollowerRowProps, ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "../../apps/artifacts";
 import { deferredDialog } from "../../boot/deferredUi";
-import { hostOpensMessages } from "../../embed";
+import { hostOpensMessages, hostOpensPeople, isHostShell } from "../../embed";
 import { buildMessagePath } from "../../utils/messagePath";
 import { trackUploadLimitHit } from "../../analytics/paywall";
 import { useServerStore } from "../../store/serverStore";
@@ -118,12 +118,30 @@ function useOpenMessage(): ReturnType<ArtifactShareHost["useOpenMessage"]> {
  * change, so the main router's move is not counted on to raise it (it moves
  * not at all for a profile already open, and the press's 1s raise window
  * can pass first).
+ *
+ * In an embedded mobile WebView (`isHostShell()`, #proj-workspace:#523 / #524):
+ * - When the App declared `hostOpen=...,person` (`hostOpensPeople()`, 1.41.0+),
+ *   tapping asks the App with `#host=open&to=/s/<slug>/(agent|human)/<id>` so
+ *   the App opens its native profile card over the Artifact without unmounting
+ *   the page or Porthole sandbox.
+ * - When the App did not declare `person` (shipped 1.39.1 / 1.40.0, which treat
+ *   leaving `/artifacts/<id>` as a close), return `null` so every Artifact actor
+ *   surface degrades cleanly to plain text.
  */
 function useOpenPerson(): ReturnType<ArtifactShareHost["useOpenPerson"]> {
   const nav = useAppNavigate();
+  const slug = useServerStore((s) => s.current?.slug);
   const inServerLayout = useMatch("/s/:serverSlug/*") !== null;
   const inObjectWindow = useObjectWindow() !== null;
-  return useCallback((person: ArtifactPerson) => {
+  const hostShell = isHostShell();
+  const opensPeopleInHost = hostOpensPeople();
+  const open = useCallback((person: ArtifactPerson) => {
+    if (hostShell) {
+      if (!opensPeopleInHost || !slug) return;
+      const segment = person.type === "agent" ? "agent" : "human";
+      requestArtifactHostOpenPerson(`/s/${encodeURIComponent(slug)}/${segment}/${encodeURIComponent(person.id)}`);
+      return;
+    }
     if (!inServerLayout) {
       if (person.type === "agent") nav.toAgent(person.id);
       else nav.toHuman(person.id);
@@ -133,7 +151,9 @@ function useOpenPerson(): ReturnType<ArtifactShareHost["useOpenPerson"]> {
       else openProfile("human", person.id);
     }
     if (inObjectWindow) void raiseMainWindow();
-  }, [inServerLayout, inObjectWindow, nav]);
+  }, [hostShell, inObjectWindow, inServerLayout, nav, opensPeopleInHost, slug]);
+  if (hostShell && (!opensPeopleInHost || !slug)) return null;
+  return open;
 }
 
 /**

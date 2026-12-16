@@ -1,13 +1,13 @@
 import { createIntl, createIntlCache } from "react-intl";
 import type { IntlShape } from "react-intl";
 import type { Socket } from "socket.io-client";
-import { z } from "zod";
 import { create } from "zustand";
 import { toast } from "@botiverse/raft-ui";
 import { clearClockTimeout, currentTimeMs, setClockTimeout } from "@botiverse/raft-shared";
-import { LINK_CARD_OPERATION_CHANGED_EVENT, linkCardToastSchema } from "@botiverse/raft-shared/src/appLinkPreview";
+import { LINK_CARD_OPERATION_CHANGED_EVENT } from "@botiverse/raft-shared/src/appLinkPreview";
 import type { MessageCardForm } from "@botiverse/raft-shared";
 import api from "../../api/client";
+import { sendKeepalive } from "../../api/keepaliveRequest";
 import { getSocket, onSocketCreated } from "../../api/socket";
 import { DEFAULT_LOCALE } from "../../i18n/locale";
 import { shownLocaleMessages } from "../../i18n/messages";
@@ -23,6 +23,14 @@ import type { LinkCardSealTo } from "./linkCardSeal";
 import { findRecord, forgetRecord, patchRecord, putRecord, readLinkCardOperationRecords, UUID } from "./linkCardOperationRecords";
 import type { LinkCardOperationRecord } from "./linkCardOperationRecords";
 import type { AppLinkResult, LinkCardActionHandle } from "./useAppLinkPreviews";
+import { LINK_CARD_PRESS_READ_MS, onPageLeaving, pressReread } from "./linkCardPress";
+import type { LinkCardReread } from "./linkCardPress";
+import { answerLost, errorBody, executeAnswerSchema, httpStatus, languageHeaders, linkCardUrlSha256, operationChangedSchema, prepareAnswerSchema, receiptSchema, retryAfterSeconds, statusAnswerSchema, TERMINAL } from "./linkCardWire";
+import type { LinkCardDescription, LinkCardOperationState, Receipt } from "./linkCardWire";
+
+// Exported from here as ever (tests and the other link card modules import them).
+export { LINK_CARD_PRESS_READ_MS };
+export type { LinkCardDescription, LinkCardOperationState, LinkCardReread };
 
 // The hover card's buttons (protocol v3.2.3 §4.4, §5.2-§5.4, §7, §8.2-§8.3;
 // addendum 5 §3; RFC 076 §6.2-§6.4, §6.8). docs/development/app-link-previews.md,
@@ -37,7 +45,19 @@ import type { AppLinkResult, LinkCardActionHandle } from "./useAppLinkPreviews";
 //   card; confirming executes with the prepared id and digest.
 // - execute with `undoWindowMs`: a toast counts the window down with Undo. Undo
 //   sends nothing; when the window ends, execute is sent once, whatever the
-//   hover card does meanwhile.
+//   hover card does meanwhile. The window runs on this page, so leaving the
+//   page or the tab going to the background (`pagehide`, `visibilitychange`
+//   to hidden; a window that would start on a hidden page) sends it at once
+//   as a `keepalive` request that outlives the page (api/keepaliveRequest.ts,
+//   as a question card's answer: questionSubmitUndo.ts). Its request record
+//   (below) is written before it goes, so a reload recovers it. Whichever
+//   comes first (the window's end, leaving, Undo) settles it: execute goes
+//   at most once.
+// - a press whose handle is old reads the card again first (addendum 5 §3).
+//   That read belongs to the press, not to the message: leaving the channel
+//   (the message unmounts) doesn't cancel it, and it ends within
+//   LINK_CARD_PRESS_READ_MS however long the page's reads are held, then says
+//   it couldn't read the card. A press is never dropped without a word.
 // - an App Raft hasn't reviewed (`app.reviewed: false`, RFC 076 §17; this
 //   client declares `unreviewed_app.v1`): Raft's dialog comes before every
 //   acting button. A prepared one's says so after prepare; an undo-window one
@@ -65,27 +85,18 @@ export type { LinkCardButton } from "./linkCardForm";
 type ExecuteAction = Extract<LinkCardButton["action"], { kind: "execute" }>;
 
 /**
- * What reading one link again gave: its fresh result (null: the author's link
- * now), or nothing usable. `unshown`: the message has no answer on screen yet,
- * so nothing was asked (its first read comes once it is in view).
- */
-export type LinkCardReread = { kind: "read"; result: AppLinkResult | null } | { kind: "superseded" } | { kind: "failed" } | { kind: "unshown" };
-
-/**
  * A mounted message as its buttons see it (useAppLinkPreviews): read one link
  * again with its ticket, or move the view's request count on as an execute is
- * sent. `key` is `<viewer>:<server>|<messageId>`.
+ * sent. `key` is `<viewer>:<server>|<messageId>`. A re-read is cancelled when
+ * the message unmounts, unless it brings its own `signal` (a press's, which
+ * outlives the message: it is cancelled with that alone).
  */
 export type LinkCardMessageView = {
   key: string;
   messageId: string;
-  reread(url: string): Promise<LinkCardReread>;
+  reread(url: string, signal?: AbortSignal): Promise<LinkCardReread>;
   beginExecute(): void;
 };
-
-const OPERATION_STATES = ["sent", "accepted", "done", "refused", "failed_not_sent", "unknown", "needs_reconciliation", "resolved_manually"] as const;
-export type LinkCardOperationState = typeof OPERATION_STATES[number];
-const TERMINAL: ReadonlySet<string> = new Set(["done", "refused", "failed_not_sent", "resolved_manually"]);
 
 /** A handle older than this (client clock) is read again before it is used; Raft signs them for at most 10 minutes. */
 export const LINK_CARD_HANDLE_FRESH_MS = 9 * 60_000;
@@ -112,102 +123,7 @@ export const LINK_CARD_REQUEST_SETTLE_MS = 30_000;
 /** After a request-id lookup failed, a remount (timeline scrolling) asks again only after this. In memory. */
 export const LINK_CARD_LOOKUP_COOLDOWN_MS = 60_000;
 
-// ---------------------------------------------------------------------------
-// Answers, read as this client needs them (unknown fields are ignored).
-
-const uuid = z.string().regex(UUID);
-const codePoints = (min: number, max: number) => z.string().refine((value) => {
-  const length = [...value].length;
-  return length >= min && length <= max;
-});
-/**
- * The description fields Raft's dialog shows (protocol §5.2), as plain text.
- * Raft already validated the whole description; the ids, `terms`, `target`
- * and the rest are dropped here and never drawn.
- */
-const descriptionSchema = z.object({
-  title: codePoints(1, 120),
-  body: codePoints(0, 500).optional(),
-  fine_print: codePoints(0, 500).optional(),
-  rows: z.array(z.object({ label: codePoints(1, 40), value: codePoints(1, 200) })).max(8).optional(),
-  confirm_label: codePoints(1, 40),
-  cancel_label: codePoints(1, 40),
-});
-export type LinkCardDescription = z.infer<typeof descriptionSchema>;
-const prepareAnswerSchema = z.union([
-  z.object({ prepared_action_id: uuid, prepared_digest: z.string().regex(/^[0-9a-f]{64}$/), description: descriptionSchema }),
-  z.object({ status: z.literal("refused") }),
-]);
-// The App's private result: present only when Raft's gates passed in this
-// status, or in this execute that the App's answer finished (`execute.toast.v1`).
-// An App result this client can't read is no App result: Raft's hint shows,
-// and the rest of the answer still counts (Kirby, #13978 review W2).
-const appResultSchema = z.object({ toast: linkCardToastSchema.optional() }).optional().catch(undefined);
-const executeAnswerSchema = z.union([
-  z.object({ operation_id: uuid, state: z.enum(OPERATION_STATES), app_result: appResultSchema }),
-  z.object({ state: z.literal("not_visible") }),
-]);
-const receiptSchema = z.object({
-  operation_id: uuid,
-  state: z.enum(OPERATION_STATES),
-  receipt_revision: z.number().int().min(0),
-  app_result: appResultSchema,
-});
-type Receipt = z.infer<typeof receiptSchema>;
-const statusAnswerSchema = z.union([receiptSchema, z.object({ operation_id: uuid, state: z.literal("not_visible") })]);
-const operationChangedSchema = z.object({ operation_id: uuid, receipt_revision: z.number().int().min(0) });
-
-const httpStatus = (error: unknown): number | undefined => {
-  const status = (error as { response?: { status?: unknown } } | null)?.response?.status;
-  return typeof status === "number" ? status : undefined;
-};
-const errorBody = (error: unknown): Record<string, unknown> => {
-  const data = (error as { response?: { data?: unknown } } | null)?.response?.data;
-  return data && typeof data === "object" ? data as Record<string, unknown> : {};
-};
-/** Seconds to wait from a 429: `retry_after`, else `Retry-After`; 1-3600. */
-function retryAfterSeconds(error: unknown): number {
-  const fromBody = Number(errorBody(error).retry_after);
-  const header = (error as { response?: { headers?: Record<string, unknown> } } | null)?.response?.headers?.["retry-after"];
-  const seconds = Number.isFinite(fromBody) && fromBody > 0 ? fromBody : Number(header);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.min(3600, Math.ceil(seconds)) : 1;
-}
-/**
- * Whether an execute's answer was lost, so the same request goes again: no
- * answer, a server failure, or LOCK_TIMEOUT ("try again with the same
- * request", protocol §5.1). On a repeat, RATE_LIMITED may be Raft's recovery
- * budget, so that one waits and goes again too. Anything else is an answer.
- */
-function answerLost(error: unknown, repeat: boolean): boolean {
-  const status = httpStatus(error);
-  if (status === undefined || status >= 500) return true;
-  const code = errorBody(error).code;
-  return status === 429 && (code === "LOCK_TIMEOUT" || (repeat && code === "RATE_LIMITED"));
-}
 const wait = (ms: number) => new Promise<void>((resolve) => { setClockTimeout(resolve, ms); });
-
-/**
- * The UI's language for the App calls behind prepare, execute and status: Raft
- * reads it from Accept-Language (protocol §5.0), and the browser's own may be
- * another. The `<html lang>` LocaleProvider sets.
- */
-function languageHeaders(): { headers: Record<string, string> } | undefined {
-  const lang = globalThis.document?.documentElement.lang;
-  return lang ? { headers: { "Accept-Language": lang } } : undefined;
-}
-
-/** hex(SHA-256(UTF-8(href))) (protocol §11); null where the browser has no WebCrypto. */
-export async function linkCardUrlSha256(url: string): Promise<string | null> {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) return null;
-  try {
-    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(url));
-    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  } catch {
-    return null;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Per-view state, shared by every chip of the view (a link written twice) and
 // kept while the hover card is closed.
@@ -262,6 +178,8 @@ const NO_VIEW_STATE: LinkCardViewState = Object.freeze({});
 
 export const linkCardViewKey = (view: LinkCardMessageView, url: string) => `${view.key}|${url}`;
 const viewerKeyOf = (messageKey: string) => messageKey.slice(0, messageKey.indexOf("|"));
+/** The Server of a viewer key (`<viewer>:<server>`), for a request sent outside the api client; null: the current one. */
+const serverIdOf = (viewerKey: string) => viewerKey.slice(viewerKey.lastIndexOf(":") + 1) || null;
 const viewState = (viewKey: string) => useLinkCardActionStore.getState().views[viewKey] ?? NO_VIEW_STATE;
 function setViewState(viewKey: string, next: LinkCardViewState | ((current: LinkCardViewState) => LinkCardViewState)) {
   useLinkCardActionStore.setState((store) => {
@@ -783,7 +701,7 @@ async function pressExecute(context: PressContext, result: CardResult, button: L
   // An old handle is read again first, then used (addendum 5 §3).
   if (card.readAt === undefined || currentTimeMs() - card.readAt > LINK_CARD_HANDLE_FRESH_MS) {
     setBusy(viewKey, "reading", action.action_id);
-    const read = await view.reread(result.url);
+    const read = await pressReread(view, result.url);
     const fresh = read.kind === "read" && read.result?.kind === "card" ? read.result : null;
     const again = fresh ? sameExecuteButton(fresh, action) : null;
     handle = fresh && again ? handleFor(fresh, action.action_id) : undefined;
@@ -854,7 +772,7 @@ export async function confirmLinkCardAction(viewKey: string, inputs: Record<stri
   // A form's SecretInput values, sealed first to the App's key, read again (RFC 086 §5.3); failed closed, nothing is sent.
   const sealed = secrets ? await sealLinkCardSecrets(context, { actionId, handle: confirm.handle, prepared: confirm.prepared, clientRequestId, sealTo: confirm.sealTo, values: secrets }) : undefined;
   if (sealed === null) { pressContexts.delete(viewKey); clearBusy(viewKey); return; }
-  await execute(context, actionId, confirm.handle, confirm.prepared, inputs, clientRequestId, sealed);
+  await execute(context, actionId, confirm.handle, confirm.prepared, inputs, { clientRequestId, ...(sealed ? { sealedInputs: sealed } : {}) });
 }
 
 /** Cancel, Esc, or the chip that asked went away: nothing is sent (a prepared record just expires). */
@@ -872,19 +790,35 @@ export function cancelLinkCardAction(viewKey: string) {
  * its own, so hovering it doesn't stretch the window. Raft shows one toast at
  * a time: if a newer one replaces it (or it is swiped away) while the window
  * runs, it comes back once, so Undo stays reachable (addendum 5 §3).
+ * Leaving the page or hiding it ends the window: execute goes at once, as a
+ * request that outlives the page; a page hidden already sends it with no
+ * window (its timer would be throttled or frozen there).
  */
 function hold(context: PressContext, actionId: string, handle: string, windowMs: number, label: string, inputs: Record<string, string> | null) {
-  const { viewKey, format } = context;
+  const { viewKey, url, format } = context;
+  if (globalThis.document?.visibilityState === "hidden") {
+    void execute(context, actionId, handle, null, inputs, { leaving: true });
+    return;
+  }
   setBusy(viewKey, "holding", actionId);
   const deadline = currentTimeMs() + windowMs;
   let settled = false;
   let shown = 0;
   let toastId = "";
+  // The URL's digest names the request's record; a send as the page leaves can't wait for it, so it is ready before.
+  let urlSha256: string | null | undefined;
+  void linkCardUrlSha256(url).then((hash) => { urlSha256 = hash; });
   const settle = () => {
     settled = true;
     clearClockTimeout(timer);
+    stopLeaving();
     holds.delete(viewKey);
     toast.dismiss(toastId);
+  };
+  const send = (leaving: boolean) => {
+    if (settled) return;
+    settle();
+    void execute(context, actionId, handle, null, inputs, { leaving, urlSha256 });
   };
   const undo = () => {
     if (settled) return;
@@ -905,11 +839,8 @@ function hold(context: PressContext, actionId: string, handle: string, windowMs:
       },
     });
   };
-  const timer = setClockTimeout(() => {
-    if (settled) return;
-    settle();
-    void execute(context, actionId, handle, null, inputs);
-  }, windowMs);
+  const timer = setClockTimeout(() => send(false), windowMs);
+  const stopLeaving = onPageLeaving(() => send(true));
   show();
   holds.set(viewKey, { undo });
 }
@@ -922,22 +853,46 @@ function hold(context: PressContext, actionId: string, handle: string, windowMs:
  * went through. The answer shows Raft's fixed hint for its state, or, when the
  * App's answer finished the operation, the App's toast if Raft relayed one
  * (`app_result`; never from Raft's records); the card is read again after it.
+ * `leaving` (the page goes away or is hidden during an undo window): the
+ * first send is a `keepalive` fetch, started before anything is awaited so it
+ * goes while the page still runs; the record is kept first with the URL's
+ * digest the window computed (`urlSha256`; in the rare case it isn't ready
+ * yet, it is kept just after the send: only a page gone before then leaves
+ * no record for a reload to recover by). A
+ * 401 on a page still shown goes once more through the api client
+ * (sendKeepalive); later sends after a lost answer go through the api client
+ * as ever, if the page is still there.
  */
-async function execute(context: PressContext, actionId: string, handle: string, prepared: { id: string; digest: string } | null, inputs: Record<string, string> | null, clientRequestId = globalThis.crypto.randomUUID(), sealedInputs?: string) {
+type ExecuteOptions = { clientRequestId?: string; sealedInputs?: string; leaving?: boolean; urlSha256?: string | null };
+async function execute(context: PressContext, actionId: string, handle: string, prepared: { id: string; digest: string } | null, inputs: Record<string, string> | null, options: ExecuteOptions = {}) {
   const { viewerKey, viewKey, view, url, format } = context;
-  const urlSha256 = await linkCardUrlSha256(url);
-  if (urlSha256) putRecord(viewerKey, { message_id: view.messageId, url_sha256: urlSha256, client_request_id: clientRequestId, at: currentTimeMs() });
+  const { clientRequestId = globalThis.crypto.randomUUID(), sealedInputs, leaving = false } = options;
+  const keepRecord = (urlSha256: string | null) => {
+    if (urlSha256) putRecord(viewerKey, { message_id: view.messageId, url_sha256: urlSha256, client_request_id: clientRequestId, at: currentTimeMs() });
+  };
+  // Nothing awaited before a leaving send: the digest is kept now if known, else after the send.
+  const late = leaving && options.urlSha256 === undefined;
+  if (!late) keepRecord(options.urlSha256 !== undefined ? options.urlSha256 : await linkCardUrlSha256(url));
   view.beginExecute();
   setBusy(viewKey, "executing", actionId);
   // A form's TextInput values and sealed SecretInput values (RFC 086 §5.4) ride only here, held in this request alone; a retry re-sends it from memory.
   const body = {
     client_request_id: clientRequestId, handle, ...(prepared ? { prepared_action_id: prepared.id, prepared_digest: prepared.digest } : {}), ...(inputs ? { inputs } : {}), ...(sealedInputs ? { sealed_inputs: sealedInputs } : {}),
   };
+  const throughApiClient = async (): Promise<unknown> => (await api.post("/link-cards/execute", body, languageHeaders())).data;
+  const send = (attempt: number): Promise<unknown> => (leaving && attempt === 0
+    ? sendKeepalive("POST", "/link-cards/execute", body, throughApiClient, serverIdOf(viewerKey), languageHeaders()?.headers)
+    : throughApiClient());
   let data: unknown;
   try {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        ({ data } = await api.post("/link-cards/execute", body, languageHeaders()));
+        const answered = send(attempt);
+        if (late && attempt === 0) {
+          answered.catch(() => {}); // Its failure is read below, once the record is kept.
+          keepRecord(await linkCardUrlSha256(url));
+        }
+        data = await answered;
         break;
       } catch (error) {
         const delay = LINK_CARD_EXECUTE_RETRY_MS[attempt];

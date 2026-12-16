@@ -33,7 +33,7 @@ export interface AgentChannelInfo {
   lastPostAt?: string | null;
   /**
    * The channel's announcement (an Artifact homed in it), null for none.
-   * Absent when `channel_announcement_v0` is off or the Server is older, and
+   * Absent when announcements are off (no Artifacts) or the Server is older, and
    * then nothing is shown.
    */
   announcement?: ChannelAnnouncement | null;
@@ -67,6 +67,9 @@ export interface AgentAgentInfo {
    * Computers (or an older Server); null when the agent has no Computer.
    */
   computer?: AgentComputerFacts | null;
+  /** `raft user info` only: the agent's public runtime and model ids, sent for an agent of the caller's own server; absent from older Servers. */
+  runtime?: string | null;
+  model?: string | null;
 }
 
 /** A Computer as an agent sees it: no id, hostname, OS, usage, paths or owner. */
@@ -451,17 +454,19 @@ function agoLabel(at: Date, now: number): string {
 /**
  * When a person or an agent last posted (thread replies included; system
  * messages and app events don't count). Nothing when the Server doesn't say:
- * an unknown time must not read as "no posts yet".
+ * an unknown time must not read as "no posts yet". `underUser`: the row stands
+ * under a person or an agent (`raft user info`), where "last post" alone would
+ * read as theirs, so it names the channel.
  */
-export function channelLastPost(channel: Pick<AgentChannelInfo, "lastPostAt">, now: number = Date.now()): string | undefined {
+export function channelLastPost(channel: Pick<AgentChannelInfo, "lastPostAt">, now: number = Date.now(), underUser: boolean = false): string | undefined {
   if (channel.lastPostAt === undefined) return undefined;
-  if (channel.lastPostAt === null) return "no posts yet";
+  if (channel.lastPostAt === null) return underUser ? "no posts in the channel yet" : "no posts yet";
   const at = new Date(channel.lastPostAt);
   if (Number.isNaN(at.getTime())) return undefined;
-  return `last post ${minuteStamp(at)} (${agoLabel(at, now)})`;
+  return `${underUser ? "channel's last post" : "last post"} ${minuteStamp(at)} (${agoLabel(at, now)})`;
 }
 
-function channelStatus(channel: AgentChannelInfo, now: number = Date.now()): string {
+function channelStatus(channel: AgentChannelInfo, now: number = Date.now(), underUser: boolean = false): string {
   const parts = [
     channelVisibility(channel),
     channel.joined ? "joined" : "not joined",
@@ -471,7 +476,7 @@ function channelStatus(channel: AgentChannelInfo, now: number = Date.now()): str
   if (channel.channelAdminBasis) parts.push(`admin via=${channel.channelAdminBasis}`);
   if (muted !== undefined) parts.push(muted ? "muted" : "not muted");
   if (typeof channel.archived === "boolean") parts.push(channel.archived ? "archived" : "not archived");
-  const lastPost = channelLastPost(channel, now);
+  const lastPost = channelLastPost(channel, now, underUser);
   if (lastPost) parts.push(lastPost);
   return parts.join(", ");
 }
@@ -711,13 +716,17 @@ export function formatAgentUserInfo(
     const computerDescription = computer.description?.trim();
     if (computerDescription) lines.push(`Computer description (written by whoever set it up; its usage rules apply to work you send there): ${indentAgentBodyContinuationLines(computerDescription)}`);
   }
+  if (user.kind === "agent") {
+    if (user.value.runtime) lines.push(`Runtime: ${user.value.runtime}`);
+    if (user.value.model) lines.push(`Model: ${user.value.model}`);
+  }
   lines.push("");
   lines.push("### Visible Channel Memberships");
   if (memberships.length === 0) {
     lines.push("(none found in inspected visible channels)");
   } else {
     for (const channel of memberships) {
-      lines.push(`${printedChannelRef(channel)} [${channelStatus(channel)}]`);
+      lines.push(`${printedChannelRef(channel)} [${channelStatus(channel, undefined, true)}]`);
     }
   }
   if (skippedChannels > 0) {
@@ -1095,8 +1104,8 @@ function framedAgentStatus(agent: { status?: unknown; activity?: unknown; activi
   return { label, texts: activity === status ? [] : framedText(detailLabel, agent.activityDetail) };
 }
 
-/** The status parts of a channel row (channelStatus), a role and a basis each one of its closed set or `?`. `archived`: the listing pages say it, the full overview does not. */
-function framedChannelStatus(channel: AgentChannelInfo, now: number, archived: boolean): string {
+/** The status parts of a channel row (channelStatus), a role and a basis each one of its closed set or `?`. `archived`: the listing pages say it, the full overview does not. `underUser`: as channelLastPost's. */
+function framedChannelStatus(channel: AgentChannelInfo, now: number, archived: boolean, underUser: boolean = false): string {
   const parts = [channelVisibility({ type: typeof channel.type === "string" ? channel.type : null }), channel.joined ? "joined" : "not joined"];
   const role = framedRole(channel.channelRole, FRAMED_CHANNEL_ROLES);
   const basis = framedRole(channel.channelAdminBasis, FRAMED_CHANNEL_ADMIN_BASES);
@@ -1106,7 +1115,7 @@ function framedChannelStatus(channel: AgentChannelInfo, now: number, archived: b
   if (muted !== undefined) parts.push(muted ? "muted" : "not muted");
   if (archived && typeof channel.archived === "boolean") parts.push(channel.archived ? "archived" : "not archived");
   const lastPostAt: unknown = channel.lastPostAt;
-  const lastPost = lastPostAt === null || typeof lastPostAt === "string" ? channelLastPost({ lastPostAt }, now) : undefined;
+  const lastPost = lastPostAt === null || typeof lastPostAt === "string" ? channelLastPost({ lastPostAt }, now, underUser) : undefined;
   if (lastPost) parts.push(lastPost);
   return parts.join(", ");
 }
@@ -1116,9 +1125,9 @@ function framedRow(line: string, texts: readonly AgentRowText[]): string[] {
   return [line, ...formatAgentRowTextsUnder(texts, "description")];
 }
 
-function framedChannelRow(lead: string, channel: AgentChannelInfo, now: number, archived: boolean, description: boolean = true): string[] {
+function framedChannelRow(lead: string, channel: AgentChannelInfo, now: number, archived: boolean, description: boolean = true, underUser: boolean = false): string[] {
   const named = framedChannel(channel);
-  return framedRow(`${lead}${named.label} [${framedChannelStatus(channel, now, archived)}]`, [
+  return framedRow(`${lead}${named.label} [${framedChannelStatus(channel, now, archived, underUser)}]`, [
     ...named.texts,
     ...(description ? framedText("description", channel.description) : []),
   ]);
@@ -1348,12 +1357,19 @@ function framedUserInfo(
     lines.push(...framedField("Computer name", computer.name));
     lines.push(...framedField("Computer description (written by whoever set it up; its usage rules apply to work you send there)", typeof computer.description === "string" ? computer.description.trim() : ""));
   }
+  if (user.kind === "agent") {
+    // Ids of the runtime and model: on the label's line when of the closed id type, else quoted under it.
+    for (const [label, value] of [["Runtime", user.value.runtime], ["Model", user.value.model]] as const) {
+      if (typeof value !== "string" || !value) continue;
+      lines.push(...(FRAMED_ID_RE.test(value) ? [`${label}: ${value}`] : framedField(label, value)));
+    }
+  }
   lines.push("");
   lines.push("### Visible Channel Memberships");
   if (framedList(memberships).length === 0) {
     lines.push("(none found in inspected visible channels)");
   } else {
-    for (const channel of memberships) lines.push(...framedChannelRow("", channel, Date.now(), true, false));
+    for (const channel of memberships) lines.push(...framedChannelRow("", channel, Date.now(), true, false, true));
   }
   if (skippedChannels > 0) {
     lines.push(`Skipped ${framedCount(skippedChannels)} visible channel roster checks because the server rejected them.`);

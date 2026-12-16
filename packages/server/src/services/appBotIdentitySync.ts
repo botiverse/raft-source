@@ -1,5 +1,5 @@
-import { APP_NAME_MAX_LENGTH, validateAgentName } from "@botiverse/raft-shared";
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { APP_NAME_MAX_LENGTH, foldAppName, handleConfusableKeys, validateAgentName } from "@botiverse/raft-shared";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import type { DatabaseExecutor } from "../db/index";
 import { agentHandleAliases, agents, appBotBindings, integrationAuditEvents, oauthClientInstalls, oauthClients, serverMembers, users } from "../db/schema";
@@ -37,12 +37,30 @@ import { handleKeyColumns, isAgentHandleConfusableInServer, isAssistantReservedA
 // did nothing, so the audit row and the agent.profile_updated event are the
 // visible act (RFC 084 §4).
 //
+// The display name lands on each Server too, so it passes a look-alike check
+// there (v1.63.0 security review, #proj-apps:#165): the App's owner chooses its
+// name, and the App-name rules (oauthService.assertAppNameAllowed) know
+// nothing of who is on the Servers it is installed on. Where the new name looks
+// like a member person's name or handle there, or another live agent's
+// (displayNameLookAlikeReason), the bot keeps its display name on that Server
+// and every later sync tries again, as for a kept handle.
+// The check runs only when the bot's name would change: a person who later
+// joins, or renames to match a bot already showing that name, is not checked.
+//
+// Each sync that changes or keeps something writes one audit row per bot on
+// its Server: `app.bot_handle_changed` / `app.bot_handle_kept` when the
+// handle moved or was refused (carrying the display name's change or keep
+// too), otherwise `app.bot_name_changed` / `app.bot_name_kept`. A refusal
+// (handle or name) is audited once per value it refused.
+//
 // A handle that moves leaves an agent_handle_aliases row for the old one, so
 // `@old` and `dm:@old` still reach the bot, and the old handle stays reserved
 // on that Server. Moving back to an old handle deletes its row.
 // ────────────────────────────────────────────────────────────────────────────
 
 export type AppBotHandleKeptReason = "reserved" | "assistant_reserved" | "agent" | "alias" | "person" | "confusable";
+/** Why a bot kept its display name on a Server: the new one looks like a member person's name or handle there, or another live agent's. */
+export type AppBotDisplayNameKeptReason = "person" | "agent";
 
 export interface AppBotIdentityChange {
   serverId: string;
@@ -56,6 +74,8 @@ export interface AppBotIdentityChange {
   displayName: string;
   /** Set when the handle should have moved and could not on this Server. */
   handleKept?: { wanted: string; reason: AppBotHandleKeptReason };
+  /** Set when the display name should have followed the App's name and could not on this Server. */
+  displayNameKept?: { wanted: string; reason: AppBotDisplayNameKeptReason };
 }
 
 export interface AppBotIdentitySyncResult {
@@ -119,6 +139,47 @@ async function handleTakenReason(
   return null;
 }
 
+/**
+ * How a display name reads, for the look-alike check: folded as App names are
+ * (foldAppName: case, accents, spacing and punctuation gone, look-alike letters
+ * mapped), then the confusable skeleton handles get (UTS #39, key A). Null for
+ * a name with no letter or digit, which resembles nobody's.
+ */
+export function displayNameLookAlikeKey(name: string | null | undefined): string | null {
+  if (!name) return null;
+  const folded = foldAppName(name);
+  return folded ? handleConfusableKeys(folded).a : null;
+}
+
+/**
+ * Why an App bot may not show `displayName` on this Server, or null when it
+ * may: it reads as the name or handle of a member person there, or of another
+ * live agent there (another App's bot included). Display names carry no
+ * stored keys, so the Server's names are read and compared here; a sync runs
+ * once per App rename, and renames are limited (oauthClientNameChangeLimits.ts).
+ */
+export async function displayNameLookAlikeReason(
+  executor: DatabaseExecutor,
+  input: { serverId: string; agentId: string; displayName: string },
+): Promise<AppBotDisplayNameKeptReason | null> {
+  const wanted = displayNameLookAlikeKey(input.displayName);
+  if (!wanted) return null;
+  const resembles = (row: { name: string | null; displayName: string | null }) =>
+    displayNameLookAlikeKey(row.name) === wanted || displayNameLookAlikeKey(row.displayName) === wanted;
+  const people = await executor
+    .select({ name: users.name, displayName: users.displayName })
+    .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .where(eq(serverMembers.serverId, input.serverId));
+  if (people.some(resembles)) return "person";
+  const others = await executor
+    .select({ name: agents.name, displayName: agents.displayName })
+    .from(agents)
+    .where(and(eq(agents.serverId, input.serverId), isNull(agents.deletedAt), ne(agents.id, input.agentId)));
+  if (others.some(resembles)) return "agent";
+  return null;
+}
+
 async function keptHandleAudited(executor: DatabaseExecutor, input: { clientId: string; agentId: string; wanted: string }): Promise<boolean> {
   const [row] = await executor
     .select({ id: integrationAuditEvents.id })
@@ -128,6 +189,20 @@ async function keptHandleAudited(executor: DatabaseExecutor, input: { clientId: 
       eq(integrationAuditEvents.eventType, "app.bot_handle_kept"),
       eq(integrationAuditEvents.targetId, input.agentId),
       sql`${integrationAuditEvents.metadata}->>'wantedHandle' = ${input.wanted}`,
+    ))
+    .limit(1);
+  return Boolean(row);
+}
+
+async function keptDisplayNameAudited(executor: DatabaseExecutor, input: { clientId: string; agentId: string; wanted: string }): Promise<boolean> {
+  const [row] = await executor
+    .select({ id: integrationAuditEvents.id })
+    .from(integrationAuditEvents)
+    .where(and(
+      eq(integrationAuditEvents.clientId, input.clientId),
+      inArray(integrationAuditEvents.eventType, ["app.bot_handle_changed", "app.bot_handle_kept", "app.bot_name_kept"]),
+      eq(integrationAuditEvents.targetId, input.agentId),
+      sql`${integrationAuditEvents.metadata}->>'wantedDisplayName' = ${input.wanted}`,
     ))
     .limit(1);
   return Boolean(row);
@@ -161,17 +236,28 @@ async function syncBotsOnServer(
       if (reason) handleKept = { wanted: wantedHandle, reason };
       else handle = wantedHandle;
     }
-    // A bot that keeps its handle shows the App's name all the same.
-    const displayName = handle === wantedHandle ? wantedDisplayName : appBotDisplayName(client.name, handle);
+    // A bot that keeps its handle shows the App's name all the same, where
+    // that name looks like no one else's on this Server.
+    const followedName = handle === wantedHandle ? wantedDisplayName : appBotDisplayName(client.name, handle);
+    let displayName = followedName;
+    let displayNameKept: AppBotIdentityChange["displayNameKept"];
+    if (followedName !== bot.displayName) {
+      const reason = await displayNameLookAlikeReason(executor, { serverId: bot.serverId, agentId: bot.agentId, displayName: followedName });
+      if (reason) {
+        displayNameKept = { wanted: followedName, reason };
+        displayName = bot.displayName ?? handle;
+      }
+    }
     const changedFields = [
       handle !== bot.handle ? "handle" : null,
       displayName !== bot.displayName ? "display_name" : null,
     ].filter((field): field is string => field !== null);
-    if (changedFields.length === 0 && !handleKept) continue;
-    // A kept handle is audited once per handle it was refused (a repeated
-    // delivery, or a rename and a key change queued together, try it again).
+    if (changedFields.length === 0 && !handleKept && !displayNameKept) continue;
+    // A kept handle or display name is audited once per value it was refused
+    // (a repeated delivery, or a rename and a key change queued together, try it again).
     const auditKept = handleKept ? !await keptHandleAudited(executor, { clientId: client.id, agentId: bot.agentId, wanted: handleKept.wanted }) : false;
-    if (changedFields.length > 0 || auditKept) writes = true;
+    const auditNameKept = displayNameKept ? !await keptDisplayNameAudited(executor, { clientId: client.id, agentId: bot.agentId, wanted: displayNameKept.wanted }) : false;
+    if (changedFields.length > 0 || auditKept || auditNameKept) writes = true;
 
     changes.push({
       serverId: bot.serverId,
@@ -183,6 +269,7 @@ async function syncBotsOnServer(
       previousDisplayName: bot.displayName,
       displayName,
       ...(handleKept ? { handleKept } : {}),
+      ...(displayNameKept ? { displayNameKept } : {}),
     });
     if (options.dryRun) continue;
 
@@ -231,12 +318,21 @@ async function syncBotsOnServer(
           setWhere: sql`NOT EXISTS (SELECT 1 FROM agents live WHERE live.id = ${agentHandleAliases.agentId} AND live.deleted_at IS NULL)`,
         });
     }
-    if (handle !== bot.handle || auditKept) {
+    // One row per bot and sync on its Server: the handle's when it moved or
+    // was refused (newly), else the display name's when it moved or was refused (newly).
+    const handleRow = handle !== bot.handle || auditKept;
+    const nameMoved = displayName !== bot.displayName;
+    if (handleRow || nameMoved || auditNameKept) {
+      const nameKeptNow = auditNameKept ? displayNameKept : undefined;
+      const eventType = handleRow
+        ? (handleKept ? "app.bot_handle_kept" : "app.bot_handle_changed")
+        : (nameKeptNow ? "app.bot_name_kept" : "app.bot_name_changed");
       await recordIntegrationAuditEvent({
         serverId: bot.serverId,
         clientId: client.id,
-        eventType: handleKept ? "app.bot_handle_kept" : "app.bot_handle_changed",
-        outcome: handleKept ? "failure" : "success",
+        eventType,
+        // A handle row's outcome is the handle's alone; a name kept with it is in displayNameReason.
+        outcome: (handleRow ? handleKept : nameKeptNow) ? "failure" : "success",
         source: "system",
         actor: { type: "system" },
         subject: { type: "app", id: client.id },
@@ -246,7 +342,10 @@ async function syncBotsOnServer(
           installationId: bot.installId,
           previousHandle: bot.handle,
           handle,
-          ...(handleKept ? { wantedHandle: handleKept.wanted, reason: handleKept.reason } : {}),
+          ...(handleRow && handleKept ? { wantedHandle: handleKept.wanted, reason: handleKept.reason } : {}),
+          previousDisplayName: bot.displayName,
+          displayName,
+          ...(nameKeptNow ? { wantedDisplayName: nameKeptNow.wanted, displayNameReason: nameKeptNow.reason } : {}),
         },
       }, executor);
     }
@@ -255,6 +354,11 @@ async function syncBotsOnServer(
     const kept = changes.filter((change) => change.handleKept);
     if (kept.length > 0) {
       console.warn(`[AppBot] handle kept client=${client.id} wanted=${wantedHandle} server=${kept[0]!.serverId} reasons=${kept.map((change) => change.handleKept!.reason).join(",")}`);
+    }
+    // Never the name itself: the audit row on the Server has it.
+    const nameKept = changes.filter((change) => change.displayNameKept);
+    if (nameKept.length > 0) {
+      console.warn(`[AppBot] display name kept client=${client.id} server=${nameKept[0]!.serverId} reasons=${nameKept.map((change) => change.displayNameKept!.reason).join(",")}`);
     }
   }
   return { changes, writes };

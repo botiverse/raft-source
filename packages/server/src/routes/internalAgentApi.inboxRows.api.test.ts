@@ -33,7 +33,6 @@ import {
 } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { agentProgressAtMs } from "../services/agentProgressMarks";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
@@ -51,7 +50,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-async function seed(label: string, opts: { flag?: boolean } = {}) {
+async function seed(label: string) {
   const suffix = randomUUID().slice(0, 8);
   const [owner] = await getDb().insert(users).values({
     email: `inbox-rows-${label}-${suffix}@slock.test`,
@@ -73,7 +72,6 @@ async function seed(label: string, opts: { flag?: boolean } = {}) {
   const hidden = await createChannel(server.id, `hidden-${suffix}`, undefined, "private");
   await addHuman(hidden.id, owner!.id);
   await addAgent(hidden.id, other.id);
-  if (opts.flag !== false) await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const key = async (agentId: string) => (await mintAgentCredential({ agentId, scopes: ["send", "read"], name: "inbox-rows", issuedVia: "computer", createdByUserId: null })).apiKey;
   return { owner: owner!, server, agent, other, general, second, hidden, apiKey: await key(agent.id), otherKey: await key(other.id) };
 }
@@ -458,8 +456,9 @@ test("a malformed body and more conversations than the cap are refused 400 befor
   assert.equal(atCap.status, 200, atCap.text);
 });
 
-test("inbox items off: 404 INBOX_ITEMS_DISABLED as inbox read answers; the view unavailable: 503 INBOX_UNAVAILABLE as the list answers", async ({ app }) => {
-  const off = await seed("off", { flag: false });
+test("inbox items off (no launch time): 404 INBOX_ITEMS_DISABLED as inbox read answers; the view unavailable: 503 INBOX_UNAVAILABLE as the list answers", async ({ app }) => {
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
+  const off = await seed("off");
   const msg = await createMessage(off.general.id, "user", off.owner.id, "hello");
   const queries = stubView([viewRow(off.agent.id, { targetId: off.general.id, serverId: off.server.id, channelName: off.general.name, latestSeq: msg.seq })]);
   const targets = [{ channelId: off.general.id, newestSeq: msg.seq }];
@@ -469,8 +468,7 @@ test("inbox items off: 404 INBOX_ITEMS_DISABLED as inbox read answers; the view 
   assert.equal(disabled.body.code, "INBOX_ITEMS_DISABLED");
   assert.equal(disabled.text, readDisabled.text);
   assert.deepEqual(queries, []);
-
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
   __testRisingWaveInbox.set({ getPool: () => null as never });
   const unavailable = await rowsOf(app.baseUrl, off.apiKey, targets);
   const listUnavailable = await check(app.baseUrl, off.apiKey);

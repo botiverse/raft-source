@@ -50,8 +50,9 @@ export function channelGetTargetTraceAttrs(
  * Activity list loads (multi-device sync spec §6, #proj-mobile:e65dc7a2): which list was
  * fetched and why, so whole-list reloads can be told apart from the single-row `?ids=`
  * refreshes that replace them. Values agreed with the web client (Scout); enum only.
- * `inplace_reconcile` is the mobile client's (#triage:#245, behind
- * `mobile_inbox_inplace_v0`): the read that reconciles rows it updated in place.
+ * `inplace_reconcile` is the mobile client's (#triage:#245; its flag
+ * `mobile_inbox_inplace_v0` is retired, always on): the read that reconciles
+ * rows it updated in place.
  */
 export const ACTIVITY_LIST_FETCH_REASONS = [
   "initial",

@@ -317,6 +317,10 @@ const CHANNEL_BORN_READ_PRODUCERS: readonly RequiresCausalActorProducer[] = [
   "agent.join_channel",
   "agent.server_role_changed",
   "agent.runtime_action_required",
+  // A migration's starter notice in the starter<->agent DM: born-read for the agent (causal actor), unread for the starter.
+  "agent.migration_completed_starter_notice",
+  "agent.migration_failed_starter_notice",
+  "agent.migration_canceled_starter_notice",
   "channel.agent_membership",
   "channel.agent_admin_role",
   "channel.human_membership",

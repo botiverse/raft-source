@@ -225,15 +225,16 @@ function plausibleResetIso(resetsAtSec: number | undefined, nowMs: number): stri
 }
 
 /**
- * `modelWindow` (#proj-runtime:#102): the per-model window the refusal names,
- * by its window type or its text (claudeQuotaHitModelWindow).
+ * `modelWindow` (#proj-runtime:#102, #proj-runtime:#161): structured per-model
+ * window from `rateLimitType` (`seven_day_<model>`), for display and `/usage`
+ * scope hints. Cross-model isolation is enforced unconditionally by ledger pool.
  */
 function quotaExhausted(
   resetsAt: string | undefined,
   rateLimitType: ProviderQuotaRateLimitType | undefined,
   hit: { rawRateLimitType?: string; text: string },
 ): ClaudeProviderLimit {
-  const modelWindow = claudeQuotaHitModelWindow({ rateLimitType: hit.rawRateLimitType, text: hit.text });
+  const modelWindow = claudeQuotaHitModelWindow({ rateLimitType: hit.rawRateLimitType });
   return { kind: "quota_exhausted", ...(resetsAt ? { resetsAt } : {}), ...(rateLimitType ? { rateLimitType } : {}), ...(modelWindow ? { modelWindow } : {}) };
 }
 

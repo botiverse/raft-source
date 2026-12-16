@@ -61,6 +61,7 @@ import type {
   SpawnFailureActivityDiagnostic,
   ToolStuckActivityDiagnostic,
   CredentialHoldActivityDiagnostic,
+  RaftCredentialHoldActivityDiagnostic,
 } from "@botiverse/raft-shared";
 
 /**
@@ -79,6 +80,8 @@ export interface PersistedActivityTypedCarriers {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: the held notice's typed reason, when the snapshot is an idle write showing it. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: the refused Raft credential, when the snapshot is an idle write stating it. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
   /** The session's reported live service tier (e.g. `default`, `priority`, `fast`). */
   serviceTier?: string;
   /** The session's reported live applied reasoning effort (e.g. `medium`, `high`). */

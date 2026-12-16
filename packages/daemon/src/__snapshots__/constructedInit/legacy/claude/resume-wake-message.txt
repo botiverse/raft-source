@@ -9,7 +9,7 @@ note: driver: supportsNativeStandingPrompt=true standingPromptRefreshesOnResume=
 ===================================================================
 --- standing-prompt.md
 +++ this-case
-@@ -233,0 +234,7 @@
+@@ -232,0 +233,7 @@
 +## Working through sub-agents
 +
 +Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

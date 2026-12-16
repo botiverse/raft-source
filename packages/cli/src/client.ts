@@ -22,6 +22,7 @@
 
 import type { Dispatcher } from "undici";
 import {
+  COLUMN_ZERO_CAPABILITY,
   FORWARDED_RESOLVE_CAPABILITY,
   RESOLVE_BODY_PAGES_CAPABILITY,
   guideAppCapabilities,
@@ -30,6 +31,7 @@ import {
   PLAN_UPGRADE_CARD_CAPABILITY,
   INBOX_ITEMS_CAPABILITY,
   REMINDER_APP_CLI_CAPABILITY,
+  MESSAGE_UI_CAPABILITY,
   RAFT_CLI_ENTRY_HEADER,
   RAFT_CLI_STABLE_ENTRY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
@@ -45,7 +47,7 @@ import type { AgentContext } from "./auth/env";
 import { agentCredentialRefusedError, apiFailureError, localProxyLifecycleError, readRateLimitedResponseError } from "./core/apiFailure";
 import { forgetCredentialRefusal, rememberCredentialRefusal, rememberedCredentialRefusal } from "./state/credentialRefusalMemory";
 import { isHttpRedirect, requestJsonOverHttp, type JsonTransportInit, type TransportResponse } from "./httpTransport";
-import { buildFetchDispatcher, describeFetchFailure, fetchWithDispatcher } from "./proxy";
+import { AttachmentObjectDownloadError, buildFetchDispatcher, describeFetchFailure, fetchWithDispatcher, networkFailureOf } from "./proxy";
 import { isAgentApiRequestSafeToRepeat, isPrimaryUnavailableAnswer } from "@botiverse/raft-shared/src/primaryUnavailable";
 import {
   PRIMARY_UNAVAILABLE_CONSUMING_READ_NEXT,
@@ -77,28 +79,26 @@ import { normalizeVersion, readCliVersion } from "./version";
  * writing (so the Server measures its read pages, and writes the texts it
  * composes itself, in it).
  *
- * Not declared yet: `column-zero@1` (COLUMN_ZERO_CAPABILITY in shared), the
- * claim that this CLI's printers never put someone else's text at the start
- * of a line, except the output of the program `raft integration exec` runs.
- * The Server already reads it: an external agent's guide says where a
- * `[Raft …]` notice counts only to a CLI that declares it (with the frames
- * writing), and `task convert` / `task claim --message-id` are refused in two
- * parts only to such a CLI. Declare it here only when no row of
- * src/columnZeroGuard.test.ts is marked `todo` and every guard behind the
- * claim holds: that file, src/quotedTextGuard.test.ts,
+ * `column-zero@1` (COLUMN_ZERO_CAPABILITY in shared) is the claim that this
+ * CLI's printers never put someone else's text at the start of a line, except
+ * the output of the program `raft integration exec` runs
+ * (childOutputPassthrough.ts; the guide and the standing prompt name it).
+ * The Server reads it: an external agent's guide says where a `[Raft …]`
+ * notice counts, and the exception, only to a CLI that declares both it and
+ * the frames writing, and the `task convert` / `task claim --message-id`
+ * refusals come in two parts (a sentence and a next step) only to a CLI that
+ * declares it. It stays declared only while no row of
+ * src/columnZeroGuard.test.ts is marked `todo` (that test fails otherwise,
+ * and client.test.ts pins the header) and every guard behind the claim
+ * holds: that file, src/quotedTextGuard.test.ts,
  * src/argumentLinesGuard.test.ts (an argument of the command line),
  * src/errorSentenceValues.structure.test.ts (a value inside an error) and
  * src/childOutputPassthrough.structure.test.ts (a child program's output) for
  * this package, packages/daemon/src/columnZeroGuard.test.ts for the printers
  * shared with the Computer, and for what the Server composes
  * packages/server/src/services/columnZeroGuard.test.ts and
- * columnZeroRefusalGuard.test.ts.
- * One row is open today: a failed answer's sentence is printed as it comes
- * (the daemon's Worker refusals hold two lines by design, so it cannot be
- * folded where it is read), and a value inside the daemon's sentence can start
- * a line. client.test.ts asserts the token is not
- * sent, and columnZeroGuard.test.ts fails if it is sent while a row is open
- * (or left out once none is).
+ * columnZeroRefusalGuard.test.ts. A change that opens a row takes the token
+ * out in the same change.
  */
 const CLI_CLIENT_CAPABILITIES = [
   MANUAL_CONTEXT_CAPABILITY,
@@ -107,8 +107,11 @@ const CLI_CLIENT_CAPABILITIES = [
   FORWARDED_RESOLVE_CAPABILITY,
   RESOLVE_BODY_PAGES_CAPABILITY,
   REMINDER_APP_CLI_CAPABILITY,
+  // #proj-chat:#74: this CLI has `raft message send --ui` and `raft ui guide`.
+  MESSAGE_UI_CAPABILITY,
   ...guideAppCapabilities(),
   ...messageFramesClientCapabilities(),
+  COLUMN_ZERO_CAPABILITY,
 ].join(",");
 
 /** What this CLI declares, for the guard that ties `column-zero@1` to its rows (columnZeroGuard.test.ts). */
@@ -839,8 +842,9 @@ export class ApiClient {
       try {
         objectResponse = await this.fetchWithTransportTrace(objectUrl, rewrittenPathname, init);
       } catch (cause) {
-        throw new Error(
+        throw new AttachmentObjectDownloadError(
           `Attachment object download failed (${describeFetchFailure(objectUrl, cause, Boolean(dispatcher))})`,
+          networkFailureOf(objectUrl, cause, Boolean(dispatcher)),
           { cause },
         );
       }

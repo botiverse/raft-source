@@ -23,12 +23,11 @@ import { ActivityFilterDropdown } from "./ActivityFilterDropdown";
  * chip and Mark all read: the chip's × tap area reaches 10px past its end
  * (raft-ui 0.73 FilterChip).
  */
-export function ActivityFilterRow({ sticky, activeFilter, onFilterChange, onClearFilter, toAnswerOn, toAnswerCount, filterTriggerRef, onMarkAllRead }: {
+export function ActivityFilterRow({ sticky, activeFilter, onFilterChange, onClearFilter, toAnswerCount, filterTriggerRef, onMarkAllRead }: {
   sticky: boolean;
   activeFilter: ActivityFilterChoice;
   onFilterChange: ComponentProps<typeof ActivityFilterDropdown>["onChange"];
   onClearFilter: () => void;
-  toAnswerOn: boolean;
   /** "To answer"'s count, shown on its chip when it is the filter. */
   toAnswerCount: number;
   filterTriggerRef: Ref<HTMLButtonElement>;
@@ -43,7 +42,7 @@ export function ActivityFilterRow({ sticky, activeFilter, onFilterChange, onClea
       className={`@container flex items-center justify-between gap-4 px-(--column-margin) ${sticky ? "sticky top-0 z-chrome" : ""}`}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <ActivityFilterDropdown activeFilter={activeFilter} onChange={onFilterChange} toAnswerOn={toAnswerOn} toAnswerCount={toAnswerCount} triggerRef={filterTriggerRef} />
+        <ActivityFilterDropdown activeFilter={activeFilter} onChange={onFilterChange} toAnswerCount={toAnswerCount} triggerRef={filterTriggerRef} />
         {activeFilter !== "all" && (
           <ActiveFilterChip
             choice={activeFilter}

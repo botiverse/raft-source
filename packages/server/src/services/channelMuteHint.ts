@@ -1,5 +1,5 @@
-// Channel mute hint (#wg-ax:#51, flag `channel_mute_hint_v0`): the Server
-// side. Decides which agents' delivery of a top-level channel message carries
+// Channel mute hint (#wg-ax:#51; always on, the `channel_mute_hint_v0` flag
+// is retired): the Server side. Decides which agents' delivery of a top-level channel message carries
 // the hint (shared channelMuteHint.ts: schedule, wording, wire shape), keeps
 // the count, and records what was shown and what the agent did after.
 //
@@ -13,9 +13,9 @@
 // The anchor when there is no row (never evaluated, or forgotten on a join,
 // leave or unmute: channelMuteHintState.ts): the first top-level delivery
 // evaluated for it (P = C - 1, so that delivery counts 1). Nothing is
-// backfilled; messages sent while the flag was off are not counted.
+// backfilled; messages sent before the hint shipped are not counted.
 //
-// Posts this path did not see (sent while the flag was off, or through a path
+// Posts this path did not see (sent before the hint shipped, or through a path
 // that does not reach broadcastAndDeliver) must not leave a false count: just
 // before a hint would be shown, the agent's own recent posts since its row was
 // last written are checked (agentsPostedInChannelSince); a post in the channel
@@ -23,7 +23,7 @@
 // again instead of showing it. This runs only where a hint would otherwise be
 // shown (about 5 + n/160 times per agent x channel), never per message.
 //
-// Statements per top-level message, flag on (each on a primary key or index;
+// Statements per top-level message (each on a primary key or index;
 // worst case and plans in the DB review note):
 //   1. upsert channel_last_posts by channel_id ... RETURNING the counter
 //   2. (agent sender) upsert its agent_channel_mute_hints row by PK
@@ -32,12 +32,9 @@
 //   5. (a hint would show, rare) one own-posts check for all due agents,
 //      then one reset upsert and one guarded update, each for all of them
 // A thread reply by an agent: one upsert reading the counter in the statement.
-// Flag off: the flag answer comes from the per-process cache
-// (featureFlagReadCache.ts), so a send adds no query at all.
 
 import { and, eq, sql } from "drizzle-orm";
 import {
-  CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY,
   channelMuteHintThresholdIndex,
   decideChannelMuteHint,
   type ChannelMuteHintDecision,
@@ -47,32 +44,12 @@ import { agentChannelMuteHints, channelLastPosts } from "../db/schema";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { agentIdHashAttrs, serverIdHashAttrs, traceIdentityHash } from "../tracing/traceIdentity";
-import { cachedServerFlagAnswers } from "./featureFlagReadCache";
-import { evaluateFeatureFlag } from "./featureFlagService";
 
 /** Channel types a hint is for: regular channels (public and private). Not DMs, threads, tasks or joint channels. */
 export const CHANNEL_MUTE_HINT_CHANNEL_TYPES: ReadonlySet<string> = new Set(["channel", "private"]);
 
 /** How many of the agent's own latest posts the pre-show check looks at. More than this since its row was written: the count starts again. */
 export const CHANNEL_MUTE_HINT_OWN_POST_LOOK = 500;
-
-/**
- * Whether the flag is on for this server, through the per-process flag cache
- * (one query per server per TTL, none per send). An evaluation failure reads
- * as off and is not cached.
- */
-export async function channelMuteHintEnabled(serverId: string | null | undefined): Promise<boolean> {
-  if (!serverId) return false;
-  try {
-    const [enabled] = await cachedServerFlagAnswers([serverId], CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, async () => [
-      (await evaluateFeatureFlag({ key: CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, serverId })).enabled === true,
-    ]);
-    return enabled === true;
-  } catch (err) {
-    console.error("[ChannelMuteHint] flag evaluation failed; reading it as off", serializeErrorForLog(err));
-    return false;
-  }
-}
 
 /** Whether a stored message counts as a top-level message for the hint: a chat message from a person or an agent. */
 export function countsForChannelMuteHint(message: { senderType: string; messageType?: string | null }): boolean {

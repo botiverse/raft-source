@@ -238,7 +238,6 @@ export function AgentAccessCase({ caseId, primeShell }: { caseId: string; primeS
           <MarketplaceInstallConfirm
             listing={listing}
             serverName="Acme Studio"
-            promptTextConsent={false}
             saving={false}
             errorBanner={null}
             installWithBot

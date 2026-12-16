@@ -25,8 +25,8 @@ import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItems, readAgentAppItemPage } fr
 import { mintAgentCredential } from "../../services/agentCredentialService";
 import { recordAgentCliInboxItems } from "../../services/agentCliInboxItems";
 import { createAgent } from "../../services/agentService";
-import { addAgent, getOrCreateThreadForChannel, removeAgent } from "../../services/channelService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../../services/featureFlagService";
+import { addAgent, addHuman, getOrCreateThreadForChannel, removeAgent } from "../../services/channelService";
+import { createFeatureFlag } from "../../services/featureFlagService";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../../services/inboxItemsLaunch";
 import { createMessage } from "../../services/messageService";
 import { consumeThirdPartyAgentEvents } from "../../services/oauthService";
@@ -56,8 +56,8 @@ type TestApp = { baseUrl: string; app: { get(key: string): unknown } };
 
 /**
  * A server with a person (tygg) and two agents (the author and another) in
- * one channel, and a message the author sent. `notices` / `items`: the two
- * flags (both on unless false). Pushes through the test app's orchestrator
+ * one channel, and a message the author sent. `notices`: the flag (on unless
+ * false); `items: false` unsets the inbox items launch time. Pushes through the test app's orchestrator
  * land in `delivered`.
  */
 async function seedWorld(seed: ReturnType<typeof createSeed>, app: TestApp, opts: { notices?: boolean; items?: boolean; visibility?: "channel" | "private" } = {}) {
@@ -71,7 +71,7 @@ async function seedWorld(seed: ReturnType<typeof createSeed>, app: TestApp, opts
   await addAgent(channel.id, other.id);
   // The author's CLI lists app inbox items, so its notices on one message share one wake (#proj-apps:#88).
   await recordAgentCliInboxItems(author.id, null, true);
-  if (opts.items !== false) await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  if (opts.items === false) vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   if (opts.notices !== false) await createFeatureFlag({ key: AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const key = async (agentId: string) => (await mintAgentCredential({ agentId, scopes: ["read", "send", "reactions"], name: `rn-${suffix}`, issuedVia: "computer", createdByUserId: null })).apiKey;
   const message = await createMessage(channel.id, "agent", author.id, TEXT);
@@ -167,7 +167,7 @@ test("a person's reaction to an agent's message: one notice for the author, abou
   assert.deepEqual(row!.related, { target: `#${w.channel.name}` });
 });
 
-test("who is told: not the author for its own reaction, nobody for a person's message, another agent's reaction like a person's", async ({ app, seed }) => {
+test("who is told: not the author for its own reaction, nobody for a person's message, another agent's reaction is inbox-only (no wake) and does not block a later person's wake", async ({ app, seed }) => {
   const w = await seedWorld(seed, app);
   // The author reacts to its own message.
   await w.agent(w.keys.author, "POST", w.message.id, "👍");
@@ -186,12 +186,27 @@ test("who is told: not the author for its own reaction, nobody for a person's me
   assert.deepEqual(await notices(w), []);
   assert.equal(w.delivered.length, 0);
 
-  // Another agent's reaction wakes the author as a person's does.
+  // Another agent's reaction lands on the inbox row without waking the author.
   await w.agent(w.keys.other, "POST", w.message.id, "👀");
-  const [event] = await notices(w);
-  assert.equal(event!.summary, `${w.other.name} reacted 👀 to your message in #${w.channel.name}: "Deploy plan for v1.21.63 is ready for…"`);
-  assert.deepEqual((event!.payload.app_event as ReactionAgentAppEvent).reactor, { id: w.other.id, kind: "agent", name: w.other.name });
-  assert.deepEqual(w.delivered.map((delivery) => delivery.agentId), [w.author.id]);
+  const [agentEvent] = await notices(w);
+  assert.equal(agentEvent!.summary, `${w.other.name} reacted 👀 to your message in #${w.channel.name}: "Deploy plan for v1.21.63 is ready for…"`);
+  assert.deepEqual((agentEvent!.payload.app_event as ReactionAgentAppEvent).reactor, { id: w.other.id, kind: "agent", name: w.other.name });
+  assert.equal(agentEvent!.delivery, "inbox");
+  assert.equal(agentEvent!.status, "queued");
+  assert.ok(agentEvent!.wakeCoalescedAt instanceof Date, "inbox-only: never pushed or redelivered");
+  assert.equal(w.delivered.length, 0, "an agent's reaction does not wake the author");
+  const [agentRow] = await rows(w);
+  assert.equal(agentRow!.target, reactionNoticeInboxTarget(w.message.id));
+  assert.equal(agentRow!.unread, 1);
+
+  // A person reacting afterwards still wakes the author despite the unread agent reaction.
+  await w.person("POST", w.message.id, "✅");
+  const [, personEvent] = await notices(w);
+  assert.equal(personEvent!.delivery, "wake");
+  assert.equal(personEvent!.status, "delivering");
+  assert.equal(personEvent!.wakeCoalescedAt, null);
+  assert.deepEqual(w.delivered.map((delivery) => [delivery.agentId, appEventOf(delivery.message)?.emoji]), [[w.author.id, "✅"]]);
+  assert.equal((await rows(w))[0]!.unread, 2);
 });
 
 test("a second reaction while the row is unread joins it without a second wake; a reaction to another message is another row", async ({ app, seed }) => {
@@ -201,8 +216,11 @@ test("a second reaction while the row is unread joins it without a second wake; 
   await w.person("POST", w.message.id, "👍");
 
   const [first, second, third] = await notices(w);
+  assert.equal(first!.delivery, "wake");
   assert.equal(first!.status, "delivering");
   assert.equal(first!.wakeCoalescedAt, null);
+  assert.equal(second!.delivery, "inbox");
+  assert.equal(third!.delivery, "wake");
   for (const merged of [second!, third!]) {
     assert.equal(merged.status, "queued", "not pushed, and not consumed either");
     assert.ok(merged.wakeCoalescedAt instanceof Date);
@@ -287,10 +305,23 @@ test("the same reaction added again within 10 minutes adds no notice; one taken 
   assert.deepEqual(await rows(w), []);
   assert.equal(w.delivered.length, 1);
 
+  // Toggling an agent's reaction within 10 minutes keeps it inbox-only and never wakes.
+  await w.agent(w.keys.other, "POST", w.message.id, "👀");
+  await w.agent(w.keys.other, "DELETE", w.message.id, "👀");
+  assert.deepEqual(await rows(w), []);
+  await w.agent(w.keys.other, "POST", w.message.id, "👀");
+  const toggledAgent = (await notices(w)).filter((event) => (event.payload.app_event as ReactionAgentAppEvent).emoji === "👀");
+  assert.equal(toggledAgent.length, 1, "no second notice for an agent's toggled reaction");
+  assert.equal(toggledAgent[0]!.delivery, "inbox");
+  assert.equal(toggledAgent[0]!.status, "queued");
+  assert.ok(toggledAgent[0]!.wakeCoalescedAt instanceof Date);
+  assert.equal(w.delivered.length, 1, "still only the original person wake");
+  assert.equal((await rows(w))[0]!.unread, 1);
+
   // Another emoji, or another reactor, is another reaction.
   await w.person("POST", w.message.id, "👍");
   await w.agent(w.keys.other, "POST", w.message.id, "✅");
-  assert.equal((await notices(w)).length, 3);
+  assert.equal((await notices(w)).length, 4);
 
   // After the window, adding it again is told again.
   const old = new Date(Date.now() - REACTION_NOTICE_READD_WINDOW_MS - 60_000);
@@ -298,11 +329,11 @@ test("the same reaction added again within 10 minutes adds no notice; one taken 
   await w.person("DELETE", w.message.id, "✅");
   await w.person("POST", w.message.id, "✅");
   const later = await notices(w);
-  assert.equal(later.length, 4);
+  assert.equal(later.length, 5);
   assert.equal(later.filter((event) => (event.payload.app_event as ReactionAgentAppEvent).emoji === "✅" && (event.payload.app_event as ReactionAgentAppEvent).reactor.id === w.owner.id).length, 2);
 });
 
-test("a notice taken back before it was pushed hands the row's wake to the next unread one", async ({ app, seed }) => {
+test("a notice taken back before it was pushed hands the row's wake to the next unread person notice, never to an agent's inbox-only notice", async ({ app, seed }) => {
   const w = await seedWorld(seed, app);
   // The first push fails: the notice stays queued, never pushed.
   let fail = true;
@@ -312,20 +343,56 @@ test("a notice taken back before it was pushed hands the row's wake to the next 
     return deliver(agentId, message);
   };
   await w.person("POST", w.message.id, "✅");
-  await w.agent(w.keys.other, "POST", w.message.id, "👍");
-  const [first, merged] = await notices(w);
+  await w.agent(w.keys.other, "POST", w.message.id, "👀");
+  const [first, agentOnly] = await notices(w);
   assert.equal(first!.status, "queued");
   assert.equal(first!.wakeCoalescedAt, null);
-  assert.ok(merged!.wakeCoalescedAt instanceof Date);
+  assert.equal(agentOnly!.delivery, "inbox");
+  assert.ok(agentOnly!.wakeCoalescedAt instanceof Date);
   assert.equal(w.delivered.length, 0);
 
+  // Removing the unpushed person notice must NOT promote the agent's inbox-only notice to a wake.
   fail = false;
   await w.person("DELETE", w.message.id, "✅");
-  const [taken, woken] = await notices(w);
-  assert.equal(taken!.status, "expired");
-  assert.equal(woken!.status, "delivering", "the row's remaining notice wakes the author");
-  assert.equal(woken!.wakeCoalescedAt, null);
+  const [takenFirst, stillQuiet] = await notices(w);
+  assert.equal(takenFirst!.status, "expired");
+  assert.equal(stillQuiet!.status, "queued");
+  assert.equal(stillQuiet!.delivery, "inbox");
+  assert.ok(stillQuiet!.wakeCoalescedAt instanceof Date);
+  assert.equal(w.delivered.length, 0, "an agent's inbox-only notice never inherits the row's wake");
+  assert.equal((await rows(w))[0]!.unread, 1);
+
+  // With two person notices on a fresh message, removing the unpushed first hands the wake to the second.
+  const next = await createMessage(w.channel.id, "agent", w.author.id, "second message");
+  fail = true;
+  await w.person("POST", next.id, "✅");
+  await w.person("POST", next.id, "👍");
+  fail = false;
+  await w.person("DELETE", next.id, "✅");
+  const nextNotices = (await notices(w)).filter((event) => event.objectRef === reactionNoticeObjectRef(next.id));
+  assert.equal(nextNotices[0]!.status, "expired");
+  assert.equal(nextNotices[1]!.status, "delivering", "the remaining person notice wakes the author");
+  assert.equal(nextNotices[1]!.wakeCoalescedAt, null);
   assert.deepEqual(w.delivered.map((delivery) => appEventOf(delivery.message)?.emoji), ["👍"]);
+});
+
+test("an agent's reaction to an author whose CLI cannot list app inbox items is dropped without waking; a person's reaction still wakes", async ({ app, seed }) => {
+  const w = await seedWorld(seed, app);
+  await recordAgentCliInboxItems(w.author.id, null, false);
+
+  await w.agent(w.keys.other, "POST", w.message.id, "👀");
+  assert.deepEqual(await notices(w), [], "dropped rather than queued invisibly or waking");
+  assert.deepEqual(await rows(w), []);
+  assert.equal(w.delivered.length, 0);
+  // The reaction itself still committed.
+  assert.equal((await getDb().select().from(messageReactions).where(eq(messageReactions.messageId, w.message.id))).length, 1);
+
+  // A person's reaction still wakes as today.
+  await w.person("POST", w.message.id, "✅");
+  const [personEvent] = await notices(w);
+  assert.equal(personEvent!.delivery, "wake");
+  assert.equal(personEvent!.status, "delivering");
+  assert.equal(w.delivered.length, 1);
 });
 
 test("off: without agent_reaction_notices_v0, or without inbox items, a reaction queues nothing", async ({ app, seed }) => {
@@ -339,18 +406,11 @@ test("off: without agent_reaction_notices_v0, or without inbox items, a reaction
   assert.equal((await getDb().select().from(messageReactions).where(eq(messageReactions.messageId, noFlag.message.id))).length, 1);
 });
 
-test("off: the reaction flag alone does nothing where inbox items are off (no flag, or no launch time)", async ({ app, seed }) => {
+test("off: the reaction flag alone does nothing where inbox items are off (no launch time)", async ({ app, seed }) => {
   const noItems = await seedWorld(seed, app, { items: false });
   await noItems.person("POST", noItems.message.id, "✅");
   assert.deepEqual(await notices(noItems), []);
   assert.equal(noItems.delivered.length, 0);
-});
-
-test("off: both flags on but no launch time is inbox items off, so nothing is queued", async ({ app, seed }) => {
-  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
-  const w = await seedWorld(seed, app);
-  await w.person("POST", w.message.id, "✅");
-  assert.deepEqual(await notices(w), []);
 });
 
 test("a thread reply: the notice is about the thread, and a reply about it goes there", async ({ app, seed }) => {
@@ -377,23 +437,37 @@ test("a Joint Channel: the author is told through its own server's copy, whichev
   const [hostCopy, guestCopy] = joint.projections as [typeof joint.projections[number], typeof joint.projections[number]];
   await addAgent(hostCopy.id, w.author.id);
   await addAgent(guestCopy.id, guestAgent.id);
+  await addHuman(guestCopy.id, guestOwner.id);
   const guestKey = (await mintAgentCredential({ agentId: guestAgent.id, scopes: ["read", "send", "reactions"], name: "rn-guest", issuedVia: "computer", createdByUserId: null })).apiKey;
+  const guestToken = await tokenForHuman(guestOwner.email);
   // Stored once, in the joint's own storage, outside both servers.
   const message = await createMessage(joint.canonical.id, "agent", w.author.id, TEXT);
 
   await w.agent(guestKey, "POST", message.id, "🚀");
   const [event] = await notices(w);
   assert.equal(event!.serverId, w.server.id);
+  assert.equal(event!.delivery, "inbox");
+  assert.equal(event!.status, "queued");
   assert.equal(event!.relatedChannelId, hostCopy.id, "the author's own server's copy, never the storage channel");
   assert.equal(event!.summary, `${guestAgent.name} reacted 🚀 to your message in #${hostCopy.name}: "Deploy plan for v1.21.63 is ready for…"`);
   const notice = event!.payload.app_event as ReactionAgentAppEvent;
   assert.deepEqual([notice.message.channelId, notice.message.conversation, notice.message.replyTarget], [hostCopy.id, `#${hostCopy.name}`, `#${hostCopy.name}:${message.id.slice(0, 8)}`]);
   assert.deepEqual((await rows(w)).map((row) => [row.target, row.related]), [[reactionNoticeInboxTarget(message.id), { target: `#${hostCopy.name}` }]]);
-  assert.equal(w.delivered.length, 1);
+  assert.equal(w.delivered.length, 0, "an agent's reaction on a Joint Channel stays inbox-only");
 
   // Removed from the other server: taken back all the same.
   await w.agent(guestKey, "DELETE", message.id, "🚀");
   assert.deepEqual(await rows(w), []);
+
+  // A person on the other server reacting on the Joint Channel still wakes the author through its own server's copy.
+  const guestPersonRes = await fetch(`${app.baseUrl}/api/messages/${message.id}/reactions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${guestToken}`, "X-Server-Id": guestServer.id, "Content-Type": "application/json" },
+    body: JSON.stringify({ emoji: "✅" }),
+  });
+  assert.equal(guestPersonRes.status, 200, await guestPersonRes.clone().text());
+  assert.equal(w.delivered.length, 1);
+  assert.deepEqual((await rows(w)).map((row) => [row.target, row.related]), [[reactionNoticeInboxTarget(message.id), { target: `#${hostCopy.name}` }]]);
 });
 
 const prepareOutbox = () => ({ noticeOutbox: appNoticeOutbox(reactionNoticesApp, undefined) });

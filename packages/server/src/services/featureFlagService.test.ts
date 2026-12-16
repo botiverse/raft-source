@@ -7,7 +7,7 @@ import argon2 from "argon2";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { and, eq, sql } from "drizzle-orm";
-import { DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY, DESKTOP_SERVER_VIEWS_LAB_KEY, FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS, MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY, DESKTOP_SERVER_VIEWS_LAB_KEY, FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { openTestApp } from "../test/integration/app";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -505,54 +505,6 @@ test("feature flags: the DM reply placement prompt is default-off, server-scoped
   assert.equal(mapped.randomization_unit, "'server'");
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
   assert.match(migration, /^SET LOCAL lock_timeout = '2s';$/m);
-});
-
-test("feature flags: computers rack overview is default-off without allow rules", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0440_computers_rack_overview_flag.sql"),
-    "utf8",
-  );
-
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'computers_rack_overview_v0'");
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "the rack overview must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'server'");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
-});
-
-test("feature flags: inbox read in place (#244 step 3a) is default-off, server-scoped and without rules", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0678_inbox_read_inplace_flag.sql"),
-    "utf8",
-  );
-
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'inbox_read_inplace_v1'");
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "inbox read in place must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'server'");
-  assert.equal(mapped.pre_auth_evaluable, "false");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
-});
-
-test("feature flags: mobile inbox in place (#245) is default-off, user-scoped and without rules", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0679_mobile_inbox_inplace_flag.sql"),
-    "utf8",
-  );
-
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'mobile_inbox_inplace_v0'");
-  assert.equal(mapped.key, `'${MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY}'`);
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "mobile inbox in place must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'user'", "evaluated per user, so FFA can open it for internal users only");
-  assert.equal(mapped.pre_auth_evaluable, "false");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
 });
 
 test("feature flags: desktop server views (#proj-desktop:#56) has no migration, reads off while its row is absent and stays off under staging default-on", async () => {

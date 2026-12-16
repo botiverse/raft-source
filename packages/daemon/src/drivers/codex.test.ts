@@ -213,6 +213,8 @@ rl.on("line", (line) => {
             supportedReasoningEfforts: [
               { reasoningEffort: "low", description: "quick" },
               { reasoningEffort: "medium", description: "balanced" },
+              // #oar-raft:#117: a level Raft has no copy for, with Codex's description to scrub and bound.
+              { reasoningEffort: "turbo", description: "Fast,\\n see /Users/alice/codex.md" },
             ],
             defaultReasoningEffort: "medium",
             additionalSpeedTiers: ["fast"],
@@ -346,7 +348,13 @@ test("detectCodexModelsFromAppServer reads auth-filtered model/list metadata", a
         id: "gpt-5.5",
         label: "GPT-5.5",
         verified: "launchable",
-        supportedReasoningEfforts: ["low", "medium"],
+        supportedReasoningEfforts: ["low", "medium", "turbo"],
+        // Codex's own description per level (no names), on one line and scrubbed.
+        reasoningEffortDetails: [
+          { id: "low", description: "quick" },
+          { id: "medium", description: "balanced" },
+          { id: "turbo", description: "Fast, see [REDACTED_PATH]" },
+        ],
         defaultReasoningEffort: "medium",
         serviceTiers: ["fast"],
       }, {
@@ -367,6 +375,7 @@ test("detectCodexModelsFromAppServer reads auth-filtered model/list metadata", a
         label: "GPT Stale Default",
         verified: "launchable",
         supportedReasoningEfforts: ["low"],
+        reasoningEffortDetails: [{ id: "low", description: "quick" }],
       }, {
         id: "gpt-6.2-astra",
         label: "GPT-6.2-Astra",

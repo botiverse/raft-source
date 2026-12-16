@@ -7,4 +7,7 @@
  * Must start with a letter; rest can be letters, digits, underscore, hyphen.
  * Disallows: pure numbers, leading digits, spaces, @, #, and other special characters.
  */
+export const NAME_MIN_LENGTH = 1;
+export const NAME_MAX_LENGTH = 32;
+
 export const NAME_REGEX = /^[\p{L}][\p{L}\p{N}_-]*$/u;

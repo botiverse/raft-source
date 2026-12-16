@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 
-import type { ExternalAttachmentAuthority } from "./externalAttachmentProviderAdapter";
+import {
+  type ExternalAttachmentAuthority,
+  INBOUND_ATTACHMENT_MIN_ATTEMPTS,
+  INBOUND_ATTACHMENT_RETRY_WINDOW_MS,
+} from "./externalAttachmentProviderAdapter";
 import {
   createSlackInboundAttachmentAdapter,
+  SlackInboundAttachmentError,
   type SlackInboundAttachmentTransport,
 } from "./slackInboundAttachmentAdapter";
 
@@ -144,4 +149,28 @@ test("Slack file stream enforces declared and plan byte ceilings", async () => {
       // consume
     }
   }, (error: unknown) => oversized.classifyFailure(error).reason === "provider_file_stream_exceeded_bound");
+});
+
+test("a Slack file that keeps failing retryably ends after its tries and the retry window, so its message lands", () => {
+  // #botiverse-raft-IM-bridge:#92: a file Slack keeps answering with an unlisted error, a 5xx or a timeout used to be
+  // retried forever, holding every later message of its conversation behind it.
+  const adapter = createSlackInboundAttachmentAdapter(transport());
+  const created = new Date("2026-12-13T00:00:00.000Z");
+  const at = (ms: number, attempts = INBOUND_ATTACHMENT_MIN_ATTEMPTS) =>
+    ({ jobCreatedAt: created, firstAttemptAt: created, attempts, now: new Date(created.getTime() + ms) });
+  const unavailable = new SlackInboundAttachmentError({ class: "transient", reason: "provider_file_metadata_unavailable",
+    retryAfterMs: null, scope: "asset_global" });
+  const notFound = new SlackInboundAttachmentError({ class: "deterministic", reason: "provider_file_not_found",
+    retryAfterMs: null, scope: "asset_global" });
+  const exhausted = { class: "deterministic", reason: "provider_attachment_retry_exhausted", retryAfterMs: null, scope: "occurrence_local" };
+  // Within the window it is retried, with or without its context.
+  assert.deepEqual(adapter.classifyFailure(unavailable, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS - 1)), unavailable.failure);
+  assert.deepEqual(adapter.classifyFailure(unavailable), unavailable.failure);
+  // Past the window, but a file always gets its tries.
+  assert.deepEqual(adapter.classifyFailure(unavailable, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS, INBOUND_ATTACHMENT_MIN_ATTEMPTS - 1)),
+    unavailable.failure);
+  assert.deepEqual(adapter.classifyFailure(unavailable, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
+  assert.deepEqual(adapter.classifyFailure(new Error("socket hang up"), at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), exhausted);
+  // A final refusal keeps its own reason.
+  assert.deepEqual(adapter.classifyFailure(notFound, at(INBOUND_ATTACHMENT_RETRY_WINDOW_MS)), notFound.failure);
 });

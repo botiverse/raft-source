@@ -78,11 +78,39 @@ export function artifactHostOpenHash(address: string): string | null {
 }
 
 /**
+ * A person/agent profile address in this app: `/s/<slug>/agent/<id>` or
+ * `/s/<slug>/human/<id>`, with no query, hash, or dot segments.
+ */
+const PERSON_ADDRESS = /^\/s\/(?!\.\.?(?:\/|$))[^/?#]+\/(?:agent|human)\/(?!\.\.?$)[^/?#]+$/;
+
+/**
+ * `#host=open&to=<encodeURIComponent(address)>`: the App opens an agent/human
+ * profile card natively over the page, which stays as it is (`hostOpen=person`;
+ * #proj-workspace:#523 / #524). Only ever a profile's address; null for
+ * anything else, which is never sent.
+ */
+export function artifactHostOpenPersonHash(address: string): string | null {
+  if (!PERSON_ADDRESS.test(address)) return null;
+  return `#host=open&to=${encodeURIComponent(address)}`;
+}
+
+/**
  * Asks the App to open a message's address over the page (artifactHostOpenHash), as `requestArtifactHostAction`
  * asks: false, having asked nothing, for anything that isn't a message's address.
  */
 export function requestArtifactHostOpen(address: string): boolean {
   const hash = artifactHostOpenHash(address);
+  if (hash === null) return false;
+  setHostHash(hash);
+  return true;
+}
+
+/**
+ * Asks the App to open an agent/human profile card over the page (artifactHostOpenPersonHash):
+ * false, having asked nothing, for anything that isn't `/s/<slug>/(agent|human)/<id>`.
+ */
+export function requestArtifactHostOpenPerson(address: string): boolean {
+  const hash = artifactHostOpenPersonHash(address);
   if (hash === null) return false;
   setHostHash(hash);
   return true;
@@ -101,8 +129,8 @@ export function requestArtifactHostClose(): void {
 /** Whether the App declared items of its own for the Artifact page's ⋯ (artifactHostMenu's ArtifactHostMenuItems draws any). */
 export function artifactHostMenuShown(): boolean {
   if (isChromeless()) return false;
-  // `copy-link`, `share-link` and `open-in-browser` (#proj-mobile:#364) have their own controls (useCopyArtifactLink,
-  // ArtifactShareMenu, ArtifactHostOpenInBrowserButton), so ⋯ shows `desktop-mode` and/or `float-window`.
+  // `copy-link`, `share-link`, `open-in-browser` (#proj-mobile:#364) and `row-expand` (#proj-mobile:#636) have their
+  // own controls (useCopyArtifactLink, ArtifactShareMenu, ArtifactHostRowExpand), so ⋯ shows `desktop-mode` and/or `float-window`.
   const items = hostMenuItems();
   return items.includes("desktop-mode") || items.includes("float-window");
 }

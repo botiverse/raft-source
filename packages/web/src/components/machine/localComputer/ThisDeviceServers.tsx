@@ -156,7 +156,8 @@ export function ThisDeviceServers({ host, machine, currentServer, onAdd }: {
             <ListRow variant="plain" render={<div />} data-testid="this-device-server-not-attached">
               <ListRowBody>
                 <ListRowTitle>{currentServer.name}</ListRowTitle>
-                <ListRowDescription>{formatMessage({ id: "computerHost.thisDevice.servers.notAdded" })}</ListRowDescription>
+                {/* Attached under another Raft account: Add says so and offers to disconnect it there (#214). */}
+                <ListRowDescription>{formatMessage({ id: host.self.state.flags.otherAccountHere ? "computerHost.thisDevice.servers.otherAccount" : "computerHost.thisDevice.servers.notAdded" })}</ListRowDescription>
               </ListRowBody>
               {onAdd ? (
                 <Button

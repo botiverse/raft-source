@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
-import { Button, Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger, Text, helperText, useToast } from "@botiverse/raft-ui";
+import { Button, Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger, Text, TextLink, helperText, useToast } from "@botiverse/raft-ui";
 import { PopoverBody } from "@botiverse/raft-ui/wip";
 import { TriangleAlert, X } from "lucide-react";
 import type { ArtifactAgentFollower } from "@botiverse/raft-shared";
@@ -58,17 +58,32 @@ function ArtifactAgentFollowerRow({
     );
   }
 
-  return (
-    <div data-testid="artifact-follower-row" className="flex min-w-0 items-center gap-2 rounded-chip px-2 py-1.5">
+  const identity = (
+    <>
       <AvatarSlot context="sidebar-list" type="agent" agentAvatarUrl={agent.avatarUrl} />
       <span className="flex min-w-0 flex-1 items-baseline gap-1.5 text-callout">
-        <span className="min-w-0 shrink truncate">{agentLabel}</span>
+        <span className="min-w-0 shrink truncate group-hover/follower:underline">{agentLabel}</span>
         {agent.isCurrentServer === false && serverLabel ? (
           <Text.Sans render={<span />} size="caption" variant="note" data-testid="artifact-follower-origin-server" className="min-w-0 shrink-[999] truncate font-normal">
             {serverLabel}
           </Text.Sans>
         ) : null}
       </span>
+    </>
+  );
+
+  return (
+    <div data-testid="artifact-follower-row" className="flex min-w-0 items-center gap-2 rounded-chip px-2 py-1.5">
+      {openPerson ? (
+        <TextLink
+          variant="strong"
+          onClick={openAgentProfile}
+          className="group/follower flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-start font-normal hover:no-underline"
+          data-testid="artifact-follower-open"
+        >
+          {identity}
+        </TextLink>
+      ) : identity}
       {agent.canRemove ? (
         <Tooltip content={removeLabel}>
           <Button

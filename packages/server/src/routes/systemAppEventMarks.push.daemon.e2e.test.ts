@@ -26,7 +26,6 @@ import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
 import { agentChannelReadCursors, featureFlags } from "../db/schema";
 import { renderPushedMessages } from "../services/agentFacingContent";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/inboxItemsLaunch";
 import { queueMessageChangeNotices } from "../services/messageChangeNotices";
 import { createMessage } from "../services/messageService";
@@ -40,7 +39,7 @@ afterEach(() => vi.unstubAllEnvs());
 test("a queued message-change notice, pushed: the frame carries the marker and the marks, and the Computer prints it framed", async ({ app }) => {
   const f = await seedThreadFixture(app.baseUrl);
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2025-01-01T00:00:00Z");
-  for (const key of [AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, "message_edit_delete_v0"]) {
+  for (const key of ["message_edit_delete_v0"]) {
     await getDb().insert(featureFlags).values({ key, randomizationUnit: "server", salt: "test", defaultEnabled: true })
       .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
   }

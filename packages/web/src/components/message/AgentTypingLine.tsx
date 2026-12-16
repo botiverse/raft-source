@@ -1,4 +1,4 @@
-import { memo, Suspense, useEffect, useMemo, useRef } from "react";
+import { memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { lazyDeferred } from "../../boot/deferredUi";
@@ -16,9 +16,24 @@ import type { WorkerLineAgent } from "./WorkerConversationLine";
 import type { WorkerConversationTarget } from "./conversationWorkerState";
 import { useConversationFailedTurns, useHasConversationFailedTurns, useResolvedFailedTurnRows } from "./conversationFailedTurnState";
 import { failedTurnHintSeparator, formatFailedTurnNotice } from "./failedTurnCopy";
+import type { ResolvedFailedTurnRow } from "./conversationFailedTurnState";
+import { AGENT_STATUS_CHIPS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import {
+  chooseWorkingChipLevel,
+  measureWorkingChipFit,
+  STATUS_CHIP_LABEL_ATTR,
+  STATUS_CHIP_LINE_CLASS,
+  STATUS_CHIP_ROW_CLASS,
+  WORKING_STATUS_CHIP_CLASS,
+  WORKING_STATUS_CHIP_STATIC_CLASS,
+} from "./agentStatusChipLayout";
+import type { WorkingChipLevel } from "./agentStatusChipLayout";
 
 const AgentFailedTurnSegment = lazyDeferred(() =>
   import("./AgentFailedTurnLine").then((mod) => ({ default: mod.AgentFailedTurnSegment })),
+);
+const AgentFailedTurnChip = lazyDeferred(() =>
+  import("./AgentFailedTurnLine").then((mod) => ({ default: mod.AgentFailedTurnChip })),
 );
 
 /**
@@ -112,9 +127,31 @@ function useAgentTypingShown(channelId: string | null | undefined, parentMessage
 /** CSS variable written onto the list container by ResizeObserver so multi-line failed notices never cover the last message. */
 const TYPING_LINE_HEIGHT_VAR = "--agent-typing-line-height";
 
+/**
+ * Flag agent_status_chips_v0 (#proj-mobile:#640): hints above the composer float and never move the
+ * composer (artin, Lagoon). While any shows, the list's end grows by its height (scheme A, artin,
+ * #proj-mobile:7ebe2479: AgentTypingListEnd), so the newest message can always be scrolled clear of
+ * it; nothing while nothing shows. While the chip row shows the variable holds its 32px
+ * (STATUS_CHIP_LINE_CLASS); a text line (a DM's or thread's typing, the Worker line) keeps its own
+ * height. Back to bottom, select mode's inset and the end fade follow what shows.
+ *
+ * One hint at a time on the composer's edge: while the out-of-channel mention card floats on the
+ * composer (the list's container carries COMPOSER_FLOAT_CARD_ATTR, composerFloatingCard.ts), the card
+ * covers the line: the line is not drawn or heard (UNDER_FLOAT_CARD_CLASS), and the inset and the fade
+ * drop it. Its list-end room stays, so the card coming or going never moves the list (Lagoon, mobile#6892).
+ * The card is a pure float and takes no list-end room of its own.
+ */
+/** The line while the card covers it (`[data-composer-float-card] &`): not drawn, not in the accessibility tree, not hit. */
+const UNDER_FLOAT_CARD_CLASS = "[[data-composer-float-card]_&]:invisible";
+const STATUS_ROW_HEIGHT = "32px";
+
 export const ABOVE_AGENT_TYPING_LINE_CLASS = [
-  "[--message-list-bottom-inset:var(--select-mode-reserve,0px)]",
+  // `--composer-float-height`: while the out-of-channel mention card floats on the composer, how far it
+  // reaches above the list's edge; the list's container gets it from the card (composerFloatingCard.ts),
+  // so the controls clear the card. The card covers the line, so then the line adds nothing.
+  "[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--composer-float-height,0px))]",
   "peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--agent-typing-line-height,--spacing(6)))]",
+  "[[data-composer-float-card]_&]:peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--composer-float-height,0px))]",
 ].join(" ");
 
 /**
@@ -129,6 +166,9 @@ export const ABOVE_AGENT_TYPING_LINE_CLASS = [
 export const END_FADE_UNDER_AGENT_TYPING_LINE_CLASS = [
   "peer-data-[agent-typing=shown]/agent-typing:h-[calc(var(--spacing-timeline-section)-(--spacing(2))+var(--agent-typing-line-height,--spacing(6)))]",
   "peer-data-[agent-typing=shown]/agent-typing:[--tw-gradient-from-position:var(--agent-typing-line-height,--spacing(6))]",
+  // The mention card covers the line: the fade is its own again (END_FADE_ABOVE_COMPOSER's).
+  "[[data-composer-float-card]_&]:peer-data-[agent-typing=shown]/agent-typing:h-[calc(var(--spacing-timeline-section)-(--spacing(2)))]",
+  "[[data-composer-float-card]_&]:peer-data-[agent-typing=shown]/agent-typing:[--tw-gradient-from-position:0px]",
 ].join(" ");
 
 /**
@@ -214,12 +254,32 @@ export const AgentTypingLine = memo(function AgentTypingLine({
   // they have the slot; the Worker line comes back once cleared.
   const workerLineShown = useWorkerLineShown(workerConversation, typingIds) && !shown && !failedShown;
   const anyLineShown = shown || failedShown;
+  // #proj-mobile:#640 option C: a channel's working line and the failed-turn line as one row of chips.
+  // A DM's or thread's typing alone stays the text line. Off: the text line, as before.
+  const chipsOn = useServerFeatureFlag(AGENT_STATUS_CHIPS_FLAG_KEY).enabled;
+  const chipRowShown = chipsOn && (failedShown || (shown && inChannel));
+  const chipWorking = useMemo<StatusChipWorking | null>(() => {
+    if (!chipRowShown || !shown) return null;
+    if (!inChannel) return { faces: typing, full: sentence, short: sentence, count: typing.length, popover: null };
+    return {
+      faces,
+      full: sentence,
+      short: formatMessage({ id: "layout.workingNow.summary" }, { count: faces.length }),
+      count: faces.length,
+      popover: { items: rows, typingIds },
+    };
+  }, [chipRowShown, shown, inChannel, typing, faces, rows, typingIds, sentence, formatMessage]);
   const outerRef = useRef<HTMLDivElement | null>(null);
   const lineRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const host = outerRef.current?.parentElement;
     const line = lineRef.current;
     if (!host) return;
+    if (chipRowShown) {
+      // The chip row's fixed 32px while it shows; otherwise what shows sets it, as with the flag off.
+      host.style.setProperty(TYPING_LINE_HEIGHT_VAR, STATUS_ROW_HEIGHT);
+      return () => { host.style.removeProperty(TYPING_LINE_HEIGHT_VAR); };
+    }
     if (!anyLineShown || !line) {
       host.style.removeProperty(TYPING_LINE_HEIGHT_VAR);
       return;
@@ -238,18 +298,20 @@ export const AgentTypingLine = memo(function AgentTypingLine({
       observer.disconnect();
       host.style.removeProperty(TYPING_LINE_HEIGHT_VAR);
     };
-  }, [anyLineShown, failedRows, sentence]);
+  }, [anyLineShown, failedRows, sentence, chipRowShown]);
   return (
     <div
       ref={outerRef}
       data-agent-typing={anyLineShown || workerLineShown ? "shown" : undefined}
-      className="peer/agent-typing pointer-events-none absolute inset-x-0 bottom-[var(--select-mode-reserve,0px)] z-float"
+      className={`peer/agent-typing pointer-events-none absolute inset-x-0 bottom-[var(--select-mode-reserve,0px)] z-float ${UNDER_FLOAT_CARD_CLASS}`}
     >
       <span role="status" data-testid="agent-typing-status" className="sr-only">{statusAnnouncement}</span>
       {/* Always mounted (it reads and listens); it draws nothing while someone types or failed here. */}
       <WorkerConversationLine target={workerConversation} typingAgentIds={typingIds} agentById={workerAgents} inkClassName={LINE_INK} hidden={anyLineShown} />
-      <div ref={lineRef} data-testid="agent-typing-line" className={failedShown ? "relative min-h-6" : "relative h-6"} hidden={!anyLineShown}>
-        {failedShown ? (
+      <div ref={lineRef} data-testid="agent-typing-line" className={chipRowShown ? STATUS_CHIP_LINE_CLASS : failedShown ? "relative min-h-6" : "relative h-6"} hidden={!anyLineShown}>
+        {chipRowShown ? (
+          <StatusChipRow failedRows={failedRows} failedNowMs={failedNowMs} working={chipWorking} />
+        ) : failedShown ? (
           <div className="flex min-h-6 min-w-0 flex-wrap items-start gap-x-1.5 gap-y-0.5 px-5 py-0.5">
             <Suspense fallback={null}>
               <AgentFailedTurnSegment rows={failedRows} nowMs={failedNowMs} mutedInkClassName={LINE_INK} />
@@ -305,6 +367,110 @@ export const AgentTypingLine = memo(function AgentTypingLine({
   );
 });
 
+interface StatusChipWorking {
+  faces: readonly Pick<LiveAgentActivityItem, "agentId" | "agentAvatarUrl">[];
+  /** The line's sentence ("3 agents working here", "Niko is typing…"): alone, and always the chip's name. */
+  full: string;
+  /** Beside a failed chip: the summary ("3 agents working"); a DM's typing keeps its sentence. */
+  short: string;
+  count: number;
+  /** A channel: the chip opens Working now. A DM or a thread: not a button, as its typing line is not. */
+  popover: { items: readonly LiveAgentActivityItem[]; typingIds: ReadonlySet<string> } | null;
+}
+
+/** The working chip's label; the chip is its parent (the Working now trigger takes no extra attributes). */
+const WORKING_LABEL_ATTRS = { [STATUS_CHIP_LABEL_ATTR]: "working" } as const;
+const MEASURE_CLASS = "invisible absolute start-0 top-0 whitespace-nowrap text-footnote";
+
+/**
+ * The status row as chips (flag agent_status_chips_v0, agentStatusChipLayout.ts): the failed-turn
+ * chip, then the working chip, on one row that never wraps. The working chip steps down by room
+ * (chooseWorkingChipLevel), measured from hidden copies of its labels whenever the row, the failed
+ * chip or the copy changes.
+ */
+function StatusChipRow({
+  failedRows,
+  failedNowMs,
+  working,
+}: {
+  failedRows: readonly ResolvedFailedTurnRow[];
+  failedNowMs: number;
+  working: StatusChipWorking | null;
+}) {
+  const withFailure = failedRows.length > 0;
+  const [level, setLevel] = useState<WorkingChipLevel>(withFailure ? "short" : "full");
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const failedSlotRef = useRef<HTMLSpanElement | null>(null);
+  const fullRef = useRef<HTMLSpanElement | null>(null);
+  const shortRef = useRef<HTMLSpanElement | null>(null);
+  const countRef = useRef<HTMLSpanElement | null>(null);
+  const hasWorking = working !== null;
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row || !hasWorking) return;
+    const measure = () => {
+      const fit = measureWorkingChipFit(row, { full: fullRef.current, short: shortRef.current, count: countRef.current }, withFailure);
+      if (fit) setLevel(chooseWorkingChipLevel(fit));
+    };
+    measure();
+    // The web font widens the copy when it arrives; a level chosen with the fallback font would stay cut.
+    let live = true;
+    void document.fonts?.ready.then(() => { if (live) measure(); });
+    if (typeof ResizeObserver === "undefined") return () => { live = false; };
+    // The row's width, and the failed chip's (it loads after the row and changes with its copy).
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    if (failedSlotRef.current) observer.observe(failedSlotRef.current);
+    return () => { live = false; observer.disconnect(); };
+  }, [hasWorking, withFailure, working?.full, working?.short, working?.count]);
+  const label = working ? (level === "full" ? working.full : level === "short" ? working.short : String(working.count)) : "";
+  const workingContent = working ? (
+    <>
+      <span className="flex shrink-0">
+        <WorkingFaces items={working.faces} still testId="agent-typing-faces" />
+      </span>
+      <span {...WORKING_LABEL_ATTRS} className={level === "count" ? "shrink-0 font-semibold tabular-nums" : "min-w-0 truncate"}>{label}</span>
+    </>
+  ) : null;
+  const workingFit = level === "count" ? "shrink-0" : "";
+  return (
+    <div ref={rowRef} data-testid="agent-status-chips" data-working-level={working ? level : undefined} className={STATUS_CHIP_ROW_CLASS}>
+      {withFailure ? (
+        <span ref={failedSlotRef} className="flex min-w-0">
+          <Suspense fallback={null}>
+            <AgentFailedTurnChip rows={failedRows} nowMs={failedNowMs} mutedInkClassName={LINE_INK} />
+          </Suspense>
+        </span>
+      ) : null}
+      {working?.popover ? (
+        <WorkingNowPopover
+          items={working.popover.items}
+          typingAgentIds={working.popover.typingIds}
+          label={working.full}
+          side="top"
+          align="start"
+          testId="agent-typing-trigger"
+          className={`${WORKING_STATUS_CHIP_CLASS} ${LINE_INK} ${workingFit}`}
+        >
+          {workingContent}
+        </WorkingNowPopover>
+      ) : working ? (
+        <span aria-hidden="true" className={`${WORKING_STATUS_CHIP_STATIC_CLASS} ${LINE_INK} ${workingFit}`}>
+          {workingContent}
+        </span>
+      ) : null}
+      {working ? (
+        // Clipped, so a long sentence measured at its natural width never widens the page.
+        <span aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+          <span ref={fullRef} aria-hidden="true" className={MEASURE_CLASS}>{working.full}</span>
+          <span ref={shortRef} aria-hidden="true" className={MEASURE_CLASS}>{working.short}</span>
+          <span ref={countRef} aria-hidden="true" className={`${MEASURE_CLASS} font-semibold tabular-nums`}>{working.count}</span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 /** Working now's row for an agent about to post that the live-activity feed
  *  has not reported working (its row reads "Typing…" all the same). */
 function typerRow(agent: TypingAgent): LiveAgentActivityItem {
@@ -316,13 +482,20 @@ function typerRow(agent: TypingAgent): LiveAgentActivityItem {
 }
 
 /**
- * The list's extra end while the typing line shows, on top of the list's
- * own end (a section step above the composer): the last message stays whole
- * above the line, with room between them. Goes in the timeline footer; MessageTimeline keeps a reader who
- * follows the bottom pinned when it appears, and holds the reading position
- * of one scrolled up. Nothing while the line is hidden: in a channel
+ * The list's extra end while the status line floats above the composer, on top of the list's own end
+ * (a section step above the composer): the last message can always be scrolled whole above the line,
+ * with room between them (scheme A, artin, #proj-mobile:7ebe2479; raft-design working-agents.md,
+ * "Hints above the composer"): the line's height (`--agent-typing-line-height`, measured by
+ * AgentTypingLine; the chip row's 32px) and 6px. The out-of-channel mention card takes no room (a pure
+ * float, artin 689f3625). While it floats it covers the line, but the line's room stays: the card
+ * coming or going doesn't move the list (the App does the same, mobile#6892).
+ * Goes in the timeline footer; MessageTimeline observes it: a reader who follows the bottom stays
+ * pinned to it when it grows or shrinks (one move, in the same frame), and the rows of one scrolled
+ * up stay where they are (the room is below them). Nothing while nothing shows: in a channel
  * (`workingAgentIdKey`), while nobody types or works here.
  */
+const AGENT_TYPING_LIST_END_CLASS = "min-h-7.5 h-[calc(var(--agent-typing-line-height,24px)+6px)]";
+
 export const AgentTypingListEnd = memo(function AgentTypingListEnd({
   channelId,
   parentMessageId,
@@ -342,10 +515,10 @@ export const AgentTypingListEnd = memo(function AgentTypingListEnd({
   const typingIdSet = useMemo(() => new Set(typingIds), [typingIds]);
   const workerLine = useWorkerLineShown(workerConversation, typingIdSet);
   const failedTurns = useHasConversationFailedTurns(channelId, parentMessageId);
-  // One line in the slot, whichever it is; tracks wrapped failed-turn height via --agent-typing-line-height.
-  return typing || working || workerLine || failedTurns ? (
-    <div aria-hidden="true" data-testid="agent-typing-list-end" className="min-h-7.5 h-[calc(var(--agent-typing-line-height,24px)+6px)]" />
-  ) : null;
+  // One line in the slot, whichever it is (the chip row with agent_status_chips_v0 on); tracks a
+  // wrapped failed-turn line's height via --agent-typing-line-height.
+  const lineShown = typing || working || workerLine || failedTurns;
+  return lineShown ? <div aria-hidden="true" data-testid="agent-typing-list-end" className={AGENT_TYPING_LIST_END_CLASS} /> : null;
 });
 
 /** Whether the conversation's Worker line shows: an agent with a Worker state there that is not typing there. */

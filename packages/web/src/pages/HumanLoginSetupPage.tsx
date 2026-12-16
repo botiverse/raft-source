@@ -26,7 +26,6 @@ import {
   isExpectedPermissionsRequiredError,
 } from "../lib/appPermissionExpectation";
 import { appTextChangedCurrent, expectedTextRevisionBody, installEntryPromptText, readPromptTextRevisionId } from "../lib/appPromptText";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, readServerFeatureFlag, useServerFeatureFlag } from "../store/serverFeatureFlags";
 import { MarketplaceServerRow } from "./MarketplaceServerRow";
 import { AccountLoginPanel } from "../features/login-with-raft/AccountLoginPanel";
 import { EmbeddedLoginSetup } from "../features/login-with-raft/EmbeddedLoginSetup";
@@ -263,12 +262,7 @@ export default function HumanLoginSetupPage() {
   const isMarketplaceApp = marketplaceClient !== null;
   const selectedMarketplaceRow = marketplaceServerRows.find(({ server }) => server.id === selectedServerId);
   const selectedMarketplaceEntry = selectedMarketplaceRow?.entry ?? null;
-  // The flag of the Server this page would install on, not the current one.
-  const selectedServerPromptTextConsent = useServerFeatureFlag(
-    APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
-    { serverId: selectedMarketplaceRow?.server.id ?? null },
-  ).enabled;
-  const selectedMarketplaceText = selectedServerPromptTextConsent && selectedMarketplaceEntry
+  const selectedMarketplaceText = selectedMarketplaceEntry
     && readPromptTextRevisionId(selectedMarketplaceEntry.client)
     ? installEntryPromptText(selectedMarketplaceEntry.client)
     : null;
@@ -397,9 +391,7 @@ export default function HumanLoginSetupPage() {
     setInstallingServerId(entry.server.id);
     setStatus("");
     setBotConflict(null);
-    const shownTextRevisionId = readServerFeatureFlag(entry.server.id, APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY)
-      ? readPromptTextRevisionId(entry.client)
-      : null;
+    const shownTextRevisionId = readPromptTextRevisionId(entry.client);
     try {
       const { data } = await api.post<{ warnings?: string[] } | undefined>(
         `/integrations/marketplace/${entry.client.id}/install`,

@@ -22,8 +22,7 @@ import { getServerBillingEntitlements, type ServerBillingEntitlement } from "./p
 import {
   AGENT_FOCUS_FEATURE_FLAG_KEY as SHARED_AGENT_FOCUS_FEATURE_FLAG_KEY,
   APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY as SHARED_APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY,
-  AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY as SHARED_AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
-  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY as SHARED_APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
+  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY as SHARED_CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
   FAILED_TURN_NOTICE_FEATURE_FLAG_KEY as SHARED_FAILED_TURN_NOTICE_FEATURE_FLAG_KEY,
   QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY as SHARED_QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY,
@@ -36,12 +35,13 @@ import {
   SERVER_LABS_UI_FEATURE_FLAG_KEY as SHARED_SERVER_LABS_UI_FEATURE_FLAG_KEY,
   VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
   VOICE_DICTATION_INTERNAL_FLAG_KEY,
-  VOICE_DICTATION_OPUS_FLAG_KEY,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS,
   TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
+  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY,
+  SYNC_INBOX_ROWS_FEATURE_FLAG_KEY,
   clientGateError,
   clientRuleShapeError,
   currentDate,
@@ -75,17 +75,57 @@ import { addTraceEvent } from "../tracing/semanticTrace";
 answerFlagFromDeployment(TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, () => true);
 
 /**
+ * Interactive link cards are always on (#raft-feature-flag:#69): nothing on
+ * the Server or web reads `interactive_link_cards`. Web tabs loaded before the
+ * retirement still evaluate it by key to pick the batched read: answer it from
+ * the deployment, always on, whatever its Feature Flag Admin row says.
+ */
+answerFlagFromDeployment(INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, () => true);
+
+/**
+ * App prompt text consent is always on (task #4, #proj-apps): nothing on the
+ * Server or web reads `app_prompt_text_consent`. Mobile builds (registered as
+ * a mobile read) and web tabs loaded before the retirement still evaluate it
+ * by key to show the text confirmation: answer it from the deployment, always
+ * on, whatever its Feature Flag Admin row says.
+ */
+answerFlagFromDeployment(APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, () => true);
+
+/**
+ * The personal voice dictation dictionary is always on; nothing on the Server
+ * or web reads `voice_dictation_dictionary_v0`. Mobile 1.34+ and Desktop 1.58+
+ * builds still evaluate it by key to show the dictionary and learn from edits:
+ * answer it from the deployment, always on, whatever its Feature Flag Admin row says.
+ */
+answerFlagFromDeployment(VOICE_DICTATION_DICTIONARY_FLAG_KEY, () => true);
+
+/**
+ * Retired with their behavior always on: Activity rows updated in place on
+ * the App (`mobile_inbox_inplace_v0`, #raft-feature-flag:#71) and `inbox_row`
+ * changes on GET /api/sync/changes to every request naming the capability
+ * (`sync_inbox_rows_v0`, #raft-feature-flag:#76). Nothing on the Server reads
+ * them; App builds older than the retirement still evaluate them by key, so
+ * the deployment answers them on, whatever their Feature Flag Admin rows say.
+ */
+answerFlagFromDeployment(MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY, () => true);
+answerFlagFromDeployment(SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, () => true);
+
+/**
  * Built-in voice dictation flags auto-enabled ONLY on `source-available` self-hosted
  * deployments when `SONIOX_API_KEY` is configured and no external `holt-live` dictation
  * credentials exist (and only when no explicit DB flag row overrides them).
  * Never applies on `cloud` (`humanUserLimit() === null`), where Feature Flag Admin
  * remains the sole authority.
  */
-/** Client-evaluated voice dictation flags returned via `GET /api/client-config` on self-hosted `source-available`. */
+/**
+ * Client-evaluated voice dictation flags returned via `GET /api/client-config` on self-hosted `source-available`.
+ * `voice_dictation_dictionary_v0` stays listed only so self-hosted
+ * `GET /api/client-config` (where no Feature Flag Admin row lists it) keeps
+ * sending it to old Mobile builds that still read it; its value comes from the
+ * deployment answer above (always on).
+ */
 export const SELF_HOSTED_AUTO_VOICE_DICTATION_CLIENT_FLAGS: readonly string[] = [
   VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_OPUS_FLAG_KEY,
-  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   VOICE_DICTATION_DICTIONARY_FLAG_KEY,
 ];
@@ -100,8 +140,6 @@ export function isSelfHostedVoiceDictationAutoEnabled(env: NodeJS.ProcessEnv = p
 }
 
 export const FEATURE_FLAG_CONFIG_SCOPE_GLOBAL = "global";
-/** Task #4 (#proj-apps): see APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY in packages/shared. */
-export const APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY = SHARED_APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY;
 /** Claude limit resets on the Computer usage card: see CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY in packages/shared. */
 export const CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY = SHARED_CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY;
 /**
@@ -115,13 +153,19 @@ export const CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY = SHARED_CLAUDE_LIMIT_RESET_FEA
  */
 export const SYNC_CHANGES_API_FEATURE_FLAG_KEY = "sync_changes_api";
 /**
- * #triage:#244 (sync inbox rows, PR1): GET /api/sync/changes also sends
- * `inbox_row` changes and `inboxReset` to a request naming the `inbox_row`
- * capability (services/syncInboxRows.ts). Server-scoped; absent = off. Off, or
- * no capability: the response is exactly as before. Read through the per-process
- * flag cache like SYNC_CHANGES_API_FEATURE_FLAG_KEY.
+ * #raft-architecture:#67 stage 3, contract §6: Activity "stream-only". Every
+ * GET /api/sync/changes answer to an `inbox_row.v2` request states it per
+ * viewer as `inboxRows.streamOnly` (off, held and ok answers alike), and a
+ * client follows the stream-only rule (the list read is a bootstrap only;
+ * contract cases rule `sync_inbox_stream_only`) only while the latest answer
+ * says true. It is the clients' kill switch: turned off, every open client is
+ * back on its list triggers within its 60 s floor pull. The server reads it
+ * nowhere else. Server-scoped; absent = off; a failed read is off. Read through
+ * the per-process flag cache like SYNC_CHANGES_API_FEATURE_FLAG_KEY. In
+ * FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS until both clients pass the stream-only
+ * cases, so staging's default-on does not turn it on for every server.
  */
-export const SYNC_INBOX_ROWS_FEATURE_FLAG_KEY = "sync_inbox_rows_v0";
+export const ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY = "activity_stream_only_v0";
 /**
  * Staging only, a testing aid for client teams (#proj-mobile:#163): on for a
  * server (a server rule naming it), its capable sync pulls hold every
@@ -155,7 +199,6 @@ export const CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY = "closed_server_purge";
  */
 export const FULL_SESSION_ACCESS_TOKEN_TTL_FEATURE_FLAG_KEY = "full_session_access_token_ttl_v0";
 export const ATTACHMENT_PREVIEW_UNIFIED_FEATURE_FLAG_KEY = "attachment_preview_unified_v0";
-export const ONBOARDING_OWNER_WIZARD_FEATURE_FLAG_KEY = "onboarding_owner_wizard_v0";
 /**
  * Data export (#triage:#512, services/dataExport/): see DATA_EXPORT_FEATURE_FLAG_KEY
  * in packages/shared. Evaluated with the requester and, for a server export,
@@ -167,8 +210,6 @@ export const ONBOARDING_OWNER_WIZARD_FEATURE_FLAG_KEY = "onboarding_owner_wizard
 export const DATA_EXPORT_FEATURE_FLAG_KEY = SHARED_DATA_EXPORT_FEATURE_FLAG_KEY;
 /** Workspace Artifacts: see WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY in packages/shared. */
 export const WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY = SHARED_WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY;
-/** RFC 081 inbox items: see AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY in packages/shared. */
-export const AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY = SHARED_AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY;
 /** Focus: see AGENT_FOCUS_FEATURE_FLAG_KEY in packages/shared. */
 export const AGENT_FOCUS_FEATURE_FLAG_KEY = SHARED_AGENT_FOCUS_FEATURE_FLAG_KEY;
 /** App notification wake rules: see APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY in packages/shared. */
@@ -313,19 +354,6 @@ export const QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY = SHARED_QUOTA_RESET_AUTO_
 export const WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY = "wake_recycle_activity_entry";
 
 /**
- * Warm wake recycle (#proj-runtime:#54, RFC 070 §6.5). Server-scoped, default
- * OFF: evaluated at each agent start and sent as `AgentConfig.wakeRecycleWarm`
- * (also answered by `server:features`). With it on, a session whose last
- * model request carried more than 250k tokens, on a model with a window of
- * at least 400k, is stopped at a clean turn end (after two quiet minutes; at
- * once past 500k) and starts fresh with a briefing at its next wake, whatever
- * the gap. Independent of OAR summary wake recycle, the tier gate and
- * `turn_end_compaction`. The daemon's `RAFT_WAKE_RECYCLE=0` stays a local off
- * switch.
- */
-export const WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY = "wake_recycle_warm";
-
-/**
  * Live Raft workbench snapshot on `agent:start` (#proj-runtime:#128 PR 2).
  * Server-scoped, default OFF: when enabled, `agentOrchestrator` attaches a
  * bounded, timeout-capped `activeWorkbench` (assigned open tasks, unanswered
@@ -410,6 +438,12 @@ export const AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS = {
   // runtimeAdmissionService.ts: fail closed, default off, staging included via
   // the `agent_runtime_oar_*` FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS prefix.
   devin: "agent_runtime_oar_devin",
+  // #oar-raft:#116: MiniMax Code (`mcode acp`, OAR 0.150 community runtime),
+  // OAR-only and experimental. Being OAR-only with a key here makes it
+  // flag-gated in runtimeAdmissionService.ts: fail closed, default off,
+  // staging included via the `agent_runtime_oar_*` FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS
+  // prefix. Internal servers first.
+  "minimax-code": "agent_runtime_oar_minimax_code",
 } as const;
 /**
  * #oar-raft:#64: Windows-only server-scoped OAR rollout flag for OpenCode.
@@ -482,6 +516,19 @@ export function featureFlagDefaultPolicyStartupLine(env: NodeJS.ProcessEnv = pro
 export const AGENT_AUTH_CACHE_FEATURE_FLAG_KEY = "agent_auth_cache";
 
 /**
+ * Live OAR suggested-versions manifest (owner Archer;
+ * docs/contracts/suggested-runtime-versions.md, suggestedRuntimeVersionsService.ts):
+ * on, each server process reads OAR's published manifest about hourly and the
+ * machine list serves the validated merge with the bundled copy as
+ * `suggestedRuntimeVersions`, so the model field's "newer version" hint can
+ * follow a model release without an OAR bump. Global
+ * (evaluateGlobalFeatureFlag), default off, not seeded; missing = off
+ * (staging's default-on turns it on there). Off, kill switch or a read error:
+ * no fetch and no field; the web uses the bundled manifest as before.
+ */
+export const SUGGESTED_RUNTIME_VERSIONS_LIVE_FEATURE_FLAG_KEY = "suggested_runtime_versions_live_v0";
+
+/**
  * Instant off-switch for temporary RisingWave shadow reads
  * (#raft-botiverse-deployment:#411, risingwaveShadow.ts). Global: read by
  * evaluateGlobalFeatureFlag through the 30 s flag read cache (invalidated at
@@ -491,6 +538,14 @@ export const AGENT_AUTH_CACHE_FEATURE_FLAG_KEY = "agent_auth_cache";
  * deploy. A DB read error fails closed (skips shadow reads).
  */
 export const RISINGWAVE_SHADOW_READ_FEATURE_FLAG_KEY = "risingwave_shadow_read";
+
+/**
+ * Which RisingWave cluster serves the main reads (#proj-deploy:#93,
+ * db/risingwaveReadTarget.ts). Global: on = RISINGWAVE_ALTERNATE_DATABASE_URL;
+ * off, kill switch or no row = RISINGWAVE_DATABASE_URL. A failed read keeps
+ * the target a process last adopted. A human flips it in production.
+ */
+export const RISINGWAVE_READ_ALTERNATE_FEATURE_FLAG_KEY = "risingwave_read_alternate_v0";
 
 /**
  * The Feishu (飞书) IM bridge (design "飞书 bridge MVP" v5,
@@ -656,6 +711,14 @@ export const RAFTBENCH_TRIAGE_FEATURE_FLAG_KEY = "raftbench_triage_v0";
 export const JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY = "joint_source_exit_v1";
 /** Global platform gate requiring legacy 1.14.x mobile OAuth clients (not Raft Desktop) to upgrade (services/legacyMobileOAuthUpgrade.ts). */
 export const LEGACY_MOBILE_OAUTH_UPGRADE_REQUIRED_FEATURE_FLAG_KEY = "legacy_mobile_oauth_upgrade_required_v0";
+/**
+ * Rollout switch for refusing a device-code authorize that carries no grant
+ * (services/deviceLoginGrantRequired.ts, #wg-device-auth:#1). Global; missing
+ * row = refusing. Kill switch on, enabled off or default_enabled off lets
+ * grantless device logins through again, without a deploy. Owner Tenny;
+ * removal two weeks after it reaches production.
+ */
+export const DEVICE_LOGIN_GRANT_REQUIRED_FEATURE_FLAG_KEY = "device_login_grant_required_v0";
 
 const FEATURE_FLAG_LOCK_NAMESPACE = 0x46464c47; // "FFLG"
 const FEATURE_FLAG_CONFIG_VERSION_LOCK_NAMESPACE = 0x46464356; // "FFCV"
@@ -1734,6 +1797,61 @@ export async function createFirstServerAllowFeatureFlagRule(input: {
       lastAuditEventId: input.auditEventId ?? null,
     }, tx);
     return { rule: created, configVersion };
+  });
+}
+
+/**
+ * Operator seam that turns a flag's defaultEnabled on, leaving its rules as
+ * they are. Same transaction shape and lock order as
+ * createFirstServerAllowFeatureFlagRule (config-version lock, then the flag's
+ * exclusive lock), the same client-rule bypass check updateFeatureFlag runs
+ * for defaultEnabled=true, and the config version bumped with the operator
+ * and audit id. Returns null when the flag row does not exist. `preflight`
+ * sees the locked flag row and its rules before anything is written; throwing
+ * refuses the change.
+ */
+export async function enableFeatureFlagDefaultAsOperator(input: {
+  flagKey: string;
+  expectedConfigVersion: number;
+  actor: FeatureFlagOperatorActor;
+  auditEventId?: string | null;
+  preflight?: (tx: DatabaseTransaction, state: { flag: typeof featureFlags.$inferSelect; rules: Array<typeof featureFlagRules.$inferSelect> }) => Promise<void>;
+}) {
+  const db = getDb();
+  return db.transaction(async (tx) => {
+    await acquireFeatureFlagConfigVersionLock(tx);
+    await acquireFeatureFlagLock(tx, input.flagKey);
+
+    const currentVersion = await getFeatureFlagConfigVersion(tx);
+    if (currentVersion !== input.expectedConfigVersion) {
+      throw new FeatureFlagConfigVersionConflictError(currentVersion);
+    }
+
+    const [flag] = await tx.select().from(featureFlags).where(eq(featureFlags.key, input.flagKey)).limit(1).for("update");
+    if (!flag) return null;
+    const rules = await tx
+      .select()
+      .from(featureFlagRules)
+      .where(eq(featureFlagRules.flagKey, input.flagKey))
+      .orderBy(
+        asc(featureFlagRules.stage),
+        asc(featureFlagRules.priority),
+        asc(featureFlagRules.createdAt),
+        asc(featureFlagRules.id),
+      )
+      .for("update");
+    await input.preflight?.(tx, { flag, rules });
+    await assertNoNewClientRuleBypass(tx, input.flagKey, conflictCheckRows(rules), conflictCheckRows(rules), true);
+
+    const [updated] = await tx.update(featureFlags)
+      .set({ defaultEnabled: true, updatedAt: new Date() })
+      .where(eq(featureFlags.key, input.flagKey))
+      .returning();
+    const configVersion = await bumpFeatureFlagConfigVersion({
+      updatedBy: `operator:${input.actor.type}:${input.actor.id}`,
+      lastAuditEventId: input.auditEventId ?? null,
+    }, tx);
+    return { flag: updated!, rules, configVersion };
   });
 }
 

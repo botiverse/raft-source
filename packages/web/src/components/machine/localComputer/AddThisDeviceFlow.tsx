@@ -10,12 +10,20 @@
 // Diagnostics; the raw error only under Technical details. Another machine is
 // Add Computer's "Another computer" (the command flow).
 //
+// Attached to the server under another Raft account (#214): the server lists
+// it as that account's, never this one's, so the last step would wait
+// forever. It says so instead, and offers to disconnect it from the other
+// account and add it for this one. Any other wait to be listed that lasts
+// past LISTING_STALL_MS says what to check (another account, Try again: the
+// attach resumes the attachment it made, the logs and Diagnostics) under the
+// waiting step.
+//
 // Raft Design System: progress is raft-ui Steps (vertical); the rest is raft-ui.
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ChangeEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { CircleCheck } from "lucide-react";
-import { Button, Input, Spinner, Step, Steps, TextLink } from "@botiverse/raft-ui";
+import { Button, Input, Spinner, Step, Steps, TextLink, helperText } from "@botiverse/raft-ui";
 import type { StepStatus } from "@botiverse/raft-ui";
 import { useMachineStore } from "../../../store/machineStore";
 import Banner from "../../ui/Banner";
@@ -26,7 +34,7 @@ import { localComputerErrorMessage } from "./localComputerCopy";
 import { TechnicalDetails } from "./thisDeviceParts";
 import { ENABLE_STEPS } from "./addThisDeviceChoice";
 import type { EnableStepKey, EnableStepProgress } from "./addThisDeviceChoice";
-import { thisDeviceSetupView } from "./addThisComputerStore";
+import { LISTING_STALL_MS, thisDeviceSetupView } from "./addThisComputerStore";
 import type { ThisDeviceSetupState } from "./addThisComputerStore";
 
 function stepStatus(step: EnableStepProgress): StepStatus {
@@ -42,7 +50,7 @@ function stepStatus(step: EnableStepProgress): StepStatus {
  * Setting up this Mac, then This Mac is ready (the click on Add Computer
  * started it: addThisComputerStore). `onFinish` is Done.
  */
-export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFinish, onRunDiagnostics, onCancel, presentation = "dialog", errorText }: {
+export function ThisDeviceSetupFlow({ host, setup, onRun: run, onDisconnectOtherAccount, serverName, onFinish, onRunDiagnostics, onCancel, presentation = "dialog", errorText }: {
   host: LocalComputerHost;
   /**
    * dialog: Add Computer's dialog (Continue in background, Done). inline: in a
@@ -52,9 +60,11 @@ export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFin
   presentation?: "dialog" | "inline";
   /** How a failure reads where it is shown (onboarding has its own words for a few). */
   errorText?: (error: unknown) => string;
-  setup: Pick<ThisDeviceSetupState, "phase" | "progress" | "error">;
+  setup: Pick<ThisDeviceSetupState, "phase" | "progress" | "error"> & Partial<Pick<ThisDeviceSetupState, "disconnectedOtherAccount">>;
   /** Try again. */
   onRun: () => void;
+  /** Attached here under another Raft account: disconnect it there, then add it for this account. */
+  onDisconnectOtherAccount?: () => void;
   serverName: string;
   onFinish: (machineId: string | null) => void;
   /** Absent where This device's page can't be opened (onboarding): no Run diagnostics link. */
@@ -66,15 +76,31 @@ export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFin
   const { bridge } = host;
   const supportsProgress = typeof bridge.onEnableProgress === "function";
   const { progress: setupProgress, error } = setup;
-  const view = thisDeviceSetupView(setup.phase, host.self);
+  const view = thisDeviceSetupView(setup.phase, host.self, setup.disconnectedOtherAccount === true);
   const phase = view;
   // Waiting for the server to list it: the last step (online) is the one in progress.
   const progress = view === "listing" ? { ...setupProgress, online: { ...setupProgress.online, state: "active" as const } } : setupProgress;
   const retry = useCallback(() => run(), [run]);
   const openLogs = useCallback(() => { void bridge.openComputerLogs?.(); }, [bridge]);
+  // Still waiting to be listed after LISTING_STALL_MS: say what to check.
+  // Reset whenever the view changes.
+  const [listingStalled, setListingStalled] = useState(false);
+  const [viewSeen, setViewSeen] = useState(view);
+  if (viewSeen !== view) {
+    setViewSeen(view);
+    setListingStalled(false);
+  }
+  useEffect(() => {
+    if (view !== "listing") return undefined;
+    const timer = setTimeout(() => setListingStalled(true), LISTING_STALL_MS);
+    return () => clearTimeout(timer);
+  }, [view]);
 
   if (phase === "ready") {
     return <ThisDeviceReady host={host} serverName={serverName} onFinish={onFinish} presentation={presentation} />;
+  }
+  if (phase === "other-account") {
+    return <ThisDeviceOtherAccount host={host} serverName={serverName} onDisconnect={onDisconnectOtherAccount} onCancel={onCancel} presentation={presentation} />;
   }
 
   const errorSentence = error ? (errorText ? errorText(error) : localComputerErrorMessage(error, intl)) : null;
@@ -123,6 +149,22 @@ export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFin
           <span role="alert" data-testid="add-this-device-error">{errorSentence}</span>
         </Banner>
       ) : null}
+      {phase === "listing" && listingStalled ? (
+        <div className="mb-4 text-callout" data-testid="add-this-device-listing-stalled">
+          <p className="mb-1">
+            {formatMessage({ id: host.self.deviceKind === "mac" ? "computerHost.thisDevice.listingStalledMac" : "computerHost.thisDevice.listingStalledOther" }, { server: serverName })}
+          </p>
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            <TextLink onClick={retry} data-testid="add-this-device-stalled-retry">{formatMessage({ id: "computerHost.thisDevice.tryAgain" })}</TextLink>
+            {typeof bridge.openComputerLogs === "function" ? (
+              <TextLink onClick={openLogs}>{formatMessage({ id: "computerHost.thisDevice.openLogs" })}</TextLink>
+            ) : null}
+            {onRunDiagnostics ? (
+              <TextLink onClick={onRunDiagnostics}>{formatMessage({ id: "computerHost.thisDevice.troubleshoot.runDiagnostics" })}</TextLink>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
       {phase === "failed" ? (
         <div className="mb-4">
           {/* text-callout: a TextLink takes its size from the text around it, and nothing here sets one (the links came out at the dialog's 17px beside 13px step text). */}
@@ -160,6 +202,60 @@ export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFin
           </DialogCommit>
         ) : null}
       </DialogCardFooter>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Attached to this server under another Raft account: say so, and offer to
+ * disconnect it from that account (its key there is revoked: the B4 detach)
+ * and add it for this one. Never done without the click.
+ */
+function ThisDeviceOtherAccount({ host, serverName, onDisconnect, onCancel, presentation }: {
+  host: LocalComputerHost;
+  serverName: string;
+  onDisconnect: (() => void) | undefined;
+  onCancel: () => void;
+  presentation: "dialog" | "inline";
+}) {
+  const { formatMessage } = useIntl();
+  const mac = host.self.deviceKind === "mac";
+  // As This device's own Disconnect: not while it is updating, moving or unreadable.
+  const canDisconnect = host.detach !== null && host.self.state.controllable && onDisconnect !== undefined;
+  const label = formatMessage({ id: "computerHost.thisDevice.otherAccountDisconnect" });
+  return (
+    <div data-testid="add-this-device-other-account">
+      <Banner
+        intent="warning"
+        live={false}
+        className="mb-4"
+        title={formatMessage({ id: mac ? "computerHost.thisDevice.otherAccountMac" : "computerHost.thisDevice.otherAccountOther" }, { server: serverName })}
+      >
+        {helperText(
+          formatMessage({ id: canDisconnect ? "computerHost.thisDevice.otherAccountBody" : "computerHost.thisDevice.otherAccountBodyNoDisconnect" }, { server: serverName }),
+          { why: "recovery", about: "this computer" },
+        )}
+      </Banner>
+      {presentation === "inline" ? (
+        canDisconnect ? (
+          <div className="flex flex-wrap gap-2">
+            <Button size="md" variant="warning" type="button" onClick={onDisconnect} data-testid="add-this-device-disconnect-other-account">{label}</Button>
+          </div>
+        ) : null
+      ) : (
+        <DialogCardFooter>
+          <Button size="lg" variant="ghost" type="button" onClick={onCancel}>
+            {formatMessage({ id: "common.confirm.cancel" })}
+          </Button>
+          {canDisconnect ? (
+            <DialogCommit>
+              {(inHead) => (
+                <Button size={inHead ? "md" : "lg"} variant="warning" type="button" onClick={onDisconnect} data-testid="add-this-device-disconnect-other-account">{label}</Button>
+              )}
+            </DialogCommit>
+          ) : null}
+        </DialogCardFooter>
       )}
     </div>
   );

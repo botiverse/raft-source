@@ -15,15 +15,17 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach } from "vitest";
 import {
+  asServerId,
   parseActionCardSpec,
   type ActionCardFormIssue,
   type ActionCardMetadata,
   type ActionCardPresentation,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channelHumans, messages, productEvents } from "../db/schema";
+import { actionCards, channelHumans, messages, productEvents, servers } from "../db/schema";
 import * as channelService from "../services/channelService";
-import { prepareActionCard, setBeforeActionCardExecutionLockForTest } from "../services/actionCardsService";
+import { prepareActionCard, setBeforeActionCardExecutionLockForTest, withCurrentCardOnVersionMismatch } from "../services/actionCardsService";
+import { ActionCardConfirmationVersionMismatchError } from "../services/actionCardConversionService";
 import { retractDelegatedMessage } from "../services/delegatedMessageRetraction";
 import { setActionCardFormHandlerForTest } from "../services/actionCardForms";
 import {
@@ -302,6 +304,25 @@ test("concurrent submissions: exactly one executes; the other is 409, or the ide
   assert.deepEqual(calls, { validate: 2, execute: 2 }, "one execution per card");
 });
 
+test("a version mismatch carries the current card only inside the plan's history window", async ({ app }) => {
+  // v1.64.0 audit L1: the card routes in agents/channels/productFeedback attach the card on a 409
+  // without their own window check, so the attach applies it (as cardInHistoryWindow does).
+  const f = await seed(app);
+  channelCreateFormHandler();
+  const card = await prepareCreate(f);
+  const attach = async () => {
+    const err = new ActionCardConfirmationVersionMismatchError();
+    await withCurrentCardOnVersionMismatch(err, { messageId: card.messageId, serverId: asServerId(f.server.id), userId: f.alice.id });
+    return err.metadata;
+  };
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, f.server.id));
+  assert.equal((await attach())?.confirmationVersion, 1, "inside the window: the card to redraw from");
+  await getDb().update(messages).set({ createdAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000) }).where(eq(messages.id, card.messageId));
+  assert.equal(await attach(), undefined, "behind the Free window: the plain refusal");
+  await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, f.server.id));
+  assert.equal((await attach())?.confirmationVersion, 1, "Pro keeps the whole history");
+});
+
 test("versions, frozen and state checks behave as today with a form", async ({ app }) => {
   const f = await seed(app);
   const calls = channelCreateFormHandler();
@@ -310,6 +331,10 @@ test("versions, frozen and state checks behave as today with a form", async ({ a
   assert.equal(stale.status, 409, stale.text);
   assert.equal(stale.body.errorCode, "CONFIRMATION_VERSION_MISMATCH");
   assert.equal(stale.body.code, "CONFIRMATION_VERSION_MISMATCH");
+  // #triage:#831: any card type, with the card as it is now (its current version) to redraw from.
+  assert.deepEqual([stale.body.metadata?.kind, stale.body.metadata?.state, stale.body.metadata?.confirmationVersion], ["action-card", "prepared", 1]);
+  assert.equal(stale.body.metadata?.action?.type, "channel:create");
+  assert.ok(stale.body.metadata?.presentation?.card, "served as every card is, with its spec");
 
   await getDb().update(actionCards).set({ freezeState: "frozen" }).where(eq(actionCards.messageId, card.messageId));
   const frozen = await submit(app.baseUrl, f, "alice", card.messageId, goodValues(f));

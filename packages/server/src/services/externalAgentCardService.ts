@@ -7,7 +7,8 @@
 // - Prepare (actionCardsService, through the checks here): the flag, the
 //   name, a free seat, and at most AGENT_CREATE_EXTERNAL_MAX_PENDING_PER_AGENT
 //   cards of this agent waiting for a person.
-// - Confirm (confirmExternalAgentCard): one transaction. The agent is made by
+// - Confirm (confirmExternalAgentCard): a card past its 30 days is refused
+//   (409 ACTION_CARD_EXPIRED, before the create and again under its lock). One transaction. The agent is made by
 //   agentService.createAgent with the external runtime, the path POST
 //   /api/agents takes with `external: true` (its seat, handle and
 //   `createAgents` checks under the create lock), then, inside it
@@ -19,7 +20,8 @@
 //   once, within EXTERNAL_AGENT_LOGIN_CLAIM_WINDOW_MS. Checked again: the
 //   proposer is on the server and not paused, the new agent is not deleted,
 //   the person who confirmed may still create agents and is still signed in
-//   where they confirmed. Only then is the key minted, issued by that person
+//   where they confirmed (a confirm from anything but their own web sign-in
+//   recorded none, and is refused as signed out). Only then is the key minted, issued by that person
 //   and recorded as delivered to the proposer (agent_credentials
 //   .delivered_to_agent_id). The raw key is in the answer only: never in a
 //   trace, a log, an audit row or the agent's activity record.
@@ -75,7 +77,8 @@ import { DEFAULT_EXTERNAL_AGENT_CAPABILITIES, mintAgentCredential } from "./agen
 import { AGENT_CREDENTIAL_LIMIT_REACHED_CODE, AGENT_CREDENTIAL_MINT_RATE_LIMITED_CODE, enforceAgentCredentialMintRate } from "./agentCredentialMintLimits";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
 import { DeviceSessionRevokedError, lockLiveSessionFamily } from "./sessionService";
-import { lockActionCardSourceInTransaction } from "./actionCardConversionService";
+import { assertActionCardNotExpired } from "./actionCardExpiry";
+import { ActionCardConfirmationRequiredError, lockActionCardSourceInTransaction } from "./actionCardConversionService";
 import { actionCardPresentationFor, storedActionCardSpecNames } from "./actionCardPresentation";
 import * as productEventsService from "./productEventsService";
 import * as channelService from "./channelService";
@@ -252,10 +255,17 @@ async function loadCardForConfirm(executor: DatabaseExecutor, messageId: string,
   cardId: string;
   requesterAgentId: string;
   state: string;
+  /** action_cards.created_at: when it was prepared (assertActionCardNotExpired). */
+  createdAt: Date;
+  confirmationVersion: number;
+  conversionJobId: string | null;
 }> {
   const [row] = await executor.select({
     cardId: actionCards.id,
     state: actionCards.state,
+    confirmationVersion: actionCards.confirmationVersion,
+    conversionJobId: actionCards.conversionJobId,
+    createdAt: actionCards.createdAt,
     actionType: actionCards.actionType,
     serverId: actionCards.serverId,
     requesterAgentId: actionCards.requesterAgentId,
@@ -271,7 +281,10 @@ async function loadCardForConfirm(executor: DatabaseExecutor, messageId: string,
   if (!meta || meta.kind !== "action-card" || meta.action.type !== "agent:create_external") {
     throw new ExternalAgentCardError(409, "NOT_EXTERNAL_AGENT_CARD", "This card does not propose an external agent.");
   }
-  return { meta, channelId: row.channelId, cardId: row.cardId, requesterAgentId: row.requesterAgentId, state: row.state };
+  return {
+    meta, channelId: row.channelId, cardId: row.cardId, requesterAgentId: row.requesterAgentId, state: row.state, createdAt: row.createdAt,
+    confirmationVersion: row.confirmationVersion, conversionJobId: row.conversionJobId,
+  };
 }
 
 /** The proposer may still be handed a login: on this server, not deleted, not paused. */
@@ -285,8 +298,44 @@ async function proposerStillOnServer(executor: DatabaseExecutor, serverId: strin
 }
 
 /**
- * The person's confirm (POST /api/actions/:messageId/create-external-agent).
- * The route has checked that they may see and operate the card
+ * The confirm body for the card's own Create agent (`execute`, action-card.v1
+ * schemaVersion 15): the card exactly as its agent proposed it (the name
+ * without `@`, as the dialog sends it; its description, run-by and channels),
+ * under the confirmation version the client drew, or the card's current one
+ * when it sent none (refused 409 CONFIRMATION_VERSION_REQUIRED for a card a
+ * channel conversion changed, as execute refuses it). confirmExternalAgentCard then checks it as any dialog
+ * confirm: the card's version gate, its state, its 30 days.
+ */
+export async function externalAgentConfirmBodyFromCard(input: {
+  messageId: string;
+  serverId: string;
+  expectedConfirmationVersion: number | undefined;
+}): Promise<CreateExternalAgentFromCardRequest> {
+  const card = await loadCardForConfirm(getDb(), input.messageId, input.serverId);
+  const action = card.meta.action as AgentCreateExternalAction;
+  // As execute's own gate: a card a channel conversion changed must be pressed with the version the client drew.
+  if (input.expectedConfirmationVersion === undefined && card.conversionJobId !== null && card.confirmationVersion > 1) {
+    throw new ActionCardConfirmationRequiredError();
+  }
+  return {
+    expectedConfirmationVersion: input.expectedConfirmationVersion ?? card.confirmationVersion,
+    name: action.name.trim().replace(/^@/, ""),
+    ...(action.description?.trim() ? { description: action.description.trim() } : {}),
+    runBy: action.runBy ?? "proposer",
+    channelIds: [...(action.channels ?? [])],
+  };
+}
+
+/** The card as stored once it is executed (execute's idempotent replay), else null. */
+export async function executedExternalAgentCard(messageId: string, serverId: string): Promise<ActionCardMetadata | null> {
+  const card = await loadCardForConfirm(getDb(), messageId, serverId);
+  return card.state === "executed" ? card.meta : null;
+}
+
+/**
+ * The person's confirm (POST /api/actions/:messageId/create-external-agent,
+ * or the card's execute with externalAgentConfirmBodyFromCard; both through
+ * routes/actions.ts confirmExternalAgentCardRoute). The route has checked that they may see and operate the card
  * (assertActionCardWritableByUser), their second step, and the flag. Throws
  * ExternalAgentCardError, an ActionCardError from the card checks, or
  * createAgent's errors (the route maps them as POST /api/agents does).
@@ -307,6 +356,10 @@ export async function confirmExternalAgentCard(
   if (preflight.state !== "prepared") {
     throw new ExternalAgentCardError(409, "BAD_STATE", `Card is ${preflight.state}; it can't be confirmed.`);
   }
+  // Past its 30 days the card is served `expired` and no longer counts toward
+  // the proposer's pending budget, so it can't be confirmed either (409
+  // ACTION_CARD_EXPIRED, as execute refuses it).
+  assertActionCardNotExpired({ actionType: "agent:create_external", createdAt: preflight.createdAt });
   assertConfirmTightensCard(preflight.meta.action as AgentCreateExternalAction, body);
   const runBy = body.runBy;
   if (runBy === "proposer" && !await proposerStillOnServer(getDb(), serverId, preflight.requesterAgentId)) {
@@ -339,6 +392,7 @@ export async function confirmExternalAgentCard(
       if (card.state !== "prepared") {
         throw new ExternalAgentCardError(409, "BAD_STATE", `Card is ${card.state}; it can't be confirmed.`);
       }
+      assertActionCardNotExpired({ actionType: "agent:create_external", createdAt: card.createdAt });
       await hooks.assertCardWritableInTransaction(tx, { channelId: card.channelId });
       assertConfirmTightensCard(card.meta.action as AgentCreateExternalAction, body);
       if (runBy === "proposer" && !await proposerStillOnServer(tx, serverId, card.requesterAgentId)) {
@@ -545,16 +599,18 @@ export async function claimExternalAgentLogin(input: ClaimExternalAgentLoginInpu
     if (!confirmerId || !actorRoleHasServerCapability(confirmerRole, "createAgents")) {
       return refusal(409, "confirmer_lost_access", "The person who confirmed this card can no longer create agents on this server, so the login can't be issued.", "Tell them: someone who can create agents here can sign the agent in from its page, or confirm a new card for you.");
     }
-    // And the sign-in they confirmed from is live: a key issued from it is revoked with it.
-    if (origin.confirmedByWebSessionFamilyId) {
-      try {
-        await lockLiveSessionFamily(tx, origin.confirmedByWebSessionFamilyId, confirmerId);
-      } catch (err) {
-        if (err instanceof DeviceSessionRevokedError) {
-          return refusal(409, "confirmer_signed_out", "The person who confirmed this card has signed out of where they confirmed it, so the login can't be issued.", "Tell them: they can sign the agent in from its page, or confirm a new card for you.");
-        }
-        throw err;
-      }
+    // And the sign-in they confirmed from is live: a key issued from it is
+    // revoked with it. Fails closed: a confirm that recorded no web sign-in
+    // (any session but a person's own web one, or a legacy token with no
+    // family: sessionService.webSessionFamilyOf) has no sign-in to check or
+    // to revoke the key with, so no key is issued from it.
+    const confirmerSignedOut = refusal(409, "confirmer_signed_out", "The person who confirmed this card has signed out of where they confirmed it, so the login can't be issued.", "Tell them: they can sign the agent in from its page, or confirm a new card for you.");
+    if (!origin.confirmedByWebSessionFamilyId) return confirmerSignedOut;
+    try {
+      await lockLiveSessionFamily(tx, origin.confirmedByWebSessionFamilyId, confirmerId);
+    } catch (err) {
+      if (err instanceof DeviceSessionRevokedError) return confirmerSignedOut;
+      throw err;
     }
     // The confirmer's mint budget, spent only now that a key is about to be
     // minted (Tenny, #64 73850d09): a refused claim, however often repeated,

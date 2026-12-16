@@ -334,7 +334,7 @@ test("once the provider imported the file set the migration completes, archives 
   const text = await receiptText(arriving.id, "completed");
   assert.match(text, /Moved from source-mac to the cloud; you now run as a cloud agent\./);
   assert.match(text, /Brought over 2 files \(2 KB\)\./);
-  assert.match(text, /1 files the cloud refused \(e\.g\. credential-like\), 40 bytes \(e\.g\. "\.env"\)/);
+  assert.match(text, /1 files the cloud refused \(e\.g\. credential-like\), 40 bytes \(e\.g\. `"\.env"`\)/);
   assert.match(text, /GitHub needs to be reconnected once/);
   assert.doesNotMatch(text, /antiproton|hosted/i);
   // A second hook (or the sweep) changes nothing.

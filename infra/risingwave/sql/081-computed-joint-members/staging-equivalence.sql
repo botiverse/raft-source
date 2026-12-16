@@ -92,3 +92,30 @@ WITH compared AS (
 )
 SELECT 'muted_full_v1_v2_equivalence' AS check_name,COUNT(*) AS rows_checked,
  COUNT(*) FILTER (WHERE mismatch) AS violations FROM compared;
+
+-- 5. Unread kind columns (#raft-architecture:#76, steps 01-02). After the
+-- Postgres publication change (pg-source-prepare/10) and step 01, CDC fills
+-- the three columns on every row it delivers; only rows unchanged since then
+-- stay NULL (by decision). $1 is the receipt's time step 01 returned: no row
+-- created after it may be NULL, and v5 must carry the message table's values.
+-- A filled_rows of 0 means CDC has not delivered one yet: not a pass, re-run
+-- after a fresh message.
+SELECT 'unread_kind_null_after_step_01' AS check_name,
+ COUNT(*) FILTER (WHERE counts_unread IS NOT NULL AND agent_only IS NOT NULL
+   AND quiet_for_people IS NOT NULL) AS filled_rows,
+ COUNT(*) FILTER (WHERE counts_unread IS NULL OR agent_only IS NULL
+   OR quiet_for_people IS NULL) AS violations
+FROM rw_messages WHERE created_at > $1::timestamptz;
+
+WITH compared AS (
+ SELECT m.seq,
+  m.counts_unread IS DISTINCT FROM t.counts_unread
+  OR m.agent_only IS DISTINCT FROM t.agent_only
+  OR m.quiet_for_people IS DISTINCT FROM t.quiet_for_people AS mismatch
+ FROM rw_message_target_v5 t JOIN rw_messages m ON m.seq = t.seq
+ WHERE t.created_at > $1::timestamptz
+)
+SELECT 'message_target_v5_kind_columns' AS check_name, COUNT(*) AS rows_checked,
+ COUNT(*) FILTER (WHERE mismatch) AS violations FROM compared;
+
+-- The arms against the Postgres rule, per kind: unread-kind-parity.sql.

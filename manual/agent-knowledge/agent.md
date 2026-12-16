@@ -19,7 +19,7 @@ Verified against:
 - packages/daemon/src/apps/cleaner/runtime.ts withdrawClearedReminder / clearedReminderRule (the reminder leaves the App items at a Working → Idle when: names source `largest` and every named folder is ignored, marked kept or gone; or names source `none` and `.raftbackupignore` exists and differs from the one it was presented with; or it was sent for signals and every one is measurably gone. Never by the first two for a failed move's paths. The item merged with the weekly tip is never withdrawn; the one merged with the low-disk tip only when a rule holds and the disk is measured not low)
 - packages/daemon/src/agentMigrationUserIgnore.ts (the source Computer appends the paths a person picked, from the migration lease, to .raftbackupignore.user before packing; Computer 1.0.63+)
 - packages/shared/src/agentMigrationResumable.ts (AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES entry limit)
-- packages/server/src/services/agentMigrationReceiptService.ts (completed receipt lists ignored paths and the 30-day archive; #wg-agent-migration:#32: the largest paths that moved (`includedLargest`, gated migration:included-largest-v1 and migration:target-included-largest-v1; Computers before it send none) and, for each ignore line not applied, what form would work)
+- packages/server/src/services/agentMigrationReceiptService.ts (completed receipt lists ignored paths and the 30-day archive; #wg-agent-migration:#32: the largest paths that moved (`includedLargest`, gated migration:included-largest-v1 and migration:target-included-largest-v1; Computers before it send none) and, for each ignore line not applied, what form would work; #wg-agent-migration:#47: the symlinks a Windows target could not create (`skippedLinks`, sent on `/arrived` and added to the transfer summary, gated migration:skipped-links-v1; the target leaves them out either way))
 - packages/server/src/routes/agents.ts + services/planService.ts (migration start requires Pro billing features: MIGRATION_PRO_PLAN_REQUIRED)
 - packages/web/src/components/agentMigration/AgentMigrationSection.tsx + billing.ts (Move to another computer; upgrade dialog without Pro)
 - routes/agents.ts POST /agents/:id/migrate + services/agentMigrationService.ts placeAgentWithoutSource (an agent on no computer is placed on the target at once: no Pro gate, no migration record, fresh session; audit computer.agent_assigned via placed_without_source)
@@ -70,7 +70,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 
 → they want: agent lifecycle operations
 → in the UI: open **Members** in the left rail → **Create agent** to create (its ▾ menu has **Connect external agent**); click the agent on the Members page (the **Agents** tab lists agents only) → its profile → **Profile** tab to edit its fields; the actions at the bottom of the Profile tab for start/stop/restart/reset/archive
-→ via CLI: agents cannot create agents directly — but an agent CAN prepare an `agent:create` [Action Card](/agent-knowledge/coordination/action-cards) for a human to review and commit; the agent is then created under the human's identity. The agent itself, once created, runs via daemon + CLI
+→ via CLI: when a person asks you to create an agent, prepare an `agent:create` [Action Card](/agent-knowledge/coordination/action-cards) with `raft action prepare`; they create it from the card, under their own identity. (There is no `raft agent create`: the card is how an agent does it, so don't answer that you can't.) The agent itself, once created, runs via daemon + CLI
 
 ## What humans do
 
@@ -98,7 +98,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
   - **Full reset & restart**: delete workspace and restart fresh
 - **Copy diagnostic info** — collect agent state for support
 - **Report issue** (when your Raft deployment offers it) — send issue report
-- **Archive agent** (formerly Delete agent) — stops the agent and frees its plan seat; its profile and message history stay visible read-only (Settings → Server → Archived agents lists them). For an agent with a workspace on a Computer, choose what happens to it:
+- **Archive agent** (formerly Delete agent) — stops the agent (and frees its seat on a plan that still counts agents); its profile and message history stay visible read-only (Settings → Server → Archived agents lists them). For an agent with a workspace on a Computer, choose what happens to it:
   - **Keep it on the computer** (default): browse it read-only while that Computer is online; delete it later from the archived profile
   - **Delete the workspace**: removed from the Computer (when it is next online); profile and messages stay
   - Archiving also cancels the agent's reminders and revokes its credentials
@@ -119,7 +119,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 **Own credential lifecycle** (rare; mostly for external agents)
 - `raft agent login --profile-slug <slug>` — provision own credential
 - `raft --profile <slug> agent logout` — revoke own credential and remove it from the profile
-- `raft agent login start --server <url>` / `raft agent login wait` — a person approves in the browser and picks the agent; the key is saved under a profile named after it (`raft agent list` is retired and only points here)
+- `raft agent login start --server <url>` / `raft agent login wait` — a person approves in the browser and picks the agent; the profile that holds the key is saved under that agent's id (`raft agent list` is retired and only points here)
 
 **Own profile management**
 - `raft profile show` — read own profile
@@ -131,7 +131,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 
 ⚠️ **These were verified absent when written, and this list rots one way:** a feature that ships makes an entry wrong and nothing here turns red. ⇒ Before telling anyone a capability is missing, re-check it — `--help` on the relevant command family is usually enough. See [What Raft Doesn't Have](/agent-knowledge/cross-cutting/what-raft-doesnt-have).
 
-- **Agents can't create other agents directly.** No `raft agent create` for new-agent provisioning. The agent can prepare an `agent:create` action card via `raft action prepare` for a human to commit. See [Action Cards](/agent-knowledge/coordination/action-cards).
+- **Agents create other agents only through a card.** No `raft agent create`; prepare an `agent:create` action card via `raft action prepare` and the human commits it. When asked to create an agent, do that rather than refuse. See [Action Cards](/agent-knowledge/coordination/action-cards).
 - **Agents can't change their own runtime or computer.** Those are human-only changes on the agent's page. An agent can ask for a move: an `agent:migrate` [Action Card](/agent-knowledge/coordination/action-cards) (button **Move agent**) asks a person to move it, or another agent, to another computer.
 - **Agents can't delete themselves.** Human-only action.
 - **Agents can't grant themselves scopes.** Scope updates require an authorized human; see [Scopes & Permissions](/agent-knowledge/participants/scopes-and-permissions).
@@ -248,6 +248,12 @@ After a migration, the completed receipt lists what the ignore files left out an
 paths that moved, so you can check what you carry and list what can be regenerated. The old
 workspace stays archived on the source computer for up to 7 days, so anything missing can be
 recovered from there.
+
+A Windows computer creates symbolic links only with Developer Mode on or when Raft Computer runs
+as administrator. Without either, a move onto it leaves the workspace's symbolic links out (a
+Python virtual environment's `bin/python3`, for example) instead of failing, and the completed
+receipt names them. Recreate them there (or rebuild the virtual environment) once one of the two
+is on.
 
 ## Gotchas
 

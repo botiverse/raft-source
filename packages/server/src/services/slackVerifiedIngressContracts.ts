@@ -84,3 +84,33 @@ export function serializeSlackVerifiedEvent(value: unknown, aad: SlackVerifiedIn
   }
   return bytes;
 }
+
+/**
+ * Open a custodied receipt and check it is the verified envelope its identity
+ * names. `unavailable`: the key service failed, which says nothing about this
+ * receipt. `invalid`: authenticated bytes that do not parse or do not match
+ * their custody identity. Plaintext buffers are zeroed either way.
+ */
+export async function openVerifiedSlackEnvelope(crypto: SlackVerifiedIngressPayloadCrypto,
+  input: { encryptedPayload: string; envelopeKeyId: string; aad: SlackVerifiedIngressAad },
+): Promise<{ kind: "unavailable" } | { kind: "invalid" } | { kind: "verified"; envelope: Record<string, unknown> }> {
+  let bytes: Buffer | undefined;
+  try {
+    bytes = await crypto.open(input);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  try {
+    if (!Buffer.isBuffer(bytes)) { bytes = undefined; return { kind: "invalid" }; }
+    if (bytes.length === 0 || bytes.length > SLACK_VERIFIED_INGRESS_MAX_BYTES) return { kind: "invalid" };
+    const envelope: unknown = JSON.parse(bytes.toString("utf8"));
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) || "token" in envelope) return { kind: "invalid" };
+    const verified = serializeSlackVerifiedEvent(envelope, input.aad);
+    verified.fill(0);
+    return { kind: "verified", envelope: envelope as Record<string, unknown> };
+  } catch {
+    return { kind: "invalid" };
+  } finally {
+    bytes?.fill(0);
+  }
+}

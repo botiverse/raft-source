@@ -147,6 +147,9 @@ export const CANONICAL_NESTED_WIRE_SHAPES = Object.freeze({
     { name: "height", wireType: "number", nullable: true },
     { name: "id", wireType: "string", nullable: false },
     { name: "mimeType", wireType: "string", nullable: false },
+    // #proj-mobile:#667: only on a link sent as a sticker ("sticker"); absent
+    // on an ordinary attachment. Unknown values are kept raw.
+    { name: "presentation", wireType: "string-union-raw", nullable: false, optionalKey: true },
     { name: "sizeBytes", wireType: "number", nullable: false },
     { name: "thumbnailUrl", wireType: "string", nullable: true },
     { name: "width", wireType: "number", nullable: true },

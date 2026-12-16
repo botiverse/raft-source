@@ -26,6 +26,7 @@ import { createAppOutboundPermissionRevision } from "../services/appOutboundPerm
 import { decidePublishReview } from "../test/marketplaceReviewFixture";
 import { setListChangedRealtimeIO } from "../services/listChangedRealtime";
 import { PERMISSION_UPDATES_CHANGED_EVENT, type ListChangedEvent } from "@botiverse/raft-shared";
+import { currentAppPermissions } from "../test/integration/appPermissions";
 
 // #triage:59b61529 (xxchan): the admin notice "App permission updates"
 // (GET /api/integrations/permission-updates) stayed after another admin
@@ -190,7 +191,7 @@ test("a stuck own-App installation is listed with Review, and the notice clears 
     serverId: t.server.id,
     clientId: marketApp.id,
     installedByUserId: t.owner.id,
-    expected: { scopes: BASE, groups: [] },
+    expected: { scopes: BASE, groups: [], textRevisionId: (await currentAppPermissions(marketApp.id)).textRevisionId },
   }));
   await getDb().update(oauthClients).set({ allowedScopes: WIDER }).where(eq(oauthClients.id, marketApp.id));
 
@@ -408,8 +409,8 @@ test("permission-updates:changed: each change pings the servers it touches, once
   const elsewhereOwner = await seedUser("notice-elsewhere");
   const elsewhere = await createServer("Elsewhere", `notice-elsewhere-${randomUUID().slice(0, 8)}`, elsewhereOwner.id);
   const marketApp = await seedMarketplaceApp("pinged");
-  const install = () => installMarketplaceOAuthClient({
-    serverId: t.server.id, clientId: marketApp.id, installedByUserId: t.owner.id, expected: { scopes: BASE, groups: [] },
+  const install = async () => installMarketplaceOAuthClient({
+    serverId: t.server.id, clientId: marketApp.id, installedByUserId: t.owner.id, expected: { scopes: BASE, groups: [], textRevisionId: (await currentAppPermissions(marketApp.id)).textRevisionId },
   });
   const pings = capturePermissionPings(app);
   try {

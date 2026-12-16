@@ -10,7 +10,8 @@ import type { AgentContext } from "../../auth/env";
 import { CliError, listedCliErrorCode } from "../../core/errors";
 import type { RegisteredIntegrationService } from "./_format";
 import { cookieHeaderForUrl, type SessionCookie } from "./_session";
-import { ensureSystemCaTrustFor } from "../../proxy";
+import { fetchWithChosenDispatcher } from "../../proxy";
+import { AgentManifestPolicyError, resolveAppHostRoute, type ManifestRoute } from "./manifestRoute";
 import { redactActionErrorValue, redactCredentialText } from "./_redact";
 import {
   actionContractDigest,
@@ -734,6 +735,26 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
     });
   }
 
+  // The manifest's address rule and a pinned connection (with the App's private-network grant, if any),
+  // decided before anything is recorded or sent (manifestRoute.ts).
+  let route: ManifestRoute;
+  try {
+    route = await resolveAppHostRoute(plan.url, input.env, input.service);
+  } catch (error) {
+    if (!(error instanceof AgentManifestPolicyError)) throw error;
+    throw typedError({
+      code: "INTEGRATION_ACTION_HOST_REFUSED",
+      message: error.message,
+      serviceId: input.service.clientId,
+      action: input.action,
+      faultDomain: "manifest_policy",
+      retryable: false,
+      auth: "session_present",
+      transport: "not_sent",
+      nextAction: error.nextAction ?? "Ask the service owner to serve the action on a public address.",
+    });
+  }
+
   const serverId = canonicalServerId;
   const contractSha256 = effectiveContractDigest({
     actorServerId: serverId,
@@ -762,6 +783,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       },
     });
   } catch (error) {
+    route.close();
     throw storeFailureError({ error, serviceId: input.service.clientId, action: input.action });
   }
 
@@ -772,6 +794,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
   if (input.childEnv) headers[CHILD_ENV_RESULT_HEADER.name] = CHILD_ENV_RESULT_HEADER.value;
   if (input.action.idempotency.mode === "key_required") {
     if (!invocation.rawIdempotencyKey) {
+      route.close();
       throw storeFailureError({
         error: new InvocationStoreError(
           "the durable invocation record is missing its idempotency key",
@@ -795,11 +818,14 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
 
   let response: Response;
   try {
-    // A direct HTTPS call to the integration: trust the OS store first, as
-    // every other direct CLI request does (proxy.ts ensureSystemCaTrustFor).
-    if (!input.fetchImpl) await ensureSystemCaTrustFor(plan.url);
-    response = await (input.fetchImpl ?? fetch)(plan.url, requestInit);
+    // The route's dispatcher (its pinned dispatcher trusts the OS store, proxy.ts buildPinnedFetchDispatcher).
+    response = input.fetchImpl
+      ? await input.fetchImpl(plan.url, { ...requestInit, dispatcher: route.dispatcher } as RequestInit)
+      : await fetchWithChosenDispatcher(plan.url, requestInit, route);
+    // The body is read below: release the pinned connection once that request is done.
+    route.release();
   } catch {
+    route.close();
     const receipt = buildReceipt({
       actorContext: input.actorContext,
       service: input.service,

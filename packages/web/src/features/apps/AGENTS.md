@@ -396,7 +396,8 @@ from outside it, until each piece finds its home:
   list as `returnUrls` and refills it from the answer), Permissions
   (`OwnAppPermissionsChecklist`: one box per login scope and data group, a
   plain line and its code name, the fixed sign-in lines checked and
-  disabled; then the server vouch's line), then Advanced, closed
+  disabled; then the server vouch's line), Private network access
+  (`AppPrivateNetworkSection`, below; it acts at once, not with Save), then Advanced, closed
   (`OwnAppAdvancedSection`, build-12: what v33 doesn't draw, kept: the agent
   manifest URL, Installation setup, the installation on this Server with its
   ID, posting as the App, Webhook; closed, its fields stay mounted and Save
@@ -655,6 +656,32 @@ from outside it, until each piece finds its home:
   Card buttons. 409 `OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED` (an agent's
   allow of an endpoint other than the one allowed last, #wg-apps-ux:#36) never
   reaches the web: only agents get it, and a person's allow is what it asks for.
+- `useAppPrivateNetworkAccess.ts`, `AppPrivateNetworkSection.tsx`,
+  `appPrivateNetworkAccess.ts` (the answer's shape, the section's state, the
+  ranges as typed): Private network access (#proj-apps:#169) of an App made on
+  this Server, in the App editor (the dialog, after Webhook; an App built here's
+  Sign-in and permissions tab, after Permissions, beside the manifest URL and
+  who may use it). Reads `GET /integrations/clients/:id/private-network-access`
+  while the editor is open, again when the App's type, publishing, manifest,
+  homepage or return URL change; only owners and admins get an answer, so
+  anyone else has no section. It acts at once, not with the form's Save:
+  Allow private address (or Change, or Allow new address) opens a dialog with
+  the App's address (its manifest origin, exactly), the ranges (one per line;
+  `readTypedRanges` checks only that each is address/prefix, and how many) and
+  the sentence that agents on this server's self-hosted Computers whose Owner
+  is an owner or admin here will reach that address and cloud agents won't; it
+  sends `PUT` with exactly `{ origin, addressRanges }` through the approver's second step
+  (`withSecondFactorStepUp`, reason `privateNetwork`). By status, not code: a
+  409 reads the section again and keeps the dialog open on a moved manifest's
+  new origin with a warning (or closes when nothing can be allowed now); a 400
+  puts the server's sentence under the field. Remove confirms, then `DELETE`.
+  States: one line why for an App that cannot have one (shared or published,
+  turned off, no https manifest URL), Off, Allowed (ranges, who and when), and
+  Not in force: a grant the server keeps but agents don't get (the App turned
+  off, shared or published, or its manifest moved), in a warning banner with
+  Remove, and Allow new address where it can have one, so a stale grant is seen
+  and removed. The Computer page lists the grants in force
+  (`features/computer/MachinePrivateNetworkSection.tsx`).
 - `AppServerVouchSwitch.tsx`: in the App editor's Distribution section, for a
   server_local App and a viewer with `manageExternalAuth`: once the App has
   its details (an installation here), one line and Open details

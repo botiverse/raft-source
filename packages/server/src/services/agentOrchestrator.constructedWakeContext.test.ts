@@ -14,7 +14,6 @@ import { sql } from "drizzle-orm";
 
 import {
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
-  AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
   INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
   DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
@@ -30,7 +29,7 @@ import { agents, channels, featureFlagAudienceMembers, featureFlagAudiences, mac
 import { FLOOR_READY_CAPABILITIES, seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { seedExternalOutboundRoutingBinding } from "../test/externalOutboundRoutingBinding";
-import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { __answerFlagForTests } from "../services/deploymentAnsweredFlags";
 
 afterEach(async () => {
@@ -276,25 +275,6 @@ test("turn end compaction: a server rule turns it on for that server only", asyn
   assert.equal(otherConfig.turnEndCompaction, undefined);
 });
 
-// Warm wake recycle (#proj-runtime:#54, RFC 070 §6.5): the same per-server,
-// default-off path, independent of the other recycle and compaction flags.
-test("warm wake recycle: no flag means the start config leaves it off", async ({ db: _db }) => {
-  const config = await startConfig("wrw-missing");
-  assert.equal(config.wakeRecycleWarm, undefined);
-});
-
-test("warm wake recycle: a server rule turns it on for that server only", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const allowed = await seed("wrw-allowed");
-  const other = await seed("wrw-other");
-  await createFeatureFlagRule({ flagKey: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const allowedConfig = await startSeededConfig(allowed, [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
-  const otherConfig = await startSeededConfig(other, [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
-  assert.equal(allowedConfig.wakeRecycleWarm, true);
-  assert.equal(allowedConfig.turnEndCompaction, undefined, "independent of turn-end compaction");
-  assert.equal(otherConfig.wakeRecycleWarm, undefined);
-});
-
 // #triage:#657: the wake recycle Activity Log entry rides the same per-server,
 // default-off path, with no capability gate (older daemons ignore the field).
 test("wake recycle activity entry: no flag means the start config leaves it off", async ({ db: _db }) => {
@@ -315,30 +295,22 @@ test("wake recycle activity entry: a server rule turns it on for that server onl
 });
 
 // #oar-raft:#58: warm wake recycle is sent only to a daemon that advertised
-// DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 (#16004 guards + antigravity exclusion).
-test("warm wake recycle gate: flag on and capability present turns it on in agent:start and server:features", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+// DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 (#16004 guards + antigravity exclusion);
+// with it, always on (the `wake_recycle_warm` flag is retired).
+test("warm wake recycle gate: capability present turns it on in agent:start and server:features", async ({ db: _db }) => {
   const { config, answer } = await startAndAskFeatures(await seed("wrwg-capable"), [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
   assert.equal(config.wakeRecycleWarm, true);
   assert.equal(answer.msg.features.wakeRecycleWarm, true);
   assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
 });
 
-test("warm wake recycle gate: flag on and capability missing withholds it in agent:start and server:features", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+test("warm wake recycle gate: capability missing withholds it in agent:start and server:features", async ({ db: _db }) => {
   const { config, answer } = await startAndAskFeatures(await seed("wrwg-missing"));
   assert.equal(config.wakeRecycleWarm, undefined);
   assert.equal("wakeRecycleWarm" in answer.msg.features, false, "never sent, not even as false");
   assert.equal(config.subagentDelegation, true, "always sent, for older daemons");
   assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
   assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
-});
-
-test("warm wake recycle gate: flag off leaves it off even with the capability", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const { config, answer } = await startAndAskFeatures(await seed("wrwg-flag-off"), [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
-  assert.equal(config.wakeRecycleWarm, undefined);
-  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
 });
 
 // The continuation answer tool (#wg-ax:#5) follows the continuation pilot's
@@ -506,37 +478,11 @@ test("agent context view: a server rule turns it on for that server only", async
   assert.equal(otherConfig.agentContextView, undefined);
 });
 
-// RFC 081 inbox items ride the same per-server, default-off path: the daemon
-// teaches `raft inbox read` only where the server answers it.
-test("inbox items: no flag means the start config leaves it off", async ({ db: _db }) => {
-  const config = await startConfig("inbox-items-missing");
-  assert.equal(config.inboxItems, undefined);
-  assert.equal("inboxItemsLaunchAt" in config, false);
-});
-
-test("inbox items: a server rule turns it on for that server only, and the kill switch turns it off", async ({ db: _db, onTestFinished }) => {
-  vi.stubEnv("RAFT_INBOX_ITEMS_LAUNCH_AT", "2026-01-01T00:00:00Z");
-  onTestFinished(() => { vi.unstubAllEnvs(); });
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const allowed = await seed("inbox-items-allowed");
-  const other = await seed("inbox-items-other");
-  await createFeatureFlagRule({ flagKey: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const { config, answer } = await startAndAskFeatures(allowed);
-  assert.equal(config.inboxItems, true);
-  assert.equal(answer.msg.features.inboxItems, true, "server:features carries it as agent:start does");
-  const otherConfig = await startSeededConfig(other);
-  assert.equal(otherConfig.inboxItems, undefined);
-  assert.equal("inboxItemsLaunchAt" in otherConfig, false, "the flag off for this server: no launch time");
-  await getDb().execute(sql`update feature_flags set kill_switch = true where key = ${AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY}`);
-  const killed = await startSeededConfig(allowed);
-  assert.equal(killed.inboxItems, undefined, "the kill switch turns it off at the next start");
-  assert.equal("inboxItemsLaunchAt" in killed, false);
-});
-
+// RFC 081 inbox items: on wherever the deployment has a launch time; the
+// daemon teaches `raft inbox read` only where the server answers it.
 test("inbox items: the launch time rides beside inboxItems, as ISO 8601, in agent:start and server:features alike", async ({ db: _db, onTestFinished }) => {
   vi.stubEnv("RAFT_INBOX_ITEMS_LAUNCH_AT", "2026-03-04T05:06:07+02:00");
   onTestFinished(() => { vi.unstubAllEnvs(); });
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const { config, answer } = await startAndAskFeatures(await seed("inbox-items-launch-at"));
   assert.equal(config.inboxItems, true, "the boolean older daemons read is unchanged");
   assert.equal(config.inboxItemsLaunchAt, "2026-03-04T03:06:07.000Z");
@@ -545,10 +491,9 @@ test("inbox items: the launch time rides beside inboxItems, as ISO 8601, in agen
   assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
 });
 
-test("inbox items: the flag on with no RAFT_INBOX_ITEMS_LAUNCH_AT is off, in agent:start and server:features alike", async ({ db: _db, onTestFinished }) => {
+test("inbox items: no RAFT_INBOX_ITEMS_LAUNCH_AT is off, in agent:start and server:features alike", async ({ db: _db, onTestFinished }) => {
   vi.stubEnv("RAFT_INBOX_ITEMS_LAUNCH_AT", "");
   onTestFinished(() => { vi.unstubAllEnvs(); });
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const { config, answer } = await startAndAskFeatures(await seed("inbox-items-no-launch"));
   assert.equal(config.inboxItems, undefined);
   assert.equal(answer.msg.features.inboxItems, undefined);
@@ -636,7 +581,7 @@ test("server features: an evaluation that fails answers nothing, never \"all off
 test("server features: with every key on, the answer and agent:start still agree", async ({ db: _db, onTestFinished }) => {
   vi.stubEnv("RAFT_INBOX_ITEMS_LAUNCH_AT", "2026-01-01T00:00:00Z");
   onTestFinished(() => { vi.unstubAllEnvs(); });
-  for (const key of [PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY, AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY]) {
+  for (const key of [PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY]) {
     await createFeatureFlag({ key, randomizationUnit: "server", defaultEnabled: true });
   }
   const seeded = await seed("sf-all-on");

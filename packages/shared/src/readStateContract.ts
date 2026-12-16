@@ -66,6 +66,18 @@ export const readMutationPendingResponseSchema = lazySchema("readMutationPending
   frontierUrl: z.string(),
 }).meta({ id: "ReadMutationPendingResponse" }));
 
+/**
+ * 429: the person already has the server's cap of read writes in flight on the
+ * task that answered (#triage:#824); nothing was written. The refusal envelope
+ * (`refuse()`), with Retry-After set to `retryAfterSeconds`.
+ */
+export const readMutationBusyResponseSchema = lazySchema("readMutationBusyResponseSchema", () => z.strictObject({
+  error: z.string(),
+  code: z.literal("read_mutation_busy"),
+  errorCode: z.literal("read_mutation_busy"),
+  retryAfterSeconds: z.int().positive(),
+}).meta({ id: "ReadMutationBusyResponse" }));
+
 export const readStateErrorResponseSchema = lazySchema("readStateErrorResponseSchema", () => z.strictObject({
   error: z.string(),
   code: z.literal("READ_MUTATION_FENCE_REFUSED").optional(),
@@ -95,6 +107,7 @@ export const readStateContract = {
       202: { description: "Admitted; the result is not known yet", schema: readMutationPendingResponseSchema },
       403: { description: "The read-state fence refused the caller", schema: readStateErrorResponseSchema },
       404: { description: "The conversation does not exist or is not visible to the caller", schema: readStateErrorResponseSchema },
+      429: { description: "Too many of the caller's read writes in flight; nothing was written, send it again after Retry-After", schema: readMutationBusyResponseSchema },
     },
   }),
 } as const;

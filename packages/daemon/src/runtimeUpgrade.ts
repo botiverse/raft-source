@@ -1,6 +1,6 @@
 import type { AvailableInstallation, InstallationSnapshot, Runtime, UpdateCheck, UpgradeResult, VersionUnsupportedInstallation } from "@botiverse/oar";
 import {
-  RUNTIME_UPGRADE_TIMEOUT_MS,
+  runtimeUpgradeFailureReasonOf,
   runtimeUpgradeResultSchema,
   runtimeUpgradeVersion,
   type RuntimeAuthRuntime,
@@ -18,8 +18,9 @@ type PostUpgradeCheck = "ok" | "fallback" | "broken";
  * re-probes `runtime.installation()` so a runtime left unable to run is
  * reported as `broken` (asking the person to reinstall) instead of a plain
  * failure, and rescans so the Computer page reflects disk state. Only the
- * outcome's kind and versions are answered; the updater's output (paths,
- * tokens in a proxy URL) is never sent, logged or traced, only its length.
+ * outcome's kind, versions and (for `failed`) OAR's reason word are
+ * answered; the updater's output (paths, tokens in a proxy URL) is never
+ * sent, logged or traced, only its length.
  */
 export interface RuntimeUpgradeHostDeps {
   /** OAR's runtime for this sign-in id (the same loader the sign-ins use). */
@@ -45,11 +46,24 @@ export interface RuntimeUpgradeHostDeps {
    * the answer as an internal error. Defaults to true when omitted.
    */
   serverReadsBroken?(): boolean;
+  /**
+   * Whether the server's `runtimeUpgradeResultSchema` reads `reason` on
+   * `kind: "failed"` (`SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1`).
+   * When false, `reason` is left out of the answer (the trace still has it)
+   * so an older server's strict schema does not reject it as an internal
+   * error. Defaults to true when omitted.
+   */
+  serverReadsFailedReason?(): boolean;
   /** Platform-arch label for traces (`${process.platform}-${process.arch}` when omitted). */
   target?: string;
   recordEvent(name: string, attrs: Record<string, string | number | boolean | undefined>): void;
   now(): number;
-  /** OAR's bound for its update check and, again, for the updater run; RUNTIME_UPGRADE_TIMEOUT_MS when absent. */
+  /**
+   * Optional override for OAR's `upgrade` timeout (test seam). Omitted in
+   * production so OAR keeps its native 20 s check bound and 10 min updater
+   * bound (`RUNTIME_UPGRADE_TIMEOUT_MS`) separate, fitting inside the 13 min
+   * server relay budget.
+   */
   timeoutMs?: number;
 }
 
@@ -169,6 +183,13 @@ export class RuntimeUpgradeHost {
     return this.deps.serverReadsBroken ? this.deps.serverReadsBroken() : true;
   }
 
+  /** The answer as this server reads it: `failed` without `reason` for one that does not read it. */
+  private readable(result: RuntimeUpgradeResult): RuntimeUpgradeResult {
+    if (result.kind !== "failed" || result.reason === undefined) return result;
+    if (this.deps.serverReadsFailedReason ? this.deps.serverReadsFailedReason() : true) return result;
+    return { kind: "failed", exitCode: result.exitCode };
+  }
+
   private brokenResult(exitCode: number | null): { result: RuntimeUpgradeResult; brokenDowngraded?: boolean } {
     if (this.serverReadsBroken()) {
       return { result: runtimeUpgradeResultSchema.parse({ kind: "broken", exitCode }) };
@@ -188,7 +209,10 @@ export class RuntimeUpgradeHost {
     if (!installationStillRuns(installation)) return { result: { kind: "unsupported", reason: "unsupported_installation" } };
     let outcome: UpgradeResult;
     try {
-      outcome = await runtime.upgrade(installation, { timeoutMs: this.deps.timeoutMs ?? RUNTIME_UPGRADE_TIMEOUT_MS });
+      outcome = await runtime.upgrade(
+        installation,
+        this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : undefined,
+      );
     } catch {
       const postCheck = await checkStillRunnable(runtime, installation);
       if (postCheck === "broken") {
@@ -224,14 +248,14 @@ export class RuntimeUpgradeHost {
       ...(result.kind === "upgraded" ? { from_version: result.from, to_version: result.to } : {}),
       ...(result.kind === "current" || result.kind === "unchanged" ? { version: result.version } : {}),
       ...(result.kind === "failed" || result.kind === "broken" ? { exit_code: result.exitCode ?? "none" } : {}),
-      ...(result.kind === "unsupported" ? { reason: result.reason } : {}),
+      ...(result.kind === "unsupported" || (result.kind === "failed" && result.reason) ? { reason: result.reason } : {}),
       ...(result.kind === "error" ? { code: result.code } : {}),
       ...(trace.postCheck ? { post_check: trace.postCheck } : {}),
       ...(trace.brokenDowngraded ? { broken_downgraded: true } : {}),
       duration_ms: trace.durationMs,
       output_length: trace.outputLength,
     });
-    this.deps.send({ type: "machine:runtime:upgrade:result", requestId, result });
+    this.deps.send({ type: "machine:runtime:upgrade:result", requestId, result: this.readable(result) });
   }
 }
 
@@ -254,7 +278,8 @@ export function upgradeResultForServer(outcome: UpgradeResult): RuntimeUpgradeRe
         return { kind: "unchanged", ...(current ? { version: current } : {}) };
       }
       case "failed":
-        return { kind: "failed", exitCode: outcome.exitCode };
+        // OAR 0.149's reason; absent (an older OAR, or none given) stays absent.
+        return { kind: "failed", exitCode: outcome.exitCode, ...(typeof outcome.reason === "string" ? { reason: runtimeUpgradeFailureReasonOf(outcome.reason) } : {}) };
       case "unsupported":
         return { kind: "unsupported", reason: outcome.reason };
     }

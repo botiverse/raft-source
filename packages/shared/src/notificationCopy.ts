@@ -16,9 +16,10 @@
  * the Agent Lounge labels, 6 the notices that an Agent's MCP App or account was
  * revoked and that a person didn't share their account with it, 7 the App
  * removed-by-its-maker notice, 8 the notice that a shared MCP App connection
- * needs signing in again.
+ * needs signing in again, 9 the title of the notice that an agent's migration
+ * completed.
  */
-export const NOTIFICATION_KEY_SET_LATEST = 8;
+export const NOTIFICATION_KEY_SET_LATEST = 9;
 
 /** key -> English template and the key set (contract §3.1) that introduced it. */
 export const NOTIFICATION_COPY = {
@@ -120,6 +121,9 @@ export const NOTIFICATION_COPY = {
     en: "Agents on {0} can’t use {1} until someone signs in again: its sign-in was rejected. Settings › Apps › {1}.",
     keySet: 8,
   },
+  // An agent's migration completed, to the person who started it, in their DM with the agent
+  // (services/agentMigrationStarterNotice.ts, #triage:#830). {0} the agent.
+  "push.title.agent_migration_completed": { en: "{0} finished moving", keySet: 9 },
 } as const satisfies Record<string, { en: string; keySet: number }>;
 
 export type NotificationCopyKey = keyof typeof NOTIFICATION_COPY;

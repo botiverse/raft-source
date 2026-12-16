@@ -3,6 +3,7 @@ import { SLACK_BOT_WAKE_INDEX } from "../services/slackBotWakeIndexContract";
 import { NOTIFICATION_OUTBOX_EVENT_KEY_INDEX, NOTIFICATION_OUTBOX_FK_INDEXES } from "./notificationOutboxIndexContract";
 import { ATTESTED_SEND_EVENTS_MESSAGE_INDEX } from "./attestedSendEventsIndexContract";
 import { MENTION_DELIVERY_AGENT_INDEX } from "./mentionDeliveryAgentIndexContract";
+import { CHANGE_LOG_MESSAGE_INDEX } from "./changeLogMessageIndex";
 
 // Indexes built outside the migrations: a migration that is `SELECT 1` (or a
 // no-op `IF NOT EXISTS`) plus a `db:create-*` script that each environment
@@ -36,6 +37,8 @@ export interface PostMigrationIndexSpec {
   keys?: string;
   /** The package script that builds it (CREATE INDEX CONCURRENTLY IF NOT EXISTS). */
   createScript: string;
+  /** An index on a partitioned table: invalid until the create script attaches every partition's, so its remedy is the script alone. */
+  partitioned?: boolean;
 }
 
 export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
@@ -855,6 +858,17 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     predicate: "(((action_metadata -> 'action'::text) ->> 'channel'::text) IS NOT NULL)",
     keys: "(((action_metadata -> 'action'::text) ->> 'channel'::text))",
     createScript: "db:create-device-session-key-indexes",
+  },  {
+    // sync:resume's refresh arm (migration change_log_message_xid_index). A
+    // partitioned index: valid once every partition's index is attached, which
+    // the create script finishes (no DROP needed when it is invalid).
+    name: CHANGE_LOG_MESSAGE_INDEX.name,
+    table: CHANGE_LOG_MESSAGE_INDEX.table,
+    columns: CHANGE_LOG_MESSAGE_INDEX.columns,
+    unique: CHANGE_LOG_MESSAGE_INDEX.unique,
+    predicate: CHANGE_LOG_MESSAGE_INDEX.predicate,
+    createScript: "db:create-change-log-message-index",
+    partitioned: true,
   },
 ];
 
@@ -964,7 +978,7 @@ export async function readObservedIndexes(
 /** The command an operator runs for a missing or invalid index. */
 export function postMigrationIndexRemedy(state: Exclude<PostMigrationIndexState, { state: "ok" }>): string {
   const create = `pnpm --filter @botiverse/raft-server ${state.spec.createScript}`;
-  return state.state === "invalid"
+  return state.state === "invalid" && !state.spec.partitioned
     ? `DROP INDEX CONCURRENTLY "${state.matchedName}"; then ${create}`
     : create;
 }

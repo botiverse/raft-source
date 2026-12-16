@@ -29,14 +29,17 @@
  *   reads skip a quiet line that is not activity for the person
  *   (peopleRowMovingMessageSql), with the muted boundary above. A quiet line's
  *   RisingWave count is not checked either: the views read quiet_for_people
- *   only from Ray's rebuild (#proj-notification:#5); the Postgres and
- *   application counts are.
+ *   only from Ray's rebuild (#proj-notification:#5) and the 081 FILTER (below);
+ *   the Postgres and application counts are.
  * - `expect.flagOn.people_activity_rows_v0` (#proj-raft-ui:#321): `moves`
  *   with the flag on is checked against peopleRowMovingMessageSql(fullRule)
  *   (thread, channel, DM) and peopleActivityMessageSql (task: unchanged);
  *   RisingWave's `_full` variant is Ray's pass. A history-only or agents-only
- *   line's RisingWave count is not checked: 075's FILTER reads neither
- *   counts_unread nor the agents-only kinds yet.
+ *   line's live RisingWave count is not checked: 075's FILTER reads neither
+ *   counts_unread nor the agents-only kinds.
+ * - the 081 generation's FILTERs (rw_inbox_normal_jcm_v1,
+ *   rw_task_conversation_unread_jcm_v1; #raft-architecture:#76) on every case:
+ *   they read counts_unread, agent_only and quiet_for_people.
  *
  * `mention` is checked against the Postgres @ rule only: in RisingWave the @ is
  * the mention arm (rw_inbox_mention_v7), not the unread FILTER. Client-only
@@ -53,7 +56,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, it } from "vitest";
-import { isAgentOnlySystemSubtype } from "./systemMessageBornReadRegistry";
+import { isAgentOnlySystemSubtype, systemMessageAgentOnly } from "./systemMessageBornReadRegistry";
 
 import {
   countsTowardTaskConversationUnread,
@@ -90,7 +93,8 @@ const cases = readdirSync(casesDir).filter((name) => name.endsWith(".json")).sor
 
 const sql075 = readFileSync(join(repoRoot, "infra/risingwave/sql/075-inbox-cursor-decouple.sql"), "utf8");
 const sql078 = readFileSync(join(repoRoot, "infra/risingwave/sql/078-task-conversations.sql"), "utf8");
-const sqlJcm = readFileSync(join(repoRoot, "infra/risingwave/sql/081-computed-joint-members/11-rw_inbox_normal_jcm_v1.sql"), "utf8");
+const sqlJcm = readFileSync(join(repoRoot, "infra/risingwave/sql/081-computed-joint-members/13-rw_inbox_normal_jcm_v1.sql"), "utf8");
+const sqlJcmTask = readFileSync(join(repoRoot, "infra/risingwave/sql/081-computed-joint-members/16-rw_task_conversation_unread_jcm_v1.sql"), "utf8");
 
 function unreadFilter(text: string, from: string): string {
   const view = text.slice(text.indexOf(from));
@@ -101,6 +105,13 @@ function unreadFilter(text: string, from: string): string {
 
 const NORMAL_FILTER = unreadFilter(sql075, "CREATE MATERIALIZED VIEW rw_inbox_normal_v5");
 const TASK_FILTER = unreadFilter(sql078, "COUNT(u.seq) FILTER (WHERE u.message_type = 'chat'");
+/**
+ * The 081 generation's FILTERs (#raft-architecture:#76): 075's / 078's plus
+ * the Postgres kind rule over counts_unread, agent_only and quiet_for_people,
+ * so they run on every case, history-only, agents-only and quiet lines included.
+ */
+const JCM_NORMAL_FILTER = unreadFilter(sqlJcm, "CREATE MATERIALIZED VIEW");
+const JCM_TASK_FILTER = unreadFilter(sqlJcmTask, "COUNT(u.seq) FILTER (WHERE u.message_type = 'chat'");
 /** The muted prefix arm's message boundary (a join condition, not the FILTER). */
 const MUTE_BOUNDARY = (() => {
   const view = sql075.slice(sql075.indexOf("CREATE MATERIALIZED VIEW rw_inbox_muted_prefix_v2"));
@@ -187,18 +198,28 @@ afterAll(async () => {
   await db.close();
 });
 
-/** The SQL rule over one message (seq 101) for one receiver; a muted scope's boundary is at 100, before the message. */
-async function sqlCounts({ given }: PredicateCase): Promise<boolean> {
+/**
+ * The SQL rule over one message (seq 101) for one receiver; a muted scope's
+ * boundary is at 100, before the message. `generation` picks 075/078's FILTER
+ * or the 081 generation's (13 and 16), which also reads the kind columns.
+ */
+async function sqlCounts({ given }: PredicateCase, generation: "live" | "jcm" = "live"): Promise<boolean> {
   const { message, viewer, scope } = given;
-  const filter = scope.rowKind === "task" ? TASK_FILTER : NORMAL_FILTER;
+  const filter = generation === "jcm"
+    ? (scope.rowKind === "task" ? JCM_TASK_FILTER : JCM_NORMAL_FILTER)
+    : (scope.rowKind === "task" ? TASK_FILTER : NORMAL_FILTER);
   const muted = scope.activityMuted && scope.rowKind !== "thread" && scope.rowKind !== "task";
   const result = await db.query<{ counts: boolean }>(
     `SELECT COALESCE((${filter})${muted ? ` AND ${MUTE_BOUNDARY}` : ""}, FALSE) AS counts
-     FROM (VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, 101::bigint))
-            AS u(sender_type, sender_id, message_type, causal_actor_type, causal_actor_id, system_subtype, seq),
+     FROM (VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, 101::bigint, $9::boolean, $10::boolean, $11::boolean))
+            AS u(sender_type, sender_id, message_type, causal_actor_type, causal_actor_id, system_subtype, seq,
+                 counts_unread, agent_only, quiet_for_people),
           (VALUES ($7::text, $8::text, ${muted ? "100" : "NULL"}::bigint)) AS s(receiver_type, receiver_id, mute_from_seq)`,
     [message.senderType, message.senderId, message.messageType, message.causalActorType ?? null, message.causalActorId ?? null,
-      message.systemSubtype ?? null, viewer.type, viewer.id],
+      message.systemSubtype ?? null, viewer.type, viewer.id,
+      // The columns as the server writes them (messages.counts_unread /
+      // agent_only / quiet_for_people; systemMessageAgentOnly).
+      message.countsUnread !== false, systemMessageAgentOnly(message.messageType, message.systemSubtype), message.quietForPeople === true],
   );
   return result.rows[0]!.counts;
 }
@@ -248,8 +269,10 @@ function applicationCounts({ given }: PredicateCase): boolean {
 }
 
 describe("activity row predicate cases against the server's unread rule", () => {
-  it("reads the FILTER the joint (jcm) inbox view uses too", () => {
-    assert.equal(unreadFilter(sqlJcm, "CREATE MATERIALIZED VIEW"), NORMAL_FILTER);
+  it("the joint (jcm) inbox views read 075's / 078's FILTER plus the kind rule", () => {
+    const kindRule = "AND COALESCE(u.counts_unread, TRUE) AND (s.receiver_type <> 'user' OR (NOT COALESCE(u.quiet_for_people, FALSE) AND NOT COALESCE(u.agent_only, FALSE)))";
+    assert.equal(JCM_NORMAL_FILTER, `${NORMAL_FILTER} ${kindRule}`);
+    assert.equal(JCM_TASK_FILTER, `${TASK_FILTER} ${kindRule}`);
     assert.ok(cases.length > 0);
   });
 
@@ -264,12 +287,14 @@ describe("activity row predicate cases against the server's unread rule", () => 
       const verdict = expectedVerdict(contractCase);
       const expected = verdict?.counts;
       assert.equal(typeof expected, "boolean", "a server-decided case names the server's count");
-      // RisingWave reads quiet_for_people only from Ray's rebuild
-      // (#proj-notification:#5), and counts_unread and the agents-only kinds
-      // not yet either (075's FILTER): those cases check Postgres and the application.
+      // The live generation (075's FILTER) reads neither quiet_for_people nor
+      // counts_unread nor the agents-only kinds: those cases check the 081
+      // generation, Postgres and the application.
       const { message } = contractCase.given;
       const rwReadsKind = message.quietForPeople !== true && message.countsUnread !== false && !isAgentOnlySystemSubtype(message.systemSubtype);
       if (rwReadsKind) assert.equal(await sqlCounts(contractCase), expected, "RisingWave unread_count FILTER");
+      // The 081 generation reads them (#raft-architecture:#76): every case.
+      assert.equal(await sqlCounts(contractCase, "jcm"), expected, "RisingWave 081 unread_count FILTER (rw_inbox_normal_jcm_v1 / rw_task_conversation_unread_jcm_v1)");
       const postgres = await postgresVerdict(contractCase);
       assert.equal(postgres.counts, expected, "Postgres inboxRowMessageCountsUnreadSql");
       if (!mentionNotRuleDecided(contractCase)) assert.equal(postgres.mention, verdict!.mention, "Postgres inboxPersonalMentionSql");

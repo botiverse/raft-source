@@ -1,7 +1,8 @@
 // Self-hosted privacy mode (`RAFT_PRIVACY_MODE`). When on, a deployment sends
 // nothing to Raft's own services: no trace export, no product analytics or
 // public visit counts, no feedback or diagnostic uploads, no automatic update
-// checks against hands.build, no Raft-hosted template logos. Traffic the
+// checks against hands.build, no read of OAR's suggested CLI versions from
+// GitHub, no Raft-hosted template logos. Traffic the
 // operator configured themselves (AI providers, their own integrations and
 // managed MCP Apps) is not affected, and a manual pinned upgrade still works.
 //

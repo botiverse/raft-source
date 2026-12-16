@@ -1,7 +1,7 @@
 import { Badge, Banner, BannerAction, BannerDescription, Status, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowTitle, ListRowTop, Separator, TextLink, helperText } from "@botiverse/raft-ui";
 import { Meter, MeterHeader, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@botiverse/raft-ui/wip";
 import CloseButton from "../ui/CloseButton";
-import { allModelsUsageAccount, currentTimeMs, isPlausibleUsageResetAt, setClockTimeout, getRuntimeDisplayName, isClaudeOAuthAppsWindow, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly, RUNTIME_INSTALL_COMMANDS } from "@botiverse/raft-shared";
+import { allModelsUsageAccount, currentTimeMs, isPlausibleUsageResetAt, setClockTimeout, getRuntimeDisplayName, isClaudeOAuthAppsWindow, PI_GOOGLE_AI_ULTRA_PROVIDER_ID, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly, RUNTIME_INSTALL_COMMANDS } from "@botiverse/raft-shared";
 import type { Readiness, RuntimeAccountUsageProvider, RuntimeAccountUsageWindow, RuntimeAuthRuntime, RuntimeAuthSignedInProvider, RuntimeAuthStatus, RuntimeUpdateCheck } from "@botiverse/raft-shared";
 import { unsupportedReasonBadgeId, unsupportedReasonTextId } from "./runtimeUsageUnsupportedReason";
 import { formatReadiness, readinessBody, readinessHeading, readinessHolds } from "../../utils/readinessCopy";
@@ -221,7 +221,7 @@ export function RuntimeUsageContents({
           const reauth = account.health === "reauth_required";
           const identity = account.maskedLabel ?? account.displayName;
           const resets = account.limitResetsAvailable;
-          const credits = usageCreditsText(account.credits, formatMessage);
+          const credits = usageCreditsText(account.credits, formatMessage, locale);
           const onCredits = usageOnCredits(account);
           // "Used up" on the all-models basis only; a model's own window at its
           // limit is "some models used up" (below), its row saying which.
@@ -345,7 +345,7 @@ export interface SurfaceAuth {
   /** A per-provider runtime's (Pi's) Sign Out (an account) or Remove (a key) for one provider. */
   onSignOutProvider: (provider: RuntimeAuthSignedInProvider) => void;
   /**
-   * Upgrade (runtime_upgrade_button), when the server offers it to this
+   * Upgrade, when the server offers it to this
    * viewer for this runtime (the Computer reports it can upgrade it): what
    * the last press learned, and the press. Absent: no Upgrade on the card.
    */
@@ -493,17 +493,21 @@ function PerProviderRow({ provider, onSignOut }: { provider: RuntimeAuthSignedIn
   const { formatMessage } = useIntl();
   const handleSignOut = useCallback(() => onSignOut?.(provider), [onSignOut, provider]);
   const key = provider.method === "api_key";
+  // #proj-runtime:#163: Pi checks Google AI Ultra locally (`--no-refresh`), never proving remote validity.
+  const detailId = key ? "machine.runtimeAuth.pi.method.apiKey"
+    : provider.id === PI_GOOGLE_AI_ULTRA_PROVIDER_ID ? "machine.runtimeAuth.pi.status.savedUnverified"
+    : provider.subscription ? "machine.runtimeAuth.pi.method.subscription" : null;
   return (
     <ListRow variant="plain" render={<div />} data-testid={`runtime-auth-provider-${provider.id}`}>
       <IconTile size="sm">{key ? <KeyRound aria-hidden /> : <UserRound aria-hidden />}</IconTile>
       <ListRowBody>
         <ListRowTop><ListRowTitle>{provider.label}</ListRowTitle></ListRowTop>
-        {/* Only what the row says nothing else of: a key, or a subscription. A plain account, or one OpenCode
+        {/* Only what the row says nothing else of: a key, unverified local status, or a subscription. A plain account, or one OpenCode
             does not say is a subscription, gets no line (being listed is being signed in; Kirby). */}
-        {key || provider.subscription ? (
+        {detailId ? (
           <ListRowBottom>
             <ListRowDescription>
-              {formatMessage({ id: key ? "machine.runtimeAuth.pi.method.apiKey" : "machine.runtimeAuth.pi.method.subscription" })}
+              {formatMessage({ id: detailId })}
             </ListRowDescription>
           </ListRowBottom>
         ) : null}

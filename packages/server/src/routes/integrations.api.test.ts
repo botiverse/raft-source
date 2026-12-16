@@ -33,6 +33,7 @@ import { approvePermissionReview, decidePublishReview, reviewRefusalCode } from 
 import { addMember, createServer } from "../services/serverService";
 import * as oauthService from "../services/oauthService";
 import { railPlaceApps } from "../services/railPlacesService";
+import { setImageRenderDeadlineForTests } from "../lib/imageDecodeLimit";
 import {
   __resetOAuthServiceDbForTests,
   __setOAuthServiceDbForTests,
@@ -438,6 +439,75 @@ test("#proj-apps:#152: an App logo may be SVG (stored rasterised), and an App ma
     await vi.waitFor(() => assert.ok(storage.deletes.includes(withIcon.monochromeIconUrl!.replace(/^\/api\//, ""))));
     assert.equal((await fetch(`${app.baseUrl}${withIcon.monochromeIconUrl}`)).status, 404);
   } finally {
+    storage.restore();
+  }
+});
+
+// v1.63.0 security review (#proj-apps:#164): an App image is rendered before
+// the transaction that locks the App's row (a render inside one is a 500, so
+// the good uploads below fail if a route moves it back in), and a render that
+// is refused (an unreadable image, or one still rendering at the deadline)
+// never reaches the locking write.
+test("#proj-apps:#164: App images render before the App's transaction; a refused render writes nothing", async ({ app }) => {
+  const storage = installRecordingLogoStorage();
+  const logoWrites = vi.spyOn(oauthService, "updateOAuthClientLogo");
+  const iconWrites = vi.spyOn(oauthService, "updateOAuthClientMonochromeIcon");
+  try {
+    const suffix = randomUUID();
+    const short = suffix.slice(0, 8);
+    const owner = await seedUser(`integrations-render-owner-${suffix}@slock.test`, `integrations-render-owner-${suffix}`);
+    const server = await createServer("Integrations Render", `integrations-render-${short}`, owner.id);
+    const { client } = await createOAuthClient({
+      serverId: server.id,
+      createdByUserId: owner.id,
+      clientId: `render-${short}`,
+      name: "Render App",
+      description: "Render deadline",
+      homepageUrl: "https://render.example.test",
+      returnUrl: "https://render.example.test/callback",
+    });
+    const headers = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, "X-Server-Id": server.id };
+    const post = (path: "logo" | "monochrome-icon", bytes: Buffer | string, type: string) => {
+      const formData = new FormData();
+      formData.set(path === "logo" ? "logo" : "icon", new Blob([typeof bytes === "string" ? bytes : new Uint8Array(bytes)], { type }), "upload");
+      return fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/${path}`, { method: "POST", headers, body: formData });
+    };
+    const row = async () => (await getDb().select({ logoUrl: oauthClients.logoUrl, monochromeIconUrl: oauthClients.monochromeIconUrl })
+      .from(oauthClients).where(eq(oauthClients.id, client.id)))[0];
+    // librsvg takes seconds over these (wide blurs over many shapes; an icon is
+    // drawn smaller, so it gets more of them); the deadline is cut to 200 ms.
+    const slowSvg = (shapes: number) => `<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1500"><defs><filter id="b" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="300"/><feMorphology operator="dilate" radius="200"/></filter></defs>${
+      Array.from({ length: shapes }, (_, i) => `<rect x="${i}" y="${i}" width="1200" height="1200" fill="#c00" filter="url(#b)" opacity="0.5"/>`).join("")}</svg>`;
+
+    setImageRenderDeadlineForTests(200);
+    for (const path of ["logo", "monochrome-icon"] as const) {
+      for (const [bytes, type, code] of [
+        ["not an image at all", "image/png", "APP_IMAGE_UNREADABLE"],
+        [slowSvg(path === "logo" ? 15 : 150), "image/svg+xml", "APP_IMAGE_RENDER_TIMEOUT"],
+      ] as const) {
+        const res = await post(path, bytes, type);
+        assert.equal(res.status, 400, `${path} ${code}`);
+        assert.equal((await res.json() as { code: string }).code, code, path);
+      }
+    }
+    assert.equal(logoWrites.mock.calls.length + iconWrites.mock.calls.length, 0, "the locking writes never ran");
+    assert.equal(storage.objects.size, 0, "nothing stored");
+    assert.deepEqual(await row(), { logoUrl: null, monochromeIconUrl: null });
+
+    // The same routes with a good image render outside any transaction (200,
+    // not the 500 of a render inside one) and reach the writes the spies watch.
+    setImageRenderDeadlineForTests(null);
+    const circle = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#c00"/></svg>';
+    for (const path of ["logo", "monochrome-icon"] as const) {
+      const res = await post(path, circle, "image/svg+xml");
+      assert.equal(res.status, 200, `${path}: ${await res.clone().text()}`);
+    }
+    assert.deepEqual([logoWrites.mock.calls.length, iconWrites.mock.calls.length], [1, 1]);
+    assert.equal(storage.objects.size, 2);
+  } finally {
+    setImageRenderDeadlineForTests(null);
+    logoWrites.mockRestore();
+    iconWrites.mockRestore();
     storage.restore();
   }
 });
@@ -1672,11 +1742,15 @@ test("marketplace publish review and install keeps third-party apps out of serve
       }),
     });
     assert.equal(updatePublishedRes.status, 200);
-    const updatedPublished = await updatePublishedRes.json() as { id: string; appType: string; publishStatus: string; description: string | null };
+    const updatedPublished = await updatePublishedRes.json() as {
+      id: string; appType: string; publishStatus: string; description: string | null; promptTextPendingRevisionId: string | null;
+    };
     assert.equal(updatedPublished.id, client.id);
     assert.equal(updatedPublished.appType, "third_party_global");
     assert.equal(updatedPublished.publishStatus, "published");
-    assert.equal(updatedPublished.description, "Updated after marketplace publish");
+    // A published App's prompt text (name, description) waits for marketplace review; the approved text stays.
+    assert.equal(updatedPublished.description, approved.description);
+    assert.ok(updatedPublished.promptTextPendingRevisionId);
 
     const deletePublishedRes = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, {
       method: "DELETE",
@@ -1780,7 +1854,7 @@ test("marketplace publish review and install keeps third-party apps out of serve
     assert.equal(listing.installedAt, null);
     assert.equal(listing.publisherName, publisher.displayName);
     assert.equal(listing.publisherServerName, publisherServer.name);
-    assert.equal(listing.description, "Updated after marketplace publish");
+    assert.equal(listing.description, approved.description, "the listing shows the approved text while the edit waits for review");
 
     const agentRequestBeforeInstall = await fetch(`${app.baseUrl}/api/oauth/requests/agent`, {
       method: "POST",

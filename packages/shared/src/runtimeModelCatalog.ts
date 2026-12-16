@@ -13,15 +13,43 @@ export interface RuntimeModelCatalogEntry {
   label: string;
 }
 
-export const RUNTIME_MODEL_CATALOG_MAX_ENTRIES = 500;
+export const RUNTIME_MODEL_CATALOG_MAX_ENTRIES = 5000;
+/**
+ * Computers <= 1.67.0 capped proactive `machine:runtime_models:catalog` frames
+ * at 300 entries in `sanitizeCatalogModels`, which truncated the Built-in
+ * catalog mid-OpenRouter and omitted every provider after it.
+ *
+ * Removal plan (2026-12-15, #proj-runtime:#165): delete this constant and the
+ * `<= 1.67.0` 300-entry Built-in truncation heuristic + legacy per-Computer
+ * `builtin` catalog compatibility path once Computers without
+ * `builtin-optimistic-preset-models@1` (`<= 1.67.0`) fall below 1% of
+ * connected machines in connection telemetry (measured from connection data,
+ * not a calendar guess).
+ */
+export const LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES = 300;
 export const RUNTIME_MODEL_CATALOG_MAX_ID_LENGTH = 200;
 export const RUNTIME_MODEL_CATALOG_MAX_LABEL_LENGTH = 200;
+/** Maximum distinct runtime keys stored in a single machine's model catalog. */
+export const RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEYS = 32;
+/** Maximum character length of a runtime key in a machine's model catalog. */
+export const RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEY_LENGTH = 64;
+/** Maximum total serialized UTF-8 bytes stored across all runtimes for one machine. */
+export const RUNTIME_MODEL_CATALOG_MAX_MACHINE_BYTES = 2 * 1024 * 1024;
 
-/** Per-runtime slice of a machine's catalog. */
+/**
+ * Per-runtime slice of a machine's catalog.
+ *
+ * Invariant (#proj-runtime:#165): when `truncated === true`, `models` is an
+ * incomplete prefix dropped at the sender's entry cap. A truncated list is
+ * used ONLY for display names, NEVER to infer that an absent model is
+ * unsupported.
+ */
 export interface MachineRuntimeModelCatalogEntry {
   models: RuntimeModelCatalogEntry[];
   /** Server receive time of the latest report for this runtime (ISO). */
   updatedAt: string;
+  /** True when the daemon dropped valid entries past its cap; display-only, never authoritative for absence checks. */
+  truncated?: true;
 }
 
 /** One machine's catalog: runtime id -> its model list. */
@@ -48,6 +76,20 @@ export interface ServerModelLabelCatalog {
  *  are cleaned, ids carrying control characters drop the whole entry. */
 const CONTROL_CHAR_TEST = /[\u0000-\u001f\u007f-\u009f]/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+const FORBIDDEN_RUNTIME_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Validate a runtime key before using it as a Redis hash field or JSON map key.
+ * Rejects empty strings, control characters, prototype property names, and keys
+ * longer than `RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEY_LENGTH`.
+ */
+export function safeParseRuntimeModelCatalogKey(value: unknown): string | null {
+  if (typeof value !== "string" || CONTROL_CHAR_TEST.test(value)) return null;
+  const runtimeId = value.trim();
+  if (!runtimeId || runtimeId.length > RUNTIME_MODEL_CATALOG_MAX_RUNTIME_KEY_LENGTH) return null;
+  if (FORBIDDEN_RUNTIME_KEYS.has(runtimeId)) return null;
+  return runtimeId;
+}
 
 export function safeParseRuntimeModelCatalogEntries(value: unknown): RuntimeModelCatalogEntry[] | null {
   if (!Array.isArray(value) || value.length === 0 || value.length > RUNTIME_MODEL_CATALOG_MAX_ENTRIES) {

@@ -12,6 +12,7 @@ import {
   ScrollArea,
   TextLink,
 } from "@botiverse/raft-ui";
+import { ChevronRight } from "lucide-react";
 import { QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { AgentFailedTurnNoticeWire } from "@botiverse/raft-shared";
 import { deferredDialog } from "../../boot/deferredUi";
@@ -30,6 +31,15 @@ import {
 } from "./conversationFailedTurnState";
 import type { ResolvedFailedTurnRow } from "./conversationFailedTurnState";
 import { failedTurnHintSeparator, formatFailedTurnNotice } from "./failedTurnCopy";
+import {
+  FAILED_STATUS_CHIP_ACTION_BUTTON_CLASS,
+  FAILED_STATUS_CHIP_ACTION_CLASS,
+  FAILED_STATUS_CHIP_CLASS,
+  FAILED_STATUS_CHIP_FRAME_CLASS,
+  STATUS_CHIP_ATTR,
+  STATUS_CHIP_LABEL_ATTR,
+  STATUS_CHIP_PART_CLASS,
+} from "./agentStatusChipLayout";
 import type { FailedTurnActionKind } from "./failedTurnCopy";
 
 const ResetAgentDialog = deferredDialog(() => import("../agent/ResetAgentDialog"));
@@ -68,6 +78,7 @@ function FailedTurnActionControl({
   retrying,
   mutedInkClassName,
   onAfterAction,
+  actionClassName = INLINE_ACTION_BTN_CLASS,
 }: {
   row: ResolvedFailedTurnRow;
   action: FailedTurnActionKind | null;
@@ -77,6 +88,8 @@ function FailedTurnActionControl({
   retrying: boolean;
   mutedInkClassName: string;
   onAfterAction?: () => void;
+  /** The actions' classes: the inline line's by default; the status chip passes its warning ink. */
+  actionClassName?: string;
 }) {
   const { formatMessage } = useIntl();
   const nav = useAppNavigate();
@@ -121,7 +134,7 @@ function FailedTurnActionControl({
           aria-label={retryAriaLabel ?? undefined}
           data-testid={`failed-turn-retry-${row.agentId}`}
           onClick={handleRetry}
-          className={INLINE_ACTION_BTN_CLASS}
+          className={actionClassName}
         >
           {actionLabel}
         </TextLink>
@@ -131,7 +144,7 @@ function FailedTurnActionControl({
           machineId={row.machineId}
           runtimeId={row.runtimeId}
           label={actionLabel}
-          className={INLINE_ACTION_BTN_CLASS}
+          className={actionClassName}
           onAfterAction={onAfterAction}
         />
       ) : action === "change_model" || action === "open_settings" ? (
@@ -140,7 +153,7 @@ function FailedTurnActionControl({
           variant="strong"
           data-testid={`failed-turn-action-${action}-${row.agentId}`}
           onClick={handleOpenSettings}
-          className={INLINE_ACTION_BTN_CLASS}
+          className={actionClassName}
         >
           {actionLabel}
         </TextLink>
@@ -151,7 +164,7 @@ function FailedTurnActionControl({
             variant="strong"
             data-testid={`failed-turn-action-reset-${row.agentId}`}
             onClick={handleOpenReset}
-            className={INLINE_ACTION_BTN_CLASS}
+            className={actionClassName}
           >
             {actionLabel}
           </TextLink>
@@ -174,7 +187,7 @@ function FailedTurnActionControl({
             variant="strong"
             data-testid={`failed-turn-view-logs-${row.agentId}`}
             onClick={handleViewLogs}
-            className={INLINE_ACTION_BTN_CLASS}
+            className={actionClassName}
           >
             {formatMessage({ id: "message.failedTurn.action.viewLogs" })}
           </TextLink>
@@ -263,6 +276,71 @@ function FailedTurnPopoverRows({
   );
 }
 
+/** The failed agents' list as a bottom sheet (a phone): one row per agent, each with its action. */
+function FailedTurnListDrawer({
+  open,
+  onOpenChange,
+  title,
+  rows,
+  nowMs,
+  mutedInkClassName,
+  onClose,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  rows: readonly ResolvedFailedTurnRow[];
+  nowMs: number;
+  mutedInkClassName: string;
+  onClose: () => void;
+}) {
+  return (
+    <Drawer open={open} onOpenChange={onOpenChange} swipeDirection="down">
+      <DrawerContent data-testid="agent-failed-turn-sheet">
+        <DrawerHeader>
+          <DrawerTitle>{title}</DrawerTitle>
+        </DrawerHeader>
+        <DrawerBody className="px-0">
+          <FailedTurnPopoverRows rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={onClose} />
+        </DrawerBody>
+      </DrawerContent>
+    </Drawer>
+  );
+}
+
+/** The failed agents' list in a 360px popover upward from its trigger (a desktop). Render it inside its Popover while open. */
+function FailedTurnListPopoverContent({
+  title,
+  rows,
+  nowMs,
+  mutedInkClassName,
+  onClose,
+}: {
+  title: string;
+  rows: readonly ResolvedFailedTurnRow[];
+  nowMs: number;
+  mutedInkClassName: string;
+  onClose: () => void;
+}) {
+  return (
+    <PopoverContent
+      side="top"
+      align="start"
+      role="dialog"
+      aria-label={title}
+      className="w-[360px] p-0"
+      data-testid="agent-failed-turn-popover"
+    >
+      <div className="flex min-h-11 items-center border-b border-line-seam px-4 py-2.5 text-headline">
+        {title}
+      </div>
+      <ScrollArea tabIndex={-1} className="max-h-[min(60vh,420px)]">
+        <FailedTurnPopoverRows rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={onClose} />
+      </ScrollArea>
+    </PopoverContent>
+  );
+}
+
 /**
  * Failed turn notice segment placed at the start of the line floating above the composer
  * (before any working/typing segment, separated by ` · `).
@@ -347,16 +425,7 @@ export const AgentFailedTurnSegment = memo(function AgentFailedTurnSegment({
         >
           {triggerLabel}
         </TextLink>
-        <Drawer open={listOpen} onOpenChange={setListOpen} swipeDirection="down">
-          <DrawerContent data-testid="agent-failed-turn-sheet">
-            <DrawerHeader>
-              <DrawerTitle>{popoverTitle}</DrawerTitle>
-            </DrawerHeader>
-            <DrawerBody className="px-0">
-              <FailedTurnPopoverRows rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
-            </DrawerBody>
-          </DrawerContent>
-        </Drawer>
+        <FailedTurnListDrawer open={listOpen} onOpenChange={setListOpen} title={popoverTitle} rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
       </span>
     );
   }
@@ -372,23 +441,121 @@ export const AgentFailedTurnSegment = memo(function AgentFailedTurnSegment({
           {triggerLabel}
         </PopoverTrigger>
         {listOpen ? (
-          <PopoverContent
-            side="top"
-            align="start"
-            role="dialog"
-            aria-label={popoverTitle}
-            className="w-[360px] p-0"
-            data-testid="agent-failed-turn-popover"
-          >
-            <div className="flex min-h-11 items-center border-b border-line-seam px-4 py-2.5 text-headline">
-              {popoverTitle}
-            </div>
-            <ScrollArea tabIndex={-1} className="max-h-[min(60vh,420px)]">
-              <FailedTurnPopoverRows rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
-            </ScrollArea>
-          </PopoverContent>
+          <FailedTurnListPopoverContent title={popoverTitle} rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
         ) : null}
       </Popover>
+    </span>
+  );
+});
+
+const FAILED_CHIP_ATTRS = { [STATUS_CHIP_ATTR]: "failed" } as const;
+const CHIP_LABEL_ATTRS = { [STATUS_CHIP_LABEL_ATTR]: "" } as const;
+
+/**
+ * The failed-turn chip of the status row above the composer (flag agent_status_chips_v0,
+ * #proj-mobile:#640 option C; agentStatusChipLayout.ts). The same copy and actions as
+ * AgentFailedTurnSegment on one line that never wraps: the label truncates, the faces never shrink.
+ * - One agent: faces, its sentence, a divider and its fix action (Retry, Sign in, ...; View logs
+ *   for a manager), the actions as the line has them. The label is a button that opens the same
+ *   list as two agents' (a sheet on a phone, a popover on a desktop) with its one row, so a
+ *   truncated sentence can still be read whole.
+ * - Two or more: faces, "N agents couldn't reply" and a chevron, one button opening the list.
+ */
+export const AgentFailedTurnChip = memo(function AgentFailedTurnChip({
+  rows,
+  nowMs,
+  mutedInkClassName,
+}: {
+  rows: readonly ResolvedFailedTurnRow[];
+  nowMs: number;
+  /** The typing line's ink, for the list's secondary guidance (as AgentFailedTurnSegment). */
+  mutedInkClassName: string;
+}) {
+  const { formatMessage } = useIntl();
+  const autoResumeEnabled = useServerFeatureFlag(QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY).enabled;
+  const isPhone = useMediaQuery(PHONE_MEDIA_QUERY);
+  const retryingTurnIds = useConversationFailedTurnStore((store) => store.retryingTurnIds);
+  const [listOpen, setListOpen] = useState(false);
+  const openList = useCallback(() => setListOpen(true), []);
+  const closeList = useCallback(() => setListOpen(false), []);
+
+  if (rows.length === 0) return null;
+
+  const popoverTitle = formatMessage({ id: "message.failedTurn.popoverTitle" });
+  const faces = (
+    <span className="flex shrink-0">
+      <WorkingFaces items={rows} still testId="agent-failed-turn-faces" />
+    </span>
+  );
+  const single = rows.length === 1;
+  const row = rows[0]!;
+  const retrying = single && Boolean(retryingTurnIds[row.notice.turnId]);
+  const formatted = single
+    ? formatFailedTurnNotice(formatMessage, row.notice, row.agentName, nowMs, { retrying, autoResumeEnabled })
+    : null;
+  const label = formatted ? (
+    <>
+      {faces}
+      <span {...CHIP_LABEL_ATTRS} className="min-w-0 truncate font-medium">
+        <ManagerSentenceWithTooltip notice={row.notice} sentence={formatted.sentence} />
+        {formatted.othersHint ? (
+          <>
+            {failedTurnHintSeparator(formatted.sentence)}
+            {formatted.othersHint}
+          </>
+        ) : null}
+      </span>
+    </>
+  ) : (
+    <>
+      {faces}
+      <span {...CHIP_LABEL_ATTRS} className="min-w-0 truncate font-semibold">
+        {formatMessage({ id: "message.failedTurn.multipleTrigger" }, { count: rows.length })}
+      </span>
+      <ChevronRight size={14} aria-hidden="true" className="-ms-0.5 shrink-0" />
+    </>
+  );
+  const triggerClass = single ? STATUS_CHIP_PART_CLASS : FAILED_STATUS_CHIP_CLASS;
+  const triggerTestId = single ? "agent-failed-turn-single-trigger" : "agent-failed-turn-trigger";
+  const triggerAttrs = single ? null : FAILED_CHIP_ATTRS;
+  const opener = isPhone ? (
+    <>
+      <button type="button" data-testid={triggerTestId} {...triggerAttrs} className={triggerClass} onClick={openList}>
+        {label}
+      </button>
+      <FailedTurnListDrawer open={listOpen} onOpenChange={setListOpen} title={popoverTitle} rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
+    </>
+  ) : (
+    <Popover open={listOpen} onOpenChange={setListOpen}>
+      <PopoverTrigger data-testid={triggerTestId} {...triggerAttrs} className={triggerClass}>
+        {label}
+      </PopoverTrigger>
+      {listOpen ? (
+        <FailedTurnListPopoverContent title={popoverTitle} rows={rows} nowMs={nowMs} mutedInkClassName={mutedInkClassName} onClose={closeList} />
+      ) : null}
+    </Popover>
+  );
+
+  if (!formatted) {
+    return <span data-testid="agent-failed-turn-multiple" className="flex min-w-0">{opener}</span>;
+  }
+  return (
+    <span data-testid="agent-failed-turn-single" {...FAILED_CHIP_ATTRS} className={FAILED_STATUS_CHIP_FRAME_CLASS}>
+      {opener}
+      {formatted.action ? (
+        <span className={FAILED_STATUS_CHIP_ACTION_CLASS}>
+          <FailedTurnActionControl
+            row={row}
+            action={formatted.action}
+            actionLabel={formatted.actionLabel}
+            retryAriaLabel={formatted.retryAriaLabel}
+            showViewLogs={formatted.showViewLogs}
+            retrying={retrying}
+            mutedInkClassName="text-warning-strong"
+            actionClassName={FAILED_STATUS_CHIP_ACTION_BUTTON_CLASS}
+          />
+        </span>
+      ) : null}
     </span>
   );
 });

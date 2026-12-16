@@ -20,6 +20,7 @@ import {
   agentTaskEditRef,
   formatAgentAttachmentSuffix,
   formatAgentMessageCardBlock,
+  formatAgentMessageUiLine,
   formatAgentMessageCardHeaderFields,
   formatAgentMessageChangeHeaderFields,
   formatAgentMessageReactionsLine,
@@ -40,6 +41,7 @@ import { agentSystemPartsPrint } from "./agentText/systemParts";
 import { parseAgentTaskRef } from "./agentText/taskRef";
 import { THREAD_TARGET_SUFFIX_RE } from "./dmPeerRef";
 import type { AgentMessageCardMarker } from "./messageCard";
+import type { AgentMessageUiMarker } from "./messageUi";
 import { formatUtcTimestamp } from "./utcTimestamp";
 
 /** One row of a history read (the history envelope, either spelling). */
@@ -79,6 +81,8 @@ export interface AgentHistoryMessageLike {
   replyCount?: number | null;
   /** RFC 082: a card message (`card=r<revision>` in the header; `content` is its fallback; the card's own text under it). */
   message_card?: AgentMessageCardMarker | null;
+  /** #proj-chat:#74: the message carries a generated view (a `[raft ui …]` frame under the row; never its source). */
+  message_ui?: AgentMessageUiMarker | null;
   /** When the author last edited the message (ISO), either spelling; `edited=<UTC>` in the header. */
   editedAt?: string | null;
   edited_at?: string | null;
@@ -165,7 +169,7 @@ export function formatAgentHistoryMessageLine(channel: string, m: AgentHistoryMe
   const senderTimezone = typeof m.senderTimezone === "string" ? m.senderTimezone : typeof m.sender_timezone === "string" ? m.sender_timezone : null;
   const senderOrigin = m.senderOrigin ?? m.sender_origin;
   // RFC 082 §4.3: what the card says, under the body (`card:`, then its markdown).
-  const under = `${formatAgentMessageCardBlock(m.message_card, m.content)}${formatAgentTaskCurrentProjection(m.taskCurrentProjection)}${formatAgentMessageReactionsLine(m.reactions)}`;
+  const under = `${formatAgentMessageCardBlock(m.message_card, m.content)}${formatAgentMessageUiLine(m.message_ui)}${formatAgentTaskCurrentProjection(m.taskCurrentProjection)}${formatAgentMessageReactionsLine(m.reactions)}`;
   // A sender the Server marks as not a live account: the fixed word, and no `about` frame.
   const former = formatAgentFormerSender(m.senderNoCurrentHandle === true || m.sender_no_current_handle === true, senderType);
   const about = agentSenderAbout(senderName, senderDescription, senderOrigin, m.external_sender, former);
@@ -184,7 +188,7 @@ export function formatAgentHistoryMessageLine(channel: string, m: AgentHistoryMe
     // then the card's text, the edited task's current text and the reactions, as under a message (agentMessageUnderFrames).
     const frames = [
       ...formatRaftAttachedFrames({ values: system?.values, about, attachments: m.attachments, tasks }),
-      ...agentMessageUnderFrames({ card: m.message_card, body: m.content, taskEdit: m.taskCurrentProjection, taskEditRef: taskEdit?.ref, reactions: m.reactions }),
+      ...agentMessageUnderFrames({ card: m.message_card, ui: m.message_ui, body: m.content, taskEdit: m.taskCurrentProjection, taskEditRef: taskEdit?.ref, reactions: m.reactions }),
     ];
     const sender = formatSenderHandleText(senderName, null, senderTimezone, senderOrigin, m.external_sender, former);
     return `${header.header} ${sender}: ${content}${frames.map((frame) => `\n${frame}`).join("")}`;

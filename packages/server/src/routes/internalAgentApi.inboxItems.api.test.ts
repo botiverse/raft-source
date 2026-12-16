@@ -36,7 +36,6 @@ import * as agentInboxItems from "../services/agentInboxItems";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { buildThirdPartyAgentMessage, createOAuthClient } from "../services/oauthService";
 import { renderPushedMessages } from "../services/agentFacingContent";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { __setAgentApiWriteBudgetsForTests } from "../services/agentApiWriteLimits";
 import { listAgentAppEventsDeliveredBetween } from "../services/agentAppEventsService";
 import { INBOX_ITEMS_APP_EVENTS_FROM_ENV, INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
@@ -62,7 +61,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-async function seed(label: string, opts: { flag?: boolean } = {}) {
+async function seed(label: string) {
   const db = getDb();
   const suffix = randomUUID().slice(0, 8);
   const [owner] = await db.insert(users).values({
@@ -88,7 +87,6 @@ async function seed(label: string, opts: { flag?: boolean } = {}) {
     name: "Stamp",
     allowedScopes: ["openid", "agent:notification:write"],
   });
-  if (opts.flag !== false) await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const key = async (agentId: string) => (await mintAgentCredential({ agentId, scopes: ["send", "read"], name: "inbox-items", issuedVia: "computer", createdByUserId: null })).apiKey;
   return { owner: owner!, server, agent, other, general, hidden, client, appKey: client.clientId, apiKey: await key(agent.id), otherKey: await key(other.id) };
 }
@@ -261,8 +259,9 @@ const check = (baseUrl: string, apiKey: string, query = "?items=true", capabilit
 // ---------------------------------------------------------------------------
 // Switch and compatibility
 
-test("D15 / old CLIs: without items=true, or with the flag off, the list is the conversation list as before; read and dismiss refuse INBOX_ITEMS_DISABLED", async ({ app }) => {
-  const f = await seed("off", { flag: false });
+test("D15 / old CLIs: without items=true, or without RAFT_INBOX_ITEMS_LAUNCH_AT, the list is the conversation list as before; read and dismiss refuse INBOX_ITEMS_DISABLED", async ({ app }) => {
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
+  const f = await seed("off");
   const msg = await createMessage(f.general.id, "user", f.owner.id, "hello");
   stubChain([chainRow({ targetId: f.general.id, serverId: f.server.id, channelName: f.general.name, latestSeq: msg.seq })]);
   await insertEvent(f, { objectRef: "pr-1" });
@@ -271,7 +270,7 @@ test("D15 / old CLIs: without items=true, or with the flag off, the list is the 
   const ignored = await check(app.baseUrl, f.apiKey);
   assert.equal(plain.status, 200, plain.text);
   assert.deepEqual(Object.keys(plain.body).sort(), ["hasMore", "items", "nextBeforeSeq", "totals", "view"]);
-  assert.deepEqual(ignored.body, plain.body, "flag off: items=true is ignored");
+  assert.deepEqual(ignored.body, plain.body, "no launch time: items=true is ignored");
   for (const answer of [await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-1` }), await dismiss(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-1` })]) {
     assert.equal(answer.status, 404, answer.text);
     assert.equal(answer.body.code, "INBOX_ITEMS_DISABLED");
@@ -282,24 +281,6 @@ test("D15 / old CLIs: without items=true, or with the flag off, the list is the 
   const events = await call(app.baseUrl, f.apiKey, "GET", "/events");
   assert.equal(events.status, 200, events.text);
   assert.deepEqual(Object.keys(events.body).sort(), ["ack_mode", "events", "has_more", "inbox_hint", "last_seen_msgId", "last_seen_seq", "pending_notice_ids", "reply_target", "wake_reason"]);
-});
-
-test("the flag on without RAFT_INBOX_ITEMS_LAUNCH_AT is off: items=true ignored, read and dismiss INBOX_ITEMS_DISABLED, one warning per process", async ({ app, onTestFinished }) => {
-  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
-  const warn = vi.spyOn(console, "warn");
-  onTestFinished(() => warn.mockRestore());
-  const f = await seed("no-launch");
-  stubChain([]);
-  await insertEvent(f, { objectRef: "pr-1" });
-  const listed = await check(app.baseUrl, f.apiKey);
-  assert.equal(listed.status, 200, listed.text);
-  assert.equal("rows" in listed.body, false, "items=true ignored");
-  for (const answer of [await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-1` }), await dismiss(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-1` })]) {
-    assert.equal(answer.status, 404, answer.text);
-    assert.equal(answer.body.code, "INBOX_ITEMS_DISABLED");
-  }
-  const said = warn.mock.calls.filter(([line]) => typeof line === "string" && line.includes("RAFT_INBOX_ITEMS_LAUNCH_AT is not set"));
-  assert.equal(said.length, 1, "once per process, at the first evaluation");
 });
 
 // ---------------------------------------------------------------------------
@@ -1272,11 +1253,7 @@ test("RAFT_INBOX_ITEMS_APP_EVENTS_FROM unset, unparseable or after the launch: a
   assert.equal(said.length, 2, "once for each value that is not used");
 });
 
-test("inbox_item_target: absent when the flag is off, and when RAFT_INBOX_ITEMS_LAUNCH_AT is unset", async ({ db: _db }) => {
-  const off = await seed("push-flag-off", { flag: false });
-  const event = await insertEvent(off, { objectRef: "pr-1" });
-  assert.equal((await pushed(off, [event])).get(event.id), undefined, "flag off");
-
+test("inbox_item_target: absent when RAFT_INBOX_ITEMS_LAUNCH_AT is unset", async ({ db: _db }) => {
   const on = await seed("push-no-launch");
   const another = await insertEvent(on, { objectRef: "pr-1" });
   assert.equal((await pushed(on, [another])).get(another.id), `app:${on.appKey}/pr-1`, "control: both set");

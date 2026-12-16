@@ -22,7 +22,7 @@ export async function verifySlackInboundFile(executor: DatabaseExecutor, input: 
     .where(and(eq(externalInboundEvents.id, input.eventId), eq(externalInboundEvents.provider, "slack"),
       eq(externalInboundEvents.status, "processing"), eq(externalInboundEvents.leaseOwner, proof.leaseOwner),
       eq(externalInboundEvents.leaseGeneration, proof.leaseGeneration), gt(externalInboundEvents.leaseExpiresAt, proof.at),
-      eq(externalActorProjections.provider, "slack"), inArray(externalActorProjections.actorKind, ["human", "guest", "remote", "unknown"]),
+      eq(externalActorProjections.provider, "slack"), inArray(externalActorProjections.actorKind, ["human", "guest", "remote", "unknown", "bot"]),
       eq(externalActorProjections.appRegistrationId, externalInboundEvents.appRegistrationId),
       eq(externalActorProjections.installId, externalInboundEvents.installId), eq(externalActorProjections.workspaceId, externalInboundEvents.workspaceId),
       eq(slackVerifiedIngressEvents.state, "materialized"),
@@ -39,10 +39,14 @@ export async function verifySlackInboundFile(executor: DatabaseExecutor, input: 
     const parsed: unknown = JSON.parse(proof.sourcePlaintext);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const payload = parsed as Record<string, unknown>;
-    if (payload.schema !== "external-inbound-normalized-event.v3" || payload.projectionId !== row.actor.id
+    // A bot's message is v4, everyone else's v3 (slackVerifiedIngressBot, slackVerifiedIngressPrepare).
+    const isBot = row.actor.actorKind === "bot";
+    if (payload.schema !== (isBot ? "external-inbound-normalized-event.v4" : "external-inbound-normalized-event.v3") || payload.projectionId !== row.actor.id
       || payload.externalActorId !== row.actor.externalActorId || !Array.isArray(payload.providerFileIds)
       || payload.providerFileIds[input.orderedPosition] !== input.providerFileId) return null;
-    if (row.actor.actorKind !== "human" && !(payload.fallbackAuthor === "anonymous"
+    if (isBot) {
+      if (row.actor.identityKind !== "provider_actor" || row.actor.state !== "active" || row.actor.deactivated) return null;
+    } else if (row.actor.actorKind !== "human" && !(payload.fallbackAuthor === "anonymous"
       && row.actor.identityKind === "anonymous" && row.actor.externalActorId === ""
       || payload.fallbackAuthor === "unresolved" && row.actor.identityKind === "provider_actor"
       && await slackFallbackWaitElapsed(executor, { projectionId: row.actor.id, registrationId: row.event.appRegistrationId,

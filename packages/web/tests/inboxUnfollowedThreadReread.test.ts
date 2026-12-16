@@ -221,7 +221,7 @@ test("an unfollowed thread's reply the list cannot show: no inbox read, the othe
     assert.equal(updated.replyCount, 2, "the summary is updated");
     assert.equal(updated.lastReplyAt, reply().createdAt);
     assert.equal(updated.followed, false, "its follow state kept");
-    assert.equal(followedReads, 1, "the followed-thread list still reloads");
+    assert.equal(followedReads, 0, "nor the followed-thread list: a reply cannot add a thread not followed (#proj-deploy:#102)");
     assert.equal(skips().length, 1, "the skip is counted");
     assert.match(skips()[0]!.detail, /trigger=thread_reply;follow=not_followed;filter=all;complete=1/);
     assert.equal(skips()[0]!.attrs["inbox.inplace.reread"], "unfollowed");
@@ -370,7 +370,7 @@ test("a followed thread #15286 cannot insert from the frame: its row is asked fo
   } finally { restore(); }
 });
 
-test("a skipped thread the followed-thread list then names (a follow this client missed) re-reads then", async () => {
+test("a skipped thread then followed on another device: the follow's frame reloads the followed list, which names it, and it re-reads", async () => {
   reset();
   followedServed = [followedEntry()];
   try {
@@ -378,9 +378,28 @@ test("a skipped thread the followed-thread list then names (a follow this client
     await vi.advanceTimersByTimeAsync(0);
     assert.deepEqual(listReads(), [], "skipped at first");
     await settle();
-    assert.equal(followedReads, 1);
+    assert.equal(followedReads, 0, "a reply into a thread known not followed reloads no followed list (#proj-deploy:#102)");
+    socketHandler("notification_prefs:updated")({ type: "thread", serverId: SERVER, scopeId: "thread-244", level: "all", prefsVersion: 7 });
+    await settle();
+    assert.equal(followedReads, 1, "the follow's own frame reloads the list");
     assert.deepEqual(listReads(), notListed, "the followed list said followed: re-read");
     assert.equal(traces.filter((trace) => trace.event === "activity:unfollowed_reread_recovered").length, 1);
+    assert.equal(useThreadStore.getState().summaries["parent-1"]?.followed, undefined, "the served not-followed is forgotten");
+  } finally { restore(); }
+});
+
+test("a thread known not followed, then my own reply on another device: another's reply is not skipped", async () => {
+  reset();
+  try {
+    threadUpdated(reply({ id: "reply-mine", senderId: ME, senderName: "me" }));
+    await settle();
+    assert.equal(useThreadStore.getState().summaries["parent-1"]?.followed, true, "replying follows me");
+    followedServed = [followedEntry()];
+    const before = skips().length;
+    threadUpdated(reply());
+    await settle();
+    assert.equal(skips().length, before, "not skipped");
+    assert.ok(followedReads >= 1, "the followed list reloads");
   } finally { restore(); }
 });
 

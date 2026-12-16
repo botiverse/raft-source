@@ -101,7 +101,7 @@ export function ThreadPanelComposer({
   hideParentMessage: boolean;
   handleWillSend: () => Promise<void>;
   ensureSurfaceThreadChannel: () => Promise<string>;
-  handleThreadChannelResolved: (resolvedThreadChannelId: string) => void;
+  handleThreadChannelResolved: (resolvedThreadChannelId: string, outcome?: { sent: boolean }) => void;
   composerAutoFocus: boolean;
   messages: Message[];
   handleJoinParentChannel: () => void;

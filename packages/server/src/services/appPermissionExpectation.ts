@@ -24,8 +24,8 @@ export type AppPermissionSet = {
 
 /**
  * What the admin was shown, plus the prompt-text revision they read (task #4).
- * `textRevisionId` is null when the client did not send one: allowed only
- * while app_prompt_text_consent is off for the installing Server.
+ * `textRevisionId` is null when the client did not send one: never allowed
+ * for an install (`requireText`).
  */
 export type ExpectedAppPermissions = AppPermissionSet & { textRevisionId?: string | null };
 
@@ -130,9 +130,9 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
 /**
  * Only an exact match passes: an added or a removed scope or group both
  * reject, and so does a prompt-text revision other than the current one.
- * `requireText` (the installing Server has app_prompt_text_consent on) makes
- * a missing text revision a 400; a card, which can't be re-shown, passes
- * `missingTextIsChange` to turn it into the 409 instead.
+ * `requireText` (an install) makes a missing text revision a 400; a card,
+ * which can't be re-shown, passes `missingTextIsChange` to turn it into the
+ * 409 instead.
  */
 export function assertAppPermissionsMatch(
   expected: ExpectedAppPermissions,

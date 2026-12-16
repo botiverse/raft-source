@@ -24,12 +24,20 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
+/** How long a call may wait for its turn, and what it is rejected with when that passes. */
+export interface ConcurrencyLimiterWait {
+  timeoutMs: number;
+  onTimeout: () => Error;
+}
+
 /**
  * A gate that runs at most `limit` of the calls passed to it at once; the
  * rest wait their turn in call order. For work started from many places (one
- * per row of a page) that should share one bound.
+ * per row of a page) that should share one bound. A call given a `wait`
+ * leaves the line when it passes, rejected with `wait.onTimeout()`, and never
+ * runs; the slot it never took stays with the others.
  */
-export function createConcurrencyLimiter(limit: number): <R>(fn: () => Promise<R>) => Promise<R> {
+export function createConcurrencyLimiter(limit: number): <R>(fn: () => Promise<R>, wait?: ConcurrencyLimiterWait) => Promise<R> {
   const max = Math.max(1, Math.trunc(limit));
   let active = 0;
   const waiting: Array<() => void> = [];
@@ -41,8 +49,24 @@ export function createConcurrencyLimiter(limit: number): <R>(fn: () => Promise<R
     if (next) next();
     else active -= 1;
   };
-  return async <R>(fn: () => Promise<R>): Promise<R> => {
-    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+  const turn = (wait: ConcurrencyLimiterWait | undefined) => new Promise<void>((resolve, reject) => {
+    if (!wait) {
+      waiting.push(resolve);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const index = waiting.indexOf(take);
+      if (index >= 0) waiting.splice(index, 1);
+      reject(wait.onTimeout());
+    }, wait.timeoutMs);
+    const take = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    waiting.push(take);
+  });
+  return async <R>(fn: () => Promise<R>, wait?: ConcurrencyLimiterWait): Promise<R> => {
+    if (active >= max) await turn(wait);
     else active += 1;
     try {
       return await fn();

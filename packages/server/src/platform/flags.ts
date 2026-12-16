@@ -85,13 +85,12 @@ export async function appEnabledOnLiveServers(serverIds: readonly ServerId[], fl
 }
 
 /**
- * Whether agents' inbox items (RFC 081) are on for this server: its
- * `agent_inbox_items_v0` flag and the deployment's launch time
- * (services/inboxItemsLaunch.ts; an evaluation failure reads as off). Only
+ * Whether agents' inbox items (RFC 081) are on: the deployment's launch time
+ * is set (services/inboxItemsLaunch.ts; the same for every server). Only
  * there are an app's notices about one object one inbox item, later ones
  * joining it without a new wake; elsewhere every notice is delivered on its
  * own. For an app whose notices only make sense as items.
  */
-export function agentInboxItemsEnabled(serverId: ServerId): Promise<boolean> {
-  return inboxItemsEnabled(serverId);
+export function agentInboxItemsEnabled(): boolean {
+  return inboxItemsEnabled();
 }

@@ -43,9 +43,18 @@ export type ServedAheadCheck = {
   scope: "list" | "row";
   field: InPlaceDriftField;
   checkId: string;
-  notJudgedCause?: "followup_missing";
+  notJudgedCause?: ServedAheadExpiryCause;
   converged?: boolean;
 };
+/**
+ * Why a `served_ahead` ended without a follow-up: `local_ahead` when the last
+ * answer that had its row was behind the row shown here (a newer live message
+ * the answer had not caught up with, so it could not judge), else
+ * `followup_missing` (no answer had the row at all).
+ */
+export type ServedAheadExpiryCause = "followup_missing" | "local_ahead";
+/** Marks the checks made under the rule "an answer behind the row shown waits on" (so they count apart from earlier ones). */
+export const SERVED_AHEAD_FOLLOWUP_RULE = ";followup_rule=2";
 export type ServedAheadEmit<E> = (expected: E, now: number, entityId: string, check: ServedAheadCheck) => void;
 
 export type ServedAheadFollowup<E> = {
@@ -56,10 +65,14 @@ export type ServedAheadFollowup<E> = {
   targetSeq: string | null;
   sampleRate: number;
   scope: "list" | "row";
-  expire: (now: number) => void;
+  expire: (now: number, cause: ServedAheadExpiryCause) => void;
 };
 
-type Waiting = ServedAheadFollowup<unknown> & { until: number; timer: ReturnType<typeof setTimeout> };
+type Waiting = ServedAheadFollowup<unknown> & { until: number; timer: ReturnType<typeof setTimeout>; localAhead: boolean };
+
+function expire(followup: Waiting, now: number): void {
+  followup.expire(now, followup.localAhead ? "local_ahead" : "followup_missing");
+}
 
 const waiting = new Map<string, Waiting>();
 let stopHideListener: (() => void) | null = null;
@@ -100,15 +113,15 @@ function rememberServedAhead<E>(scopeId: string, followup: ServedAheadFollowup<E
   if (prior) {
     // Settled by the answer that found the new one, so not expected; said rather than dropped.
     drop(scopeId, prior);
-    prior.expire(now);
+    expire(prior, now);
   }
   const timer = setTimeout(() => {
     const pending = waiting.get(scopeId);
     if (pending?.checkId !== followup.checkId) return;
     waiting.delete(scopeId);
-    pending.expire(currentTimeMs());
+    expire(pending, currentTimeMs());
   }, SERVED_AHEAD_FOLLOWUP_TTL_MS);
-  waiting.set(scopeId, { ...(followup as ServedAheadFollowup<unknown>), until: now + SERVED_AHEAD_FOLLOWUP_TTL_MS, timer });
+  waiting.set(scopeId, { ...(followup as ServedAheadFollowup<unknown>), until: now + SERVED_AHEAD_FOLLOWUP_TTL_MS, timer, localAhead: false });
   watchPageHide();
   if (isPageHidden()) {
     expireServedAheadFollowups();
@@ -117,7 +130,7 @@ function rememberServedAhead<E>(scopeId: string, followup: ServedAheadFollowup<E
   while (waiting.size > cap) {
     const [oldest, pending] = waiting.entries().next().value!;
     drop(oldest, pending);
-    pending.expire(now);
+    expire(pending, now);
   }
 }
 
@@ -127,23 +140,30 @@ export function expireServedAheadFollowups(): void {
   const pending = [...waiting.values()];
   for (const followup of pending) clearTimeout(followup.timer);
   waiting.clear();
-  for (const followup of pending) followup.expire(now);
+  for (const followup of pending) expire(followup, now);
 }
 
 /**
  * An answer that covers the row a `served_ahead` waits on (`servedSeq`, the
  * position it served): the waiting check, taken off, to be judged. Null when
- * none waits, when the answer is behind what it saw (it waits on), or when it
- * had already expired (its expiry is emitted here).
+ * none waits, when the answer is behind what it saw or behind the row shown
+ * here (`localSeq`: a newer live message the answer has not caught up with,
+ * the first check's own rule; it waits on, and an expiry says `local_ahead`),
+ * or when it had already expired (its expiry is emitted here).
  */
-function takeServedAheadFollowup<E>(scopeId: string, servedSeq: string | null | undefined, now: number): ServedAheadFollowup<E> | null {
+function takeServedAheadFollowup<E>(scopeId: string, servedSeq: string | null | undefined, localSeq: string | null | undefined, now: number): ServedAheadFollowup<E> | null {
   const followup = waiting.get(scopeId);
   if (!followup) return null;
   const expired = now > followup.until;
   if (!expired && followup.targetSeq !== null && servedSeq != null && compareActivitySeq(servedSeq, followup.targetSeq) < 0) return null;
+  const localAhead = servedSeq != null && localSeq != null && compareActivitySeq(localSeq, servedSeq) > 0;
+  if (!expired && localAhead) {
+    followup.localAhead = true;
+    return null;
+  }
   drop(scopeId, followup);
   if (expired) {
-    followup.expire(now);
+    expire(followup, now);
     return null;
   }
   return followup as ServedAheadFollowup<E>;
@@ -179,8 +199,8 @@ export function recordServedAhead<E>(
     field,
     checkId,
   });
-  const expire = (at: number) => emit(expected, at, entityId, {
-    outcome: "noop", result: "served_ahead_expired", detail: ";cause=followup_missing", sampleRate, backend: null, scope, notJudgedCause: "followup_missing", field, checkId,
+  const expire = (at: number, cause: ServedAheadExpiryCause) => emit(expected, at, entityId, {
+    outcome: "noop", result: "served_ahead_expired", detail: `;cause=${cause}${SERVED_AHEAD_FOLLOWUP_RULE}`, sampleRate, backend: null, scope, notJudgedCause: cause, field, checkId,
   });
   rememberServedAhead(scopeId, { checkId, entityId, expected, field, targetSeq, sampleRate, scope, expire }, now, cap);
 }
@@ -190,25 +210,27 @@ export function recordServedAhead<E>(
  * converge to the answer? `served_ahead_followup` with the same check id and
  * sample rate, `converged` true (noop, its field) or false (conflict, the
  * field of what still differs). `drift` null: the answer does not cover the
- * row (behind its target, or behind the accepted read): it waits on.
+ * row (behind its target, or behind the accepted read): it waits on, as it
+ * does when the answer is behind the row shown (`localSeq` above `servedSeq`).
  */
 export function settleServedAhead<E>(
   emit: ServedAheadEmit<E>,
   scopeId: string,
   drift: readonly string[] | null,
   servedSeq: string | null | undefined,
+  localSeq: string | null | undefined,
   entityId: string,
   check: { detail: string; backend: string | null; scope: "list" | "row" },
 ): void {
   if (drift === null) return;
   const now = currentTimeMs();
-  const followup = takeServedAheadFollowup<E>(scopeId, servedSeq, now);
+  const followup = takeServedAheadFollowup<E>(scopeId, servedSeq, localSeq, now);
   if (!followup) return;
   const converged = drift.length === 0;
   emit(followup.expected, now, entityId, {
     outcome: converged ? "noop" : "conflict",
     result: "served_ahead_followup",
-    detail: check.detail,
+    detail: `${check.detail}${SERVED_AHEAD_FOLLOWUP_RULE}`,
     sampleRate: followup.sampleRate,
     backend: check.backend,
     scope: check.scope,

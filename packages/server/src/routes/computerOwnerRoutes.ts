@@ -3,7 +3,7 @@ import type { Server as SocketServer } from "socket.io";
 
 import { refuse } from "../lib/refusal";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { notifyNewComputerOwner, setComputerOwner } from "../services/computerOwnerService";
+import { notifyComputerOwnerChanged, notifyNewComputerOwner, setComputerOwner } from "../services/computerOwnerService";
 
 /** The machine list builder (routes/servers.ts), passed in so this module does not import its mounter. */
 type BuildMachineList = (input: {
@@ -70,6 +70,15 @@ export function mountComputerOwnerRoutes(serverRouter: Router, deps: { buildMach
             actorUserId: req.userId!,
           });
         }
+        await notifyComputerOwnerChanged({
+          serverId: req.params.id,
+          machineId: result.machineId,
+          machineName: result.machineName,
+          previousOwnerUserId: result.previousOwnerUserId,
+          connectorUserId: result.connectorUserId,
+          ownerUserId: result.ownerUserId,
+          actorUserId: req.userId!,
+        });
       }
       const { body } = await deps.buildMachineList({
         serverId: req.params.id,

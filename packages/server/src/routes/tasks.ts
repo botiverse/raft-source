@@ -9,13 +9,13 @@ import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistor
 import * as userService from "../services/userService";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { quoted, systemText, type SystemText, authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskAmendNoticeMetadata, type TaskAssignmentNoticeMetadata, type TaskStatus } from "@botiverse/raft-shared";
+import { quoted, systemText, type SystemText, authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskStatus } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
 import { hasRealCalendarDate, isStorableCursorInstantText, isStorableInstant } from "../lib/storableInstant";
 import { addRouteFailureEvent } from "./errorResponse";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { emitTaskCreated, emitTaskDeleted, emitTaskUpdated } from "../services/taskRealtimeEvents";
-import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee } from "../services/taskConversationNotice";
+import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee, type TaskConversationNoticeMetadata } from "../services/taskConversationNotice";
 import { ensureTaskConversationAndBroadcast, withTaskConversationEnsured } from "../services/taskMutationBroadcast";
 import { taskV2WebConvertRefusal } from "../services/taskV2UseCreate";
 import { creatorSourceMessageContent, postTaskCreatorSourceMessage, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL, taskCreatorSourceSendRefusal } from "../services/taskCreatorSourceMessage";
@@ -1164,7 +1164,7 @@ async function postTaskLifecycleToThread(
   attention: messageService.ResolvedMentionFact | null = null,
   legacyContent?: SystemText | null,
   follower: { type: "user" | "agent"; id: string } | null = null,
-  actionMetadata?: TaskAssignmentNoticeMetadata | TaskAmendNoticeMetadata,
+  actionMetadata?: TaskConversationNoticeMetadata,
   previousAttention: messageService.ResolvedMentionFact | null = null,
 ): Promise<void> {
   try {
@@ -1734,13 +1734,9 @@ taskRouter.patch("/:taskId/status", async (req, res) => {
     const actor = { type: "user" as const, id: req.userId! };
     // Nothing changed (in_review asked of a task v2 task already in_progress): no line.
     if (!result.unchanged) {
-      postTaskLifecycleToThread(
-        req,
-        task,
-        actor,
-        // What was stored: a task v2 task asked for in_review stores in_progress.
-        await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: result.row.status, backlogReason }),
-      );
+      // What was stored: a task v2 task asked for in_review stores in_progress.
+      const line = await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: result.row.status, backlogReason });
+      postTaskLifecycleToThread(req, task, actor, line, null, undefined, null, line.actionMetadata);
     }
 
     res.json({ task: enriched });

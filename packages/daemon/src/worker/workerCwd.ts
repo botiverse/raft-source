@@ -14,11 +14,23 @@
 // - a directory that contains any of them (the agents directory, the
 //   parent's own workspace, the home above them, `/`): its runtime's writable
 //   root would hold them anyway.
+// #45 (Tenny a24f12f1, from Cato's audit; corrects 789de012): a parent whose
+// own writes are limited (Codex Auto or this Computer's Codex config, or a
+// runtime not known to run with full access: fail closed) never gives its
+// Worker a writable root it does not have. Its `--cwd` must then be inside the
+// parent's workspace (on the real path), and so must the repository of a git
+// worktree there (its gitdir and common dir, read from `.git` and `commondir`
+// on disk, never by running git in it). A parent with full access: unchanged.
+// The worktree check is defence, not the fix (Tenny c0739747): today Codex
+// keeps a worktree's resolved gitdir read-only whatever the roots (and no
+// root is added for a common dir), so a Worker there could not write to the
+// outside repository anyway. It refuses that harmless case so the rule still
+// holds the day Codex or the roots change; nothing relied on it (#45).
 // A runtime that keeps Raft's own files where it starts (Antigravity reads its
 // MCP entry, token included, from its cwd) is refused `--cwd`
 // (WORKER_CWD_REFUSED_RUNTIMES, from the launch audit in the PR).
 
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { workerCwdRefusal, workerOneLine as one, type WorkerCwdRefusalReason } from "@botiverse/raft-shared";
 import { AGENT_STATE_DIR_NAME } from "../agentStateFiles";
@@ -36,6 +48,11 @@ export interface WorkerCwdPlaces {
   /** Raft's home on this Computer (`SLOCK_HOME`), when known: its state outside the agents directory. */
   raftHome?: string | null;
   parentAgentId: string;
+  /**
+   * #45: the parent's workspace when its own writes are limited to it (a Codex access choice, or a runtime not known
+   * to run with full access); null or absent: the parent has full access, and `--cwd` is checked as before.
+   */
+  parentLimitedTo?: string | null;
 }
 
 export type WorkerCwdCheck =
@@ -55,8 +72,69 @@ function realOrResolved(dir: string): string {
   }
 }
 
-function refused(reason: WorkerCwdRefusalReason, shown: string, runtime?: string): WorkerCwdCheck {
-  return { ok: false, reason, path: shown, text: workerCwdRefusal(reason, { path: one(shown), ...(runtime ? { runtime: one(runtime) } : {}) }) };
+function refused(reason: WorkerCwdRefusalReason, shown: string, more: { runtime?: string; workspace?: string; commonDir?: string } = {}): WorkerCwdCheck {
+  return {
+    ok: false,
+    reason,
+    path: shown,
+    text: workerCwdRefusal(reason, {
+      path: one(shown),
+      ...(more.runtime !== undefined ? { runtime: one(more.runtime) } : {}),
+      ...(more.workspace !== undefined ? { workspace: one(more.workspace) } : {}),
+      ...(more.commonDir !== undefined ? { commonDir: one(more.commonDir) } : {}),
+    }),
+  };
+}
+
+/**
+ * #45: the repository a git command in `real` would write to, found as git finds it (the nearest `.git` from `real`
+ * up), but only up to `stopAt`: the real paths of its gitdir and common dir (a worktree's `commondir`, else the gitdir
+ * itself). Null: no `.git` there. Read from disk, never by running git in a directory the agent chose.
+ */
+export function gitRepositoryDirs(real: string, stopAt: string): { gitDir: string; commonDir: string } | null {
+  for (let dir = real; within(dir, stopAt); dir = path.dirname(dir)) {
+    const dotGit = path.join(dir, ".git");
+    let gitDir: string | null = null;
+    try {
+      const stat = lstatSync(dotGit);
+      if (stat.isFile()) {
+        // A worktree (or a submodule): `gitdir: <path>`, relative to the directory that holds the file.
+        const match = /^gitdir: (.+)$/m.exec(readFileSync(dotGit, "utf8"));
+        if (match) gitDir = realOrResolved(path.resolve(dir, match[1]!.trim()));
+      } else {
+        // A directory, or a link to one (its real path shows where it points).
+        gitDir = realOrResolved(dotGit);
+      }
+    } catch {
+      gitDir = null;
+    }
+    if (gitDir) {
+      let commonDir = gitDir;
+      try {
+        const common = readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+        if (common) commonDir = realOrResolved(path.resolve(gitDir, common));
+      } catch {
+        // No `commondir`: the gitdir is the repository.
+      }
+      return { gitDir, commonDir };
+    }
+    if (dir === stopAt || path.dirname(dir) === dir) break;
+  }
+  return null;
+}
+
+/**
+ * #45: where a real path stands against a limited parent's workspace: null when its Worker may start there. The
+ * directory itself must be inside the workspace, and so must the repository a git command there writes to.
+ */
+export function workerCwdParentLimitRefusal(real: string, parentWorkspace: string): { reason: WorkerCwdRefusalReason; commonDir?: string } | null {
+  const workspace = realOrResolved(parentWorkspace);
+  if (!within(real, workspace)) return { reason: "outside_parent_writable" };
+  const repository = gitRepositoryDirs(real, workspace);
+  if (!repository) return null;
+  if (!within(repository.commonDir, workspace)) return { reason: "worktree_repository_outside", commonDir: repository.commonDir };
+  if (!within(repository.gitDir, workspace)) return { reason: "worktree_repository_outside", commonDir: repository.gitDir };
+  return null;
 }
 
 /**
@@ -88,7 +166,8 @@ export function workerCwdPlaceRefusal(real: string, places: WorkerCwdPlaces): Wo
 /**
  * The daemon's check of a `--cwd` (the CLI resolved a relative one against
  * its own cwd): absolute, there, a directory, readable and enterable by this
- * Computer's user, then Raft's places on its real path, then the runtime.
+ * Computer's user, then Raft's places on its real path, then (#45) a limited
+ * parent's workspace, then the runtime.
  */
 export function checkWorkerCwd(given: string, places: WorkerCwdPlaces & { runtimeId: string }): WorkerCwdCheck {
   // The CLI sends an absolute path; a relative one would resolve against the daemon's own cwd, never the caller's.
@@ -110,7 +189,34 @@ export function checkWorkerCwd(given: string, places: WorkerCwdPlaces & { runtim
   const real = realOrResolved(resolved);
   const place = workerCwdPlaceRefusal(real, places);
   if (place) return refused(place, real);
+  if (places.parentLimitedTo) {
+    const limit = workerCwdParentLimitRefusal(real, places.parentLimitedTo);
+    if (limit) return refused(limit.reason, real, { workspace: realOrResolved(places.parentLimitedTo), ...(limit.commonDir ? { commonDir: limit.commonDir } : {}) });
+  }
   const runtimeRefusal = WORKER_CWD_REFUSED_RUNTIMES[places.runtimeId];
-  if (runtimeRefusal) return refused(runtimeRefusal, real, places.runtimeId);
+  if (runtimeRefusal) return refused(runtimeRefusal, real, { runtime: places.runtimeId });
   return { ok: true, cwd: real };
+}
+
+/**
+ * #45 (Tenny ecf3fa74): the start's check, again where the path is used: before its launch opens the session, and
+ * before each new turn. The start checked `stored` once, and a limited parent can write its workspace, so it could
+ * replace that directory with a link to anywhere afterwards. `gone`: nothing is there (`cwd_gone`, #40). `moved`: its
+ * real path is no longer the stored one, or (a limited parent) it no longer passes the workspace rule (`cwd_moved`):
+ * `now` is where it leads (for the rule, the repository it now writes to, else its real path).
+ */
+export function workerCwdStill(stored: string, parentLimitedTo: string | null): { kind: "ok" } | { kind: "gone" } | { kind: "moved"; now: string } {
+  let real: string;
+  try {
+    real = realpathSync(stored);
+    if (!statSync(real).isDirectory()) return { kind: "moved", now: real };
+  } catch {
+    return { kind: "gone" };
+  }
+  if (real !== stored) return { kind: "moved", now: real };
+  if (parentLimitedTo) {
+    const limit = workerCwdParentLimitRefusal(real, parentLimitedTo);
+    if (limit) return { kind: "moved", now: limit.commonDir ?? real };
+  }
+  return { kind: "ok" };
 }

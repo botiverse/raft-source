@@ -33,6 +33,7 @@
 // sentence out (the server's withoutAgentHiddenActionCardSpec): it hears the
 // code, as before.
 
+import { replaceLoneSurrogates } from "./loneSurrogates";
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
 import { isActionCardMessageKey } from "./actionCardMessageKeys";
@@ -132,9 +133,7 @@ export function preparedRequestRefusalMessage(raw: unknown): string | undefined 
   if (typeof raw !== "string") return undefined;
   // Control, format (direction marks, zero-width, BOM) and line characters as spaces, but the joiner emoji sequences
   // need; a lone surrogate (a sentence cut inside a character) as U+FFFD, so the stored JSON is well formed.
-  const line = raw
-    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => (char === "\u200d" ? char : " "))
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD")
+  const line = replaceLoneSurrogates(raw.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => (char === "\u200d" ? char : " ")), "\uFFFD")
     .replace(/\s+/g, " ").trim();
   if (!line) return undefined;
   const chars = [...line];

@@ -51,7 +51,7 @@ import { useAnswer, useFailureCopy } from "./secondFactorAnswer";
  * one), a warning: a passkey on the lost device still signs in until it is
  * removed.
  */
-export default function VerifyItsYouDialog({ description, methods: listed, onAnswer, onClose, onSignInAgain, recoveryEmail, lostDevice, onSignOutInstead, testId }: {
+export default function VerifyItsYouDialog({ description, methods: listed, onAnswer, onClose, onSignInAgain, recoveryEmail, lostDevice, onSignOutInstead, testId, layer = 0 }: {
   /** Which action this step approves (consequence): a `helperText(…)`. */
   description: HelperText;
   methods: readonly SignInSecondFactorMethod[];
@@ -62,6 +62,8 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
   lostDevice?: LostDeviceStepUp;
   onSignOutInstead?: () => void;
   testId: string;
+  /** 1 when it may open over another dialog (the step-up host): above a confirm that waits for it. */
+  layer?: 0 | 1;
 }) {
   const { formatMessage } = useIntl();
   const describeFailure = useFailureCopy();
@@ -179,6 +181,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         onClose={onClose}
         onSubmit={onClose}
         testId={testId}
+        layer={layer}
         footer={<DoneButton onClose={onClose} />}
       >
         {/* A status (the link is sent), not helper text: body ink, announced. */}
@@ -199,6 +202,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         onClose={onClose}
         onSubmit={onClose}
         testId={testId}
+        layer={layer}
         footer={<DoneButton onClose={onClose} />}
       >
         <DialogDescription>
@@ -220,6 +224,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         onClose={onClose}
         onSubmit={handleRequestPasswordEmail}
         testId={testId}
+        layer={layer}
         footer={(
           <>
             <Button type="button" variant="ghost" size="lg" onClick={showAnswer} disabled={answer.busy}>
@@ -287,6 +292,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         onClose={onClose}
         onSubmit={handleRequestReset}
         testId={testId}
+        layer={layer}
         footer={(
           <>
             <Button type="button" variant="ghost" size="lg" onClick={showAnswer} disabled={answer.busy}>
@@ -323,6 +329,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
       onClose={onClose}
       onSubmit={handleSubmit}
       testId={testId}
+      layer={layer}
       footer={(
         <>
           <CancelButton busy={answer.busy} onClose={onClose} />

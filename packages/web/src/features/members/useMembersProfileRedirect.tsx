@@ -22,6 +22,17 @@ export function opensProfileInPanel(): boolean {
 }
 
 /**
+ * Whether /agent/<id>, /agent/<id>/activity and /human/<id> move to the
+ * Members page here (useMembersProfileRedirect): from 768px, outside the host
+ * app's WebView, for anyone but a Guest. AgentDmLinkIntent waits for that move.
+ */
+export function useProfileOpensInMembers(): boolean {
+  const server = useServerStore((s) => s.current);
+  const wide = useMediaQuery(COMPUTER_PANEL_QUERY);
+  return wide && !isHostShell() && Boolean(server?.slug) && server?.role !== "guest";
+}
+
+/**
  * /agent/<id>, /agent/<id>/activity and /human/<id> from 768px, outside the
  * host app's WebView: the Members page with that profile open in the side
  * panel (raft-design products/raft-chat/members.md; the Computers pattern,
@@ -42,8 +53,8 @@ export function useMembersProfileRedirect(
 ): ReactElement | null {
   const location = useLocation();
   const server = useServerStore((s) => s.current);
-  const wide = useMediaQuery(COMPUTER_PANEL_QUERY);
-  if (!id || !wide || isHostShell() || !server?.slug || server.role === "guest") return null;
+  const toMembers = useProfileOpensInMembers();
+  if (!id || !toMembers || !server?.slug) return null;
   const params = new URLSearchParams(location.search);
   params.set("profile", `${type}:${id}`);
   const tab = agentTab ?? params.get("agentTab");

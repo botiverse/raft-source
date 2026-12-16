@@ -449,6 +449,20 @@ test("a link to a page of another App that has a page: that App's page in the ma
   expect(shell.intents.some((intent) => intent.type === "navigate" && intent.owner === NOTES_OWNER && intent.url === NOTES.homepageUrl)).toBe(false);
 });
 
+test("#518 a link or window out of an App to the page another App already shows: that page loads again (the page asked), as a browser's new tab would", async () => {
+  const shell = installShell();
+  renderShell(`/s/hq/app/${NOTES_ID}`);
+  await screen.findByTestId("web-preview-native");
+  await waitFor(() => expect(useBrowserTabsStore.getState().browsers[NOTES_OWNER]?.tabs[0]?.url).toBe(NOTES.homepageUrl));
+  act(() => goTo!(`/s/hq/app/${STAMP_ID}`));
+  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: OWNER, url: STAMP.homepageUrl, app: { origin: "https://stamp.example" } }));
+  const { useInstalledAppsStore } = await import("../src/features/webPreview/installedApps");
+  useInstalledAppsStore.setState({ serverId: SERVER, origins: ["https://notes.example", "https://stamp.example"], icons: {} });
+  act(() => handleRailBrowserRequest(OWNER, { type: "open-tab", url: NOTES.homepageUrl, background: false, openerTabId: "r2", outsideApp: true }));
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${NOTES_ID}`));
+  expect(shell.intents.filter((intent) => intent.type === "navigate" && intent.owner === NOTES_OWNER)).toEqual([{ type: "navigate", owner: NOTES_OWNER, tabId: "r1", url: NOTES.homepageUrl }]);
+});
+
 test("a link to a page of another App with no page yet: that App's page opens on the link's page, not its homepage", async () => {
   const shell = installShell();
   renderShell(`/s/hq/app/${STAMP_ID}`);
@@ -457,7 +471,8 @@ test("a link to a page of another App with no page yet: that App's page opens on
   useInstalledAppsStore.setState({ serverId: SERVER, origins: ["https://notes.example", "https://stamp.example"], icons: {} });
   act(() => handleRailBrowserRequest(OWNER, { type: "open-tab", url: "https://notes.example/page2", background: false, openerTabId: "r1", outsideApp: true }));
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${NOTES_ID}`));
-  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: NOTES_OWNER, url: "https://notes.example/page2", app: { origin: "https://notes.example" } }));
+  // A page asked for it (byPage): where the shell still has that App's page on the address, it loads it again (#518).
+  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: NOTES_OWNER, url: "https://notes.example/page2", app: { origin: "https://notes.example" }, byPage: true }));
   expect(shell.intents.some((intent) => intent.type === "open" && intent.owner === NOTES_OWNER && intent.url === NOTES.homepageUrl)).toBe(false);
   // Only that once: coming back to it later opens it where it is (its homepage asked, which lands on its page).
   act(() => goTo!("/s/hq/tasks"));
@@ -474,7 +489,7 @@ test("#513 a link to a page of another App this page knows no page of: an explic
   const { useInstalledAppsStore } = await import("../src/features/webPreview/installedApps");
   useInstalledAppsStore.setState({ serverId: SERVER, origins: ["https://notes.example", "https://stamp.example"], icons: {} });
   act(() => handleRailBrowserRequest(OWNER, { type: "open-tab", url: "https://notes.example/page2", background: false, openerTabId: "r1", outsideApp: true }));
-  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: NOTES_OWNER, url: "https://notes.example/page2", app: { origin: "https://notes.example" }, explicit: true }));
+  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: NOTES_OWNER, url: "https://notes.example/page2", app: { origin: "https://notes.example" }, explicit: true, byPage: true }));
   act(() => goTo!("/s/hq/tasks"));
   act(() => goTo!(`/s/hq/app/${NOTES_ID}`));
   await waitFor(() => expect(shell.intents.at(-1)).toEqual({ type: "open", owner: NOTES_OWNER, url: NOTES.homepageUrl, app: { origin: "https://notes.example" } }));

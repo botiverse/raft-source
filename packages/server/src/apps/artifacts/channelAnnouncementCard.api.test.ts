@@ -8,9 +8,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, asServerId } from "@botiverse/raft-shared";
+import { asServerId } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { featureFlagRules } from "../../db/schema";
 import * as channelService from "../../services/channelService";
 import { setDelegableCardRegistryForTest } from "../../services/delegableCardRegistry";
 import { DELEGABLE_CARD_ROUTES, type DelegableCardRoute, type DelegableRouteKey } from "../../services/delegableCardRoutes";
@@ -42,7 +41,6 @@ async function artifact(serverId: string, authorAgentId: string, homeChannelId: 
 async function setup(app: Parameters<typeof world>[0]) {
   const w = await world(app);
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [w.server.id] });
   __setArtifactR2StoreForTests({ read: async () => null, presign: async () => null, put: async () => {}, delete: async () => {} });
   setDelegableCardRegistryForTest({ routes: DELEGABLE_CARD_ROUTES as Record<DelegableRouteKey, DelegableCardRoute>, templates: DELEGABLE_SUMMARY_TEMPLATES });
   return w;
@@ -98,7 +96,7 @@ test("channel:update refuses an Artifact homed in another channel, and text that
   }
 });
 
-test("channel:update: the Artifact retitled before confirm asks again; with channel announcements off the card is refused at prepare", async ({ app }) => {
+test("channel:update: the Artifact retitled before confirm asks again; with Artifacts (and with them channel announcements) off the card is refused at prepare", async ({ app }) => {
   const w = await setup(app);
   try {
     const rules = await artifact(w.server.id, w.agent.id, w.target.id, "Ops rules");
@@ -109,7 +107,7 @@ test("channel:update: the Artifact retitled before confirm asks again; with chan
     assert.equal(changed.status, 409, changed.text);
     assert.equal((await channelService.getChannel(w.target.id))!.announcementArtifactId ?? null, null, "nothing pinned");
 
-    await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY));
+    __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, false);
     const off = await prepare(app.baseUrl, w, { to: `@${w.owner.name}`, operation: "channel:update", args: { channel: `#${w.target.name}`, announcement: rules } });
     assert.deepEqual([off.status, off.body.code], [403, "channel_announcement_disabled"], off.text);
     assert.equal((await channelService.getChannel(w.target.id))!.announcementArtifactId ?? null, null);

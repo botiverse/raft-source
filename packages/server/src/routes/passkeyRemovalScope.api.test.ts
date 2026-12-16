@@ -1,20 +1,22 @@
 // Removing a passkey signs out only the sign-ins that used it (#718;
 // secondFactor/passkeyManagement.ts removePasskey, sessionService
 // webFamiliesThatUsedPasskey): signed in with it (`sign_in_passkey_id`), last
-// stepped up with it (`step_up_passkey_id`), or "old" (created before
-// SESSION_FAMILY_PASSKEY_IDS_CUTOFF, no sign-in passkey recorded) and
-// verified with a passkey since it was registered; created_at is set
-// explicitly, so the tests do not depend on today's date. The removing
+// stepped up with it (`step_up_passkey_id`), or "old" (created before the
+// cut-off, sessionFamilyPasskeyIdsCutoff: when passkey-use recording reached
+// this database, never before 2026-12-31; no sign-in passkey recorded) and
+// verified with a passkey since it was registered; created_at and the
+// recorded migration time are set explicitly, so the tests do not depend on
+// today's date. The removing
 // sign-in, device sign-ins (Computers, the raft CLI) and other people's
 // sign-ins always stay. `signOutAll: true` keeps the old rule (every other
 // own sign-in). Every passkey ceremony through the API is a real WebAuthn
 // response from a software authenticator.
 import assert from "node:assert/strict";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { integrationAuditEvents, sessionFamilies, webauthnCredentials } from "../db/schema";
-import { SESSION_FAMILY_PASSKEY_IDS_CUTOFF } from "../db/sessionFamilyPasskeyIds";
+import { integrationAuditEvents, passkeyUseIdsMigration, sessionFamilies, webauthnCredentials } from "../db/schema";
+import { SESSION_FAMILY_PASSKEY_IDS_CUTOFF_FLOOR } from "../db/sessionFamilyPasskeyIds";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
 import { proofForAppLogin, proofForDeviceLogin } from "../services/sessionIssueGate";
 import { createSession } from "../services/sessionService";
@@ -75,10 +77,22 @@ async function stepUpWithPasskey(baseUrl: string, token: string, device: Softwar
 
 const DAY = 24 * 60 * 60 * 1000;
 
-/** Makes a family "old" (created before the cutoff) or new (after it). */
-async function setCreated(familyId: string, when: "old" | "new") {
-  const createdAt = new Date(SESSION_FAMILY_PASSKEY_IDS_CUTOFF.getTime() + (when === "old" ? -DAY : DAY));
+/** As if the migration that records passkey use (passkey_use_ids_migration) had run on this database at `ranAt`. */
+async function setMigrationRanAt(ranAt: Date) {
+  await getDb().update(passkeyUseIdsMigration).set({ ranAt });
+}
+
+async function setCreatedAt(familyId: string, createdAt: Date) {
   await getDb().update(sessionFamilies).set({ createdAt }).where(eq(sessionFamilies.id, familyId));
+}
+
+/**
+ * Makes a family "old" (created before the cut-off) or new (after it), for a
+ * database that upgraded before the floor: the cut-off is the floor.
+ */
+async function setCreated(familyId: string, when: "old" | "new") {
+  await setMigrationRanAt(new Date(SESSION_FAMILY_PASSKEY_IDS_CUTOFF_FLOOR.getTime() - 30 * DAY));
+  await setCreatedAt(familyId, new Date(SESSION_FAMILY_PASSKEY_IDS_CUTOFF_FLOOR.getTime() + (when === "old" ? -DAY : DAY)));
 }
 
 async function family(familyId: string) {
@@ -264,4 +278,58 @@ test("a passkey no other sign-in used: nobody is signed out and the email says s
   assert.equal((await family(other.familyId)).revokedAt, null);
   assert.equal(((await removedAudit(human.id)) as Json).signedOutSessionCount, 0);
   assert.match(removedEmailText(deliveries, human.email), /None of your other sign-ins used it, so none were signed out\./);
+});
+
+test("a database that upgraded after 2026-12-31: sign-ins from before its upgrade (and its rolling deploy) that used a passkey are signed out; later ones are judged by the passkey they recorded", async ({ app, seed }) => {
+  const { human, deviceB, passkeyA, passkeyB, secret } = await person(app.baseUrl, seed);
+  const upgradedAt = new Date("2027-03-01T00:00:00Z");
+  await setMigrationRanAt(upgradedAt);
+  const current = await signInThroughSecondStepForTest(human.id, "totp");
+  // Created after the old fixed date but before this database recorded passkey use.
+  const beforeUpgrade = await signInThroughSecondStepForTest(human.id, "passkey");
+  await setCreatedAt(beforeUpgrade.familyId, new Date("2027-02-01T00:00:00Z"));
+  // Created by a replica of the release before, during the rolling deploy.
+  const duringRollout = await signInThroughSecondStepForTest(human.id, "passkey");
+  await setCreatedAt(duringRollout.familyId, new Date(upgradedAt.getTime() + DAY / 2));
+  // After the upgrade: signed in with B, and password and TOTP then a step-up with B.
+  const afterWithB = await signInThroughSecondStepForTest(human.id, "passkey", passkeyB);
+  await setCreatedAt(afterWithB.familyId, new Date(upgradedAt.getTime() + 2 * DAY));
+  const afterTotpThenB = await signInThroughSecondStepForTest(human.id, "totp");
+  await setCreatedAt(afterTotpThenB.familyId, new Date(upgradedAt.getTime() + 2 * DAY));
+  await stepUpWithPasskey(app.baseUrl, afterTotpThenB.token, deviceB);
+
+  const removed = await request(app.baseUrl, "DELETE", `${BASE}/passkeys/${passkeyA}`, { code: totpCode(secret) }, current.token);
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+
+  assert.equal((await family(beforeUpgrade.familyId)).revokedReason, "second_factor_changed", "before the upgrade: which passkey is unknown");
+  assert.equal((await family(duringRollout.familyId)).revokedReason, "second_factor_changed", "within the rolling deploy margin");
+  for (const kept of [current, afterWithB, afterTotpThenB]) assert.equal((await family(kept.familyId)).revokedAt, null, kept.familyId);
+});
+
+test("a database that upgraded before 2026-12-31 keeps 2026-12-31 as its cut-off", async ({ app, seed }) => {
+  const { human, passkeyA, secret } = await person(app.baseUrl, seed);
+  await setMigrationRanAt(new Date("2026-12-05T00:00:00Z"));
+  const current = await signInThroughSecondStepForTest(human.id, "totp");
+  const before = await signInThroughSecondStepForTest(human.id, "passkey");
+  await setCreatedAt(before.familyId, new Date("2026-12-30T23:00:00Z"));
+  const after = await signInThroughSecondStepForTest(human.id, "passkey");
+  await setCreatedAt(after.familyId, new Date("2026-12-31T01:00:00Z"));
+
+  const removed = await request(app.baseUrl, "DELETE", `${BASE}/passkeys/${passkeyA}`, { code: totpCode(secret) }, current.token);
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.equal((await family(before.familyId)).revokedReason, "second_factor_changed");
+  assert.equal((await family(after.familyId)).revokedAt, null, "after the cut-off, no recorded sign-in passkey means none was used");
+});
+
+test("the migration records one time it ran, which the server may read but not change", async ({ db }) => {
+  const rows = await db.select().from(passkeyUseIdsMigration);
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0]!.ranAt.getTime() <= Date.now());
+  const [privileges] = (await db.execute(sql`
+    SELECT has_table_privilege('slock_server_rw', 'passkey_use_ids_migration', 'SELECT') AS can_select,
+      has_table_privilege('slock_server_rw', 'passkey_use_ids_migration', 'INSERT') AS can_insert,
+      has_any_column_privilege('slock_server_rw', 'passkey_use_ids_migration', 'UPDATE') AS can_update,
+      has_table_privilege('slock_server_rw', 'passkey_use_ids_migration', 'DELETE') AS can_delete
+  `)).rows;
+  assert.deepEqual(privileges, { can_select: true, can_insert: false, can_update: false, can_delete: false });
 });

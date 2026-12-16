@@ -40,10 +40,14 @@ export function AddThisMac({ host, serverSlug, serverName, onStart, errorText, t
   const phase = alreadyHere ? "ready" : own.phase;
   const progress = alreadyHere ? completeEnableProgress(ENABLE_PROGRESS_START) : own.progress;
   const error = alreadyHere ? null : own.error;
-  const setup = useMemo(() => ({ phase, progress, error }), [error, phase, progress]);
+  const disconnectedOtherAccount = !alreadyHere && own.disconnectedOtherAccount;
+  const setup = useMemo(() => ({ phase, progress, error, disconnectedOtherAccount }), [disconnectedOtherAccount, error, phase, progress]);
   const listed = host.self.machineId !== null && !host.self.state.flags.awaitingListing;
   const run = useCallback(() => {
     startAddThisComputer(host, serverSlug);
+  }, [host, serverSlug]);
+  const disconnectOtherAccount = useCallback(() => {
+    startAddThisComputer(host, serverSlug, undefined, { disconnectOtherAccount: true });
   }, [host, serverSlug]);
   const start = useCallback(() => {
     onStart?.();
@@ -74,6 +78,7 @@ export function AddThisMac({ host, serverSlug, serverName, onStart, errorText, t
             host={host}
             setup={setup}
             onRun={run}
+            onDisconnectOtherAccount={disconnectOtherAccount}
             serverName={serverName}
             onFinish={noop}
             onCancel={noop}

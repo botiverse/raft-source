@@ -167,7 +167,7 @@ function DetailsSections({ onDone }: { onDone: () => void }) {
     ...(settledShown(card) ? [{
       key: "status",
       title: formatMessage({ id: "artifacts.settled.status" }),
-      body: <ArtifactStatusSection card={card} settle={actions.settle} />,
+      body: <ArtifactStatusSection card={card} settle={actions.settle} onOpened={onDone} />,
     }] : []),
     {
       key: "scope",
@@ -190,7 +190,7 @@ function DetailsSections({ onDone }: { onDone: () => void }) {
         </ListRow>
       ),
     }] : []),
-    { key: "version", title: formatMessage({ id: "artifacts.details.version" }), body: <ArtifactVersionLine data={data} onPick={pickVersion} /> },
+    { key: "version", title: formatMessage({ id: "artifacts.details.version" }), body: <ArtifactVersionLine data={data} onPick={pickVersion} onOpenedActor={onDone} /> },
     ...(model && someoneElse(model) ? [{
       key: "presence",
       title: formatMessage({ id: "artifacts.presence.listLabel" }),

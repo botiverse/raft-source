@@ -9,12 +9,15 @@
 // store after an await (a list load, a row re-read, a Mark as Unread's
 // answer) wrap their own set. A change nobody tagged is `unknown`.
 import { currentTimeMs } from "@botiverse/raft-shared";
+import type { InboxScopeReadFrontier } from "@botiverse/raft-shared";
 import { compareActivitySeq } from "./activitySeq";
 import { reportInboxDoneRowsReappeared } from "./inboxDoneRows";
 import type { InboxDoneRowChange } from "./inboxDoneRows";
 import { getInboxItemKey } from "./inboxItem";
+import { isJointActivityRow } from "./inboxJointLiveKeep";
 import type { InboxItem, InboxState } from "./inboxStore";
 import { reportActivityUnreadFlipped } from "../utils/activityUnreadTrace";
+import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import type { ActivityUnreadFlipCause, ActivityUnreadFlipSource, ActivityUnreadSeqChange } from "../utils/activityUnreadTrace";
 
 type ConversationRow = Extract<InboxItem, { kind: "channel" | "dm" | "thread" }>;
@@ -38,12 +41,33 @@ let scopedSource: InboxUnreadSource | null = null;
  * (#triage:#682).
  */
 let scopedCountedThroughSeq: string | null = null;
+/**
+ * The rows a server answer listed, as it served them (before this tab's holds
+ * and keeps), by inbox key, while that answer is applied: a clear (`to_read`)
+ * it caused says what the answer itself had (#raft-architecture:#67, Tenny
+ * 23926322).
+ */
+let scopedAnsweredRows: ReadonlyMap<string, AnsweredRow> | null = null;
+/**
+ * Rows a stored read-state projection lowered (projectInboxItem), by the row
+ * object it produced: that projection's covered-through seq (`throughSeq`),
+ * so a clear says which projection made it (#raft-architecture:#67, Tenny
+ * d0ba0b12). By object, so nothing outlives the row.
+ */
+const loweredByProjection = new WeakMap<InboxItem, string>();
 /** One change can flip many rows (a read-all elsewhere): at most this many events for it, each saying how many flipped. */
 export const MAX_FLIP_EVENTS_PER_CHANGE = 20;
+/**
+ * A row an answer listed, as served, with the read state (cursor) it was
+ * served with and the answer's `X-Raft-Inbox-Backend`.
+ */
+type AnsweredRow = { row: ConversationRow; readState: InboxScopeReadFrontier | undefined; backend: string | null };
 const opens = new Map<string, { atMs: number; latestActivitySeq: string | null }>();
 
 const isConversation = (item: InboxItem): item is ConversationRow => item.kind === "channel" || item.kind === "dm" || item.kind === "thread";
 const isUnread = (row: ConversationRow) => row.unreadCount > 0;
+/** A row's latest message id: a thread's latest activity message, a channel or DM's last message. */
+const rowMessageId = (row: ConversationRow): string | null => (row.kind === "thread" ? row.latestActivityMessageId : row.lastMessageId) ?? null;
 
 /**
  * Run `work`, tagging the store changes it makes synchronously. The innermost
@@ -59,6 +83,66 @@ export function withInboxUnreadSource<T>(source: InboxUnreadSource, work: () => 
   } finally {
     scopedSource = outer;
   }
+}
+
+/**
+ * Run `work` (a store change applying a server answer: a list load, a row
+ * re-read) with the rows that answer listed, as served, so a clear it causes
+ * can carry them. Rows, the read state each was served with (by index), and
+ * the answer's backend header; no other state.
+ */
+export function withInboxAnsweredRows<T>(
+  answered: readonly InboxItem[],
+  readStates: readonly (InboxScopeReadFrontier | undefined)[],
+  backend: string | null,
+  work: () => T,
+): T {
+  const outer = scopedAnsweredRows;
+  const rows = new Map<string, AnsweredRow>();
+  answered.forEach((item, index) => {
+    if (isConversation(item)) rows.set(getInboxItemKey(item), { row: item, readState: readStates[index], backend });
+  });
+  scopedAnsweredRows = rows;
+  try {
+    return work();
+  } finally {
+    scopedAnsweredRows = outer;
+  }
+}
+
+/**
+ * A clear's answered row, for slock.state.transition (ids and seqs only, no
+ * content; field names shared with the App's event): the served row's
+ * `answered_unread_count`, `answered_seq` (its latestActivitySeq) and
+ * `answered_last_message_id` (a thread's latest activity message, a channel or
+ * DM's last message), its served read cursor: `answered_max_read_seq` and
+ * `answered_read_state_version` (`-` when the row was served without one:
+ * no cursor row, a corrupt one, or no read state at all), the cursor its count
+ * used, `answered_materialized_read_seq` (the row's `materializedLastReadSeq`;
+ * `-` when the answer leaves it out, as the list answer does today), and
+ * `answered_backend` (the answer's `X-Raft-Inbox-Backend`); `-` for a null.
+ * Absent when the change applied no answer listing the row.
+ */
+function answeredDetail(answered: AnsweredRow | undefined): string {
+  if (!answered) return "";
+  const { row, readState, backend } = answered;
+  const cursor = readState?.kind === "present" ? readState : null;
+  return `;answered_unread_count=${row.unreadCount};answered_seq=${row.latestActivitySeq ?? "-"};answered_last_message_id=${rowMessageId(row) ?? "-"}`
+    + `;answered_max_read_seq=${cursor?.maxReadSeq ?? "-"};answered_read_state_version=${cursor?.readStateVersion ?? "-"}`
+    + `;answered_materialized_read_seq=${materializedReadSeq(row)};answered_backend=${backend ? backend.replace(/[^\w.-]/g, "_") : "-"}`;
+}
+
+/** The served row's `materializedLastReadSeq` as a decimal seq, or `-` (not served, or not a seq). */
+function materializedReadSeq(row: ConversationRow): string {
+  const value = (row as { materializedLastReadSeq?: string | number | null }).materializedLastReadSeq;
+  if (typeof value === "string" && /^\d+$/.test(value)) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return "-";
+}
+
+/** A stored projection lowered `row` (the row it produced): its covered-through seq goes on the row's clear. */
+export function noteProjectionLowered(row: InboxItem, coveredThroughSeq: number | null | undefined): void {
+  loweredByProjection.set(row, coveredThroughSeq == null ? "-" : String(coveredThroughSeq));
 }
 
 /** The person opened this row (Activity's list): a later flip back to unread is measured from here. */
@@ -83,7 +167,13 @@ export function readActivityRowOnOpen<T>(item: InboxItem, read: () => T): T {
 }
 
 /** Compare two store states row by row and report each listed row whose unread state flipped. */
-export function reportInboxUnreadFlips(previous: readonly InboxItem[], next: readonly InboxItem[], source: InboxUnreadSource, countedThroughSeq: string | null = null): void {
+export function reportInboxUnreadFlips(
+  previous: readonly InboxItem[],
+  next: readonly InboxItem[],
+  source: InboxUnreadSource,
+  countedThroughSeq: string | null = null,
+  answeredRows: ReadonlyMap<string, AnsweredRow> | null = null,
+): void {
   if (previous === next || source === "user_action") return;
   const before = new Map<string, ConversationRow>();
   for (const item of previous) if (isConversation(item)) before.set(getInboxItemKey(item), item);
@@ -102,16 +192,32 @@ export function reportInboxUnreadFlips(previous: readonly InboxItem[], next: rea
     const newer = countedPast || compareActivitySeq(row.latestActivitySeq, old.latestActivitySeq) > 0;
     let cause: ActivityUnreadFlipCause = newer ? "newer_activity" : "none";
     if (toUnread && open && !countedPast && compareActivitySeq(row.latestActivitySeq, open.latestActivitySeq) <= 0) cause = "open_read_reverted";
+    const direction = toUnread ? "to_unread" : "to_read";
+    const seqChanged = seqChange(old, row);
+    const joint = isJointActivityRow(row);
     reportActivityUnreadFlipped({
-      direction: toUnread ? "to_unread" : "to_read",
+      direction,
       source,
       cause,
       rowKind: row.kind,
       msSinceOpen: open ? currentTimeMs() - open.atMs : null,
-      seqChanged: seqChange(old, row),
+      seqChanged,
       unreadBefore: old.unreadCount,
       unreadAfter: row.unreadCount,
       flipsInChange: flips.length,
+      joint,
+    });
+    // The same flip with its row (#raft-architecture:#67, AndyLok 1148112b): on the bisect-tier family,
+    // entityId the inbox key as activity:inplace_check (position_audit) carries it, so a flip joins that
+    // row's checks and its channel's activity:touch (entityId the channel id) by row.
+    emitStateTransitionTrace({
+      domain: "inbox",
+      event: "activity:unread_flip",
+      entityId: key,
+      outcome: "applied",
+      outcomeDetail: `direction=${direction};source=${source};cause=${cause};joint=${joint ? 1 : 0};row_kind=${row.kind};seq_changed=${seqChanged}${toUnread ? "" : `;lowered_by_projection_covered_seq=${loweredByProjection.get(row) ?? "-"}${answeredDetail(answeredRows?.get(key))}`}`,
+      touched: 1,
+      timestamp: currentTimeMs(),
     });
   }
 }
@@ -162,7 +268,7 @@ export function installInboxUnreadFlipTrace(store: StoreApi): () => void {
   store.setState(wrapped);
   const unsubscribe = store.subscribe((next, previous) => {
     const source = scopedSource ?? "unknown";
-    reportInboxUnreadFlips(previous.items, next.items, source, scopedCountedThroughSeq);
+    reportInboxUnreadFlips(previous.items, next.items, source, scopedCountedThroughSeq, scopedAnsweredRows);
     // A row this tab wrote a Done for, listed again (#triage:#656).
     reportInboxDoneRowsReappeared(previous.items, next.items, doneRowChange(source));
   });
@@ -178,5 +284,6 @@ export function installInboxUnreadFlipTrace(store: StoreApi): () => void {
 export function resetInboxUnreadFlipTraceForTests(): void {
   scopedSource = null;
   scopedCountedThroughSeq = null;
+  scopedAnsweredRows = null;
   opens.clear();
 }

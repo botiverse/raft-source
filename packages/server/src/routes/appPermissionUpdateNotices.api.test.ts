@@ -34,6 +34,7 @@ import {
 } from "../services/appPermissionUpdateNotices";
 import type { NotificationNoticePayload } from "../services/notifications/envelope";
 import { appPermissionUpdateNoticesCappedTotal } from "../metrics";
+import { currentAppPermissions } from "../test/integration/appPermissions";
 
 // #proj-apps:#99: an installed App waiting for Approve update tells that
 // Server's human owners and admins once per waiting update, opening the App's
@@ -125,7 +126,7 @@ async function seedApp(name: string, options: { published?: boolean } = {}) {
 async function install(serverId: string, userId: string, clientId: string) {
   const [client] = await getDb().select({ publishStatus: oauthClients.publishStatus }).from(oauthClients).where(eq(oauthClients.id, clientId));
   if (client!.publishStatus === "published") {
-    assert.ok(await installMarketplaceOAuthClient({ serverId, clientId, installedByUserId: userId, expected: { scopes: BASE, groups: [] } }));
+    assert.ok(await installMarketplaceOAuthClient({ serverId, clientId, installedByUserId: userId, expected: { scopes: BASE, groups: [], textRevisionId: (await currentAppPermissions(clientId)).textRevisionId } }));
   } else {
     await getDb().insert(oauthClientInstalls).values({ serverId, clientId, installedByUserId: userId, approvedScopes: effectiveAllowedOAuthScopes(BASE) });
   }

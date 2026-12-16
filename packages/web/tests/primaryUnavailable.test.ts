@@ -55,6 +55,12 @@ function primary503(config: InternalAxiosRequestConfig, retryAfter = "2") {
   return answer(config, 503, PRIMARY_BODY, { "retry-after": retryAfter });
 }
 
+// A readable access token, as the server signs them: its subject is the person.
+function accessToken(sub: string): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "HS256", typ: "JWT" })}.${part({ sub, type: "access" })}.sig`;
+}
+
 function stubStorage(initial: Record<string, string>) {
   const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const store: Record<string, string> = { ...initial };
@@ -189,6 +195,25 @@ describe("api client", () => {
     assert.equal(sentAt.length, 2);
     const waited = sentAt[1]! - sentAt[0]!;
     assert.ok(waited >= 2_000 && waited < 2_000 + PRIMARY_READ_RETRY.maxJitterMs, `waited ${waited}ms`);
+  });
+
+  test("a read is not resent as another person who signed in during the wait (#triage:#826)", async () => {
+    vi.useFakeTimers();
+    const personX = accessToken("person-x");
+    const personY = accessToken("person-y");
+    localStorage.setItem("slock_access_token", personX);
+    const sentAs: string[] = [];
+    useAdapter(async (config) => {
+      sentAs.push(String(config.headers.get("Authorization") ?? ""));
+      // Another tab signs in as person-y while this read waits out Retry-After.
+      localStorage.setItem("slock_access_token", personY);
+      localStorage.setItem("slock_refresh_token", "refresh-y");
+      return primary503(config, "1");
+    });
+    const { error } = await settleWithFakeTime(api.get("/servers"));
+    assert.deepEqual(sentAs, [`Bearer ${personX}`]);
+    assert.equal(isPrimaryUnavailableError(error), true);
+    assert.equal(localStorage.getItem("slock_access_token"), personY, "their session stays");
   });
 
   test("a read stops at the cap and the caller gets the 503", async () => {

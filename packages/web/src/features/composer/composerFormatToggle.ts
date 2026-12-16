@@ -206,8 +206,9 @@ function selectionPieces(value: string, start: number, end: number, map: FormatM
       let to = Math.min(end, lineEnd);
       while (from < to && /\s/.test(value[from]!)) from += 1;
       while (to > from && /\s/.test(value[to - 1]!)) to -= 1;
-      // A table's piece stays inside one cell: across a `|` it would break the row.
-      if (from < to && !(inTable && /(?<!\\)\|/.test(value.slice(from, to)))) pieces.push({ from, to });
+      // A table's piece stays inside one cell: across an unescaped `|` it would
+      // break the row (no lookbehind: Safari < 16.4 cannot parse one).
+      if (from < to && !(inTable && /(?:^|[^\\])\|/.test(value.slice(from, to)))) pieces.push({ from, to });
     }
     if (newline < 0) break;
     lineStart = newline + 1;

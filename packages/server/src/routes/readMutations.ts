@@ -3,6 +3,7 @@ import {
   admitReadMutation,
   getReadMutationFrontier,
   isReadMutationFenceRefusal,
+  ReadMutationBusyError,
   ReadMutationError,
   type ReadMutationPayload,
 } from "../services/readMutationSequencer";
@@ -10,6 +11,7 @@ import { READ_SEQ_HEADER } from "@botiverse/raft-shared";
 import { readSeqOfScopes } from "../services/channelService";
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
+import { refuseReadMutationBusy } from "./readMutationInFlightCap";
 
 export const readMutationRouter: RouterType = Router();
 
@@ -66,6 +68,10 @@ function sendReadMutationError(res: Response, error: unknown): boolean {
   if (isReadMutationFenceRefusal(error)) {
     // Task #93 line B: the admission fence refused after the request-level checks (membership removed or changed).
     refuse(res, 403, { code: "READ_MUTATION_FENCE_REFUSED", error: error.message });
+    return true;
+  }
+  if (error instanceof ReadMutationBusyError) {
+    refuseReadMutationBusy(res);
     return true;
   }
   if (!(error instanceof ReadMutationError)) return false;

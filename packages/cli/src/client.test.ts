@@ -7,6 +7,7 @@ import path from "node:path";
 import type { AgentContext } from "./auth/env";
 import { hasColumnZeroCapability, hasForwardedResolveCapability, hasMessageFramesCapability, hasPlanUpgradeCardCapability, MANUAL_CONTEXT_CAPABILITY, MESSAGE_FRAMES_CAPABILITY, PLAN_UPGRADE_CARD_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
 import { readRefusal } from "@botiverse/raft-shared/src/refusal";
+import { createAgentApiSurfaceClient } from "./agentApiPath";
 import { ApiClient, cliDeclaresMessageFrames } from "./client";
 import { CliError } from "./core/errors";
 import {
@@ -68,17 +69,17 @@ test("ApiClient marks requests as slock CLI traffic", async () => {
   const headers = new Headers(calls[0].headers);
   assert.equal(headers.get("X-Raft-Client"), "cli");
   // The Manual context contract, that it posts plan:upgrade cards, `inbox read`, `message resolve --forwarded`, then the first-party app entries this CLI carries (artifacts).
-  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,message-resolve-body-pages@1,reminder-app-cli@1,guide-app:artifacts@6,message-frames@1`);
+  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,message-resolve-body-pages@1,reminder-app-cli@1,message-ui@1,guide-app:artifacts@6,message-frames@1,column-zero@1`);
   assert.equal(hasForwardedResolveCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
   // This CLI is built with the frames writing on, so it declares that it prints and reads it (derived from the switch: clientMessageFramesOff.test.ts).
   assert.equal(hasMessageFramesCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
   // What a command that composes its own text prints in (`raft task view`): the writing declared here.
   assert.equal(cliDeclaresMessageFrames(), true);
-  // Not declared yet: `column-zero@1` claims this CLI's printers never put someone else's text at the start of a line, and
-  // one `todo` row of columnZeroGuard.test.ts is still open (a failed answer's sentence is printed as it comes, with a value of the
-  // daemon's inside it). Declaring it is a deliberate act: close that row first.
-  assert.equal(hasColumnZeroCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), false);
-  assert.doesNotMatch(String(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), /column-zero/i);
+  // `column-zero@1`: this CLI's printers never put someone else's text at the start of a line (the output of a program run by
+  // `raft integration exec` excepted, by name). Declared while no row of columnZeroGuard.test.ts is open
+  // (that file ties the two); the Server then writes the guide's sentence about where a `[Raft …]` notice counts, and answers
+  // `task convert` / `task claim --message-id` in two parts.
+  assert.equal(hasColumnZeroCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
   assert.equal(headers.get("X-Agent-Id"), "agent-1");
   assert.equal(headers.get("X-Server-Id"), "server-1");
 });
@@ -385,6 +386,38 @@ test("ApiClient keeps a binary route's JSON refusal body and its step, as the JS
     assert.equal(response.errorCode, "FILE_NOT_FOUND");
     assert.equal(response.suggestedNextAction, refusal.suggestedNextAction);
     assert.deepEqual(response.errorBody, refusal);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("an attachment object download that cannot connect names the storage host and layer in the command's error", async () => {
+  const original = globalThis.fetch;
+  const signedUrl = "https://media.example.test/private/file?X-Amz-Signature=cs103-secret";
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    if (!url.startsWith("https://media.example.test/")) {
+      return new Response(null, { status: 302, headers: { Location: signedUrl } });
+    }
+    const refused = Object.assign(new Error("connect ECONNREFUSED 10.0.0.9:443"), { code: "ECONNREFUSED", syscall: "connect" });
+    throw new TypeError("fetch failed", { cause: refused });
+  }) as typeof fetch;
+
+  try {
+    const client = new ApiClient(ctx);
+    await assert.rejects(
+      () => createAgentApiSurfaceClient(client).attachments.view({ attachmentId: "attachment-1" }),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        // The old sentence stays the prefix (scripts match it); the host and layer follow.
+        assert.equal(
+          err.message,
+          "Agent API attachmentDownload transport request failed: could not connect to media.example.test (tcp, ECONNREFUSED)",
+        );
+        assert.doesNotMatch(err.message, /private\/file|X-Amz|cs103-secret/);
+        return true;
+      },
+    );
   } finally {
     globalThis.fetch = original;
   }

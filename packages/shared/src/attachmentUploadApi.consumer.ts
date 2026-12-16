@@ -21,6 +21,7 @@ type ExpectedOperations =
   | "issueVoiceDictationPermit"
   | "listAttachmentUploadSessions"
   | "markConversationUnread"
+  | "reuseAttachment"
   | "startAgentCodexRealtimeCall"
   | "stopAgentCodexRealtimeCall"
   | "updateVoiceDictationDictionarySettings"
@@ -33,6 +34,8 @@ type CompleteBody = operations["completeAttachmentUploadSession"]["responses"][2
 type RateLimitedBody = operations["createAttachmentUploadSession"]["responses"][429]["content"]["application/json"];
 type ObjectNotFoundBody = operations["completeAttachmentUploadSession"]["responses"][404]["content"]["application/json"];
 type RecoveryListBody = operations["listAttachmentUploadSessions"]["responses"][200]["content"]["application/json"];
+type ReuseBody = operations["reuseAttachment"]["responses"][201]["content"]["application/json"];
+type StickerRefusedBody = operations["reuseAttachment"]["responses"][422]["content"]["application/json"];
 type CodexIceServersBody = operations["issueAgentCodexRealtimeIceServers"]["responses"][200]["content"]["application/json"];
 
 export type AttachmentUploadConsumerAssertions = [
@@ -52,4 +55,7 @@ export type AttachmentUploadConsumerAssertions = [
   Assert<Equal<ObjectNotFoundBody["code"], "UPLOAD_OBJECT_NOT_FOUND">>,
   Assert<Equal<ObjectNotFoundBody["retryable"], true>>,
   Assert<Equal<RecoveryListBody["uploads"][number]["state"], "pending" | "verifying">>,
+  Assert<Equal<CapabilitiesBody["stickers"], components["schemas"]["AttachmentStickerCapability"] | undefined>>,
+  Assert<Equal<ReuseBody["attachment"], components["schemas"]["AttachmentUploadResponse"]>>,
+  Assert<Equal<StickerRefusedBody["code"], "sticker_unsupported_type" | "sticker_too_many_bytes" | "sticker_dimensions_unknown" | "sticker_dimensions_too_large">>,
 ];

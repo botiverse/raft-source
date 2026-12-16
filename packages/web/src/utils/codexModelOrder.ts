@@ -1,4 +1,4 @@
-import { RUNTIME_MODELS, getDefaultModel } from "@botiverse/raft-shared/src/runtimeConfigEngine";
+import { RUNTIME_MODELS } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { RuntimeModelInfo } from "@botiverse/raft-shared";
 
 // Codex is a dynamic runtime source, but the create/detail model pickers still
@@ -23,7 +23,10 @@ export function canonicalizeCodexPresentation(
   // retain their machine-reported relative order when appended after known models.
   const ordered = [...models].sort((a, b) => rank(a.id) - rank(b.id));
   const has = (id: string | undefined): id is string => !!id && ordered.some((entry) => entry.id === id);
-  const preferred = getDefaultModel("codex"); // static RUNTIME_MODELS.codex[0]
+  // The catalog's first entry, only where this Computer's live list has it
+  // (GPT-6.3 Astra needs Codex >= 0.177.3); not getDefaultModel("codex"),
+  // which is the no-model default for creates that know no Computer.
+  const preferred = canonicalOrder[0];
   const nextDefault = has(preferred) ? preferred : has(machineDefault) ? machineDefault : ordered[0]?.id;
   return { models: ordered, default: nextDefault };
 }

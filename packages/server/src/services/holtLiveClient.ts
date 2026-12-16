@@ -71,10 +71,4 @@ export type HoltLiveFeedbackPayload = {
   tags?: HoltLiveFeedbackTag[];
   note?: string;
   client_metrics?: HoltLiveFeedbackClientMetrics;
-  sample?: {
-    consent: true;
-    raw: string;
-    refined: string;
-    sent?: string;
-  };
 };

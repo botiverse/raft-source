@@ -1182,6 +1182,122 @@
       "id": "together/Prism-ML/Ternary-Bonsai-27B",
       "disposition": "no-replacement",
       "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.8.0 (pi 1.7.0 -> 1.8.0, 2026-12-04). No in-repo consumer pins this id (exact-token grep over packages/ apps/: only the generated catalog, the removals file and the generated runtime-form fixture). No Prism-ML / Ternary-Bonsai model remains on together in 1.8.0."
+    },
+    {
+      "id": "opencode-go/hy4-preview",
+      "disposition": "replaced-by",
+      "replacement": "opencode-go/hy4",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Preview graduated to the GA `opencode-go/hy4` model on the same provider.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "openrouter/tencent/hy4-preview",
+      "disposition": "replaced-by",
+      "replacement": "openrouter/tencent/hy4",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Preview graduated to the GA `openrouter/tencent/hy4` model on the same provider.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "openrouter/baidu/ernie-5.5-flash-preview:free",
+      "disposition": "replaced-by",
+      "replacement": "openrouter/baidu/ernie-5.5-flash-preview",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). The free-tier variant was removed while the base `openrouter/baidu/ernie-5.5-flash-preview` id was added on the same provider.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "opencode-go/hy3",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer `opencode-go/hy4` remains on opencode-go, which is a different generation rather than a renamed copy."
+    },
+    {
+      "id": "opencode/claude-sonnet-4-5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer Claude Sonnet versions (`claude-sonnet-4-6`, `claude-sonnet-5`, `claude-sonnet-5-5`) remain on opencode, which are different versions rather than a renamed copy."
+    },
+    {
+      "id": "openrouter/mistralai/mistral-large",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer Mistral Large versions (`mistral-large-2512`, `mistral-large-4-0`) remain on openrouter, which are different generations rather than a drop-in swap."
+    },
+    {
+      "id": "openrouter/mistralai/mistral-large-2407",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer Mistral Large snapshots (`mistral-large-2512`, `mistral-large-4-0`) remain on openrouter, which are different models rather than a drop-in swap."
+    },
+    {
+      "id": "openrouter/openai/gpt-4",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer GPT-4 family models (`gpt-4o`, `gpt-4.1`) remain on openrouter, which are different models rather than a renamed copy."
+    },
+    {
+      "id": "qwen-token-plan/glm-5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer GLM versions (`glm-5.1`..`glm-5.4`) remain on qwen-token-plan, which are newer versions rather than a renamed copy."
+    },
+    {
+      "id": "qwen-token-plan-cn/glm-5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer GLM versions (`glm-5.1`..`glm-5.4`) remain on qwen-token-plan-cn, which are newer versions rather than a renamed copy."
+    },
+    {
+      "id": "qwen-token-plan/kimi-k2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer Kimi versions (`kimi-k2.6`, `kimi-k2.7-code`, `kimi-k3.1-pro`) remain on qwen-token-plan, which are newer versions rather than a renamed copy."
+    },
+    {
+      "id": "qwen-token-plan-cn/kimi-k2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). Newer Kimi versions (`kimi-k2.6`, `kimi-k2.7-code`, `kimi-k3.1-pro`) remain on qwen-token-plan-cn, which are newer versions rather than a renamed copy."
+    },
+    {
+      "id": "openrouter/amazon/nova-premier-v1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Nova Premier model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/mistralai/devstral-2512",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Devstral model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/mistralai/mistral-saba",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Mistral Saba model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/mistralai/mixtral-8x22b-instruct",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Mixtral model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/openai/gpt-3.5-turbo-0613",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No GPT-3.5 model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/openai/gpt-3.5-turbo-16k",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No GPT-3.5 model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "openrouter/ricursiveai/ripple-65b-preview",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Ricursive / Ripple model remains on openrouter in 1.9.0."
+    },
+    {
+      "id": "qwen-token-plan/MiniMax-M2.5",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No MiniMax model remains on qwen-token-plan in 1.9.0."
+    },
+    {
+      "id": "qwen-token-plan-cn/MiniMax-M2.5",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No MiniMax model remains on qwen-token-plan-cn in 1.9.0."
+    },
+    {
+      "id": "together/reflection/Beam-1.0-501B-A23B",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.9.0 (pi 1.8.0 -> 1.9.0, 2026-12-10). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog and runtime-form fixture). No Reflection / Beam model remains on together in 1.9.0."
     }
   ]
 }

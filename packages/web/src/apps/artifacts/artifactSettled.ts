@@ -124,7 +124,7 @@ export function foldNews(items: readonly ArtifactDashboardItem[]): ArtifactNews 
 }
 
 /** "Nov 19, 14:02" in the reader's locale (the app module keeps its own: core's time formatting is not among its imports). */
-function shortDateTime(at: string, locale: string): string {
+export function shortSettledDateTime(at: string, locale: string): string {
   const date = new Date(at);
   if (Number.isNaN(date.getTime())) return at;
   return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date);
@@ -142,7 +142,7 @@ export function settleRefusal(code: string | null): "artifacts.settled.forbidden
 export function artifactSettledLine(settled: ArtifactSettled, readerId: string | null, { formatMessage, locale }: Pick<IntlShape, "formatMessage" | "locale">): string {
   return formatMessage({ id: "artifacts.settled.line" }, {
     name: artifactAuthorText(settled.by, readerId, formatMessage).name,
-    time: shortDateTime(settled.at, locale),
+    time: shortSettledDateTime(settled.at, locale),
     version: settled.version,
   });
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AgentProfileInfo } from "../src/features/agent/AgentProfileInfo";
 import { useAgentStore } from "../src/store/agentStore";
@@ -9,7 +9,7 @@ import { TestIntlProvider } from "./helpers/intl";
 
 const FALLBACK_HINT = "Fast mode wasn't available for this session";
 
-function makeAgent(modeKind: "fast" | "default"): Agent {
+function makeAgent(modeKind: "fast" | "default", runtime = "claude"): Agent {
   return {
     id: "agent-fast-check",
     serverId: "server-1",
@@ -19,13 +19,13 @@ function makeAgent(modeKind: "fast" | "default"): Agent {
     description: null,
     status: "active",
     model: "claude-opus-5-5",
-    runtime: "claude",
+    runtime,
     reasoningEffort: null,
     executionMode: "local",
     envVars: null,
     runtimeConfig: {
       version: 1,
-      runtime: "claude",
+      runtime,
       provider: { kind: "default" },
       model: { kind: "preset", id: "claude-opus-5-5" },
       mode: { kind: modeKind },
@@ -104,4 +104,54 @@ test("Mode row hides the fallback note when the session got fast mode, is offlin
   });
   renderProfile(makeAgent("default"));
   assert.ok(screen.queryByText(FALLBACK_HINT) === null, "no fallback hint when configured mode is default");
+});
+
+// cs87 (#customer-support:#280): an agent on Pi (Legacy SDK) shows no
+// always-on notice under its Runtime row; the explanation sits behind an ⓘ
+// beside the "(deprecated)" chip, opened by a tap, keyboard focus or hover.
+const EXPLANATION_START = "Legacy runtime. It still works.";
+const INFO_LABEL = "About this deprecated runtime";
+// The visible explanation (the tooltip), not the sr-only description the ⓘ points at.
+const explanation = () =>
+  screen.queryByText((text, el) => text.startsWith(EXPLANATION_START) && !el?.classList.contains("sr-only"));
+
+test("Pi (Legacy SDK): no always-shown notice; a tap on the ⓘ beside the deprecated chip shows the explanation", async () => {
+  renderProfile(makeAgent("default", "pi-sdk"));
+
+  assert.ok(screen.getByText("Pi (Legacy SDK) (deprecated)"), "the Runtime row keeps the deprecated marker");
+  assert.ok(explanation() === null, "the explanation is not shown until asked for");
+
+  const info = screen.getByRole("button", { name: INFO_LABEL });
+  // Screen readers don't read a tooltip: the button carries the same text as its description.
+  const description = (info.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .map((id) => (id ? document.getElementById(id)?.textContent ?? "" : ""))
+    .join(" ");
+  assert.ok(description.includes(EXPLANATION_START), "the ⓘ's accessible description holds the explanation");
+  assert.ok(description.includes("switch to Built-in Pi"), "the whole explanation, not just its start");
+
+  await act(async () => {
+    fireEvent.pointerDown(info, { pointerType: "touch", pointerId: 1, isPrimary: true, clientX: 5, clientY: 5 });
+    fireEvent.pointerUp(info, { pointerType: "touch", pointerId: 1, isPrimary: true, clientX: 5, clientY: 5 });
+    fireEvent.click(info);
+  });
+  await waitFor(() => assert.ok(explanation(), "a tap opens the explanation"));
+  assert.ok(explanation()?.textContent?.includes("switch to Built-in Pi"), "the same explanation as the old notice");
+});
+
+test("Pi (Legacy SDK): keyboard focus on the ⓘ shows the explanation", async () => {
+  renderProfile(makeAgent("default", "pi-sdk"));
+  const info = screen.getByRole("button", { name: INFO_LABEL });
+  await act(async () => {
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    info.focus();
+    fireEvent.focus(info);
+  });
+  await waitFor(() => assert.ok(explanation(), "focus opens the explanation"));
+});
+
+test("a runtime that is not deprecated has no ⓘ", () => {
+  renderProfile(makeAgent("default"));
+  assert.ok(screen.queryByRole("button", { name: INFO_LABEL }) === null, "no ⓘ");
+  assert.ok(explanation() === null, "no explanation");
 });

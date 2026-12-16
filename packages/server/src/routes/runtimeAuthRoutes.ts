@@ -11,8 +11,11 @@ import {
   isRuntimeLimitResetIdempotencyKey,
   isRuntimeLimitResetKind,
   claudeFiveHourLimitOf,
+  compareComputerVersions,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
-  RUNTIME_UPGRADE_FEATURE_FLAG_KEY,
+  normalizeComputerReleaseVersion,
+  PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY,
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
   RUNTIME_UPGRADE_RELAY_BUDGET_MS,
   runtimeUpgradeResultSchema,
   type RuntimeUpgradeResult,
@@ -75,7 +78,7 @@ import { readMachineOperation, startMachineOperation, type MachineOperationAnswe
  *   it, or `control` (`controlComputers`: these send commands to the Computer). A limit reset an owner or admin uses on a
  *   Computer someone else attached is audited and that person is emailed
  *   (recordLimitResetUsedByOther).
- * - Upgrade a runtime's command-line tool (behind runtime_upgrade_button):
+ * - Upgrade a runtime's command-line tool:
  *   the same people as a sign-in. Only when a person presses Upgrade; Raft
  *   never upgrades a runtime on its own.
  * - Read what installing a runtime would run, and install it: the same people
@@ -108,7 +111,7 @@ interface Actors {
 
 /** The code route, parsed before the global JSON parser so a malformed body is never echoed into a log. */
 export const RUNTIME_AUTH_CODE_PATH = "/api/servers/:id/machines/:machineId/runtime-auth/:runtime/login/:loginId/code";
-export const runtimeAuthCodeBodyParser: RequestHandler = express.json({ limit: "8kb" });
+export const runtimeAuthCodeBodyParser: RequestHandler = express.json({ limit: "16kb" });
 /** Not JSON, or too large: the route's own 400, without the parser's error (which can quote the body). */
 export const runtimeAuthCodeBodyErrorHandler: ErrorRequestHandler = (_err, _req, res, _next) => {
   refuse(res, 400, INVALID_CODE_REFUSAL);
@@ -244,18 +247,41 @@ async function claudeLimitResetsView(req: { params: { id: string }; userId?: str
 /** An upgrade's wait (RUNTIME_UPGRADE_RELAY_BUDGET_MS) runs past the default operation TTL: kept two minutes longer than it. */
 const RUNTIME_UPGRADE_OPERATION_TTL_SECONDS = Math.ceil(RUNTIME_UPGRADE_RELAY_BUDGET_MS / 1000) + 120;
 
-/** `runtime_upgrade_button` for this server; an evaluation failure reads as off. */
-async function runtimeUpgradeOn(serverId: string, userId: string): Promise<boolean> {
+/** `pi_google_ai_ultra_v0` for this server (#proj-runtime:#163); an evaluation failure reads as off. */
+async function piGoogleAiUltraOn(serverId: string, userId: string): Promise<boolean> {
   try {
-    return (await evaluateFeatureFlag({ key: RUNTIME_UPGRADE_FEATURE_FLAG_KEY, serverId, userId })).enabled;
+    return (await evaluateFeatureFlag({ key: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, serverId, userId })).enabled;
   } catch {
     return false;
   }
 }
 
 /**
- * Whether the web offers Upgrade for this Computer's runtimes: the flag is on,
- * the viewer may sign its runtimes in, and the Computer is online and runs a
+ * Minimum Computer/daemon release that excludes `google-ai-ultra` from the
+ * embedded Pi SDK and routes sign-in exclusively through the external official
+ * Pi CLI (#proj-runtime:#163, OAR >= 0.151.0). Computer `1.65.0` shipped
+ * `pi-ai@1.9.0` + `oar@0.150.0` where embedded `createPiProviderAuth()` still
+ * exposed `google-ai-ultra` without full-info disclosure or CLI compliance.
+ */
+const PI_GOOGLE_AI_ULTRA_MIN_DAEMON_VERSION = "1.66.0";
+
+/** Release-core comparison (`1.66.0-staging.*` and `1.66.0` pass; `1.65.0` and missing versions fail closed). */
+function daemonSupportsPiGoogleAiUltra(daemonVersion: string | null | undefined): boolean {
+  const release = normalizeComputerReleaseVersion(daemonVersion);
+  return release !== null && compareComputerVersions(release, PI_GOOGLE_AI_ULTRA_MIN_DAEMON_VERSION) >= 0;
+}
+
+/** Reject mixed-case spellings of `google-ai-ultra` at the route boundary without changing other providers. */
+function isNonCanonicalPiGoogleAiUltraProviderId(runtime: RuntimeAuthRuntime, providerId: unknown): boolean {
+  return runtime === "pi"
+    && typeof providerId === "string"
+    && providerId !== PI_GOOGLE_AI_ULTRA_PROVIDER_ID
+    && providerId.toLowerCase() === PI_GOOGLE_AI_ULTRA_PROVIDER_ID;
+}
+
+/**
+ * Whether the web offers Upgrade for this Computer's runtimes: the viewer may
+ * sign its runtimes in, and the Computer is online and runs a
  * runtime's updater with post-failure broken-CLI detection
  * (DAEMON_CAPABILITY_RUNTIME_UPGRADE + DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK).
  * Offered: the runtimes
@@ -264,7 +290,6 @@ async function runtimeUpgradeOn(serverId: string, userId: string): Promise<boole
  */
 async function runtimeUpgradeOffered(req: { params: { id: string }; userId?: string; app: { get(name: string): unknown } }, actors: Actors): Promise<{ runtimes: RuntimeAuthRuntime[]; updates: RuntimeUpdates } | null> {
   if (!actors.canAct) return null;
-  if (!await runtimeUpgradeOn(req.params.id, req.userId!)) return null;
   if ((await orchestratorOf(req).runtimeUpgradeAvailability(actors.machine.id)) !== "ok") return null;
   const [runtimes, updates] = await Promise.all([
     runtimeAuthService.getUpgradable(actors.machine.id),
@@ -428,7 +453,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         // both are true whenever it is sent. Kept for older web bundles, which read `canUse` (false
         // there meant a view-only list); the limit-reset routes enforce the rule either way.
         ...(claudeLimitResets ? { claudeLimitResetAccess: { canUse: actors.canAct, canConsent: actors.canAct } } : {}),
-        // Behind runtime_upgrade_button, for a viewer who may act on a Computer that runs a runtime's updater:
+        // For a viewer who may act on a Computer that runs a runtime's updater:
         // Upgrade is offered, on the card for each runtime the Computer reports it can upgrade.
         // `runtimeUpdates`: the Computer's update check for those it checked, so Upgrade is offered only where there is a newer version.
         ...(runtimeUpgrade
@@ -458,7 +483,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       }
       // Pi's and OpenCode's login names the provider to sign in; no other runtime's does.
       const providerId: unknown = (req.body as { providerId?: unknown } | undefined)?.providerId;
-      if (!runtimeAuthProviderIdFits(runtime, providerId)) {
+      if (!runtimeAuthProviderIdFits(runtime, providerId) || isNonCanonicalPiGoogleAiUltraProviderId(runtime, providerId)) {
         refuse(res, 400, CONNECT_FIELD_ERRORS.providerId);
         return;
       }
@@ -477,6 +502,10 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can sign its runtimes in or out" });
         return;
       }
+      if (runtime === "pi" && providerId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID && !await piGoogleAiUltraOn(req.params.id, req.userId!)) {
+        refuse(res, 404, { code: "provider_login_unsupported", error: "This provider cannot be signed in from the web on this server." });
+        return;
+      }
       const orchestrator = orchestratorOf(req);
       const availability = await orchestrator.runtimeAuthAvailability(actors.machine.id);
       if (availability.state !== "ok") {
@@ -485,6 +514,14 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       }
       // An older daemon drops a runtime it does not know: the person would wait for the login's TTL.
       if (!availability.runtimes.includes(runtime)) {
+        sendAvailabilityError(res, "computer_upgrade_required");
+        return;
+      }
+      if (
+        runtime === "pi"
+        && providerId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID
+        && !daemonSupportsPiGoogleAiUltra(availability.daemonVersion)
+      ) {
         sendAvailabilityError(res, "computer_upgrade_required");
         return;
       }
@@ -602,7 +639,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       }
       // Pi and OpenCode sign out one provider at a time, named here; no other runtime takes one.
       const providerId: unknown = (req.body as { providerId?: unknown } | undefined)?.providerId;
-      if (!runtimeAuthProviderIdFits(runtime, providerId)) {
+      if (!runtimeAuthProviderIdFits(runtime, providerId) || isNonCanonicalPiGoogleAiUltraProviderId(runtime, providerId)) {
         refuse(res, 400, CONNECT_FIELD_ERRORS.providerId);
         return;
       }
@@ -660,8 +697,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
   });
 
   /**
-   * Upgrade a runtime's command-line tool on this Computer (behind
-   * runtime_upgrade_button): the Computer runs the runtime's own updater
+   * Upgrade a runtime's command-line tool on this Computer: the Computer runs the runtime's own updater
    * through OAR, then re-detects its runtimes. Same people as a sign-in.
    * Answers the outcome's kind and versions (never the updater's output);
    * waits on the Computer like a logout, for up to
@@ -669,10 +705,6 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
    */
   serverRouter.post("/:id/machines/:machineId/runtimes/:runtime/upgrade", async (req, res) => {
     try {
-      if (!await runtimeUpgradeOn(req.params.id, req.userId!)) {
-        refuse(res, 404, { code: "runtime_upgrade_disabled", error: "Runtimes cannot be upgraded from here on this server." });
-        return;
-      }
       const runtime = isRuntimeAuthRuntime(req.params.runtime) ? req.params.runtime : null;
       if (!runtime) {
         refuse(res, 404, { code: "runtime_not_upgradable", error: "This runtime cannot be upgraded from the web." });
@@ -703,6 +735,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         return;
       }
       const wantsBrokenOutcome = req.body?.brokenOutcome === true;
+      const wantsFailedReason = req.body?.failedReason === true;
       await answerMachineWait(req, res, async (): Promise<MachineOperationAnswer> => {
         const startedAt = Date.now();
         try {
@@ -711,7 +744,9 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
           // An answer this server cannot read: an internal error, and nothing of it is traced or passed on.
           const read: RuntimeUpgradeResult = parsed.success ? parsed.data : { kind: "error", code: "internal" };
           // Only a page that opted in (`brokenOutcome: true`) reads `kind: "broken"`; an older tab's strict parse would refuse it.
-          const result: RuntimeUpgradeResult = read.kind === "broken" && !wantsBrokenOutcome
+          // Likewise `failed`'s `reason` (`failedReason: true`): an older tab's strict parse would refuse the key.
+          const result: RuntimeUpgradeResult = (read.kind === "broken" && !wantsBrokenOutcome)
+            || (read.kind === "failed" && read.reason !== undefined && !wantsFailedReason)
             ? { kind: "failed", exitCode: read.exitCode }
             : read;
           if (!parsed.success) addTraceEvent("runtime.upgrade.result_rejected", { machine_id: actors.machine.id, runtime });
@@ -1181,7 +1216,14 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         return;
       }
       try {
-        const result = await orchestratorOf(req).listRuntimeProviders(target.machineId, target.runtime);
+        const rawResult = await orchestratorOf(req).listRuntimeProviders(target.machineId, target.runtime);
+        const hasPiGoogleAiUltra = target.runtime === "pi"
+          && rawResult.kind === "listed"
+          && rawResult.providers.some((provider) => provider.id.toLowerCase() === PI_GOOGLE_AI_ULTRA_PROVIDER_ID);
+        const result = hasPiGoogleAiUltra
+          && (!daemonSupportsPiGoogleAiUltra(target.daemonVersion) || !await piGoogleAiUltraOn(req.params.id, req.userId!))
+          ? { ...rawResult, providers: rawResult.providers.filter((provider) => provider.id.toLowerCase() !== PI_GOOGLE_AI_ULTRA_PROVIDER_ID) }
+          : rawResult;
         addTraceEvent("runtime_auth.providers.result", {
           machine_id: target.machineId,
           runtime: target.runtime,
@@ -1262,7 +1304,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
 async function providerTarget(
   req: { params: Record<string, string | undefined>; userId?: string; app: { get(name: string): unknown } },
   res: express.Response,
-): Promise<{ machineId: string; runtime: RuntimeAuthRuntime } | null> {
+): Promise<{ machineId: string; runtime: RuntimeAuthRuntime; daemonVersion: string | null } | null> {
   const runtime = actionableRuntime(req.params.runtime, "connect_provider");
   if (!runtime) {
     refuse(res, 404, { code: "runtime_provider_connect_unsupported", error: "This runtime has no provider to connect from the web" });
@@ -1290,7 +1332,7 @@ async function providerTarget(
     sendAvailabilityError(res, "computer_not_attached");
     return null;
   }
-  return { machineId: actors.machine.id, runtime };
+  return { machineId: actors.machine.id, runtime, daemonVersion: availability.daemonVersion ?? null };
 }
 
 function sendRateLimited(res: express.Response): void {

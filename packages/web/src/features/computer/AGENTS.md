@@ -46,7 +46,7 @@ model-provider dialogs. One component per file, named exports.
     Fixture screenshots: `visual-testing/claude-limit-reset/`.
   - `useRuntimeUpgrade.ts`, `RuntimeUpgradeButton.tsx`, `RuntimeUpgradeOutcome.tsx`
     (copy in `runtimeUpgradeOutcomeCopy.ts`), `runtimeUpgradeTarget.ts`: Upgrade a
-    runtime's CLI behind `runtime_upgrade_button`, offered per runtime by the
+    runtime's CLI, offered per runtime by the
     runtime-auth read (`runtimeUpgradeOffered`: `runtimeUpgrade` and the
     Computer's `upgradableRuntimes`). On the card (`RuntimeVersionLine.tsx` in
     `components/machine`: a text link in the version line, replaced by the
@@ -54,8 +54,10 @@ model-provider dialogs. One component per file, named exports.
     (`runtimeUpdateOf`: the view's `runtimeUpdates`) found a newer version,
     or reported none (an older Computer or server); its line in place of the
     bare version ("1.5.10 → 1.5.11 available", "1.5.11 · Latest", "Updates
-    are managed outside Raft", "Couldn't check for updates"; a check over a
-    day old counts as none) and when the button shows are
+    are managed outside Raft", or for such a copy whose release source names
+    a newer SemVer "1.5.10 → 1.5.11 available · Update it the way you
+    installed it", still without Upgrade; "Couldn't check for updates"; a
+    check over a day old counts as none) and when the button shows are
     `runtimeUpdateCheckCopy` / `runtimeUpgradeButtonShown`; on the agent
     form's `runtime_outdated` source line
     (`components/agent/RuntimeFormV2OutdatedUpgrade.tsx`, target from
@@ -120,6 +122,23 @@ model-provider dialogs. One component per file, named exports.
     whole list), answering the machine; 403 `worker_runtimes_forbidden` says
     who can. The list is cleared when the owner or the connector changes.
     Server rules: `packages/server/src/services/computerSettingsService.ts`.
+  - Private network access (#proj-apps:#169): `MachinePrivateNetworkSection.tsx`
+    (after Runtimes for Workers), with `usePrivateNetworkGrants.ts` (GET
+    `/integrations/private-network-grants?machineId=`, once per server and
+    Computer page, again when its Owner changes; anyone who can see Computers,
+    a guest gets a 403 and nothing shows). The
+    grants in force on this server, read only: each App, the address agents
+    reach it at, its ranges and who allowed it, under the sentence that agents
+    on this Computer may reach them, or may not: only while its Owner is an
+    owner or admin of the server (`appliesToComputer`, the server's answer,
+    #proj-apps:#173), so a Public or a member's Computer says what it needs.
+    A machine row belongs to one server, so the list is that server's (v1).
+    Only for a Computer (`isComputer`): a grant reaches agents with a
+    Computer's runner key, so a raw daemon's page reads nothing, and cloud
+    agents are never on this page. Nothing when there are none. Grants are
+    set and removed in the App's settings (`features/apps/AGENTS.md`).
+    Copy: `machine.privateNetwork.*`. Test:
+    `tests/appPrivateNetworkAccess.behavior.test.tsx` (with the App's section).
   - Hand over a Computer (#599 PR B; 更换授权人), the designation half:
     `useComputerHandover.ts` (GET / POST / DELETE
     `/servers/:id/machines/:machineId/handover`, held by
@@ -247,6 +266,15 @@ model-provider dialogs. One component per file, named exports.
   (offline), `ComputerServiceActionsCard.tsx` and `ComputerRecoveryGuideCard.tsx`
   (Actions), with the Name / Description editors in
   `useMachineDetailEditors.ts` and command helpers in `machineDetailCommands.ts`.
+  Runtime rescan (`useRuntimeRescan`, gate `useCanRescanRuntimes`): Check
+  again in Detected runtimes whenever online and allowed, Retry on the
+  detection line while incomplete; the agent forms' runtime ↻ is
+  `components/agent/useRuntimeFormRescan.ts` (then the model list with
+  refresh). `RuntimeConfigFields` calls it itself from its required
+  `machineId` (a Computer's id, or `null` for none), so a form cannot drop the
+  ↻ by forgetting to wire it; it shows when that Computer is in the machine
+  store, online, and the viewer may rescan. Tests: `tests/runtimeRescanRetry.behavior.test.tsx`,
+  `src/features/agent/tests/runtimeFormRescan.behavior.test.tsx`.
 - Tests that exercise only this feature live in `tests/` here
   (`src/features/computer/tests/`); tests that cross features stay in
   `packages/web/tests/` (`computer*`, `machine*`, `computersRack*`). Run named

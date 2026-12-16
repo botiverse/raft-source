@@ -428,13 +428,17 @@ export function CommittedByLine({ metadata }: { metadata: ActionCardMetadata }) 
           n: (c: ReactNode) => <span key="n" className="font-semibold text-foreground">{c}</span>,
         },
       )}
+      {/* A narrow window wraps before the name, "<user> · <time>" kept together (a word joiner, the time unbroken). */}
       {executedTime ? (
-        <time
-          dateTime={metadata.executedAt ?? undefined}
-          className="font-mono text-mono-meta before:mx-1 before:content-['·']"
-        >
-          {executedTime}
-        </time>
+        <>
+          {"\u2060"}
+          <time
+            dateTime={metadata.executedAt ?? undefined}
+            className="whitespace-nowrap font-mono text-mono-meta before:mx-1 before:content-['·']"
+          >
+            {executedTime}
+          </time>
+        </>
       ) : null}
     </>
   );

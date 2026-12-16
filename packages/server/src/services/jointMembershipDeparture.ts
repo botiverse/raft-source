@@ -228,11 +228,8 @@ export async function removeJointHumansInTransaction(
       );
   }
   if ((input.follows.full && humans.length) || (input.follows.entryOnly && entryOnly.length)) {
-    // A joint thread's local faces carry no parent pointer: they are the
-    // projections of the thread's own joint, whose canonical is in the family.
-    const followed = sql`(SELECT id FROM (${rootChannels}) family
-      UNION SELECT tp.local_channel_id FROM joint_channel_servers tp JOIN joint_channels tj ON tj.id=tp.joint_channel_id
-      WHERE tj.canonical_channel_id IN (${rootChannels}))`;
+    // The family includes each joint thread's local faces.
+    const followed = sql`(${rootChannels})`;
     if (input.follows.full && humans.length)
       await tx.execute(sql`DELETE FROM thread_follows WHERE follower_type='user'
         AND follower_id IN (${sql.join(humans.map((id) => sql`${id}::uuid`), sql`, `)})

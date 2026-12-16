@@ -556,6 +556,8 @@ export function ArtifactViewerMenu({
     handsFocus.current = false;
     return toTrigger;
   }, []);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
   const phoneWidth = useArtifactPhoneLayout();
   const phone = phoneLayout ?? phoneWidth;
   const moreLabel = formatMessage({ id: "artifacts.viewer.more" });
@@ -633,7 +635,7 @@ export function ArtifactViewerMenu({
   ) });
   if (historyFilesGroup) groups.push({ key: "history", items: (
     <>
-      {versionHistory ? <ArtifactVersionHistoryMenuItem data={data} phone={phone} onPick={onPickVersion} onOpenSheet={onOpenVersions} /> : null}
+      {versionHistory ? <ArtifactVersionHistoryMenuItem data={data} phone={phone} onPick={onPickVersion} onOpenSheet={onOpenVersions} onCloseMenu={closeMenu} /> : null}
       {filesShown ? (
         <DropdownMenuItem onClick={openFiles} data-testid="artifact-viewer-menu-files">
           <Files />
@@ -725,7 +727,7 @@ export function ArtifactViewerMenu({
     </DropdownMenuItem>
   ) });
   return (
-    <DropdownMenu>
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <Tooltip content={moreLabel}>
         <DropdownMenuTrigger
           render={(

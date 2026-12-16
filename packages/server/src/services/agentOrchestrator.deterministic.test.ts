@@ -1191,8 +1191,9 @@ class MessageDeliverabilityOrchestrator extends DeterministicAgentOrchestrator {
   constructor(
     readonly replicaId: string,
     readonly network: DeliverabilityNetwork,
+    tracer?: Tracer,
   ) {
-    super(new InMemoryReplicaStateStore());
+    super(new InMemoryReplicaStateStore(), undefined, tracer);
     this.network.replicas.set(replicaId, this);
   }
 
@@ -21603,6 +21604,112 @@ test("#triage:#749 a frame kept behind a visible runtime error still logs its en
   orchestrator.shutdown();
 });
 
+test("#proj-runtime:#162 starting_resolve keeps the observed clock so a skewed daemon's first-turn frame still wins over online", async () => {
+  await withKernelEnvAsync(true, async () => {
+    const { clock, orchestrator } = await startPathHarness(50_651);
+    const launchId = await orchestrator.start();
+
+    // Daemon clock is 90ms behind the server clock (KarryWang prod 12-11 10:40:50).
+    await orchestrator.frame(launchId, 1, 50_561, {
+      activity: "working",
+      detail: "Starting…",
+      detailKind: "starting",
+      entries: [],
+    });
+    assert.equal(orchestrator.live()?.activity, "working");
+    assert.equal(orchestrator.live()?.observedAtMs, 50_561);
+
+    // 1ms later on server clock, starting_resolve runs. It must keep the
+    // daemon's observed clock (50_561), not stamp server time (50_652).
+    clock.advance(1);
+    (orchestrator as any).maybeResolveStartingActivity("agent-1");
+    assert.equal(orchestrator.live()?.activity, "online");
+    assert.equal(orchestrator.live()?.observedAtMs, 50_561, "starting_resolve must not advance observedAtMs to server wall clock");
+
+    // The commit's immediately following Message received frame carries the same
+    // daemon observedAtMs (50_561) and must win live state, log as working, and push.
+    const before = orchestrator.rows.length;
+    const pushedBefore = orchestrator.pushedKinds.length;
+    await orchestrator.frame(launchId, 2, 50_561, startPathFirstTurnFrame([START_PATH_MESSAGE_RECEIVED]));
+
+    assert.equal(orchestrator.live()?.activity, "working");
+    assert.equal(orchestrator.live()?.detail, "Message received");
+    assert.equal(orchestrator.live()?.observedAtMs, 50_561);
+    assert.deepEqual(orchestrator.rows.slice(before), [{ activity: "working", kinds: ["status"], createdAtMs: 50_652 }]);
+    assert.deepEqual(orchestrator.pushedKinds.slice(pushedBefore), [["status"]]);
+    orchestrator.shutdown();
+  });
+});
+
+test("#proj-runtime:#162 agent:session runs in the per-agent lifecycle ingest queue so it cannot race past a commit burst's Starting… frame", async () => {
+  await withKernelEnvAsync(true, async () => {
+    const { clock, orchestrator } = await startPathHarness(50_651);
+    const launchId = await orchestrator.start();
+
+    // Hold agent:session's DB persist open while the commit burst's activity
+    // frames arrive on the same socket. Without enqueueAgentLifecycleIngest on
+    // agent:session, activity ("Starting…") would run first and agent:session
+    // would resolve it to online 1ms later.
+    let releaseSessionPersist: (() => void) | null = null;
+    const sessionPersistStarted = new Promise<void>((resolve) => {
+      const originalPersist = (orchestrator as any).persistAgentStatusFromSignal.bind(orchestrator);
+      (orchestrator as any).persistAgentStatusFromSignal = async (
+        agentId: string,
+        status: string,
+        options?: { machineId?: string | null; sessionId?: string | null },
+      ) => {
+        if (options?.sessionId === "sess-commit-1") {
+          resolve();
+          await new Promise<void>((done) => { releaseSessionPersist = done; });
+        }
+        return originalPersist(agentId, status, options);
+      };
+    });
+
+    const before = orchestrator.rows.length;
+    const pushedBefore = orchestrator.pushedKinds.length;
+
+    const statusPromise = orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:status",
+      agentId: "agent-1",
+      status: "active",
+      launchId,
+    } as MachineToServerMessage);
+    const sessionPromise = orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:session",
+      agentId: "agent-1",
+      sessionId: "sess-commit-1",
+      launchId,
+    } as MachineToServerMessage);
+    const startingPromise = orchestrator.frame(launchId, 1, 50_561, {
+      activity: "working",
+      detail: "Starting…",
+      detailKind: "starting",
+      entries: [],
+    });
+    const messageReceivedPromise = orchestrator.frame(launchId, 2, 50_561, startPathFirstTurnFrame([START_PATH_MESSAGE_RECEIVED]));
+
+    await sessionPersistStarted;
+    clock.advance(1);
+    assert.ok(releaseSessionPersist, "session persist should be in flight before activity frames run");
+    (releaseSessionPersist as () => void)();
+    await Promise.all([statusPromise, sessionPromise, startingPromise, messageReceivedPromise]);
+
+    assert.equal(orchestrator.live()?.activity, "working");
+    assert.equal(orchestrator.live()?.detail, "Message received");
+    assert.equal(orchestrator.live()?.observedAtMs, 50_561);
+    const newRows = orchestrator.rows.slice(before);
+    assert.equal(
+      newRows.some((row) => row.activity === "online"),
+      false,
+      "agent:session must finish before Starting… runs, never emitting an online overwrite after it",
+    );
+    assert.deepEqual(newRows.at(-1), { activity: "working", kinds: ["status"], createdAtMs: 50_652 });
+    assert.equal(orchestrator.pushedKinds.slice(pushedBefore).length >= 1, true);
+    orchestrator.shutdown();
+  });
+});
+
 test("agent activity kernel arbitration disable env overrides enable env as the emergency escape hatch", () => {
   withAgentActivityKernelEnv({
     RAFT_ENABLE_AGENT_ACTIVITY_KERNEL_ARBITRATION: "1",
@@ -23651,6 +23758,59 @@ test("4b: credentialHold is the latest idle daemon frame's value on the socket, 
     await flushMicrotasks();
     assert.equal((await orchestrator.getActivity("agent-1") as Record<string, unknown>).credentialHold, undefined);
     assert.equal(lastPayload().credentialHold, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// #proj-o11y:#47: the agent's Raft credential is refused and its Computer
+// could not get it a new one. The daemon states it on every idle frame while
+// it lasts (`raftCredentialHold`); the server passes it to the socket payload,
+// the read-back and the mirror, and a later idle frame without it clears it.
+// Teeth: drop the `raftCredentialHold` lines in kindTypedCarrier -> RED.
+test("#47: raftCredentialHold is the latest idle daemon frame's value on the socket, the read-back and the mirror", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = new DeliveryProjectionDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "claude");
+  const lastPayload = () => orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>;
+  const REFUSED = "Can't reach Raft: this agent's Raft credential was revoked, and this Computer could not get it a new one. Restart the agent.";
+  try {
+    // An older daemon: the text only, nothing typed.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(1, { detail: REFUSED }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().raftCredentialHold, undefined);
+
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(2, { detail: REFUSED, raftCredentialHold: { reason: "raft_credential_refused", code: "revoked", extra: "x" } }));
+    await flushMicrotasks();
+    assert.deepEqual(lastPayload().raftCredentialHold, { reason: "raft_credential_refused" }, "reason only: the refusal code (and extra fields) never reach viewers");
+    assert.deepEqual(await orchestrator.getActivity("agent-1"), {
+      activity: "online",
+      activityDetail: REFUSED,
+      activityDetailKind: "idle",
+      raftCredentialHold: { reason: "raft_credential_refused" },
+    });
+    assert.deepEqual((await store.getAgentActivity("agent-1"))?.carriers, { raftCredentialHold: { reason: "raft_credential_refused" } }, "mirrored for other replicas, reason only");
+
+    // A code this server does not know: still the hold.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(3, { detail: REFUSED, raftCredentialHold: { reason: "raft_credential_refused", code: "newer" } }));
+    await flushMicrotasks();
+    assert.deepEqual(lastPayload().raftCredentialHold, { reason: "raft_credential_refused" });
+
+    // The key works again (or a new launch): the next idle frame has none.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(4, { detail: "Process idle" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().raftCredentialHold, undefined);
+    assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "online", activityDetail: "Process idle" });
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers, undefined);
+
+    // Only an idle frame carries it; an unknown reason is dropped.
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(5, { raftCredentialHold: { reason: "raft_credential_refused" } }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().raftCredentialHold, undefined, "not on a working frame");
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(6, { raftCredentialHold: { reason: "other" } }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().raftCredentialHold, undefined);
   } finally {
     orchestrator.shutdown();
   }
@@ -28254,6 +28414,97 @@ test("cross-replica agent:start followed immediately by another frame preserves 
     });
   } finally {
     __resetReplicaAgentConfigSealModeCacheForTests();
+    source.shutdown();
+    target.shutdown();
+  }
+});
+
+test("cross-replica agent:start and agent:config record replica_seal_opened (sealed vs unsealed) and replica_seal_refused with mode (#raft-feature-flag:#112)", async () => {
+  const apiKey = "sk-ant-seal-telemetry-secret-112";
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-obs", "replica-b"]]), replicas: new Map() };
+  const source = new HopRecordingOrchestrator("replica-a", network, tracer);
+  const target = new HopRecordingOrchestrator("replica-b", network, tracer);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-obs", ws);
+
+  const startMessage: ServerToMachineMessage = {
+    type: "agent:start",
+    agentId: "agent-obs-1",
+    config: {
+      name: "obs-agent",
+      displayName: "Obs Agent",
+      description: null,
+      model: "claude-opus-4-6",
+      runtime: "claude",
+      runtimeConfig: {
+        version: 1,
+        runtime: "claude",
+        provider: { kind: "custom", apiUrl: "https://gw.example.test/v1", apiKey },
+        model: { kind: "custom", name: "claude-opus-4-6" },
+        mode: { kind: "default" },
+        reasoningEffort: null,
+        envVars: { SECRET_VAR: apiKey },
+      },
+      reasoningEffort: null,
+      executionMode: "byoc",
+      envVars: { ANTHROPIC_API_KEY: apiKey },
+      sessionId: null,
+      serverUrl: "https://raft.example.test",
+      authToken: "",
+    },
+  };
+  const configMessage: ServerToMachineMessage = {
+    type: "agent:config",
+    agentId: "agent-obs-1",
+    config: startMessage.config,
+    revision: 1,
+  };
+  const stopMessage: ServerToMachineMessage = {
+    type: "agent:stop",
+    agentId: "agent-obs-1",
+  };
+
+  try {
+    await withReplicaSecret(async () => {
+      // 1. seal mode + sealed agent:start -> opened(sealed=true)
+      __setReplicaAgentConfigSealModeForTests("seal");
+      assert.equal(await sendRequired(source, "machine-obs", startMessage), "cross_replica");
+
+      // 2. seal mode + unsealed agent:config (stale peer) -> delivered & opened(sealed=false)
+      assert.equal(await target.handleRoutedMachineCommand("machine-obs", configMessage), true);
+
+      // 3. seal mode + non-config frame -> no replica_seal_opened / replica_seal_refused
+      assert.equal(await target.handleRoutedMachineCommand("machine-obs", stopMessage), true);
+
+      // 4. seal mode + tampered sealed agent:start -> refused(mode=seal, reason=unopenable)
+      source.tamper = (wire) => ({ ...wire, sealed: String(wire.sealed).replace(/:(.)/u, (_, c: string) => `:${c === "A" ? "B" : "A"}`) });
+      await assert.rejects(() => sendRequired(source, "machine-obs", startMessage), /Machine WebSocket not ready/);
+      source.tamper = null;
+
+      // 5. strict mode + unsealed agent:start -> refused(mode=strict, reason=unsealed)
+      __setReplicaAgentConfigSealModeForTests("strict");
+      assert.equal(await target.handleRoutedMachineCommand("machine-obs", startMessage), false);
+    });
+
+    const allEvents = [
+      ...sink.getAllSpans().flatMap((span) => span.events),
+      ...sink.getAllLogEvents(),
+    ];
+    const attrsOf = (name: string) => allEvents.filter((event) => event.name === name).map((event) => event.attrs ?? {});
+
+    assert.deepEqual(attrsOf("server.machine.command.replica_seal_opened"), [
+      { machine_id: "machine-obs", msg_type: "agent:start", mode: "seal", sealed: true },
+      { machine_id: "machine-obs", msg_type: "agent:config", mode: "seal", sealed: false },
+    ]);
+    assert.deepEqual(attrsOf("server.machine.command.replica_seal_refused"), [
+      { machine_id: "machine-obs", msg_type: "agent:start", mode: "seal", reason: "unopenable" },
+      { machine_id: "machine-obs", msg_type: "agent:start", mode: "strict", reason: "unsealed" },
+    ]);
+    assert.equal(JSON.stringify(allEvents).includes(apiKey), false, "telemetry events must never include customer API keys");
+  } finally {
+    __setReplicaAgentConfigSealModeForTests(null);
     source.shutdown();
     target.shutdown();
   }

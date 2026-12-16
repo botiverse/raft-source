@@ -28,7 +28,8 @@
  *    unchanged.
  *
  * 3. The frames after those (formatRaftUnderFrames; #wg-ax:#101), in this
- *    order: `card` (the card's text), `task-edit` with its `title` and
+ *    order: `card` (the card's text), `ui` (the message has a generated view:
+ *    a header alone, never the view's source), `task-edit` with its `title` and
  *    `description` frames (an edited task's current text), `note` (what a
  *    Worker left when it ended), one `reaction` frame per emoji, and last
  *    `card-status` (an action card's state, then the `View:` sentence for
@@ -67,6 +68,8 @@ import {
   RAFT_FRAME_KINDS,
   RAFT_FRAME_REPLY_LABEL,
   RAFT_FRAME_TASK_STATUS_RE,
+  RAFT_FRAME_UI_OWN_VALUE,
+  RAFT_FRAME_UI_WORD_RE,
   RAFT_FRAME_VIEW_LABEL,
   RAFT_FRAME_WORKER_ID_RE,
   RAFT_HEADER_UNPRINTABLE,
@@ -405,6 +408,13 @@ export type RaftUnderFramesInput = {
   /** A card message's own text; `revision` is printed when it is a positive integer. */
   card?: { text: string; revision?: unknown } | null;
   /**
+   * The message's generated view (messageUi.ts AgentMessageUiMarker): how it
+   * keeps what readers do in it, where people see it, and whether the reader
+   * sent it. Printed as a header alone; a value that is not a bare lowercase
+   * word (RAFT_FRAME_UI_WORD_RE) prints no frame.
+   */
+  ui?: { view: string; shown?: string | null; own?: boolean } | null;
+  /**
    * An action card's state. The Server words it for people (`on hold`, `needs
    * confirming again`, a state it does not know as itself), so it is content:
    * the first line under the frame (`state`: one line), `detail` after it.
@@ -439,7 +449,7 @@ function positiveInteger(value: unknown): string | null {
 
 /**
  * The frames that follow a message's attached frames (formatRaftAttachedFrames)
- * in the new writing, in their fixed order: `card`, `task-edit` with `title`
+ * in the new writing, in their fixed order: `card`, `ui`, `task-edit` with `title`
  * and `description`, `note`, one `reaction` frame per emoji, then
  * `card-status` and its `View:` sentence, last. Empty when the message has none. Call it
  * only for a message whose header says `frames=1`.
@@ -452,7 +462,8 @@ function positiveInteger(value: unknown): string | null {
  * (`YYYY-MM-DDTHH:MM:SSZ`; left out when it does not parse), a handle, an
  * emoji (isRaftFrameEmoji), a count. A reactor is listed in `reactors=` only
  * as a handle (`@name`, as every frame writes one); any other reactor is
- * counted in `more=`.
+ * counted in `more=`. A `ui` frame's slots are closed words: one that is not
+ * prints no frame at all (no `?`, no `value` frame).
  */
 export function formatRaftUnderFrames(input: RaftUnderFramesInput): string[] {
   const style = input.style ?? "cli";
@@ -466,6 +477,17 @@ export function formatRaftUnderFrames(input: RaftUnderFramesInput): string[] {
   if (input.card) {
     const revision = positiveInteger(input.card.revision);
     push(RAFT_FRAME_KINDS.card, revision ? [["revision", revision]] : [], contentLines(input.card.text));
+  }
+
+  if (input.ui) {
+    const { view, shown, own } = input.ui;
+    const word = (value: unknown): value is string => typeof value === "string" && RAFT_FRAME_UI_WORD_RE.test(value);
+    if (word(view) && (shown == null || word(shown))) {
+      const fields: Array<[string, string]> = [["view", view]];
+      if (shown != null) fields.push(["shown", shown]);
+      if (own === true) fields.push(["own", RAFT_FRAME_UI_OWN_VALUE]);
+      push(RAFT_FRAME_KINDS.ui, fields, []);
+    }
   }
 
   if (input.taskEdit && isRaftFrameTaskRef(input.taskEdit.ref)) {

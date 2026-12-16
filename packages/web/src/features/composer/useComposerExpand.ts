@@ -10,7 +10,7 @@ const EASE_SLIDE = "cubic-bezier(0.32, 0.72, 0, 1)";
 const MOTION_MS = 280;
 
 /** The message list the expanded composer grows over: the host's element marked COMPOSER_LIST_STRIP_ATTR right before one of the frame's ancestors. */
-function findListStrip(from: HTMLElement | null): HTMLElement | null {
+export function findListStrip(from: HTMLElement | null): HTMLElement | null {
   for (let el: HTMLElement | null = from; el; el = el.parentElement) {
     const previous = el.previousElementSibling;
     if (previous instanceof HTMLElement && previous.hasAttribute(COMPOSER_LIST_STRIP_ATTR)) return previous;

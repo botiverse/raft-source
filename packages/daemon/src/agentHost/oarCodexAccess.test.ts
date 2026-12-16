@@ -213,7 +213,7 @@ test("Auto refuses a Codex home the sandbox can write (relative CODEX_HOME, one 
   const relative = refusal(() => plan({ CODEX_HOME: ".codex" }));
   assert.equal(relative.userMessage, codexHomeWritableText("/work/agent-1/.codex"));
   assert.match(relative.userMessage ?? "", /^Codex Auto can't start: this agent's Codex home \(\/work\/agent-1\/\.codex\) is inside a folder the sandbox can write to/);
-  assert.match(relative.userMessage ?? "", /or choose All Access\.$/);
+  assert.match(relative.userMessage ?? "", /or choose Full access\.$/);
   for (const home of ["/work/agent-1/codex", "/tmp/codex-agent-1", "/home/u/.slock/agent-state/agent-1/codex"]) {
     refusal(() => plan({ CODEX_HOME: home }));
   }
@@ -255,7 +255,7 @@ test("Auto on Linux refuses a computer whose Codex sandbox probe failed (or neve
   assert.equal(codexSandboxUnavailableText({ platform: "linux" }), CODEX_SANDBOX_UNAVAILABLE_TEXT, "no probe result: refused, never guessed");
   assert.match(CODEX_SANDBOX_UNAVAILABLE_TEXT, /sudo apt install bubblewrap/);
   assert.match(CODEX_SANDBOX_UNAVAILABLE_TEXT, /Raft Manual, Computer, "Codex Auto on Linux"/);
-  assert.match(CODEX_SANDBOX_UNAVAILABLE_TEXT, /Or choose All Access for this agent\.$/);
+  assert.match(CODEX_SANDBOX_UNAVAILABLE_TEXT, /Or choose Full access for this agent\.$/);
   const error = refusal(() => codexOarLaunch(ctx("auto"), prep(), {}, { facts: linux(false) }));
   assert.equal(error.userMessage, CODEX_SANDBOX_UNAVAILABLE_TEXT);
   assert.equal(error.spawnFailureCode, "runtime_config_invalid");

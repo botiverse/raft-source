@@ -20,6 +20,12 @@ export interface ParityRow {
   new_mentions: string | number | null;
   old_present: boolean;
   new_present: boolean;
+  /**
+   * Unread messages after the person's cursor that the old generation counts
+   * and the new arms exclude by kind (history-only, quiet for people,
+   * agents-only; #raft-architecture:#76). Absent: none.
+   */
+  kind_excluded?: string | number | null;
 }
 export interface Expectation {
   metric: "unread" | "mention";
@@ -30,11 +36,31 @@ export interface Expectation {
 const count = (value: string | number | null | undefined) => BigInt(value ?? 0);
 const rowKey = (row: ParityRow) => `${row.receiver_id}/${row.server_id}/${row.target_id}`;
 
+/**
+ * A change the new arms' kind rule explains on its own (#raft-architecture:#76):
+ * mentions unchanged, unread only lower, by no more than the kind-excluded
+ * messages after the cursor; the row may leave only when it had no mention.
+ * A bound, not an equality: a muted Activity row counts only up to its mute
+ * boundary, so it can lose fewer than all of them.
+ */
+export function kindRuleExplains(row: ParityRow): boolean {
+  const excluded = count(row.kind_excluded);
+  const drop = count(row.old_unread) - count(row.new_unread);
+  return excluded > 0n && row.old_present
+    && count(row.old_mentions) === count(row.new_mentions)
+    && (row.new_present || count(row.old_mentions) === 0n)
+    && drop > 0n && drop <= excluded;
+}
+
 export function evaluateParity(rows: ParityRow[], expectations: Expectation[]) {
   const changes = rows.filter((row) => row.old_present !== row.new_present
     || count(row.old_unread) !== count(row.new_unread)
     || count(row.old_mentions) !== count(row.new_mentions));
-  const entryChanges = changes.filter((row) => !row.surface.startsWith("totals"));
+  const allEntryChanges = changes.filter((row) => !row.surface.startsWith("totals"));
+  // A kind-only change on a non-joint row (or a guest's) is the intended
+  // unread-kind fix, not membership drift: reported apart, not a failure.
+  const kindChanges = allEntryChanges.filter((row) => (!row.joint_family || row.guest_entry) && kindRuleExplains(row));
+  const entryChanges = allEntryChanges.filter((row) => !kindChanges.includes(row));
   const nonJointChanges = entryChanges.filter((row) => !row.joint_family);
   const guestChanges = entryChanges.filter((row) => row.guest_entry);
   const totalsMismatches: Array<{ key: string; generation: "old" | "new" }> = [];
@@ -54,7 +80,7 @@ export function evaluateParity(rows: ParityRow[], expectations: Expectation[]) {
         && row.joint_family && row.new_present
         && count(expected.metric === "unread" ? row.new_unread : row.new_mentions) > 0)));
   return {
-    nonJointChanges, guestChanges, totalsMismatches, expectationFailures,
+    nonJointChanges, guestChanges, kindChanges, totalsMismatches, expectationFailures,
     jointChanges: entryChanges.filter((row) => row.joint_family),
     passed: expectations.length > 0 && nonJointChanges.length === 0 && guestChanges.length === 0
       && totalsMismatches.length === 0 && expectationFailures.length === 0,
@@ -154,6 +180,7 @@ async function main() {
     writeFileSync(output, JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     console.log(JSON.stringify({ receipt: output, receiverCount: ids.length, passed: evaluation.passed,
       nonJointChanges: evaluation.nonJointChanges.length, guestChanges: evaluation.guestChanges.length,
+      kindChanges: evaluation.kindChanges.length,
       totalsMismatches: evaluation.totalsMismatches.length, expectationFailures: evaluation.expectationFailures.length,
       strictExcludedEntries: diagnostics.rows.filter((row) => row.strict_excluded).length,
       retainedGuestEntries: diagnostics.rows.filter((row) => row.legacy_guest_retained).length }));

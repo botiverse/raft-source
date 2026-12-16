@@ -301,6 +301,78 @@ export function describeFetchFailure(url: string | URL, cause: unknown, proxyUse
   return `${new URL(url).hostname} ${proxyUsed ? "via proxy" : "direct"}: ${diagnostics.causeClass}${code}`;
 }
 
+/** The network layer a failed request stopped at, in the words a person reading the error is told. */
+export type NetworkFailureLayer = "dns" | "tcp" | "tls" | "proxy_connect" | "read_timeout" | "unknown";
+
+/** Where a request failed before any response: the host only (no path, no query), the layer, the runtime's code. */
+export interface NetworkFailure {
+  host: string;
+  layer: NetworkFailureLayer;
+  code?: string;
+}
+
+const CONNECT_TIMEOUT_CODES = new Set(["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"]);
+
+export function networkFailureOf(url: string | URL, cause: unknown, proxyUsed: boolean): NetworkFailure {
+  const diagnostics = classifyFetchTransportFailure({ url: url.toString(), cause, proxyUsed });
+  const code = diagnostics.causeCode;
+  let layer: NetworkFailureLayer;
+  switch (diagnostics.causeClass) {
+    case "dns":
+    case "tls":
+      layer = diagnostics.causeClass;
+      break;
+    case "connect":
+      layer = "tcp";
+      break;
+    case "proxy":
+      layer = "proxy_connect";
+      break;
+    case "timeout":
+      // A timeout while connecting is the connection's (or the proxy's); any other is waiting for the answer.
+      layer = code && CONNECT_TIMEOUT_CODES.has(code) ? (proxyUsed ? "proxy_connect" : "tcp") : "read_timeout";
+      break;
+    default:
+      layer = "unknown";
+  }
+  return { host: new URL(url).hostname, layer, ...(code ? { code } : {}) };
+}
+
+/** One clause for an error sentence: "could not connect to media.example.com (tcp, ECONNREFUSED)". */
+export function describeNetworkFailure(failure: NetworkFailure): string {
+  const { host, layer } = failure;
+  const where = failure.code ? `${layer}, ${failure.code}` : layer;
+  switch (layer) {
+    case "dns":
+      return `could not resolve ${host} (${where})`;
+    case "tcp":
+      return `could not connect to ${host} (${where})`;
+    case "tls":
+      return `TLS handshake with ${host} failed (${where})`;
+    case "proxy_connect":
+      return `the proxy could not connect to ${host} (${where})`;
+    case "read_timeout":
+      return `timed out waiting for ${host} (${where})`;
+    default:
+      return `request to ${host} failed (${where})`;
+  }
+}
+
+/**
+ * An attachment's object download (the storage host the Server redirected to)
+ * failed before any response. The message keeps the diagnostic form; the
+ * structured `networkFailure` is what the command's error sentence names.
+ */
+export class AttachmentObjectDownloadError extends Error {
+  readonly networkFailure: NetworkFailure;
+
+  constructor(message: string, networkFailure: NetworkFailure, options: { cause: unknown }) {
+    super(message, options);
+    this.name = "AttachmentObjectDownloadError";
+    this.networkFailure = networkFailure;
+  }
+}
+
 /**
  * A direct (never proxied) dispatcher whose connections take their address
  * from `lookup` alone, so a request reaches only the address its caller

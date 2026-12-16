@@ -2275,6 +2275,60 @@
                 "not": {}
             }
         },
+        "V1ReadMutationBusyBody": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "V1ReadMutationBusyBody.json",
+            "type": "object",
+            "properties": {
+                "error": {
+                    "type": "string"
+                },
+                "code": {
+                    "type": "string",
+                    "const": "read_mutation_busy"
+                },
+                "errorCode": {
+                    "type": "string",
+                    "const": "read_mutation_busy"
+                },
+                "retryAfterSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647
+                }
+            },
+            "required": [
+                "error",
+                "code",
+                "errorCode",
+                "retryAfterSeconds"
+            ],
+            "unevaluatedProperties": {
+                "not": {}
+            },
+            "description": "The caller already has the server's cap of read writes in flight on the task\nthat answered (#triage:#824): refused before anything was admitted, so\nnothing was written. Retry-After carries `retryAfterSeconds`. Unlike the 202,\nthe write is not kept: a client that still wants it sends it again."
+        },
+        "V1TooManyRequestsResponse": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "V1TooManyRequestsResponse.json",
+            "type": "object",
+            "properties": {
+                "statusCode": {
+                    "type": "number",
+                    "const": 429
+                },
+                "body": {
+                    "$ref": "V1ReadMutationBusyBody.json"
+                }
+            },
+            "required": [
+                "statusCode",
+                "body"
+            ],
+            "unevaluatedProperties": {
+                "not": {}
+            }
+        },
         "V1InternalErrorResponse": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "V1InternalErrorResponse.json",

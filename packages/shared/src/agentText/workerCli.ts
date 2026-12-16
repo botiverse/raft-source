@@ -18,8 +18,10 @@ import { formatHint, RAFT_HINTS } from "../agentOps/hint";
 import type { DaemonApiResponseByRoute } from "../daemonApiContract";
 import { parseRaftRefTarget } from "../raftRefs";
 import { cutWhole, storableText, WORKER_TOOL_NAME_PATTERN, workerLabelOrNull } from "../workerEvents";
+import { WORKER_REPORT_KINDS, type WorkerReportKind } from "../workerConstants";
 /** #40 `--name` as the CLI checks it before a start (the daemon checks it again). */
 export { parseWorkerLabel } from "../workerEvents";
+export { WORKER_REPORT_KINDS, type WorkerReportKind };
 import { AGENT_ROW_UNPRINTABLE, hasAgentRowText, isAgentRowPlainSentence, isAgentRowTarget } from "./rowText";
 import type { CodexAccess } from "../runtimeConfigPrimitives";
 
@@ -108,8 +110,8 @@ export function formatWorkerAlsoGranted(also: readonly string[]): string {
 
 /** `--also` on a daemon that ignored it: the Worker it started was stopped. */
 export function workerAlsoDaemonTooOldRefusal(input: { worker: string; object: string; handedBack: number }): string {
-  return `${one(input.worker)} was stopped and ${one(input.object)} is yours again: this Computer's daemon is too old for --also, so the Worker could not post there${input.handedBack > 0 ? ` (${input.handedBack} message${input.handedBack === 1 ? "" : "s"} handed back)` : ""}.\n`
-    + "Next: start it again without --also, and post there yourself.";
+  return `${one(input.worker)} was stopped and ${one(input.object)} is yours again: Raft on this Computer is too old for --also, so the Worker could not post there${input.handedBack > 0 ? ` (${input.handedBack} message${input.handedBack === 1 ? "" : "s"} handed back)` : ""}.\n`
+    + "Next: start it again without --also, and post there yourself. An upgrade of Raft on this Computer, by its owner, lifts this limit.";
 }
 
 // ── raft worker start --name (#40, Sage's wording, c94cc828) ──
@@ -174,31 +176,49 @@ export type WorkerCwdRefusalReason =
   | "other_agent_workspace"
   | "contains_raft_state"
   | "runtime_keeps_files"
-  | "runtime_trust_prompt";
+  | "runtime_trust_prompt"
+  // #45: the parent's own writes are limited (Codex Auto or this Computer's Codex config, or a runtime not known to run
+  // with full access) and the directory, or the repository of the git worktree there, is outside its workspace.
+  | "outside_parent_writable"
+  | "worktree_repository_outside";
 
-export function workerCwdRefusal(reason: WorkerCwdRefusalReason, input: { path?: string; runtime?: string }): string {
+/**
+ * #45 (Sage a756e743): who can lift a parent's limit (an agent edit: a server owner or admin, or its creator), and the
+ * name the owner sees for it (the Access field's "Full access (default)"), which the agent repeats to that person.
+ */
+const ASK_FULL_ACCESS = "ask a person who manages you to set your Access to Full access";
+
+export function workerCwdRefusal(reason: WorkerCwdRefusalReason, input: { path?: string; runtime?: string; workspace?: string; commonDir?: string }): string {
   const path = one(input.path ?? "");
   const runtime = one(input.runtime ?? "");
+  const workspace = one(input.workspace ?? "");
+  const ownWorkNext = "Next: give a directory of your own work, such as a git worktree, or start it without --cwd and name the directory in the brief.";
   const runtimeNext = `Next: start it without --cwd and name the directory in the brief, or choose another runtime: ${cmd(H.workerRuntimes())}`;
   switch (reason) {
     case "missing":
       return `No directory at ${path}. ${NO_WORKER_STARTED}\nNext: create it (for a git worktree: git worktree add), then run the command again.`;
     case "not_directory":
-      return `--cwd must be a directory, and ${path} is a file. ${NO_WORKER_STARTED}`;
+      return `--cwd must be a directory, and ${path} is a file. ${NO_WORKER_STARTED}\n${ownWorkNext}`;
     case "cannot_enter":
       return `This Computer's user cannot read or enter ${path}. ${NO_WORKER_STARTED}\nNext: fix its permissions, or give another directory.`;
     case "raft_state":
-      return `--cwd cannot be inside Raft's own state on this Computer (${path}). ${NO_WORKER_STARTED}`;
+      return `--cwd cannot be inside Raft's own state on this Computer (${path}). ${NO_WORKER_STARTED}\n${ownWorkNext}`;
     case "worker_directory":
       return `--cwd cannot be a Worker's own directory (${path}): it is deleted when that Worker ends. ${NO_WORKER_STARTED}\nNext: give a directory that stays, such as a git worktree.`;
     case "other_agent_workspace":
-      return `--cwd cannot be inside another agent's workspace (${path}). ${NO_WORKER_STARTED}`;
+      return `--cwd cannot be inside another agent's workspace (${path}). ${NO_WORKER_STARTED}\n${ownWorkNext}`;
     case "contains_raft_state":
       return `--cwd cannot be a directory that contains Raft's own state or another agent's workspace (${path}). ${NO_WORKER_STARTED}\nNext: give the directory of the work itself, such as a git worktree.`;
     case "runtime_keeps_files":
       return `A Worker on ${runtime} cannot start in another directory: that runtime keeps Raft's own files where it starts. ${NO_WORKER_STARTED}\n${runtimeNext}`;
     case "runtime_trust_prompt":
       return `A Worker on ${runtime} cannot start in a directory that runtime has not been opened in before: it would wait on a question nobody can answer. ${NO_WORKER_STARTED}\n${runtimeNext}`;
+    // #45 (Sage a756e743): the real path, so a link inside the workspace that points outside explains itself.
+    case "outside_parent_writable":
+      return `Without Full access, a Worker of yours can start only inside your workspace (${workspace}), and ${path} is outside it. ${NO_WORKER_STARTED}\nNext: give a directory inside your workspace (for a git repository: clone it into your workspace and use the clone or a worktree of it), or ${ASK_FULL_ACCESS}.`;
+    case "worktree_repository_outside":
+      // A refusal never starts with the path (a value never starts a line, #18462): "--cwd" leads, as in the others.
+      return `--cwd ${path} is a git worktree of a repository outside your workspace (${one(input.commonDir ?? "")}), and without Full access a Worker of yours can work only in a repository inside your workspace. ${NO_WORKER_STARTED}\nNext: clone the repository inside your workspace and add the worktree from that clone, or ${ASK_FULL_ACCESS}.`;
   }
 }
 
@@ -534,7 +554,7 @@ export function workerRuntimeCodexAccessRefusal(start: WorkerRuntimeRefusalStart
     : `you run with this Computer's Codex config; a Worker on ${start.runtime} would run outside it, so this Computer won't start it.`;
   const retry = cmd(H.workerStart({ target: start.target, rule: start.rule ?? undefined, expiresIn: start.expiresIn ?? undefined }));
   return [
-    `Worker not started: ${why} Workers on other runtimes need All Access, which only a person who manages you can set.`,
+    `Worker not started: ${why} Workers on other runtimes need Full access: ${ASK_FULL_ACCESS}.`,
     SEND_BRIEF_AGAIN,
     // Sage: nothing after a command on its line.
     `Next, run it again without --runtime (the Worker then runs on ${own.runtime} with your Codex access): ${retry}`,
@@ -1044,7 +1064,7 @@ function plainFlags<T extends Record<string, string | undefined>>(flags: T): Par
 }
 
 /** `raft worker start --no-output-after` against a daemon that does not say it back: it ignored the flag. */
-export const WORKER_NO_OUTPUT_AFTER_IGNORED = `This Computer's daemon is older and ignored --no-output-after: it will not tell you when this Worker goes without output. This Computer needs upgrading for that; until then check it with ${cmd(H.workerList())}.`;
+export const WORKER_NO_OUTPUT_AFTER_IGNORED = `Raft on this Computer is too old for --no-output-after: it will not tell you when this Worker goes without output. An upgrade of Raft on this Computer, by its owner, lifts this limit; until then check it with ${cmd(H.workerList())}.`;
 
 /** The notice's summary on its `worker:<name>` row: `no output for 24m`. */
 export function workerNoOutputSummary(noOutputMs: number): string {
@@ -1145,7 +1165,7 @@ export function formatWorkerNoOutputItem(input: WorkerNoOutputNotice): WorkerInb
     "If it is fine, do nothing: you will not be told again until it makes output and then goes without output again.",
   );
   return {
-    head: `${worker} (${object}) has not committed, changed a file or posted for ${noticeAge(input.noOutputMs)}, and its turn is still running.`,
+    head: `${worker} (${object}) has made no output for ${noticeAge(input.noOutputMs)} (no commit, file change, post or task status change), and its turn is still running.`,
     tail: lines.join("\n"),
   };
 }
@@ -1380,19 +1400,6 @@ export function formatWorkerUndelegated(givenWorker: string, rows: readonly Work
 }
 
 // ── raft worker report ──
-
-/**
- * `progress` is the Worker's latest line for its parent: it does not wake the
- * parent, and a new one replaces the one before (one per Worker). The others
- * are inbox items that wake the parent. `delivered` (#31): something is ready
- * for the parent to take now (a commit to merge, a file); each is its own
- * item, never replaced, and no answer is expected. `heads_up` (#39): the same
- * mechanism, for something that affects more than the Worker's own work (a
- * broken main branch, an environment failing for everyone). Appended, never
- * reordered: the Server's `reported.reportKind` is this same enum.
- */
-export const WORKER_REPORT_KINDS = ["out_of_scope", "needs_decision", "needs_parent", "progress", "delivered", "heads_up"] as const;
-export type WorkerReportKind = typeof WORKER_REPORT_KINDS[number];
 
 export function formatWorkerReported(parentHandle: string, kind: WorkerReportKind = "needs_parent"): string {
   const parent = atHandle(parentHandle);
@@ -1806,8 +1813,9 @@ function workerFrameCommon(parent: string, waitingIn: string, cwd?: WorkerFrameC
     `Besides those cases, keep ${parent} current with ${cmd(H.workerReport("progress"))}: one short line. It does not wake ${parent}; each one replaces the one before.`,
     `The test: if ${parent} were asked about this work elsewhere right now, would it answer wrong? Then send one. Yes: a person changed their mind, something was decided, the direction changed, you are stuck. No: the ordinary back-and-forth.`,
     "If the brief says how often to report progress, do that.",
-    `When something is ready for ${parent} to take now (a commit to merge, a file), say so with ${cmd(H.workerReport("delivered"))}. Put what it is and the evidence on the first line (the branch and commit or the path, and the check that passed), and deliver it in the form ${parent} can take as it is: if you were told to merge something in first, do that before you report. It wakes ${parent}; no answer comes, so keep working. If it is the last thing you have to do, end with ${cmd(H.workerEnd({ how: "done" }))} instead.`,
-    `When you find something that affects more than your own work (the main branch is broken, a tool or the environment fails for everyone), tell ${parent} with ${cmd(H.workerReport("heads_up"))}: what it is, how you know, and the fix if you have one, on the first line. It wakes ${parent}; no answer comes, so keep working. It is not for your own progress or for something only you are blocked on.`,
+    `When something is ready for ${parent} to take now (a commit to merge, a file), say so with ${cmd(H.workerReport("delivered"))}. Put what it is and the evidence on the first line (the branch and commit or the path, and the check that passed), and deliver it in the form ${parent} can take as it is: if you were told to merge something in first, do that before you report. If it is the last thing you have to do, end with ${cmd(H.workerEnd({ how: "done" }))} instead.`,
+    `When you find something that affects more than your own work (the main branch is broken, a tool or the environment fails for everyone), tell ${parent} with ${cmd(H.workerReport("heads_up"))}: what it is, how you know, and the fix if you have one, on the first line. It is not for your own progress or for something only you are blocked on.`,
+    `A delivered or heads_up report wakes ${parent} and gets no answer: keep working.`,
     `After a report, keep working on what you can. If nothing is left until ${parent} answers, finish your turn and do not run ${cmd(H.workerEnd())}: the answer comes to you as a message. --waiting-on is only for someone you asked in ${waitingIn}, never ${parent}.`,
     "End with one of these, the text on stdin:",
     `  ${cmd(H.workerEnd({ how: "done" }))}               the work is finished: what came of it, then a "Worth remembering:" section`,

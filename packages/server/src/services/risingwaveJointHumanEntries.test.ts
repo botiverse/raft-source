@@ -33,10 +33,10 @@ dbTest("RW joint membership is a subset of canonical access in every flag mode; 
     rw_channel_humans: "SELECT channel_id::text,user_id::text,joined_at FROM channel_humans",
   };
   for (const [name, query] of Object.entries(tables)) await db.execute(sql.raw(`CREATE TEMP VIEW ${name} AS ${query}`));
-  const artifact = readFileSync(new URL("../../../../infra/risingwave/sql/081-computed-joint-members/07-rw_joint_human_entries_v1.sql", import.meta.url), "utf8");
+  const artifact = readFileSync(new URL("../../../../infra/risingwave/sql/081-computed-joint-members/09-rw_joint_human_entries_v1.sql", import.meta.url), "utf8");
   const definition = artifact.slice(artifact.indexOf("CREATE MATERIALIZED VIEW")).replace("CREATE MATERIALIZED VIEW", "CREATE TEMP VIEW");
   await db.execute(sql.raw(definition));
-  const sharedArtifact = readFileSync(new URL("../../../../infra/risingwave/sql/081-computed-joint-members/08-rw_human_channel_members_v1.sql", import.meta.url), "utf8");
+  const sharedArtifact = readFileSync(new URL("../../../../infra/risingwave/sql/081-computed-joint-members/10-rw_human_channel_members_v1.sql", import.meta.url), "utf8");
   await db.execute(sql.raw(sharedArtifact.slice(sharedArtifact.indexOf("CREATE MATERIALIZED VIEW")).replace("CREATE MATERIALIZED VIEW", "CREATE TEMP VIEW")));
   const scopes = [...(await resolveJointHumanMembershipScopes({ localChannelIds: [x.joint.channel.id, x.target.id] })).values()];
   const check = async (label: string, expected: readonly string[], nonGuest = true) => {
@@ -122,6 +122,18 @@ test("parity gate rejects an empty sample, guest regression, non-joint drift and
   const missingTotal = evaluateParity([...withActivity, { ...row, surface: "totals-derived", target_id: "server" }], [expectation]);
   assert.equal(missingTotal.totalsMismatches.length, 1, "missing totals cannot match nonzero served rows");
   assert.equal(missingTotal.passed, false);
+  // #raft-architecture:#76: the new arms skip history-only, quiet and
+  // agents-only lines; that drop on an ordinary row is bounded by kind_excluded.
+  const kindOnly = { ...row, target_id: "ordinary", joint_family: false, old_present: true, old_unread: "3", new_unread: "1", kind_excluded: "2" };
+  const kindGate = evaluateParity([...withActivity, kindOnly], [expectation]);
+  assert.equal(kindGate.nonJointChanges.length, 0, "a drop within the kind-excluded messages is not membership drift");
+  assert.equal(kindGate.kindChanges.length, 1);
+  assert.equal(kindGate.passed, true);
+  const overKind = evaluateParity([...withActivity, { ...kindOnly, new_unread: "0" }], [expectation]);
+  assert.equal(overKind.nonJointChanges.length, 1, "a drop beyond the kind-excluded messages is drift");
+  assert.equal(overKind.passed, false);
+  const kindRise = evaluateParity([...withActivity, { ...kindOnly, new_unread: "4" }], [expectation]);
+  assert.equal(kindRise.nonJointChanges.length, 1, "the kind rule never raises a count");
   const mention = { ...row, surface: "mention", new_mentions: "1" };
   const mentionExpectation = { ...expectation, metric: "mention" as const };
   assert.equal(evaluateParity([mention], [mentionExpectation]).passed, false);

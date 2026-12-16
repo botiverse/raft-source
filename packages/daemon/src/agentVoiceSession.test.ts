@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import os from "node:os";
 import path from "node:path";
 import { SIDE_ASK_FORK_MAX_CONTEXT_TOKENS } from "./agentSideAsk";
+import { readWorkspaceOwnerServerId, writeWorkspaceOwnerMarker } from "./workspaces";
 import {
   claudeVoiceCatchup,
   forgetVoiceSessions,
@@ -279,6 +280,41 @@ test("idle voice sessions expire after 7 days with their transcripts; a busy age
   // Nothing to sweep, or no state directory at all: no error.
   assert.deepEqual(sweepIdleVoiceSessions({ agentsDir, homeDirs: [home], nowMs: 20 * DAY }), { expired: 0, agents: 0 });
   assert.deepEqual(sweepIdleVoiceSessions({ agentsDir: path.join(root, "missing"), homeDirs: [], nowMs: 0 }), { expired: 0, agents: 0 });
+});
+
+test("#201: with owns, the sweep touches only the agents whose owner marker names this runner's server", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  // One agents dir shared by the runners of server A and server B on one Computer; agent-c has no marker.
+  const agents = { "agent-a": "server-a", "agent-b": "server-b", "agent-c": null } as const;
+  const ids = { "agent-a": "44444444-4444-4444-8444-444444444444", "agent-b": "55555555-5555-4555-8555-555555555555", "agent-c": "66666666-6666-4666-8666-666666666666" };
+  const files: Record<string, string> = {};
+  const transcripts: Record<string, string> = {};
+  for (const [agentId, serverId] of Object.entries(agents)) {
+    if (serverId) writeWorkspaceOwnerMarker(agentsDir, agentId, serverId);
+    const voiceSessionId = ids[agentId as keyof typeof ids];
+    const record = { runtime: "claude", workspaceDir: path.join(agentsDir, agentId), voiceSessionId, sourceSessionId: SOURCE, lastSeenEntry: null, createdAt: 0, lastUsedAt: 0 };
+    files[agentId] = voiceSessionStateFile(agentsDir, agentId);
+    mkdirSync(path.dirname(files[agentId]!), { recursive: true });
+    writeFileSync(files[agentId]!, `${JSON.stringify({ v: 2, sessions: { [ASKER]: record }, evicted: {} })}\n`);
+    transcripts[agentId] = transcript(voiceSessionId, said("v1", `${agentId}'s answer`));
+  }
+  assert.equal(readWorkspaceOwnerServerId(agentsDir, "agent-b"), "server-b");
+  const before = { b: readFileSync(files["agent-b"]!), c: readFileSync(files["agent-c"]!) };
+  // Server A's runner, as core.ts asks (ownsAgentState): the marker names its server.
+  const owns = (agentId: string) => readWorkspaceOwnerServerId(agentsDir, agentId) === "server-a";
+
+  assert.deepEqual(sweepIdleVoiceSessions({ agentsDir, homeDirs: [home], nowMs: 8 * DAY, owns }), { expired: 1, agents: 1 });
+  assert.equal(existsSync(files["agent-a"]!), false, "server A's idle session is dropped");
+  assert.equal(existsSync(transcripts["agent-a"]!), false);
+  assert.deepEqual(readFileSync(files["agent-b"]!), before.b, "server B's store is left byte-identical");
+  assert.equal(existsSync(transcripts["agent-b"]!), true);
+  assert.deepEqual(readFileSync(files["agent-c"]!), before.c, "no marker: not this runner's");
+  assert.equal(existsSync(transcripts["agent-c"]!), true);
+
+  // Without owns (a runner of one server, as before): every agent's.
+  assert.deepEqual(sweepIdleVoiceSessions({ agentsDir, homeDirs: [home], nowMs: 8 * DAY }), { expired: 2, agents: 2 });
+  assert.equal(existsSync(files["agent-b"]!), false);
+  assert.equal(existsSync(transcripts["agent-c"]!), false);
 });
 
 test("each asker has a voice session of their own; past the cap the least recently used is evicted, and its asker comes back as evicted", async () => {

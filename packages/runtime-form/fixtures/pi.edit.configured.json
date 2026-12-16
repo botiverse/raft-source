@@ -87,6 +87,10 @@
           "ultra": {
             "label": "Ultra",
             "description": "Maximum reasoning with automatic task delegation"
+          },
+          "persistent": {
+            "label": "Persistent",
+            "description": "Keeps working on long tasks; consumes usage limits faster"
           }
         }
       },

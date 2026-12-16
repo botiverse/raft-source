@@ -1,8 +1,8 @@
 // The commands that hand the program they run this CLI's own stdout and stderr (#wg-ax:#81). What such a program
 // prints is not Raft's and is not framed: it is the stated exception to what `column-zero@1` promises
-// (COLUMN_ZERO_CAPABILITY in shared knowledgeContext.ts). The agent's guide and the standing prompt do not name it yet:
-// that sentence goes in with the change that declares the token, and it has to name the command. The list is the
-// permissions owner's ruling. A second passthrough needs its own ruling before it is added here;
+// (COLUMN_ZERO_CAPABILITY in shared knowledgeContext.ts). The agent's guide and the standing prompt name the command
+// (shared RAFT_NOTICE_LINES_EXCEPTION_SENTENCE; columnZeroGuard.test.ts fails when the sentence and this list differ).
+// The list is the permissions owner's ruling. A second passthrough needs its own ruling before it is added here;
 // childOutputPassthrough.structure.test.ts fails for a command that passes a child's output through without being
 // listed.
 //

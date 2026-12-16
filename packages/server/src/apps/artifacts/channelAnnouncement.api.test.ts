@@ -1,7 +1,7 @@
-// Channel announcements (#proj-chat:#29, flag channel_announcement_v0), over
-// HTTP with real agent credentials and web sessions: a channel's
-// announcement is one Artifact homed in it. Proves the flag (off: no
-// `announcement` field anywhere, setting refused with a reason), who may set
+// Channel announcements (#proj-chat:#29), over HTTP with real agent
+// credentials and web sessions: a channel's announcement is one Artifact
+// homed in it. Proves that they follow Artifacts (a deployment without
+// them: no `announcement` field anywhere, setting refused with a reason), who may set
 // it (editChannelMetadata: a channel admin, a server owner or admin; a plain
 // member and an agent of another channel are refused, told who may), that the
 // Artifact must live in that channel, removing it, the `raft channel info`
@@ -16,7 +16,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import {
-  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_NOTICE_KIND,
   CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF,
   asServerId,
@@ -26,7 +25,7 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { channels, featureFlagRules, inboxNotificationFacts, inboxTargetMuteStates, jointChannelServers, messages, serverAgentMembers, serverMembers, thirdPartyAgentEvents } from "../../db/schema";
+import { channels, inboxNotificationFacts, inboxTargetMuteStates, jointChannelServers, messages, serverAgentMembers, serverMembers, servers, thirdPartyAgentEvents } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel, findOrCreateAgentDM, findOrCreateDM, findOrCreateUserDM, getOrCreateThread } from "../../services/channelService";
@@ -52,9 +51,11 @@ afterEach(() => {
 });
 const label = () => randomUUID().slice(0, 8);
 
-const allow = (flagKey: string, serverIds: string[]) =>
-  getDb().insert(featureFlagRules).values({ flagKey, stage: "server", priority: 0, decision: "allow", values: serverIds });
-const channelAnnouncementsOff = () => getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY));
+/** The deployment without Artifacts, and with them without channel announcements (or with them again). */
+const artifactsOn = (on: boolean) => __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, on);
+/** One server soft-deleted (or live again): its app flag reads off, so a joint it shares has no announcement. */
+const serverDeleted = (serverId: string, deleted: boolean) =>
+  getDb().update(servers).set({ deletedAt: deleted ? new Date() : null }).where(eq(servers.id, serverId));
 
 /** A published Artifact (one version, current), as a push leaves it. */
 async function artifact(input: { serverId: ServerId; authorAgentId: string; homeChannelId: string; title?: string }) {
@@ -81,19 +82,17 @@ async function artifact(input: { serverId: ServerId; authorAgentId: string; home
 }
 
 /**
- * A server with Artifacts and announcements on (unless `announcements:
- * false`): its owner and a member (people), #ops (public) where chanAdmin
+ * A server with Artifacts (and with them announcements) on: its owner and a member (people), #ops (public) where chanAdmin
  * (its channel admin), member and publisher are agents and both people are
  * in, #other (public) with outsider, and admin, an agent with the server
  * admin role in no channel.
  */
-async function seedWorld(seed: ReturnType<typeof createSeed>, opts: { announcements?: boolean } = {}) {
+async function seedWorld(seed: ReturnType<typeof createSeed>) {
   const owner = await seed.human();
   const person = await seed.human();
   const server = await seed.server({ owner, members: [person] });
   const serverId = asServerId(server.id);
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  if (opts.announcements !== false) await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [server.id]);
   const make = (prefix: string) => createAgent(server.id, `${prefix}-${label()}`, { runtime: "claude", model: "sonnet" });
   const chanAdmin = await make("ca-chanadmin");
   const member = await make("ca-member");
@@ -152,9 +151,10 @@ const inventoryEntry = async (app: App, apiKey: string, channelId: string): Prom
 const storedOf = async (channelId: string) =>
   (await getDb().select({ id: channels.announcementArtifactId }).from(channels).where(eq(channels.id, channelId)))[0]?.id ?? null;
 
-test("flag off: no announcement field in the inventory or the web channel, and setting one is refused with a reason", async ({ app, seed }) => {
-  const world = await seedWorld(seed, { announcements: false });
+test("no Artifacts on the deployment: no announcement field in the inventory or the web channel, and setting one is refused with a reason", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
   const item = await world.make();
+  artifactsOn(false);
 
   const entry = await inventoryEntry(app, world.keys.chanAdmin, world.ops.id);
   assert.ok(!("announcement" in entry), "no field while off");
@@ -174,10 +174,10 @@ test("flag off: no announcement field in the inventory or the web channel, and s
   assert.equal(webRefused.body.code, "channel_announcement_disabled");
   assert.equal(await storedOf(world.ops.id), null);
 
-  // Once on, a stored announcement shows again (nothing is dropped while off).
-  await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [world.server.id]);
+  // A stored announcement is kept while off (nothing is dropped).
+  artifactsOn(true);
   assert.equal((await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, item.id)).status, 200);
-  await channelAnnouncementsOff();
+  artifactsOn(false);
   assert.ok(!("announcement" in await inventoryEntry(app, world.keys.member, world.ops.id)));
   assert.equal(await storedOf(world.ops.id), item.id);
 });
@@ -310,7 +310,6 @@ test("a joint channel: set on one side, both sides see the same announcement", a
   const world = await seedWorld(seed);
   const peerOwner = await seed.human();
   const peer = await seed.server({ owner: peerOwner });
-  await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [peer.id]);
   const joint = await seedJointChannel({ name: `ca-joint-${label()}`, serverIds: [world.server.id, peer.id], createdByUserId: world.owner.id });
   const [hostProjection, peerProjection] = joint.projections as [typeof joint.canonical, typeof joint.canonical];
   await addAgent(hostProjection.id, world.admin.id);
@@ -331,7 +330,7 @@ test("a joint channel: set on one side, both sides see the same announcement", a
   assert.equal(peerEntry.announcement?.title, "Joint rules");
 });
 
-test("a joint has an announcement only while every server sharing it has announcements on: with one side off it can't be set, reads as none on both sides, binds no push, tells no agent and posts no line", async ({ app, seed }) => {
+test("a joint has an announcement only while every server sharing it has announcements on (here: the peer server deleted): with one side off it can't be set, reads as none on both sides, binds no push, tells no agent and posts no line", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const peerOwner = await seed.human();
   const peer = await seed.server({ owner: peerOwner });
@@ -346,12 +345,9 @@ test("a joint has an announcement only while every server sharing it has announc
   const lines = async () => (await Promise.all([joint.canonical.id, hostProjection.id, peerProjection.id].map(announcementLines))).flat();
   const pushRefusalFor = (agent: { id: string }, serverId: string) =>
     channelAnnouncementPushRefusal(item.id, joint.canonical.id, { type: "agent", id: agent.id, serverId });
-  const onlyHostOn = async () => {
-    await channelAnnouncementsOff();
-    await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [world.server.id]);
-  };
 
-  // The peer has announcements off: the host can't set one on the joint.
+  // The peer has announcements off (its server deleted: its app flag reads off): the host can't set one on the joint.
+  await serverDeleted(peer.id, true);
   const refused = await setChannelAnnouncement(app, world.keys.admin, hostProjection.id, item.id);
   assert.equal(refused.status, 403, JSON.stringify(refused.body));
   assert.equal(refused.body.code, "channel_announcement_disabled");
@@ -377,10 +373,9 @@ test("a joint has an announcement only while every server sharing it has announc
     row: [null, CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF],
   });
   assert.equal("announcementUnavailable" in (await inventoryEntry(app, world.keys.admin, hostProjection.id)), false, "not in the agent inventory");
-  assert.equal("announcementUnavailable" in (await inventoryEntry(app, peerKey, peerProjection.id)), false, "nothing on the side that has it off");
 
   // On for both: set, one line, and the peer's plain member needs the right on its own copy to push.
-  await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [peer.id]);
+  await serverDeleted(peer.id, false);
   assert.equal((await setChannelAnnouncement(app, world.keys.admin, hostProjection.id, item.id)).status, 200);
   const onBoth = await unavailableOnHost();
   assert.deepEqual([onBoth.entry[1], onBoth.web[1], onBoth.row[1]], [undefined, undefined, undefined], "no reason once every side has it on");
@@ -393,11 +388,10 @@ test("a joint has an announcement only while every server sharing it has announc
   assert.deepEqual(await pushRefusalFor(outsiderAgent, outsider.id), { elsewhere: true });
   assert.ok((await channelAnnouncementAudience(item.id, joint.canonical.id)).some((entry) => entry.agentId === peerAgent.id));
 
-  // The peer's flag goes off with the id still stored on both copies: the joint has no announcement.
-  await onlyHostOn();
+  // The peer goes off with the id still stored on both copies: the joint has no announcement.
+  await serverDeleted(peer.id, true);
   assert.deepEqual([await storedOf(hostProjection.id), await storedOf(peerProjection.id)], [item.id, item.id]);
-  assert.equal((await inventoryEntry(app, world.keys.admin, hostProjection.id)).announcement, null, "none on the side that has the flag on");
-  assert.equal("announcement" in (await inventoryEntry(app, peerKey, peerProjection.id)), false, "no field on the side that has it off");
+  assert.equal((await inventoryEntry(app, world.keys.admin, hostProjection.id)).announcement, null, "none on the side that has it on");
   assert.equal((await unavailableOnHost()).web[1], CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF, "the reason is back, the stored id still there");
   assert.equal(await pushRefusalFor(peerAgent, peer.id), null, "the side with it off is not bound (L1)");
   assert.equal(await pushRefusalFor(world.publisher, world.server.id), null, "nor is anyone: it is no announcement now");
@@ -415,7 +409,6 @@ test("#460: a push to the announcement of a joint the pusher's server no longer 
   const world = await seedWorld(seed);
   const peerOwner = await seed.human();
   const peer = await seed.server({ owner: peerOwner });
-  await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [peer.id]);
   const joint = await seedJointChannel({ name: `ca-joint-${label()}`, serverIds: [world.server.id, peer.id], createdByUserId: world.owner.id });
   const [hostProjection] = joint.projections as [typeof joint.canonical, typeof joint.canonical];
   await addAgent(hostProjection.id, world.admin.id);
@@ -472,11 +465,6 @@ test("a new version of the announcement tells the channel's other agents, queued
   // Not the announcement any more: the next version tells no one.
   assert.equal((await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, null)).status, 200);
   assert.equal((await push(world.keys.publisher, { artifact: id, base: 2, files: [{ path: "index.html", content: "<h1>rules v3</h1>" }] })).status, 201);
-  assert.equal((await eventsTo(world.member.id)).length, 1);
-  // With the flag off, neither.
-  assert.equal((await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, id)).status, 200);
-  await channelAnnouncementsOff();
-  assert.equal((await push(world.keys.publisher, { artifact: id, base: 3, files: [{ path: "index.html", content: "<h1>rules v4</h1>" }] })).status, 201);
   assert.equal((await eventsTo(world.member.id)).length, 1);
 });
 
@@ -547,10 +535,6 @@ test("while it is the announcement, pushing to it needs the right to set it: a m
   // Removed as the announcement: the member may push again.
   assert.equal((await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, null)).status, 200);
   assert.equal((await push(world.keys.member, { artifact: id, base: 4, files: [{ path: "index.html", content: "<h1>v5 by member</h1>" }] })).status, 201);
-  // With the flag off the Artifact's own rule applies too.
-  assert.equal((await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, id)).status, 200);
-  await channelAnnouncementsOff();
-  assert.equal((await push(world.keys.member, { artifact: id, base: 5, files: [{ path: "index.html", content: "<h1>v6 by member</h1>" }] })).status, 201);
 });
 
 test("while it is the announcement, a person's rename on the web needs the right to set it: a member is refused until it is removed; the owner may", async ({ app, seed }) => {
@@ -674,7 +658,7 @@ test("the web reads the announcement on its own (GET /channels/:id/announcement)
   const unknown = await webCall(app, world, "GET", `/channels/${randomUUID()}/announcement`, world.tokens.person);
   assert.equal(unknown.status, 404);
   assert.equal(unknown.body.code, "channel_not_found", "the same answer as not visible");
-  await channelAnnouncementsOff();
+  artifactsOn(false);
   assert.deepEqual((await read(world.tokens.person)).body, { announcement: null });
 });
 

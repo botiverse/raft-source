@@ -91,7 +91,7 @@ export type AppError = { kind: "error"; status: number; body: { error: string; c
 
 /** Why an inbox-only notice (AppNoticeOutbox.queueInboxOnly) was not queued. */
 export type AppNoticeDropReason =
-  /** The agent's server has no app inbox items (flag off, or before the launch). */
+  /** The agent's server has no app inbox items (no launch time, or before the launch). */
   | "no_inbox"
   /** The agent's CLI said it can't list app inbox items. */
   | "cli_too_old"
@@ -866,8 +866,7 @@ export interface AppObjectKind {
    */
   linkedInMessage?(message: AppLinkingMessage, ids: readonly string[]): Promise<void>;
   /**
-   * Channel announcements (channel_announcement_v0; core's
-   * services/channelAnnouncements.ts): this kind's objects may be a channel's
+   * Channel announcements (core's services/channelAnnouncements.ts): this kind's objects may be a channel's
    * announcement, one object homed in that channel. At most one registered
    * kind declares it. `headlines`: each live object's title, current version
    * (its number, who made it and its note) and last change, for objects core

@@ -25,7 +25,8 @@ import EmptyState from "../components/ui/EmptyState";
 import { importHandledLocally, noteChunkFailureShownInPlace } from "../utils/dynamicImportRecovery";
 import { LazyChunkBoundary, useRetryableLazy } from "./lazyChunk";
 import type { LazyChunkSlot } from "./lazyChunk";
-import { whenIdle } from "../utils/whenIdle";
+import { hasIdleCallback, whenIdle } from "../utils/whenIdle";
+import { limitConcurrency } from "../utils/concurrencyLimit";
 import { loadedModule, sharedModule } from "./sharedModule";
 import { restCatalogReady } from "../i18n/messages";
 
@@ -35,9 +36,20 @@ type ComponentModule<P> = { default: ComponentType<P> };
 const pending = new Set<Loader>();
 let fetching = false;
 
+/**
+ * Background fetches in flight at once where there is no requestIdleCallback
+ * (Safari). There whenIdle is the next task, so without a cap the ~300
+ * deferred chunks would start their import() back to back, and WebKit 16.0
+ * (iOS 15 / Safari 16.0–16.3) crashes the page under that burst
+ * (#proj-mobile:#632). A load someone waits on (an open, a hover, a route)
+ * calls its loader directly and is never queued here.
+ */
+export const IDLELESS_PREFETCH_CONCURRENCY = 6;
+const idlelessPrefetch = limitConcurrency(IDLELESS_PREFETCH_CONCURRENCY);
+
 function prefetch(load: Loader): void {
   // A failed prefetch is retried on first use, where the error can surface.
-  whenIdle(() => void load().catch(() => {}));
+  whenIdle(() => void (hasIdleCallback() ? load() : idlelessPrefetch(load)).catch(() => {}));
 }
 
 /** The loaders deferredModule made: a deferredPanel or deferredDialog given one shares it, not wraps it. */

@@ -56,7 +56,7 @@ export function useRuntimeUpgrade(
 
 /**
  * Upgrade where the server's view offers it for this runtime
- * (`runtimeUpgradeOffered`: runtime_upgrade_button, a viewer who may act, a
+ * (`runtimeUpgradeOffered`: a viewer who may act, a
  * Computer that runs this runtime's updater); null otherwise.
  */
 export function useOfferedRuntimeUpgrade(

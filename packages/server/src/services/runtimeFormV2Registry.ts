@@ -38,10 +38,15 @@ import {
   piBuiltinModelContextWindow,
   CUSTOM_MODEL_CONTEXT_WINDOW_MAX,
   CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX,
+  declaredOrderReasoningEfforts,
   defaultReasoningEffortsForRuntime,
+  isPassthroughReasoningEffort,
+  PASSTHROUGH_REASONING_EFFORT_RUNTIMES,
   isReasoningEffortOfferedOnRuntime,
+  passthroughReasoningEfforts,
   runtimeOffersUndeclaredReasoningEfforts,
   sanitizeRuntimeEffortUnavailableReason,
+  sanitizeRuntimeReasoningEffortDetails,
   isControlledRuntimeEnvKey,
   getDefaultModel,
   getRuntimeProviderDisplayName,
@@ -68,6 +73,7 @@ import {
   runtimeConfigCodexAccess,
   type CodexAccess,
   type RuntimeServiceTierChoice,
+  DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
   sanitizeRuntimeModelUnavailable,
   type AgentCreateFormIssue,
   type AgentCreateFormOption,
@@ -86,6 +92,7 @@ import type { ComputerProbeState } from "./computerProbeCacheService";
 import type { AgentOrchestrator, MachineRuntimeModelDetection } from "./agentOrchestrator";
 import {
   filterBuiltInPiFormOptionSourceForCatalog,
+  filterBuiltInPiFormOptionSourceForOptimisticMachine,
   requireBuiltInCatalogCapability,
 } from "./builtinModelCatalogCompatibility";
 import {
@@ -119,6 +126,8 @@ export interface RuntimeFormModelProbe {
     runtime: string,
     options?: { force?: boolean },
   ): Promise<Pick<MachineRuntimeModelDetection, "outcome" | "daemonVersion" | "computerVersion">>;
+  machineCapabilityIfKnown?(machineId: string, capability: string): Promise<boolean | null>;
+  getMachineComputerVersion?(machineId: string): Promise<string | null>;
 }
 
 export interface RuntimeFormOptionSourceContext {
@@ -602,6 +611,25 @@ const builtinEntry: RuntimeFormV2Entry = {
         : source;
     const bundled = (reason: RuntimeFormV2OptionSourceReason) =>
       forClient(withStatus(buildBuiltInPiFormOptionSource(context.sourceId), reason));
+    // #proj-runtime:#165: Computers advertising `builtin-optimistic-preset-models@1`
+    // filter Built-in options solely from `(capability, computerVersion, static shared
+    // tables)` via `builtInPresetGap` — no WS probe and no per-Computer catalog read.
+    const optimistic = context.agentOrchestrator.machineCapabilityIfKnown
+      ? await context.agentOrchestrator.machineCapabilityIfKnown(
+          context.machineId,
+          DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
+        ).catch(() => null)
+      : null;
+    if (optimistic === true) {
+      const computerVersion = context.agentOrchestrator.getMachineComputerVersion
+        ? await context.agentOrchestrator.getMachineComputerVersion(context.machineId).catch(() => null)
+        : null;
+      const unfilteredSource = buildBuiltInPiFormOptionSource(context.sourceId);
+      const source = unfilteredSource
+        ? filterBuiltInPiFormOptionSourceForOptimisticMachine(unfilteredSource, computerVersion)
+        : null;
+      return forClient(withStatus(source, null));
+    }
     const routing = await context.routeToComputer();
     if (routing === "handled") return { kind: "handled" };
     if (routing !== "confirmed_local") return bundled("machine_offline");
@@ -889,14 +917,16 @@ function modelSelectOptionSource(
 /**
  * The select a live-probed runtime serves when its probe is not live: the
  * bundled RUNTIME_MODELS list, which is what the legacy web form offers in that
- * state. An empty list is an empty select; submitting then fails with
+ * state. It preselects the no-model default (getDefaultModel) when listed, not
+ * the first entry: with no live list the runtime's version is unknown (Codex's
+ * first entry, GPT-6.3 Astra, needs Codex >= 0.177.3). An empty list is an empty select; submitting then fails with
  * model_required on /formValues/model.
  */
 export function staticModelFallbackOptionSource(
   runtimeId: string,
   models: readonly { id: string; label: string }[] = RUNTIME_MODELS[runtimeId] ?? [],
 ): AgentCreateFormOptionSource {
-  return modelSelectOptionSource(runtimeId, models, undefined);
+  return modelSelectOptionSource(runtimeId, models, getDefaultModel(runtimeId));
 }
 
 function simpleProjectionIssues(form: RuntimeFormV2Definition, hasModel: boolean): AgentCreateFormIssue[] {
@@ -1044,6 +1074,7 @@ const REASONING_EFFORT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   xhigh: "Extra high reasoning depth for complex problems",
   max: "Maximum reasoning depth for the hardest problems",
   ultra: "Maximum reasoning with automatic task delegation",
+  persistent: "Keeps working on long tasks; consumes usage limits faster",
 };
 
 export function reasoningEffortChoices(): Record<string, RuntimeFormV2ChoiceCopy> {
@@ -1248,24 +1279,35 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
  * (reasoningEffortOptionsForModel): a live entry that declares efforts wins,
  * even an empty set (the model takes none), else the bundled entry for the
  * same id, else the live entry. Every option carries its efforts: the declared
- * set in catalog order (unknown ids dropped), or the BASE set for a model that
- * declares none, which is what the server's static rule
- * (allowedReasoningEffortsForModel) accepts for it.
+ * set in catalog order, or the BASE set for a model that declares none, which
+ * is what the server's static rule (allowedReasoningEffortsForModel) accepts
+ * for it. On a pass-through runtime (Codex, #oar-raft:#117) a live model that
+ * declares its levels offers them in its declared order, known levels and the
+ * ones Raft has no copy for alike, the latter under their own ids (the form's
+ * copy for them is withPassthroughReasoningEffortCopy's); elsewhere unknown ids
+ * are dropped. The bundled catalog lists known levels only and keeps catalog
+ * order, so pass-through levels come only from a live list.
  */
 function reasoningModelOption(
   runtimeId: string,
   model: RuntimeModelInfo,
+  live = false,
 ): AgentCreateFormOption {
   const bundled = RUNTIME_MODELS[runtimeId]?.find((candidate) => candidate.id === model.id);
   const info = Array.isArray(model.supportedReasoningEfforts) ? model : bundled ?? model;
   const declared = Array.isArray(info.supportedReasoningEfforts) ? info.supportedReasoningEfforts : null;
   // None where the runtime applies only listed levels (runtimeOffersUndeclaredReasoningEfforts).
   const undeclared = runtimeOffersUndeclaredReasoningEfforts(runtimeId) ? defaultReasoningEffortsForRuntime(runtimeId) : [];
-  const efforts = REASONING_EFFORTS
-    .map((effort) => effort.id)
-    .filter((id) => (declared ? declared.includes(id) : undeclared.includes(id)))
-    .filter((id) => isReasoningEffortOfferedOnRuntime(runtimeId, id));
-  const defaultEffort = declared && info.defaultReasoningEffort && efforts.includes(info.defaultReasoningEffort as never)
+  const efforts: string[] = declared && live && info === model && PASSTHROUGH_REASONING_EFFORT_RUNTIMES.has(runtimeId)
+    ? declaredOrderReasoningEfforts(runtimeId, declared)
+    : [
+        ...REASONING_EFFORTS
+          .map((effort) => effort.id)
+          .filter((id) => (declared ? declared.includes(id) : undeclared.includes(id)))
+          .filter((id) => isReasoningEffortOfferedOnRuntime(runtimeId, id)),
+        ...(declared ? passthroughReasoningEfforts(runtimeId, declared) : []),
+      ];
+  const defaultEffort = declared && info.defaultReasoningEffort && efforts.includes(info.defaultReasoningEffort)
     ? info.defaultReasoningEffort
     : undefined;
   // Why an empty menu is empty, so the form can say so instead of hiding the
@@ -1288,7 +1330,7 @@ function reasoningModelOption(
 /**
  * The model source of a live-list form: the live list when the probe is live,
  * else the bundled RUNTIME_MODELS list (legacy does the same) marked `fallback`
- * with the reason, or `unavailable` with no options when there is no bundled
+ * with the reason and preselecting getDefaultModel (callers pass it), or `unavailable` with no options when there is no bundled
  * list. Options carry their efforts only on a form with a reasoning effort.
  */
 export function reasoningModelOptionSource(
@@ -1303,7 +1345,8 @@ export function reasoningModelOptionSource(
   const select = modelSelectOptionSource(runtimeId, models, defaultModel);
   const listed = options.reasoning === false
     ? select
-    : { ...select, options: models.map((model) => reasoningModelOption(runtimeId, model)) } as AgentCreateFormOptionSource;
+    // `reason` is null only for a live list (probeModels); the bundled fallback has one.
+    : { ...select, options: models.map((model) => reasoningModelOption(runtimeId, model, reason === null)) } as AgentCreateFormOptionSource;
   return withUnavailableOptions({
     ...listed,
     ...(options.customModel ? { customValueAllowed: true } : {}),
@@ -1549,6 +1592,49 @@ export function withCodexSpeedVisibility<T extends RuntimeFormV2Definition>(
 }
 
 /**
+ * The reasoning field's copy for the pass-through levels (#oar-raft:#117) this
+ * Computer's live list declares, from the runtime's own copy
+ * (`reasoningEffortDetails`): label its name, else the raw id; description its
+ * description. Choice copy is per field, not per model, so each comes from the
+ * first live model that gives one for that id. A level with neither gets no
+ * entry (the client shows the option's own label, the raw id). Known levels
+ * keep Raft's copy; another runtime, a form without the field, or no live
+ * list returns the form unchanged.
+ */
+export function withPassthroughReasoningEffortCopy<T extends RuntimeFormV2Definition>(
+  form: T,
+  runtimeId: string,
+  models: readonly RuntimeModelInfo[],
+): T {
+  const fieldCopy = form.uiSchema?.localization?.reasoningEffort;
+  if (!PASSTHROUGH_REASONING_EFFORT_RUNTIMES.has(runtimeId) || !fieldCopy) return form;
+  // A Map: a level id is runtime text (`constructor` is a well-formed one).
+  const added = new Map<string, { label?: string; description?: string }>();
+  for (const model of models) {
+    if (!Array.isArray(model.supportedReasoningEfforts)) continue;
+    const levels = passthroughReasoningEfforts(runtimeId, model.supportedReasoningEfforts);
+    for (const detail of sanitizeRuntimeReasoningEffortDetails(model.reasoningEffortDetails, levels) ?? []) {
+      if (Object.hasOwn(fieldCopy.choices ?? {}, detail.id)) continue;
+      const copy = added.get(detail.id) ?? {};
+      added.set(detail.id, copy);
+      if (!copy.label && detail.label) copy.label = detail.label;
+      if (!copy.description && detail.description) copy.description = detail.description;
+    }
+  }
+  if (added.size === 0) return form;
+  const next = structuredClone(form);
+  const nextCopy = next.uiSchema!.localization!.reasoningEffort!;
+  nextCopy.choices = {
+    ...nextCopy.choices,
+    ...Object.fromEntries([...added].map(([id, copy]): [string, RuntimeFormV2ChoiceCopy] => [
+      id,
+      { label: copy.label ?? id, ...(copy.description ? { description: copy.description } : {}) },
+    ])),
+  };
+  return next;
+}
+
+/**
  * Task #113: the Codex form with or without its `codexAccess` field. Hidden
  * (`visible` false) while `codex_access_v0` is off for the request's server:
  * the field, its order and layout slots, copy, option source, any rule on it
@@ -1686,7 +1772,7 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
       if (probe.kind === "live") {
         return { kind: "source", source: reasoningModelOptionSource(runtimeId, probe.models, probe.default, null, options, probe.unavailable) };
       }
-      const fallback = reasoningModelOptionSource(runtimeId, RUNTIME_MODELS[runtimeId] ?? [], undefined, probe.reason, options);
+      const fallback = reasoningModelOptionSource(runtimeId, RUNTIME_MODELS[runtimeId] ?? [], getDefaultModel(runtimeId), probe.reason, options);
       return {
         kind: "source",
         source: options.typedModelWhenUnlisted && options.customModel
@@ -1843,8 +1929,12 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
       const runtimeConfig = tierDecision.kind === "updated" ? tierDecision.runtimeConfig : submittedConfig;
       const changed: LiveModelReconciliation = tierDecision.kind === "updated" ? tierDecision : { kind: "unchanged" };
       // Not in the live list: a custom model, or a bundled one this Computer
-      // does not report. The static rule already applied stays final.
-      if (!live) return changed;
+      // does not report. The static rule already applied stays final, except
+      // that a pass-through level only a live list can vouch for is refused
+      // when newly chosen (a resent saved one stays).
+      if (!live) {
+        return uncheckedPassthroughEffort(runtimeId, submittedReasoningEffort, storedReasoningEffort) ?? changed;
+      }
       if (!options.reasoning) {
         // Nothing to decide but the model kind: a live-listed one is a preset.
         return runtimeConfig.model.kind === "custom"
@@ -1979,6 +2069,20 @@ const devinEntry = reasoningModelFormEntry("devin", {
   fastMode: false,
   reasoning: true,
   modelHint: "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.",
+});
+
+// MiniMax Code (#oar-raft:#116), OAR-only and admitted only behind
+// `agent_runtime_oar_minimax_code` (default off). OAR 0.150 lists no models for
+// it, so the list is the bundled "default" (mcode's own configured model) and a
+// typed model id; no reasoning effort (none is listed to offer). There is no
+// access field: OAR answers every MiniMax Code permission request with allow
+// and mcode restricts no directory, so full access is the only mode and the
+// hint says so.
+const minimaxCodeEntry = reasoningModelFormEntry("minimax-code", {
+  customModel: true,
+  fastMode: false,
+  reasoning: false,
+  modelHint: "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.",
 });
 
 // Bottega (#oar-raft:#79), OAR-only and admitted only behind
@@ -2362,7 +2466,7 @@ function makePiSdkEntry(): RuntimeFormV2Entry {
       // Not live: the bundled "Configured Default / Auto" entry, marked fallback,
       // like every other probed runtime (the legacy web form offers no list here
       // and only a typed model; see the batch 4 notes in the README).
-      return { kind: "source", source: reasoningModelOptionSource(runtimeId, RUNTIME_MODELS[runtimeId] ?? [], undefined, probe.reason, options) };
+      return { kind: "source", source: reasoningModelOptionSource(runtimeId, RUNTIME_MODELS[runtimeId] ?? [], getDefaultModel(runtimeId), probe.reason, options) };
     },
     runtimeConfigFromValues(values, envVars, options) {
       const providerChoice = typeof values.provider === "string" ? values.provider.trim() : "";
@@ -2540,13 +2644,14 @@ const REGISTRY = new Map<string, RuntimeFormV2Entry>([
   [piEntry.runtimeId, piEntry],
   [piSdkEntry.runtimeId, piSdkEntry],
   // OAR-only runtimes: offered where a Computer reports them, no server flag
-  // (runtimeAdmissionService.ts), except Bottega, Muse Code and Devin CLI, also behind their flags.
+  // (runtimeAdmissionService.ts), except Bottega, Muse Code, Devin CLI and MiniMax Code, also behind their flags.
   [qwenEntry.runtimeId, qwenEntry],
   [qoderEntry.runtimeId, qoderEntry],
   [dshEntry.runtimeId, dshEntry],
   [bottegaEntry.runtimeId, bottegaEntry],
   [museEntry.runtimeId, museEntry],
   [devinEntry.runtimeId, devinEntry],
+  [minimaxCodeEntry.runtimeId, minimaxCodeEntry],
 ]);
 
 export function runtimeFormV2Entry(runtimeId: unknown): RuntimeFormV2Entry | null {
@@ -2823,6 +2928,17 @@ export function buildRuntimeConfigFromFormValues(
 }
 
 /**
+ * A pass-through reasoning level (#oar-raft:#117) the submit cannot check
+ * against a live list: refused when newly chosen, as an unchecked speed tier
+ * is, since only the Computer's list says the model takes it; a resent saved
+ * one stays. Null when there is nothing to refuse.
+ */
+function uncheckedPassthroughEffort(runtimeId: string, effort: unknown, stored: unknown): LiveModelReconciliation | null {
+  if (!isPassthroughReasoningEffort(runtimeId, effort) || effort === stored) return null;
+  return { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } };
+}
+
+/**
  * v2 submit, after the assembled runtimeConfig passed the ordinary validation:
  * reconcile it with the Computer's live model list (the live-list forms: Codex,
  * Grok, Claude, Cursor, Copilot, and Pi's Configured provider).
@@ -2855,6 +2971,9 @@ export async function reconcileRuntimeFormV2SubmissionWithLiveModels(input: {
   // person hears it did not take (Tenny, #15382 review); a resent saved one
   // stays only on the same model (withoutUncheckedServiceTier).
   const unchecked = (): LiveModelReconciliation => {
+    const savedEffort = input.existing?.runtime === input.runtimeConfig.runtime ? input.existing.reasoningEffort ?? null : null;
+    const effortRefusal = uncheckedPassthroughEffort(input.runtimeConfig.runtime, input.submittedReasoningEffort, savedEffort);
+    if (effortRefusal) return effortRefusal;
     const chosen = input.runtimeConfig.mode.kind === "fast" ? input.runtimeConfig.mode.serviceTier ?? null : null;
     const saved = input.existing?.runtime === input.runtimeConfig.runtime && input.existing.mode.kind === "fast"
       ? input.existing.mode.serviceTier ?? null

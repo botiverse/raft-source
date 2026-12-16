@@ -20,7 +20,25 @@ export type ProducerRegistryEntry = {
   applyTarget: string;
   presence: string;
   payloadKeys: readonly string[];
+  /**
+   * `message:updated` only: how a client that was not listening learns of the
+   * change (RFC 082 §4.4, messageChangeLog.ts). `writers` names each
+   * `path#function` that writes the message's change_log row for a change
+   * this producer pushes (the contract test checks each calls
+   * logMessageChanged / logMessageChangedById); `none` says why there is no
+   * row. A new producer without one fails messageRealtimeEvents.contract.test.ts.
+   */
+  changeLog?: { writers: readonly string[] } | { none: string };
 };
+
+const REACTION_CHANGE_LOG = { writers: ["services/messageReactionService.ts#mutateMessageReactionInTransaction"] } as const;
+const ACTION_CARD_CHANGE_LOG = {
+  writers: [
+    "services/actionCardsService.ts#emitActionCardMessageUpdated",
+    "services/messageMutationService.ts#editMessage",
+    "services/messageMutationService.ts#deleteMessage",
+  ],
+} as const;
 
 type TypeEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends
   (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -132,6 +150,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated message context update; viewer-scoped attachment comment metadata stripped",
     presence: "channel room only",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
+    changeLog: REACTION_CHANGE_LOG,
   },
   {
     id: "routes/internal.ts#route-internal.reaction-add.updated#message:updated",
@@ -141,6 +160,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated message context update; viewer-scoped attachment comment metadata stripped",
     presence: "channel room only",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
+    changeLog: REACTION_CHANGE_LOG,
   },
   {
     id: "routes/messages.ts#route-message.updated.attachment-preview#message:updated",
@@ -150,6 +170,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated projected message context update (attachment thumbnailUrl); viewer-scoped attachment comment metadata stripped",
     presence: "channel room only, projected for joint targets",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
+    changeLog: { writers: ["services/attachmentThumbnailWorkerService.ts#generate"] },
   },
   {
     id: "routes/messages.ts#route-message.updated.projected#message:updated",
@@ -159,6 +180,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated projected message context update; viewer-scoped attachment comment metadata stripped",
     presence: "channel room only, projected for joint targets",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
+    changeLog: REACTION_CHANGE_LOG,
   },
   {
     id: "services/messageService.ts#message-service.external-reaction.updated#message:updated",
@@ -168,6 +190,13 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated projected message context update; viewer-scoped attachment comment metadata stripped",
     presence: "channel room only, projected for joint targets",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
+    changeLog: {
+      writers: [
+        "services/externalInboundWorkerService.ts#processExternalInboundEventOnce",
+        "services/externalReactionSyncService.ts#applyExternalReactionObservation",
+        "services/messageCardService.ts#applyMessageCardUpdate",
+      ],
+    },
   },
   {
     id: "services/actionCardsService.ts#action-card.updated.channel#message:updated",
@@ -177,6 +206,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "projected current message; author edits and deletions carry bodyRevision as a decimal string",
     presence: "channel room for non-thread target",
     payloadKeys: [...hydratedMessageUpdatePayloadKeys, "bodyRevision"],
+    changeLog: ACTION_CARD_CHANGE_LOG,
   },
   {
     id: "services/actionCardsService.ts#action-card.updated.thread-follower#message:updated",
@@ -186,6 +216,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "projected current message; author edits and deletions carry bodyRevision as a decimal string",
     presence: "per-follower user room; scoped to the target's server when the thread has several joint surfaces",
     payloadKeys: [...hydratedMessageUpdatePayloadKeys, "bodyRevision"],
+    changeLog: ACTION_CARD_CHANGE_LOG,
   },
   {
     id: "services/actionCardsService.ts#action-card.new.channel#message:new",
@@ -213,6 +244,7 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "shared privacy-scrub notification only; no canonical or overlay apply",
     presence: "channel room only",
     payloadKeys: attachmentCommentPrivacyScrubPayloadKeys,
+    changeLog: { none: "changes no stored row: it strips viewer-scoped metadata from a just-created comment message, which a client that was away reads by sequence" },
   },
   {
     id: "services/messageService.ts#message-service.system.thread-private-follower#message:new",
@@ -303,5 +335,6 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "allowlisted task message row for chat flow; task* fields are task-domain projection; messageFold=excluded",
     presence: "channel room only",
     payloadKeys: messageSocketPayloadKeys,
+    changeLog: { none: "task* fields are the task's: every task change writes a `task` change row (0710_change_log_tasks.sql trigger)" },
   },
 ];

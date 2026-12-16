@@ -4,10 +4,16 @@ import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useServerStore } from "../../store/serverStore";
 
+/** U+2060: no line break between the name and its time. */
+const WORD_JOINER = "\u2060";
+
 /**
  * "Declined by <name> · <time>" (an invite card), or "Closed by <name> · <time>"
  * (any other card a person closed without pressing it), drawn as the done line
- * is (CommittedByLine): the name as this viewer knows them.
+ * is (CommittedByLine): the name as this viewer knows them. In a narrow window
+ * the line wraps before the name and keeps "<name> · <time>" together, as a
+ * question card's record line does (QuestionCardRecordLine): a word joiner
+ * before the time, the time itself unbroken.
  */
 export function ActionCardClosedByLine({ metadata, declined = false }: { metadata: ActionCardMetadata; declined?: boolean }) {
   const { formatMessage } = useIntl();
@@ -23,9 +29,12 @@ export function ActionCardClosedByLine({ metadata, declined = false }: { metadat
         ? formatMessage({ id: "actionCard.inviteExternal.declinedBy" }, { user: name, n: bold })
         : formatMessage({ id: "actionCard.closedBy" }, { user: name, n: bold })}
       {closedTime ? (
-        <time dateTime={metadata.closedAt ?? undefined} className="font-mono text-mono-meta before:mx-1 before:content-['·']">
-          {closedTime}
-        </time>
+        <>
+          {WORD_JOINER}
+          <time dateTime={metadata.closedAt ?? undefined} className="whitespace-nowrap font-mono text-mono-meta before:mx-1 before:content-['·']">
+            {closedTime}
+          </time>
+        </>
       ) : null}
     </>
   );

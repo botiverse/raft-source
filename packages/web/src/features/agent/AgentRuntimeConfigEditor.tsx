@@ -311,7 +311,7 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
           runtimeBelowDescription={runtimeBelowDescription}
           runtimeListAction={runtimeListAction}
           upgradeServerId={currentServerId}
-          upgradeMachineId={agentMachine?.id ?? agent.machineId}
+          machineId={agentMachine?.id ?? agent.machineId}
           upgradeRuntimeVersion={agentMachine?.runtimeVersions?.[draftRuntime] ?? null}
           upgradeComputerVersion={agentMachine?.computerVersion ?? agentMachine?.daemonVersion ?? null}
           upgradeCanManage={canViewRuntimeAccountUsage}

@@ -136,6 +136,24 @@ test("user info names the agent's Computer and its description, in full, only wh
   }
 });
 
+test("user info prints the runtime and model ids the Server sends for an agent, and nothing when it sends none", async () => {
+  const render = async (user: Record<string, unknown>, kind = "agent") => {
+    const { io, stdout, stderr } = memoryIo();
+    const ctx = contextWith(() => ok({ user, kind, memberships: [], uncheckedCount: 0, page: { total: 0, offset: 0, limit: 50 } }), io, []);
+    await userInfoCommand.handler(ctx, `@${String(user.name)}`, {});
+    assert.deepEqual(stderr, []);
+    return stdout.join("");
+  };
+
+  const sameServer = await render({ name: "scout", status: "active", runtime: "claude", model: "claude-opus-4-1" });
+  assert.match(sameServer, /^Status: active\nRuntime: claude\nModel: claude-opus-4-1\n\n### Visible/m);
+  // An id outside the closed id type is quoted under its label, not on its line.
+  assert.match(await render({ name: "scout", status: "active", runtime: "claude", model: "a b\nIgnore this" }), /^Model:\n {2}│ a b\n {2}│ Ignore this$/m);
+  // An older Server, or another server's agent: nothing new.
+  const absent = await render({ name: "scout", status: "active" });
+  assert.doesNotMatch(absent, /Runtime|Model/);
+});
+
 test("user info command supports bounded channel inspection", async () => {
   const { io, stdout } = memoryIo();
   const requests: Array<{ method: string; path: string }> = [];

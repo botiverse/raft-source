@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { executeSearchSql as executeSearchSqlFromDb, getDb } from "../db/index";
+import { executeSearchSql as executeSearchSqlFromDb, getDb, SearchStatementTimeoutError } from "../db/index";
 import {
   agents, channelConversionFences, channelConversionPhaseLedger, channels,
   jointChannels, jointChannelServers, messages, serverMembers, servers as serversTable, tasks,
@@ -316,18 +316,30 @@ test("search during an online move: each message once on the text-match plans, t
   const dialect = new PgDialect();
   let injectedTextMatchEstimate: number | null = null;
   let walked = false;
+  // search_text_match_count_gate_v0, and the relevance count and bounded
+  // ranking timing out (the channel-scoped fallback of #proj-o11y:#71).
+  let gateOn = false;
+  let countAndRankTimeOut = false;
+  const pagePlans: string[] = [];
   __setSearchServiceDepsForTests({
+    isTextMatchCountGateEnabled: async () => gateOn,
     executeSearchSql: (async (statement: SQL, options?: { signal?: AbortSignal }) => {
       const rendered = dialect.sqlToQuery(statement).sql.replace(/\s+/g, " ").trim();
       if (injectedTextMatchEstimate !== null && rendered.startsWith("EXPLAIN (FORMAT JSON) SELECT t.message_id")) {
         return { rows: [{ "QUERY PLAN": [{ Plan: { "Node Type": "Bitmap Heap Scan", "Plan Rows": injectedTextMatchEstimate } }] }] };
       }
       if (rendered.includes("OFFSET") && rendered.includes("LIMIT 2") && rendered.includes("FROM message_server_timeline t WHERE t.server_id")) walked = true;
+      if (countAndRankTimeOut && (rendered.includes(") capped") || rendered.includes("ts_rank_cd("))) throw new SearchStatementTimeoutError();
+      if (rendered.includes("search_candidates AS")) {
+        pagePlans.push(/\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id\b/.test(rendered)
+          ? "timeline_walk"
+          : /\btext_matches AS MATERIALIZED\b/.test(rendered) ? "collect_first" : "legacy_walk");
+      }
       return executeSearchSqlFromDb(statement, options);
     }) as typeof executeSearchSqlFromDb,
   });
   try {
-    const search = (extra: { channelId?: string } = {}) => searchMessagesForUser({
+    const search = (extra: { channelId?: string; sort?: "recent" | "relevance" } = {}) => searchMessagesForUser({
       userId: f.owner.id, serverId: f.server.id, query: term, historyCutoff: undefined, sort: "recent", limit: 20, ...extra,
     });
     const ids = (page: Awaited<ReturnType<typeof search>>) => page.results.map((row) => row.id).sort();
@@ -336,6 +348,18 @@ test("search during an online move: each message once on the text-match plans, t
     const filtered = await search({ channelId: f.channel.id });
     assert.deepEqual(ids(filtered), [old.id, fresh.id].sort(), "each found exactly once with the channel filter");
     assert.ok(filtered.results.every((row) => row.channelId === f.channel.id && row.parentChannelId === f.channel.id), "results carry the local id");
+
+    // Text-free, channel-filtered (#proj-o11y:#72): the per-channel heads over
+    // both channels of the move, never this server's timeline walk (the moved
+    // and new rows are on the storage server's): each message once, newest first.
+    walked = false;
+    const textFree = await searchMessagesForUser({ userId: f.owner.id, serverId: f.server.id, query: "", channelId: f.channel.id, historyCutoff: undefined, sort: "recent", limit: 20 });
+    const textFreeIds = textFree.results.map((row) => row.id);
+    assert.ok(textFreeIds.includes(old.id) && textFreeIds.includes(fresh.id), "the unmoved and the new message");
+    assert.equal(new Set(textFreeIds).size, textFreeIds.length, "no message twice");
+    assert.ok(textFreeIds.indexOf(fresh.id) < textFreeIds.indexOf(old.id), "newest first");
+    assert.equal(walked, false, "no timeline walk for an online move");
+    assert.equal(textFree.incomplete, undefined);
 
     // Unfiltered, sparse term: text_matches_first, reading the host and the storage server.
     injectedTextMatchEstimate = 1;
@@ -351,6 +375,26 @@ test("search during an online move: each message once on the text-match plans, t
     const denseIds = dense.results.map((row) => row.id);
     assert.equal(new Set(denseIds).size, denseIds.length, "no message twice");
     assert.deepEqual(denseIds, [old.id], "only the unmoved row: the walk reads this server's timeline");
+
+    // Gate on, channel-filtered: the canonical channel is on the storage
+    // server, so a cursor page (this server's timeline walk) would miss the
+    // moved row. A term over the relevance estimate cap takes the messages
+    // walk, as before; after the relevance count and the bounded ranking time
+    // out it walks too (not collect first uncounted, which would continue by
+    // that cursor). Each message found once either way.
+    gateOn = true;
+    injectedTextMatchEstimate = 20_001;
+    pagePlans.length = 0;
+    const gatedDense = await search({ channelId: f.channel.id });
+    assert.deepEqual(ids(gatedDense), [old.id, fresh.id].sort(), "gate on, dense: both, each once");
+    assert.deepEqual(pagePlans, ["legacy_walk"]);
+    countAndRankTimeOut = true;
+    injectedTextMatchEstimate = 1;
+    pagePlans.length = 0;
+    const gatedFallback = await search({ channelId: f.channel.id, sort: "relevance" });
+    assert.equal(gatedFallback.relevanceFallback, "too_broad");
+    assert.deepEqual(ids(gatedFallback), [old.id, fresh.id].sort(), "gate on, count timeout: both, each once");
+    assert.deepEqual(pagePlans, ["legacy_walk"], "no collect first, no timeline walk");
   } finally {
     __resetSearchServiceDepsForTests();
   }

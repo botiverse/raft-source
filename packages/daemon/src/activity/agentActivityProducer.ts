@@ -1,5 +1,6 @@
 import {
   type CredentialHoldActivityDiagnostic,
+  type RaftCredentialHoldActivityDiagnostic,
   type AgentWaitNoticeDiagnostic,
   type DeliveryHoldActivityDiagnostic,
   type DeliveryConsumptionActivityDiagnostic,
@@ -32,6 +33,8 @@ export type DaemonActivityInput = {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: only on the idle frame that shows the credential-invalid held notice. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: only on idle frames, while the agent's Raft credential is refused and could not be renewed. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
   /** The agent's delivery hold, on every frame while it lasts (DAEMON_CAPABILITY_DELIVERY_HOLD_V1). */
   deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** #proj-runtime:#108: a long wait the owner is told about, on every frame while it lasts. */
@@ -152,6 +155,7 @@ export function buildDaemonActivityMessage(input: DaemonActivityInput): DaemonAc
       ...(input.deliveryConsumption ? { deliveryConsumption: input.deliveryConsumption } : {}),
       ...(input.toolStuck ? { toolStuck: input.toolStuck } : {}),
       ...(input.credentialHold ? { credentialHold: input.credentialHold } : {}),
+      ...(input.raftCredentialHold ? { raftCredentialHold: input.raftCredentialHold } : {}),
       ...(input.deliveryHold ? { deliveryHold: input.deliveryHold } : {}),
       ...(input.waitNotice ? { waitNotice: input.waitNotice } : {}),
       ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),

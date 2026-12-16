@@ -101,6 +101,15 @@ interface AgentRecord {
 export interface WorkerEventLogDeps {
   /** The agents dir (the record is `.agent-state/<agent>/worker-events.json`). */
   dataDir: string;
+  /**
+   * #200: whether an agent's record is this daemon's to load at its start
+   * (its agent belongs to this daemon's server; WorkerHostDeps.ownsAgentState).
+   * The agents dir is shared by every server's runner on a Computer: another
+   * server's record is not read, sent, handed back or written here. One
+   * skipped is read when this daemon first uses that agent. Absent: every
+   * agent's.
+   */
+  owns?(agentId: string): boolean;
   now?(): number;
   recordEvent?(name: string, attrs: Record<string, unknown>, status?: "ok" | "error" | "cancelled"): void;
   maxQueuedPerAgent?: number;
@@ -142,8 +151,15 @@ export class WorkerEventLog {
   private serverLacksEvents = false;
   private stopped = false;
 
+  /** #200: agents with a record on disk not loaded at the start (not known as this daemon's): read on their first use. */
+  private readonly notLoaded = new Set<string>();
+
   constructor(private readonly deps: WorkerEventLogDeps) {
     for (const agentId of listRecords(deps.dataDir)) {
+      if (deps.owns && !deps.owns(agentId)) {
+        this.notLoaded.add(agentId);
+        continue;
+      }
       const record = readRecord(agentStateFile(deps.dataDir, agentId, WORKER_EVENTS_FILE), agentId);
       if (record.events.length > 0 || record.waiting.length > 0 || Object.keys(record.seqs).length > 0) this.agents.set(agentId, record);
     }
@@ -154,8 +170,25 @@ export class WorkerEventLog {
     return (this.deps.now ?? Date.now)();
   }
 
+  /** An agent's record in memory; one skipped at the start is read from disk now (this daemon uses it: it is its own). */
+  private loaded(agentId: string): AgentRecord | undefined {
+    if (this.notLoaded.delete(agentId)) {
+      const record = readRecord(agentStateFile(this.deps.dataDir, agentId, WORKER_EVENTS_FILE), agentId);
+      if (record.events.length > 0 || record.waiting.length > 0 || Object.keys(record.seqs).length > 0) {
+        this.agents.set(agentId, record);
+        this.armWaitTimer();
+      }
+    }
+    return this.agents.get(agentId);
+  }
+
+  /** #200: the agents whose record the start left on disk unread (not known as this daemon's), until their first use. */
+  notLoadedAgents(): string[] {
+    return [...this.notLoaded];
+  }
+
   private record(agentId: string): AgentRecord {
-    let record = this.agents.get(agentId);
+    let record = this.loaded(agentId);
     if (!record) {
       record = { seqs: {}, events: [], waiting: [], dropped: 0 };
       this.agents.set(agentId, record);
@@ -200,12 +233,12 @@ export class WorkerEventLog {
 
   /** The seq the launch's next event gets here; null when this daemon numbers nothing of it (yet, or any more). */
   nextSeqOf(agentId: string, launchId: string): number | null {
-    return this.agents.get(agentId)?.seqs[launchId]?.next ?? null;
+    return this.loaded(agentId)?.seqs[launchId]?.next ?? null;
   }
 
   /** Unacked events of an agent, oldest first (tests, telemetry). */
   queued(agentId: string): StoredWorkerEvent[] {
-    return [...(this.agents.get(agentId)?.events ?? [])];
+    return [...(this.loaded(agentId)?.events ?? [])];
   }
 
   // ── The waiting list ──
@@ -223,7 +256,7 @@ export class WorkerEventLog {
 
   /** The agent's waiting messages, oldest first. */
   waitingOf(agentId: string): WaitingEntry[] {
-    return [...(this.agents.get(agentId)?.waiting ?? [])].sort((a, b) => a.sinceMs - b.sinceMs);
+    return [...(this.loaded(agentId)?.waiting ?? [])].sort((a, b) => a.sinceMs - b.sinceMs);
   }
 
   /** Every agent's waiting messages (the snapshot's `waiting`), oldest first per agent. */
@@ -233,7 +266,7 @@ export class WorkerEventLog {
 
   /** At the wait's mark: `human_waiting` once (also written by the sweep for one nobody handed back). */
   noteWaiting(agentId: string, messageId: string): void {
-    const entry = this.agents.get(agentId)?.waiting.find((each) => each.messageId === messageId);
+    const entry = this.loaded(agentId)?.waiting.find((each) => each.messageId === messageId);
     if (!entry || entry.waitingNoted) return;
     entry.waitingNoted = true;
     this.append({ agentId, launchId: entry.launchId, worker: entry.worker, kind: "human_waiting", data: { messageId, sinceAt: new Date(entry.sinceMs).toISOString() } });
@@ -247,7 +280,7 @@ export class WorkerEventLog {
    * Worker it came from.
    */
   handToParent(agentId: string, messageId: string, reason: "overdue" | "ended", fallback?: { launchId: string; worker: string; sinceMs: number }): void {
-    const entry = this.agents.get(agentId)?.waiting.find((each) => each.messageId === messageId);
+    const entry = this.loaded(agentId)?.waiting.find((each) => each.messageId === messageId);
     if (entry?.holder === "parent") return;
     const from = entry ?? fallback;
     if (!from) return;
@@ -261,17 +294,21 @@ export class WorkerEventLog {
   /**
    * A daemon start: no Worker survived the last run, and what each held went
    * back to its parent (WorkerHost's start hand-back). Every message a Worker
-   * held is the parent's now (`handed_to_parent`, `ended`).
+   * held is the parent's now (`handed_to_parent`, `ended`). `agentIds`: of
+   * these agents only (#200: one whose leftovers this daemon takes later, at
+   * its first launch here); absent: every agent loaded at the start.
    */
-  workersGone(): void {
-    for (const [agentId, record] of this.agents) {
+  workersGone(agentIds?: Iterable<string>): void {
+    for (const agentId of agentIds ? [...agentIds] : [...this.agents.keys()]) {
+      const record = this.loaded(agentId);
+      if (!record) continue;
       for (const entry of record.waiting.filter((each) => each.holder !== "parent")) this.handToParent(agentId, entry.messageId, "ended");
     }
   }
 
   /** Answered (or gone): `human_settled` on its Worker's timeline for each that `matches`, and off the list. */
   settle(agentId: string, matches: (entry: WaitingEntry) => boolean, by: "worker" | "parent" | null, how: WorkerEventData<"human_settled">["how"]): WaitingEntry[] {
-    const record = this.agents.get(agentId);
+    const record = this.loaded(agentId);
     if (!record) return [];
     const settled = record.waiting.filter(matches);
     if (settled.length === 0) return [];
@@ -553,13 +590,13 @@ export class WorkerEventLog {
 
   /** An event this server never reads (an `end_report_taken` to an older one): gone, not traced as dropped. */
   private forget(stored: StoredWorkerEvent): void {
-    const record = this.agents.get(stored.agentId);
+    const record = this.loaded(stored.agentId);
     if (record) record.events = record.events.filter((event) => event !== stored);
     this.touch(stored.agentId);
   }
 
   private dropEvent(stored: StoredWorkerEvent, reason: "malformed" | "unacked", field: string): void {
-    const record = this.agents.get(stored.agentId);
+    const record = this.loaded(stored.agentId);
     if (record) record.events = record.events.filter((event) => event !== stored);
     this.touch(stored.agentId);
     this.deps.recordEvent?.("daemon.worker.event_dropped", {
@@ -587,7 +624,7 @@ export class WorkerEventLog {
     const now = this.now();
     for (const agentId of [...this.dirty]) {
       this.dirty.delete(agentId);
-      const record = this.agents.get(agentId);
+      const record = this.loaded(agentId);
       if (!record) continue;
       if (record.dropped > 0) {
         this.deps.recordEvent?.("daemon.worker.events_dropped", { agentId, dropped_count: record.dropped, reason: "queue_full", queued_count: record.events.length }, "error");

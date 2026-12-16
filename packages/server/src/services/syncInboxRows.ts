@@ -100,7 +100,9 @@
 //   move) reads its conversation's row; a thread / task conversation gone in
 //   the read (a deleted task's, soft-deleted with no task change naming it);
 //   the viewer's followed or mentioning thread / task rows under a channel
-//   they lost (`left`). Past one pull's rows: inboxReset too_many.
+//   they lost (`left`), rejoined (a channel scope added, which also re-reads
+//   the channel's own row) or that changed (a channel list row's upsert:
+//   renamed, unarchived). Past one pull's rows: inboxReset too_many.
 // - Nothing about joint rows (`inboxRows.excludes`, the route): no upsert or
 //   delete names one; the client keeps them from its list reads.
 // - The heartbeat gate (#raft-architecture:#70): every log-arm re-read reads
@@ -536,14 +538,24 @@ type LogTarget = { id: string; seq: number; after: number; kind: "done" | "left"
  * activity, that set no Done marker): a Done at that position, as a Done
  * marker's is (a row above it stays an upsert). A thread
  * Done marker without a position takes it too (more exact than the latest seq).
+ *
+ * v2 also a channel scope added (joined, re-added): its row is read again
+ * (`stale`), and `parents` names the channels whose thread and task rows
+ * v2ExtraTargets re-reads with no change of their own: each scope added and
+ * each channel list row's upsert (renamed: the rows' `parentChannelName`;
+ * unarchived or archived: rows that come back or go), at its first change.
  */
 function logTargets(
   changes: readonly SyncChange[],
   inboxRowEntries: ReadonlyMap<string, SyncInboxRowEntry>,
   taskConversations: ReadonlyMap<string, string>,
   v2: boolean,
-): { targets: LogTarget[]; dropped: boolean } {
+): { targets: LogTarget[]; dropped: boolean; parents: LogTarget[] } {
   const targets = new Map<string, LogTarget>();
+  const parents = new Map<string, LogTarget>();
+  const addParent = (target: LogTarget) => {
+    if (v2 && !parents.has(target.id)) parents.set(target.id, target);
+  };
   let dropped = false;
   const add = (target: LogTarget) => {
     if (!targets.has(target.id) && targets.size >= SYNC_INBOX_ROWS_PER_PULL) {
@@ -564,6 +576,11 @@ function logTargets(
       });
     } else if (change.entity === "scope" && change.op === "removed" && change.scopeKind === "channel") {
       add({ id: change.id.toLowerCase(), seq: change.seq, after: index, kind: "left", position: null });
+    } else if (v2 && change.entity === "scope" && change.op === "added" && change.scopeKind === "channel") {
+      // The viewer's own earlier change of the row in this pull (a Done) says more: keep it.
+      const target: LogTarget = { id: change.id.toLowerCase(), seq: change.seq, after: index, kind: "stale", position: null };
+      if (!targets.has(target.id)) add(target);
+      addParent(target);
     }
   });
   changes.forEach((change, index) => {
@@ -572,6 +589,7 @@ function logTargets(
     if (change.entity === "channel") {
       id = change.id;
       if (change.op === "delete") kind = "left";
+      else addParent({ id: id.toLowerCase(), seq: change.seq, after: index, kind: "stale", position: null });
     } else if (change.entity === "task" && (change.op === "upsert" || (v2 && change.op === "delete"))) {
       // v2 also a task's delete from a channel (moved out of it, or gone from its list):
       // its conversation's row is read again, and a row no longer listed is `not_listed`.
@@ -586,7 +604,7 @@ function logTargets(
     if (before && !(before.kind === "stale" && kind === "left")) return;
     add({ id, seq: change.seq, after: index, kind, position: null });
   });
-  return { targets: [...targets.values()], dropped };
+  return { targets: [...targets.values()], dropped, parents: [...parents.values()] };
 }
 
 /**
@@ -710,13 +728,20 @@ function afterIndexOf(changes: readonly SyncChange[], seq: number): number {
  * - the viewer's thread and task rows under a channel they lost (a `left`
  *   target: left, lost access, archived or deleted): the ones they follow or
  *   are personally mentioned in (an Activity thread / task row is one or the
- *   other), by idx_channels_parent_channel.
+ *   other), by idx_channels_parent_channel;
+ * - under a channel of `parents` (logTargets: rejoined, renamed,
+ *   unarchived), at the parent's change, those of them that can be listed
+ *   (a follow not Done, a mention above its mention Done): they come back, or show
+ *   its new name, with no change of their own. The channels trigger logs a
+ *   channel upsert only for its metadata columns (0738 WHEN list: name,
+ *   description, type, archive, …), never per message.
  * Each is `stale`: the re-read decides (a row: an upsert; none: not_listed).
  * null: more than the room left in this pull. A row no change removes would
  * stay on the client, so the caller resets too_many (the snapshot) instead.
  */
 async function v2ExtraTargets(
   targets: readonly LogTarget[],
+  parents: readonly LogTarget[],
   changes: readonly SyncChange[],
   subConversations: ReadonlyArray<{ seq: number; id: string }>,
   viewer: SyncViewer,
@@ -742,31 +767,65 @@ async function v2ExtraTargets(
       if (gone.has(entry.id)) add({ id: entry.id, seq: entry.seq, after: afterIndexOf(changes, entry.seq), kind: "stale", position: null });
     }
   }
+  // A channel lost and changed in the same pull: the lost one's position (its `left`) wins.
   const lost = targets.filter((target) => target.kind === "left");
-  if (lost.length > 0) {
+  const lostIds = new Set(lost.map((target) => target.id));
+  const changed = parents.filter((parent) => !lostIds.has(parent.id));
+  const under = [...lost, ...changed];
+  if (under.length > 0) {
+    // Under a lost channel every row the viewer may hold goes (a Done-but-followed one too:
+    // its not_listed is harmless). Under a changed or rejoined one only the rows that can be
+    // listed (Tenny, #triage:#859): a follow not Done (a new reply clears done_at), or a
+    // personal mention above the viewer's Done of that thread's mentions or follow. Keeps
+    // a rename's overflow (too_many) to people with that many live rows under the channel.
     const result = await traceQuery("sync.inbox_rows.lost_children", () => getDb().execute(sql`
       SELECT c.id::text AS id, c.parent_channel_id::text AS parent_id
       FROM channels c
-      WHERE c.parent_channel_id = ANY(${uuidArray(lost.map((target) => target.id))})
+      WHERE c.parent_channel_id = ANY(${uuidArray(under.map((target) => target.id))})
         AND c.type IN ('thread', 'task')
         AND NOT (c.id = ANY(${uuidArray([...taken])}))
-        AND (
-          EXISTS (
-            SELECT 1 FROM thread_follows f
-            WHERE f.thread_channel_id = c.id AND f.follower_type = 'user' AND f.follower_id = ${viewer.userId}::uuid
-              AND NOT (f.unfollowed_at IS NOT NULL AND f.done_at IS NOT NULL)
+        AND ((
+          c.parent_channel_id = ANY(${uuidArray([...lostIds])})
+          AND (
+            EXISTS (
+              SELECT 1 FROM thread_follows f
+              WHERE f.thread_channel_id = c.id AND f.follower_type = 'user' AND f.follower_id = ${viewer.userId}::uuid
+                AND NOT (f.unfollowed_at IS NOT NULL AND f.done_at IS NOT NULL)
+            )
+            -- idx_message_mentions_inbox (target_type, target_id, channel_id, ...): one probe per child.
+            OR EXISTS (
+              SELECT 1 FROM message_mentions mm
+              WHERE mm.target_type = 'user' AND mm.target_id = ${viewer.userId}::uuid AND mm.channel_id = c.id
+                AND ${inboxPersonalMentionSql(sql`mm`, viewer.userId)}
+            )
           )
-          -- idx_message_mentions_inbox (target_type, target_id, channel_id, ...): one probe per child.
-          OR EXISTS (
-            SELECT 1 FROM message_mentions mm
-            WHERE mm.target_type = 'user' AND mm.target_id = ${viewer.userId}::uuid AND mm.channel_id = c.id
-              AND ${inboxPersonalMentionSql(sql`mm`, viewer.userId)}
+        ) OR (
+          c.parent_channel_id = ANY(${uuidArray(changed.map((parent) => parent.id))})
+          AND (
+            EXISTS (
+              SELECT 1 FROM thread_follows f
+              WHERE f.thread_channel_id = c.id AND f.follower_type = 'user' AND f.follower_id = ${viewer.userId}::uuid
+                AND f.done_at IS NULL
+            )
+            OR EXISTS (
+              SELECT 1 FROM message_mentions mm
+              WHERE mm.target_type = 'user' AND mm.target_id = ${viewer.userId}::uuid AND mm.channel_id = c.id
+                AND ${inboxPersonalMentionSql(sql`mm`, viewer.userId)}
+                -- The suppression primary key: one probe per mention.
+                AND NOT EXISTS (
+                  SELECT 1 FROM inbox_suppression_states s
+                  WHERE s.receiver_type = 'user' AND s.receiver_id = ${viewer.userId}::uuid
+                    -- As the Activity list's mention arm: only a mention Done suppresses a mention.
+                    AND s.target_kind = 'public_thread_mention' AND s.target_channel_id = c.id
+                    AND s.done_through_seq >= mm.message_seq
+                )
+            )
           )
-        )
+        ))
       ORDER BY c.id
       LIMIT ${Math.max(room, 0) + 1}
     `), (r) => ({ rows_count: r.rows.length }));
-    const byId = new Map(lost.map((target) => [target.id, target]));
+    const byId = new Map(under.map((target) => [target.id, target]));
     for (const row of result.rows as Array<{ id: string; parent_id: string }>) {
       const parent = byId.get(row.parent_id.toLowerCase());
       if (parent) add({ id: row.id.toLowerCase(), seq: parent.seq, after: parent.after, kind: "stale", position: null });
@@ -821,7 +880,7 @@ async function logArmChanges(
   /** inbox_row.v2 only (null: v1): the read's thread and task conversation rows. */
   v2: { subConversations: SyncChangesRead["subConversations"] } | null,
 ): Promise<LogArm> {
-  const { targets, dropped } = logTargets(changes, inboxRowEntries, await taskConversationIds(changes, viewer, traceQuery, v2 !== null), v2 !== null);
+  const { targets, dropped, parents } = logTargets(changes, inboxRowEntries, await taskConversationIds(changes, viewer, traceQuery, v2 !== null), v2 !== null);
   const arm: LogArm = { after: new Map(), donePositions: new Map(), held: new Set(), overflow: false, gate: null };
   if (v2) {
     // v1 sends only the `conversation` changes past the page (the client re-reads them); a v2
@@ -830,7 +889,7 @@ async function logArmChanges(
       arm.overflow = true;
       return arm;
     }
-    const extra = await v2ExtraTargets(targets, changes, v2.subConversations, viewer, traceQuery);
+    const extra = await v2ExtraTargets(targets, parents, changes, v2.subConversations, viewer, traceQuery);
     if (extra === null) {
       arm.overflow = true;
       return arm;

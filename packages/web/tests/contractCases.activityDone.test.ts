@@ -8,7 +8,7 @@
  * - done_request: the store's markDone on a listed row (the current server),
  *   and markDoneOnServer (a row of another server, after a switch). Each must
  *   send exactly the case's Done write, or none.
- * - remote_done: socketBridge applySyncConversation with the case's change,
+ * - remote_done: syncConversationApply applySyncConversation with the case's change,
  *   over the case's rows in the store (inboxStore applyRemoteDone). False:
  *   cannotTell (the lists are read). True: removed (no row left, and the Done
  *   hold armed for each) or keptNewerActivity (the rows as they were).
@@ -41,7 +41,7 @@ Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage()
 const { useInboxStore, getInboxItemKey, hasInboxLocalRowHold } = await import("../src/store/inboxStore");
 const { clearInboxDoneFrontierHolds, inboxDoneFrontierHoldKeepsOut } = await import("../src/store/inboxDoneFrontierHold");
 const { markDoneOnServer } = await import("../src/store/inboxActivityWrites");
-const { applySyncConversation } = await import("../src/store/socketBridge");
+const { applySyncConversation } = await import("../src/store/syncConversationApply");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");

@@ -81,6 +81,11 @@ test("one model-label projection owns pending, live, and terminal fallback copy"
     models: [{ id: "opus", label: "Claude Opus" }],
     source: { kind: "loading", previous: { models: [{ id: "opus", label: "Claude Opus" }] } },
   }), { kind: "resolved", label: "Claude Opus" }, "declared static catalogs never regress to a loading label");
+
+  assert.deepEqual(projectRuntimeModelLabelPresentation("builtin", "openrouter/openrouter/free", {
+    models: [],
+    source: { kind: "loading" },
+  }), { kind: "resolved", label: "Free Models Router" }, "builtin resolves immediately from its bundled catalog while loading");
 });
 
 test("task #735: the runtime_not_found lookup reason survives parsing; absent or unknown drops to unresolved", () => {

@@ -1,0 +1,31 @@
+{
+  "formatVersion": 1,
+  "id": "local_read_hold_does_not_cover_newer_live",
+  "rule": "position",
+  "title": "A local read hold covers the live seqs up to the read, not a live message that arrived after it",
+  "why": "While the client holds a row read locally (the read not yet on the server), it treats the applied seqs the read covers as read on every answer. A live message above the read arrived after it and is unread. Web releases its hold on that message (releaseActivityReadHoldForMessage). The app bounds the hold to the read's seq. An answer at the old position, whether computed before the read (stale 1) or after it (0), shows just the new message (#raft-architecture:#67 class A: Android #13, background_reread 1→0 cause=none).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/activityReadState.ts (releaseActivityReadHoldForMessage, activityReadHoldCovers)",
+      "packages/web/src/store/inboxRowPosition.ts (readThrough, withReadApplied)"
+    ],
+    "app": [
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/SharedActivityStore.kt (mergeServedRowLocked: withHeldReadApplied)",
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/SharedActivityLocalMutationOverlay.kt (heldRead)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "localRead", "seq": "100" },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+    { "act": "answer", "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 0, "position": "100" }, "reread": false },
+    { "afterStep": 2, "row": { "unreadCount": 1, "position": "101" }, "reread": false },
+    { "afterStep": 3, "row": { "unreadCount": 1, "hasMention": false, "position": "101" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": false, "position": "101" }, "reread": false }
+}

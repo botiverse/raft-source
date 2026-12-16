@@ -1,9 +1,8 @@
 import { isSingleScriptHandle } from "./handleScript";
 import { handleConfusableKeys } from "./handleSkeleton";
-import { NAME_REGEX } from "./nameRegex";
+import { NAME_MAX_LENGTH, NAME_MIN_LENGTH, NAME_REGEX } from "./nameRegex";
 
-export const NAME_MIN_LENGTH = 1;
-export const NAME_MAX_LENGTH = 32;
+export { NAME_MIN_LENGTH, NAME_MAX_LENGTH };
 
 /**
  * Who may not take a reserved handle: `everyone` (people and agents) or

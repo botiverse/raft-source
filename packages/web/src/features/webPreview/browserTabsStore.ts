@@ -143,9 +143,11 @@ interface BrowserTabsState {
    * App's tab (shell list only). A one-tab browser (an App's rail-owned one, a web page tab's) that is already there
    * shows its page where it was left; with `options.explicit` (the person asked for this address: a link to it) its
    * tab goes to `url` instead, unless it shows it already (the shell's `explicit` open; on a shell from before
-   * `explicitOpen`, a `navigate` sent from here).
+   * `explicitOpen`, a `navigate` sent from here). `options.byPage`: a tab's page asked for this address (its
+   * window.open, a target=_blank link, a link out of an App's tab: the shell's `open-tab` request), not Raft's own UI:
+   * the tab already on it loads it again as it comes to the front (the shell's `byPage` open, shell list only; #proj-workspace:#518).
    */
-  openUrl: (conversationId: string, url: string, options?: { app?: DesktopWebPreviewAppTab; explicit?: boolean }) => void;
+  openUrl: (conversationId: string, url: string, options?: { app?: DesktopWebPreviewAppTab; explicit?: boolean; byPage?: boolean }) => void;
   /**
    * A new tab on `url`, whatever tabs already show it (a link opened in a new tab or window): after the tab that
    * asked (`afterTabId`), else at the end; behind the tab in front when `background`. False at the cap: nothing opens.
@@ -577,7 +579,8 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
         else askedFront.set(conversationId, frontAt);
         const explicit = options.explicit === true && oneTabOwner(conversationId);
         const shellGoes = explicit && shellList.explicitOpen === true;
-        ask({ type: "open", owner: conversationId, url, ...(options.app ? { app: { origin: options.app.origin } } : null), ...(shellGoes ? { explicit: true as const } : null) });
+        const app = options.app ? { app: { origin: options.app.origin } } : null;
+        ask({ type: "open", owner: conversationId, url, ...app, ...(shellGoes ? { explicit: true as const } : null), ...(options.byPage === true ? { byPage: true as const } : null) });
         // A shell from before `explicitOpen` lands the open where the page was left: its tab is sent to the link here.
         const front = explicit && !shellGoes && browser ? browser.tabs.find((tab) => tab.id === browser.activeId) : undefined;
         if (front && !showsLink(front, url)) get().navigate(conversationId, front.id, url, options.app ? { app: options.app } : undefined);

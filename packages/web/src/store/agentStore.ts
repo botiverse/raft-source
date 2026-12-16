@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import api from "../api/client";
 import { currentTimeMs, isExternalAgentRuntime, normalizeActivity, normalizeActivityDetailKind } from "@botiverse/raft-shared";
-import type { AgentActivity, AgentArchiveWorkspaceChoice, DescriptionLinkWarning, Readiness, AgentActivityDetailKind, AgentHostedRuntimeSummary, AgentBlockedReason, ExternalAgentCardOrigin, ExternalAgentCardOriginView, ExternalAgentDiagnosticsView, AgentRuntimeErrorState, RuntimeErrorCode, AgentRuntimeProviderKind, AgentStatus, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, ReasoningEffort, RuntimeConfig, RuntimeFormDefinitionRef, ServerRole, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
+import type { AgentActivity, AgentArchiveWorkspaceChoice, DescriptionLinkWarning, Readiness, AgentActivityDetailKind, AgentHostedRuntimeSummary, AgentBlockedReason, ExternalAgentCardOrigin, ExternalAgentCardOriginView, ExternalAgentDiagnosticsView, AgentRuntimeErrorState, RuntimeErrorCode, AgentRuntimeProviderKind, AgentStatus, CredentialHoldActivityDiagnostic, RaftCredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, ReasoningEffort, RuntimeConfig, RuntimeFormDefinitionRef, ServerRole, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 import type { RuntimeFormV2SubmitRef } from "@botiverse/raft-runtime-form";
 import { bootListKey, noteFreshLoad, useServerStore } from "./serverStore";
 import { runtimeFormV2SubmitRequestConfig } from "../utils/runtimeFormV2ClientCapabilities";
@@ -241,6 +241,8 @@ type ApiAgent = Agent & Pick<AgentDisplayState, "activityErrorCode"> & DeliveryH
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: served with activityDetailKind "idle" while the held notice shows. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: served with activityDetailKind "idle" while the agent's Raft credential is refused. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
 };
 
 export type { ActivityLogEntry, AgentActivityState, TrajectoryLogEntry } from "./events/agentActivityEvents";
@@ -561,7 +563,7 @@ function nextActivityVersion(state: Pick<AgentState, "agentActivityVersions">, a
 }
 
 export function stripActivityFields(agent: ApiAgent): Agent {
-  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, deliveryHold: _dh, activityErrorCode: _aec, serviceTier: _st, appliedReasoningEffort: _are, runningWorkers: _rw, ...rest } = agent;
+  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, raftCredentialHold: _rch, deliveryHold: _dh, activityErrorCode: _aec, serviceTier: _st, appliedReasoningEffort: _are, runningWorkers: _rw, ...rest } = agent;
   return rest;
 }
 
@@ -1047,7 +1049,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...(opts.actionCardMessageId ? { actionCardMessageId: opts.actionCardMessageId } : {}),
       ...(opts.actionCardConfirmationVersion !== undefined ? { actionCardConfirmationVersion: opts.actionCardConfirmationVersion } : {}),
     }, runtimeFormV2SubmitRequestConfig(opts.formDefinitionRef));
-    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort, ...rest } = data as ApiAgent;
+    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, raftCredentialHold: rawRaftCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort, ...rest } = data as ApiAgent;
     const agent: Agent = rest;
     set((state) => ({
       // Upsert: a failed hosted Cindy converted to a computer Cindy comes back with her existing id.
@@ -1060,7 +1062,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           activity: normalizeActivity(rawActivityKind ?? rawActivity, agent.status),
           activityDetail: rawDetail || "",
           detailKind: normalizeActivityDetailKind(rawDetailKind),
-        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort }),
+        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, raftCredentialHold: rawRaftCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort }),
       },
       agentActivityTraceJoins: clearAgentActivityTraceJoin(state.agentActivityTraceJoins, agent.id),
       agentActivityObservedAt: {
@@ -1295,7 +1297,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   updateActivity: (agentId, activity, options = {}) =>
     set((state) => {
-      const { activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, errorCode, deliveryHold, serviceTier, appliedReasoningEffort, runningWorkers } = options;
+      const { activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, raftCredentialHold, errorCode, deliveryHold, serviceTier, appliedReasoningEffort, runningWorkers } = options;
       const { state: next, transition } = applyAgentActivityEvent(pickAgentActivityDomainState(state), {
         kind: "patch:socket-activity",
         agentId,
@@ -1314,6 +1316,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ...(spawnFailure ? { spawnFailure } : {}),
         ...(toolStuck ? { toolStuck } : {}),
         ...(credentialHold ? { credentialHold } : {}),
+        ...(raftCredentialHold ? { raftCredentialHold } : {}),
         ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}), ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}), ...(runningWorkers ? { runningWorkers } : {}),
         ...(errorCode ? { activityErrorCode: errorCode } : {}),
       });

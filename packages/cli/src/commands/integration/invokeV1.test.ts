@@ -11,17 +11,30 @@ import {
   resolveRegisteredActionBaseUrl,
 } from "./actionV1";
 import { formatIntegrationReceiptV1, IntegrationV1Error, invokeManifestActionV1, preflightManifestActionV1 } from "./invokeV1";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
+import { setCanonicalFetchImplForTests } from "../../proxy";
 import { validateAgentManifestV1, type AgentManifestV1 } from "./manifestV1";
 
-// F1 (#94 system CA): a v1 action called with the global fetch is a direct
-// HTTPS request to the integration, so OS trust must be installed first.
+// F1 (#94 system CA): a v1 action is a direct HTTPS request to the integration
+// on a pinned connection, so OS trust must be installed before it is made.
 const trustCalls: string[] = [];
-vi.mock("../../proxy", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../proxy")>()),
-  ensureSystemCaTrustFor: async (target: string | URL | Request) => {
-    trustCalls.push(`trust:${String(target)}`);
-  },
-}));
+vi.mock("../../proxy", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../proxy")>();
+  return {
+    ...original,
+    ensureSystemCaTrustFor: async (target: string | URL | Request) => {
+      trustCalls.push(`trust:${String(target)}`);
+    },
+    buildPinnedFetchDispatcher: async (target: string, lookup: Parameters<typeof original.buildPinnedFetchDispatcher>[1]) => {
+      trustCalls.push(`trust:${String(target)}`);
+      return original.buildPinnedFetchDispatcher(target, lookup);
+    },
+  };
+});
+
+// Every request to an App's host is checked and pinned: the test hosts resolve to a public address.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 const actorContext: AgentContext = {
   agentId: "agent-123",
@@ -231,18 +244,21 @@ test("v1 mutation receipt is verified only after an independent readback receipt
   }
 });
 
-test("a v1 action sent with the global fetch installs OS trust before connecting", async () => {
+test("a v1 action goes through the App-host route: OS trust installed, then sent pinned, never with the global fetch", async () => {
   const state = profile();
   const contract = manifest("not_supported");
   trustCalls.length = 0;
   const order: string[] = [];
-  vi.stubGlobal("fetch", async (url: string | URL | Request) => {
+  const previous = setCanonicalFetchImplForTests((async (url: string | URL | Request, init?: RequestInit) => {
     order.push(...trustCalls.splice(0), `fetch:${String(url)}`);
+    assert.ok((init as { dispatcher?: unknown } | undefined)?.dispatcher, "a pinned dispatcher");
+    assert.equal(init?.redirect, "manual");
     return new Response(JSON.stringify({ id: "survey-global", status: "draft" }), {
       status: 201,
       headers: { "content-type": "application/json" },
     });
-  });
+  }) as typeof fetch);
+  vi.stubGlobal("fetch", async () => { throw new Error("the global fetch is not used for an App's host"); });
   try {
     await invokeManifestActionV1({
       actorContext: state.context,
@@ -255,10 +271,88 @@ test("a v1 action sent with the global fetch installs OS trust before connecting
     });
   } finally {
     vi.unstubAllGlobals();
+    setCanonicalFetchImplForTests(previous);
   }
   assert.equal(order.length, 2, JSON.stringify(order));
   assert.ok(order[0]!.startsWith("trust:https://"), "trust is installed first, for the action URL");
   assert.equal(order[0]!.slice("trust:".length), order[1]!.slice("fetch:".length));
+});
+
+test("a v1 action whose base the manifest puts on a private or loopback address is refused before anything is recorded or sent", async () => {
+  const state = profile();
+  const calls: unknown[] = [];
+  const previous = setCanonicalFetchImplForTests((async () => {
+    calls.push(1);
+    return new Response("{}", { status: 201, headers: { "content-type": "application/json" } });
+  }) as typeof fetch);
+  setManifestAddressLookupForTests(async () => [{ address: "127.0.0.1", family: 4 }]);
+  try {
+    // The manifest URL is on a public origin; only its origin may be a local demo.
+    for (const base of ["https://10.0.0.5/api", "https://127.0.0.1:8080/api", "https://localhost/api", "https://[::1]/api"]) {
+      const contract = structuredClone(manifest("not_supported"));
+      (contract.execution as { base_url: string }).base_url = base;
+      // v1 only sends to an origin the registered service URLs authorize: here its homepage, set in Raft.
+      // Still not the manifest URL's origin, so no local-demo exception even where the listing allows one.
+      const local = { ...service, homepageUrl: new URL(base).origin, localDemoAllowed: true };
+      const host = new URL(base).hostname;
+      await assert.rejects(invokeManifestActionV1({
+        actorContext: state.context, env: state.env, service: local, manifest: contract,
+        action: contract.actions[0]!, payload: { title: "Private" }, cookies: [{ ...cookies()[0]!, host }],
+      }), (error: unknown) => {
+        assert.ok(error instanceof IntegrationV1Error, base);
+        assert.equal(error.envelope.code, "INTEGRATION_ACTION_HOST_REFUSED");
+        assert.equal(error.envelope.evidence.transport, "not_sent");
+        assert.match(error.envelope.message, /^App host /);
+        // Not the manifest's origin, so no setting could allow it (and loopback never).
+        assert.equal(error.envelope.next_action, "Ask the App's owner to serve it on a public address.");
+        return true;
+      }, base);
+    }
+    assert.equal(calls.length, 0);
+    assert.equal(fs.existsSync(path.join(state.root, ".raft")), false, "no invocation recorded");
+  } finally {
+    setCanonicalFetchImplForTests(previous);
+  }
+});
+
+test("a v1 action on an origin with a private-network grant is sent pinned to an address in its ranges, or refused before anything is recorded or sent", async () => {
+  const state = profile();
+  const contract = manifest("not_supported");
+  const granted = { ...service, privateNetworkAccess: { origin: "https://survey.test", addressRanges: ["100.64.0.0/10"] } };
+  const calls: Array<RequestInit & { dispatcher?: unknown }> = [];
+  const previous = setCanonicalFetchImplForTests((async (_url: string | URL | Request, init?: RequestInit) => {
+    calls.push((init ?? {}) as RequestInit & { dispatcher?: unknown });
+    return new Response(JSON.stringify({ id: "survey-granted", status: "draft" }), { status: 201, headers: { "content-type": "application/json" } });
+  }) as typeof fetch);
+  vi.stubGlobal("fetch", async () => { throw new Error("the global fetch is not used on a granted origin"); });
+  const invoke = () => invokeManifestActionV1({
+    actorContext: state.context, env: state.env, service: granted, manifest: contract,
+    action: contract.actions[0]!, payload: { title: "Granted" }, cookies: cookies(),
+  });
+  try {
+    setManifestAddressLookupForTests(async () => [{ address: "10.0.0.5", family: 4 }]);
+    await assert.rejects(invoke(), (error: unknown) => {
+      assert.ok(error instanceof IntegrationV1Error);
+      assert.equal(error.envelope.code, "INTEGRATION_ACTION_HOST_REFUSED");
+      assert.equal(error.envelope.evidence.transport, "not_sent");
+      assert.match(error.envelope.message, /^App host survey\.test resolves to 10\.0\.0\.5/);
+      assert.match(error.envelope.next_action, /server owner or admin to check the address ranges/);
+      return true;
+    });
+    assert.equal(calls.length, 0);
+    assert.equal(fs.existsSync(path.join(state.root, ".raft")), false, "no invocation recorded");
+
+    setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+    const result = await invoke();
+    assert.equal(result.receipt.transport.status, "response_received");
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]!.dispatcher, "a pinned dispatcher");
+    assert.equal(calls[0]!.redirect, "manual");
+  } finally {
+    setCanonicalFetchImplForTests(previous);
+    setManifestAddressLookupForTests(null);
+    vi.unstubAllGlobals();
+  }
 });
 
 test("receipt target uses the durable canonical server binding", async () => {

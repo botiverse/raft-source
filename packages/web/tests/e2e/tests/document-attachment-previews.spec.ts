@@ -59,7 +59,7 @@ async function createCanvasWebmFixture(page: Page): Promise<Buffer> {
     canvas.height = 54;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("2D canvas unavailable");
-    const stream = canvas.captureStream(10);
+    const stream = canvas.captureStream(30);
     const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
       ? "video/webm;codecs=vp8"
       : "video/webm";
@@ -77,7 +77,7 @@ async function createCanvasWebmFixture(page: Page): Promise<Buffer> {
     const timer = window.setInterval(() => {
       frame += 1;
       paint(frame);
-    }, 100);
+    }, 33);
 
     await new Promise<void>((resolve, reject) => {
       recorder.ondataavailable = (event) => {
@@ -699,13 +699,20 @@ test("typing a video comment takes the time at the first keystroke", async ({ pa
     }
     video.addEventListener("loadedmetadata", () => resolve(), { once: true });
   }));
-  await previewVideo.evaluate((node) => {
+  // Seek to 1.25s (well inside 0:01.2xx even under CI timer jitter) and wait
+  // for the real media seek + presented-frame callback to settle instead of
+  // dispatching synthetic seeked events while Chromium is still seeking.
+  await previewVideo.evaluate((node) => new Promise<void>((resolve) => {
     const video = node as HTMLVideoElement;
     video.pause();
-    video.currentTime = 1.2;
-    video.dispatchEvent(new Event("timeupdate"));
-    video.dispatchEvent(new Event("seeked"));
-  });
+    video.addEventListener("seeked", () => {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+    }, { once: true });
+    video.currentTime = 1.25;
+  }));
+  await expect(
+    page.locator('[data-message-affordance="video-time"] [data-slot="timecode-current"]').first(),
+  ).toContainText("0:01.2");
 
   await page.locator('[data-message-affordance="attachment-preview-mode"]').click();
   const pendingAnchor = page.locator('[data-message-affordance="attachment-comment-pending-anchor"]');

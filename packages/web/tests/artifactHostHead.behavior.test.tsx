@@ -1,11 +1,11 @@
 import "./helpers/domSetup";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { artifactLinkId, asArtifactId } from "@botiverse/raft-shared";
 import type { ArtifactSettled, ArtifactViewerData, ArtifactWebBacklinks } from "@botiverse/raft-shared";
 
-import { __embedTestInternals, __setEmbedModeForTests } from "../src/embed";
+import { __embedTestInternals, __setEmbedModeForTests, HOST_STATE_EVENT } from "../src/embed";
 import { ArtifactPageLoadingLayout } from "../src/apps/artifacts/ArtifactLinkLoading";
 import ArtifactPermalink from "../src/apps/artifacts/ArtifactPermalink";
 import ArtifactStandalonePage from "../src/apps/artifacts/ArtifactStandalonePage";
@@ -440,4 +440,178 @@ it("Desktop Artifact mini-window ⋯ menu omits Open in system browser without l
   const menu = copyItem.closest('[role="menu"]');
   expect(menu).not.toBeNull();
   expect(menu?.firstElementChild?.getAttribute("role")).not.toBe("separator");
+});
+
+it("hostMenu with row-expand renders Expand/Restore after ⋯ on ArtifactStandalonePage and syncs via hostExpanded + raft:host-state (#proj-mobile:#636)", async () => {
+  installHostMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,row-expand&hostHead=56&hostExpanded=off");
+  const loadedView = renderStandalone(viewerData);
+  const actions = await loadedView.findByTestId("artifact-page-actions");
+  const menuTrigger = loadedView.getByTestId("artifact-page-menu-trigger");
+  const expandButton = loadedView.getByTestId("artifact-page-host-expand");
+
+  // Window control sits inside PanelActions after ⋯, never inside ⋯.
+  expect(actions.contains(expandButton)).toBe(true);
+  expect(menuTrigger.compareDocumentPosition(expandButton) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  expect(expandButton.getAttribute("aria-pressed")).toBe("false");
+  expect(expandButton.getAttribute("aria-label")).toBe("Expand");
+  expect(expandButton.hasAttribute("data-row-expand")).toBe(true);
+
+  // Clicking asks the App via #host=row-expand and waits for host state rather than flipping optimistically.
+  const hashChanges: string[] = [];
+  const onHash = () => hashChanges.push(window.location.hash);
+  window.addEventListener("hashchange", onHash);
+  try {
+    fireEvent.click(expandButton);
+    expect(window.location.hash).toBe("#host=row-expand");
+    expect(expandButton.getAttribute("aria-pressed")).toBe("false");
+
+    // App updates hostExpanded=on in place and fires raft:host-state.
+    const expandedUrl = new URL(window.location.href);
+    expandedUrl.searchParams.set("hostExpanded", "on");
+    expandedUrl.hash = "";
+    window.history.replaceState(window.history.state, "", expandedUrl);
+    act(() => {
+      window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+    });
+    await waitFor(() => {
+      expect(expandButton.getAttribute("aria-pressed")).toBe("true");
+    });
+    expect(expandButton.getAttribute("aria-label")).toBe("Restore");
+
+    // Clicking Restore fires #host=row-expand again, and repeated tap even with same hash still dispatches hashchange.
+    fireEvent.click(expandButton);
+    expect(window.location.hash).toBe("#host=row-expand");
+    await waitFor(() => {
+      expect(hashChanges.length).toBeGreaterThan(0);
+    });
+    const countBeforeRepeat = hashChanges.length;
+    fireEvent.click(expandButton);
+    await waitFor(() => {
+      expect(hashChanges.length).toBeGreaterThan(countBeforeRepeat);
+    });
+    expect(window.location.hash).toBe("#host=row-expand");
+
+    // App restores to hostExpanded=off (e.g. Back key) and fires raft:host-state.
+    const restoredUrl = new URL(window.location.href);
+    restoredUrl.searchParams.set("hostExpanded", "off");
+    restoredUrl.hash = "";
+    window.history.replaceState(window.history.state, "", restoredUrl);
+    act(() => {
+      window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+    });
+    await waitFor(() => {
+      expect(expandButton.getAttribute("aria-pressed")).toBe("false");
+    });
+    expect(expandButton.getAttribute("aria-label")).toBe("Expand");
+
+    // App removes hostExpanded (e.g. sidebar collapsed so only the Artifact column remains): button hides live.
+    const soloUrl = new URL(window.location.href);
+    soloUrl.searchParams.delete("hostExpanded");
+    window.history.replaceState(window.history.state, "", soloUrl);
+    act(() => {
+      window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+    });
+    await waitFor(() => {
+      expect(loadedView.queryByTestId("artifact-page-host-expand")).toBeNull();
+    });
+
+    // Sibling column reappears: App adds hostExpanded=off + raft:host-state and button returns live.
+    const splitAgainUrl = new URL(window.location.href);
+    splitAgainUrl.searchParams.set("hostExpanded", "off");
+    window.history.replaceState(window.history.state, "", splitAgainUrl);
+    act(() => {
+      window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+    });
+    const reappeared = await loadedView.findByTestId("artifact-page-host-expand");
+    expect(reappeared.getAttribute("aria-pressed")).toBe("false");
+    expect(reappeared.getAttribute("aria-label")).toBe("Expand");
+  } finally {
+    window.removeEventListener("hashchange", onHash);
+  }
+
+  // Opening ⋯ never shows row-expand inside the overflow menu.
+  fireEvent.click(menuTrigger);
+  expect(await loadedView.findByTestId("artifact-page-menu-host-desktop-mode")).not.toBeNull();
+  expect(loadedView.queryByText("Expand")).toBeNull();
+});
+
+it("hostMenu with row-expand omits the Expand button while hostExpanded is absent, then mounts it when hostExpanded arrives (#proj-mobile:#636)", async () => {
+  installHostMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,row-expand&hostHead=56");
+  const loadedView = renderStandalone(viewerData);
+  await loadedView.findByTestId("artifact-page-menu-trigger");
+  expect(loadedView.queryByTestId("artifact-page-host-expand")).toBeNull();
+
+  const splitUrl = new URL(window.location.href);
+  splitUrl.searchParams.set("hostExpanded", "off");
+  window.history.replaceState(window.history.state, "", splitUrl);
+  act(() => {
+    window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+  });
+  const expandButton = await loadedView.findByTestId("artifact-page-host-expand");
+  expect(expandButton.getAttribute("aria-pressed")).toBe("false");
+  expect(expandButton.getAttribute("aria-label")).toBe("Expand");
+});
+
+it("hostMenu without row-expand omits the Expand/Restore button on ArtifactStandalonePage (#proj-mobile:#636)", async () => {
+  installHostMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,float-window&hostHead=56");
+  const loadedView = renderStandalone(viewerData);
+  await loadedView.findByTestId("artifact-page-menu-trigger");
+  expect(loadedView.queryByTestId("artifact-page-host-expand")).toBeNull();
+});
+
+it("hostMenu with row-expand renders Expand/Restore after ⋯ inside PanelActions on PublicArtifactPage while leaving hostToolbar unset (#proj-mobile:#636)", async () => {
+  installHostMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,row-expand&hostHead=56&hostExpanded=off");
+  const view = render(
+    <TestIntlProvider>
+      <MemoryRouter>
+        <PublicArtifactPage
+          id={artifactLinkId(viewerData.card.id)}
+          version={undefined}
+          reader={{ kind: "signedIn", onBack: vi.fn(), back: null }}
+          onUnavailable={vi.fn()}
+          known={{
+            id: viewerData.card.id,
+            title: viewerData.card.title,
+            kind: viewerData.card.kind,
+            version: { number: viewerData.card.version, updatedAt: viewerData.card.updatedAt },
+            attribution: { kind: "raft" },
+          }}
+        />
+      </MemoryRouter>
+    </TestIntlProvider>,
+  );
+  const menuTrigger = await view.findByTestId("public-artifact-ai-menu-trigger");
+  const expandButton = view.getByTestId("artifact-page-host-expand");
+  const actionsGroup = menuTrigger.closest("[data-slot='panel-actions']");
+  expect(actionsGroup).not.toBeNull();
+  expect(actionsGroup?.contains(expandButton)).toBe(true);
+  expect(menuTrigger.compareDocumentPosition(expandButton) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  expect(expandButton.getAttribute("aria-pressed")).toBe("false");
+  expect(expandButton.getAttribute("aria-label")).toBe("Expand");
+  expect(new URL(window.location.href).searchParams.get("hostToolbar")).toBeNull();
+
+  fireEvent.click(expandButton);
+  expect(window.location.hash).toBe("#host=row-expand");
+
+  const expandedUrl = new URL(window.location.href);
+  expandedUrl.searchParams.set("hostExpanded", "on");
+  expandedUrl.hash = "";
+  window.history.replaceState(window.history.state, "", expandedUrl);
+  act(() => {
+    window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+  });
+  await waitFor(() => {
+    expect(expandButton.getAttribute("aria-pressed")).toBe("true");
+  });
+  expect(expandButton.getAttribute("aria-label")).toBe("Restore");
+
+  const soloUrl = new URL(window.location.href);
+  soloUrl.searchParams.delete("hostExpanded");
+  window.history.replaceState(window.history.state, "", soloUrl);
+  act(() => {
+    window.dispatchEvent(new window.Event(HOST_STATE_EVENT));
+  });
+  await waitFor(() => {
+    expect(view.queryByTestId("artifact-page-host-expand")).toBeNull();
+  });
 });

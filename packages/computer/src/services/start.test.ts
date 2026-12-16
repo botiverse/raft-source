@@ -940,6 +940,154 @@ test("start service: unscoped start skips a server whose marker says it was dele
   });
 });
 
+test("start service: a server deleted while its runner was connected is dropped mid-wait, not waited out (#77)", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await writeAttach(home, SERVER_B);
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+    await writeReadyRunner(home, SERVER_B);
+
+    // SERVER_A's runner reconnects during the wait, is told server_not_found,
+    // stops and writes its marker: the start had found none up front.
+    let sleeps = 0;
+    const events: Array<{ kind: string; serverIds?: string[]; deletedServerLabels?: Record<string, string> }> = [];
+    const readiness: unknown[] = [];
+    const result = await start(
+      { slockHome: home },
+      {
+        ensureTimeoutMs: 60_000,
+        ensurePollIntervalMs: 1,
+        sleep: async () => {
+          sleeps += 1;
+          if (sleeps === 3) await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+          assert.ok(sleeps < 50, "the wait must end once the marker is written");
+        },
+        onEvent: (event) => events.push(event as (typeof events)[number]),
+        onReadiness: (report) => readiness.push(report),
+      },
+    );
+
+    assert.equal(result.status, "already_running");
+    assert.deepEqual(result.managedTargets, [SERVER_B]);
+    assert.deepEqual([...result.ready.keys()], [SERVER_B]);
+    const skipped = events.find((event) => event.kind === "start.skipped_unlinked");
+    assert.deepEqual(skipped?.serverIds, [SERVER_A]);
+    assert.deepEqual(skipped?.deletedServerLabels, { [SERVER_A]: "/alpha" });
+    assert.equal(events.some((event) => event.kind === "start.ready"), true);
+    assert.deepEqual(readiness, [{ targets: 1, ready: 1, notReady: {}, partial: false, unlinked: 1, waitedMs: (readiness[0] as { waitedMs: number }).waitedMs }]);
+  });
+});
+
+test("start service: when every target is rejected mid-wait the unscoped start refuses as unlinked", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+
+    let sleeps = 0;
+    await assert.rejects(
+      () => start(
+        { slockHome: home },
+        {
+          ensureTimeoutMs: 60_000,
+          ensurePollIntervalMs: 1,
+          sleep: async () => {
+            sleeps += 1;
+            if (sleeps === 2) await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+            assert.ok(sleeps < 50, "the wait must end once the marker is written");
+          },
+        },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "COMPUTER_MACHINE_UNLINKED");
+        assert.match(err.message, /server_not_found/);
+        return true;
+      },
+    );
+  });
+});
+
+test("start service: a scoped start does not drop its server mid-wait", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+
+    let sleeps = 0;
+    await assert.rejects(
+      () => start(
+        { serverId: SERVER_A, serverLabel: "/alpha", slockHome: home },
+        {
+          ensureTimeoutMs: 300,
+          ensurePollIntervalMs: 1,
+          sleep: async () => {
+            sleeps += 1;
+            if (sleeps === 2) await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+            await new Promise((resolve) => setTimeout(resolve, 1));
+          },
+        },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "START_DAEMON_TIMEOUT");
+        return true;
+      },
+    );
+    // The wait read the marker's state at least once after it was written, and still waited.
+    assert.ok(sleeps >= 3, `expected reads after the marker, got ${sleeps} sleeps`);
+  });
+});
+
+test("start service: the spawned path an upgrade takes drops a server rejected mid-wait (#77)", async () => {
+  await withHome(async (home) => {
+    const SERVER_C = "33333333-3333-4333-8333-333333333333";
+    await writeAttach(home, SERVER_A);
+    await writeAttach(home, SERVER_B);
+    await writeAttach(home, SERVER_C);
+    // SERVER_C was skipped before this start; SERVER_A is rejected during it.
+    await markTerminalUnlinked(home, SERVER_C, `cm-${SERVER_C}`, 401);
+
+    let sleeps = 0;
+    const events: Array<{ kind: string; serverIds?: string[] }> = [];
+    const readiness: Array<{ targets: number; ready: number; unlinked: number }> = [];
+    const result = await start(
+      { slockHome: home },
+      {
+        acceptPartialReady: true,
+        ensureTimeoutMs: 60_000,
+        ensurePollIntervalMs: 1,
+        spawnDetachedService: async () => {
+          await writeReadyRunner(home, SERVER_B);
+          return process.pid;
+        },
+        sleep: async () => {
+          sleeps += 1;
+          if (sleeps === 3) await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+          assert.ok(sleeps < 50, "the wait must end once the marker is written");
+        },
+        onEvent: (event) => events.push(event as (typeof events)[number]),
+        onReadiness: (report) => readiness.push(report),
+      },
+    );
+
+    assert.equal(result.status, "spawned");
+    assert.deepEqual(result.managedTargets, [SERVER_B]);
+    assert.deepEqual(
+      events.filter((event) => event.kind === "start.skipped_unlinked").map((event) => event.serverIds),
+      [[SERVER_C], [SERVER_A]],
+    );
+    assert.equal(readiness.length, 1);
+    assert.equal(readiness[0]!.targets, 1);
+    assert.equal(readiness[0]!.ready, 1);
+    assert.equal(readiness[0]!.unlinked, 2);
+  });
+});
+
 test("start service: scoped start of a deleted server refuses with deleted + detach, not setup", async () => {
   await withHome(async (home) => {
     await writeAttach(home, SERVER_A);

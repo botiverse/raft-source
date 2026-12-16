@@ -1,8 +1,11 @@
 import {
+  builtInPresetGap,
   isBuiltInRuntimeConfigMissingProvider,
   isBuiltInRuntimeCustomModelPresetProviderId,
+  LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES,
   PI_BUILTIN_PROVIDER_MODELS,
   type AgentCreateFormOptionSource,
+  type BuiltInPresetGap,
   type RuntimeConfig,
   type RuntimeModelConfig,
   type RuntimeModelSourceOutcome,
@@ -186,19 +189,187 @@ const CATALOG_REQUIRED_FOR_CUSTOM_LIMITS_MODEL_IDS: ReadonlySet<string> = new Se
 ]);
 
 /**
+ * Computers <= 1.67.0 capped proactive `machine:runtime_models:catalog` frames
+ * at LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES (300) entries in
+ * `PI_BUILTIN_PROVIDER_MODELS` provider-block order (`Object.values(...).flat()`).
+ * When a reported catalog hits exactly that legacy cap, only providers that
+ * finished before the 300th entry's provider are guaranteed complete; the
+ * provider cut off at entry 300 (e.g. `openrouter`) and every provider absent
+ * from those first 300 entries (e.g. `openai`, `anthropic`, `google`) cannot
+ * be treated as unsupported.
+ *
+ * Removal plan (2026-12-15, #proj-runtime:#165): delete this heuristic and the
+ * `<= 1.67.0` per-Computer `builtin` catalog path once Computers lacking
+ * `builtin-optimistic-preset-models@1` (`<= 1.67.0`) drop below 1% of connected
+ * machines in connection telemetry (measured from connection data, not a
+ * calendar date).
+ */
+function isProviderPossiblyTruncatedByLegacyDaemonCap(
+  providerId: string,
+  supportedModelIds: ReadonlySet<string>,
+): boolean {
+  if (supportedModelIds.size !== LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES) return false;
+  let sawProvider = false;
+  let lastProviderId = "";
+  for (const modelId of supportedModelIds) {
+    const slash = modelId.indexOf("/");
+    const entryProvider = slash > 0 ? modelId.slice(0, slash) : "";
+    if (entryProvider === providerId) sawProvider = true;
+    lastProviderId = entryProvider;
+  }
+  return !sawProvider || providerId === lastProviderId;
+}
+
+/**
+ * Evaluate Built-in compatibility for a Computer advertising
+ * `DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS` using only
+ * `(capability, computerVersion, static shared tables)` (#proj-runtime:#165).
+ */
+export function builtInPresetGapForConfig(
+  config: RuntimeConfig,
+  input: { hasOptimisticCapability: boolean; computerVersion: string | null | undefined },
+): BuiltInPresetGap | null {
+  if (!input.hasOptimisticCapability) return null;
+  const selection = builtInCatalogSelection(config);
+  if (!selection) return null;
+  const modelId = selection.model.kind === "preset"
+    ? selection.model.id
+    : `${selection.providerId}/${selection.model.name}`;
+  return builtInPresetGap({
+    hasOptimisticCapability: true,
+    computerVersion: input.computerVersion,
+    providerId: selection.providerId,
+    modelId,
+  });
+}
+
+/**
+ * Create/edit/migration validation for a Computer advertising
+ * `DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS` (#proj-runtime:#165).
+ * Throws `BuiltInModelCatalogError` (`builtin_model_unsupported_by_target`)
+ * only when the static `builtInPresetGap` table requires a newer Computer.
+ */
+export function assertBuiltInPresetSupportedForOptimisticMachine(
+  config: RuntimeConfig,
+  target: BuiltInModelCatalogTarget,
+): void {
+  const gap = builtInPresetGapForConfig(config, {
+    hasOptimisticCapability: true,
+    computerVersion: target.computerVersion,
+  });
+  if (!gap) return;
+  throw new BuiltInModelCatalogError(
+    "builtin_model_unsupported_by_target",
+    `The selected model (${gap.modelId}) requires Raft Computer v${gap.minVersion} or newer. Upgrade the Computer or explicitly choose a supported model.`,
+    {
+      requestedModel: gap.modelId,
+      daemonVersion: target.daemonVersion,
+      computerVersion: target.computerVersion,
+      recovery: "upgrade_or_reselect",
+    },
+  );
+}
+
+/**
+ * Form option filtering for a Computer advertising
+ * `DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS` (#proj-runtime:#165).
+ * Uses `builtInPresetGap` directly — no WS probe and no Redis catalog slice.
+ */
+export function filterBuiltInPiFormOptionSourceForOptimisticMachine(
+  source: AgentCreateFormOptionSource,
+  computerVersion: string | null | undefined,
+): AgentCreateFormOptionSource {
+  if (source.kind === "select" && source.pointer === "/providerId") {
+    const options = source.options.filter(
+      (option) =>
+        option.providerKind === "gateway" ||
+        builtInPresetGap({
+          hasOptimisticCapability: true,
+          computerVersion,
+          providerId: option.value,
+          modelId: "",
+        }) === null,
+    );
+    return {
+      ...source,
+      options,
+      defaultValue: options.some((option) => option.value === source.defaultValue)
+        ? source.defaultValue
+        : (options[0]?.value ?? ""),
+    };
+  }
+  if (source.kind !== "dependent_select" || source.pointer !== "/model") {
+    return source;
+  }
+  const optionsByValue = Object.fromEntries(
+    Object.entries(source.optionsByValue).flatMap(([providerId, options]) => {
+      if (
+        builtInPresetGap({
+          hasOptimisticCapability: true,
+          computerVersion,
+          providerId,
+          modelId: "",
+        }) !== null
+      ) {
+        return [];
+      }
+      const filtered = options.filter(
+        (option) =>
+          builtInPresetGap({
+            hasOptimisticCapability: true,
+            computerVersion,
+            providerId,
+            modelId: option.value,
+          }) === null,
+      );
+      return filtered.length > 0 || source.customValueAllowedByValue[providerId] === true
+        ? [[providerId, filtered]]
+        : [];
+    }),
+  );
+  const defaultValueByValue = Object.fromEntries(
+    Object.entries(source.defaultValueByValue).flatMap(([providerId, value]) => {
+      const options = optionsByValue[providerId];
+      if (!options?.length) return [];
+      const defaultAllowed = options.some((option) => option.value === value);
+      return [[providerId, defaultAllowed ? value : options[0]!.value]];
+    }),
+  );
+  const customValueAllowedByValue = Object.fromEntries(
+    Object.keys(source.customValueAllowedByValue)
+      .filter((providerId) => providerId in optionsByValue)
+      .map((providerId) => [providerId, source.customValueAllowedByValue[providerId] === true]),
+  );
+  return {
+    ...source,
+    optionsByValue,
+    defaultValueByValue,
+    customValueAllowedByValue,
+  };
+}
+
+/**
+ * Legacy (`<= 1.67.0`) Built-in catalog compatibility check.
  * Returns the server-listed Built-in catalog model ID that `config` selects
- * when the Computer's non-empty reported `builtin` model catalog does not offer
- * it (meaning an older Computer cannot run this model until upgraded).
- * Returns null when the model is supported, not in the server's Built-in
- * catalog (so upgrading would not add it), or the catalog is empty.
+ * when the Computer's non-empty, non-truncated reported `builtin` model
+ * catalog does not offer it (meaning an older Computer cannot run this model
+ * until upgraded).
+ *
+ * Invariant (#proj-runtime:#165): a truncated catalog (`options?.truncated`) is
+ * display-only and NEVER used to infer that an absent model is unsupported.
  */
 export function builtInCatalogModelNeedingNewerComputer(
   config: RuntimeConfig,
   supportedModelIds: ReadonlySet<string>,
+  options?: { truncated?: boolean },
 ): string | null {
+  if (options?.truncated === true) return null;
   if (supportedModelIds.size === 0) return null;
   const selection = builtInCatalogSelection(config);
   if (!selection) return null;
+  if (isProviderPossiblyTruncatedByLegacyDaemonCap(selection.providerId, supportedModelIds)) {
+    return null;
+  }
   const providerModels = PI_BUILTIN_PROVIDER_MODELS[selection.providerId] ?? [];
   if (selection.model.kind === "preset") {
     const catalogId = selection.model.id;

@@ -49,7 +49,7 @@ import { createAgent } from "../services/agentService";
 import { configureAppWebhook } from "../services/appWebhookConfigService";
 import { createManagedMcpServer } from "../services/managedMcpService";
 import { createOAuthClient, createOAuthClientShareLink, installMarketplaceOAuthClient } from "../services/oauthService";
-import { expectedAppPermissionsBody } from "../test/integration/appPermissions";
+import { currentAppPermissions, expectedAppPermissionsBody } from "../test/integration/appPermissions";
 import { addMember, createServer } from "../services/serverService";
 import { registerMachine } from "../services/machineService";
 import { STEP_UP_ACTIONS, STEP_UP_WINDOW_MS } from "../services/secondFactor/stepUpGate";
@@ -619,7 +619,7 @@ function marketplaceAppOf(seed: Seed, p: Person, purpose: "install" | "invite" |
       await getDb().update(oauthClients).set({ publishStatus: "published", humanMarketplaceVisible: true }).where(eq(oauthClients.id, client.id));
       if (purpose === "grant" || purpose === "bot" || purpose === "range") {
         assert.ok(await installMarketplaceOAuthClient({
-          serverId: p.serverId, clientId: client.id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: null },
+          serverId: p.serverId, clientId: client.id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: (await currentAppPermissions(client.id)).textRevisionId },
           // An installation open to selected agents only, to open to all.
           ...(purpose === "range" ? { agentAccess: "selected" as const } : {}),
         }));
@@ -790,7 +790,7 @@ test("narrowing an installation to selected agents needs no verified sign-in", a
   const p = await person(seed, true);
   const { id } = await marketplaceAppOf(seed, p, "install");
   assert.ok(await installMarketplaceOAuthClient({
-    serverId: p.serverId, clientId: id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: null },
+    serverId: p.serverId, clientId: id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: (await currentAppPermissions(id)).textRevisionId },
   }));
   const install = (await installOf(p, id))!;
   const path = `/api/integrations/installs/${install.id}/agent-access`;

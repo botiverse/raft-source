@@ -105,8 +105,7 @@ export interface RuntimeAuthView {
    */
   claudeLimitResetAccess?: { canUse: boolean; canConsent: boolean };
   /**
-   * Upgrade a runtime's command-line tool from here (behind
-   * runtime_upgrade_button): present only when the server offers it, the
+   * Upgrade a runtime's command-line tool from here: present only when the server offers it, the
    * viewer may act and the Computer runs a runtime's updater. Absent: no button.
    */
   runtimeUpgrade?: true;
@@ -415,12 +414,13 @@ export class RuntimeAuthClient {
   /**
    * Runs the runtime's own updater on the Computer (a person pressed Upgrade)
    * and answers its outcome, checked here. `brokenOutcome: true` tells the
-   * server this page reads `kind: "broken"` (an older tab gets `failed` instead).
+   * server this page reads `kind: "broken"` (an older tab gets `failed` instead);
+   * `failedReason: true`, that it reads `failed`'s `reason` (an older tab gets none).
    * The Computer re-detects its runtimes afterwards and reports the new status on its own.
    */
   async upgradeRuntime(serverId: string, machineId: string, runtime: RuntimeAuthRuntime): Promise<RuntimeUpgradeResult> {
     const url = `/servers/${encodeURIComponent(serverId)}/machines/${encodeURIComponent(machineId)}/runtimes/${runtime}/upgrade`;
-    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, { brokenOutcome: true }, RUNTIME_UPGRADE_RELAY_BUDGET_MS);
+    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, { brokenOutcome: true, failedReason: true }, RUNTIME_UPGRADE_RELAY_BUDGET_MS);
     const parsed = runtimeUpgradeResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
     if (parsed.data.kind === "broken") {

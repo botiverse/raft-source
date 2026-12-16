@@ -46,11 +46,11 @@ import type { SpawnContext } from "../drivers/types";
  */
 export const OAR_CODEX_NATIVE_PERMISSIONS_SUPPORTED = true;
 
-export const CODEX_INHERIT_UNSUPPORTED_TEXT = "\"Use this Computer's Codex config\" isn't available yet, so the agent wasn't started. Choose All Access or Auto.";
-export const CODEX_SANDBOX_UNAVAILABLE_TEXT = "This computer can't run Codex's sandbox. On Linux: 1) install bubblewrap (Ubuntu/Debian: sudo apt install bubblewrap); 2) if it still fails (Ubuntu 24.04 and newer), allow bubblewrap in AppArmor: the profile and command are in the Raft Manual, Computer, \"Codex Auto on Linux\". Or choose All Access for this agent.";
+export const CODEX_INHERIT_UNSUPPORTED_TEXT = "\"Use this Computer's Codex config\" isn't available yet, so the agent wasn't started. Choose Full access or Auto.";
+export const CODEX_SANDBOX_UNAVAILABLE_TEXT = "This computer can't run Codex's sandbox. On Linux: 1) install bubblewrap (Ubuntu/Debian: sudo apt install bubblewrap); 2) if it still fails (Ubuntu 24.04 and newer), allow bubblewrap in AppArmor: the profile and command are in the Raft Manual, Computer, \"Codex Auto on Linux\". Or choose Full access for this agent.";
 /** Auto with a Codex home the sandbox can write: the agent could edit the config the unsandboxed app-server reads (notify, MCP servers, hooks). */
 export function codexHomeWritableText(home: string): string {
-  return `Codex Auto can't start: this agent's Codex home (${shortenPathLeft(home)}) is inside a folder the sandbox can write to, so the agent could change its own Codex config and leave the sandbox. Set CODEX_HOME in its environment variables to a folder outside its workspace and temp folders, or remove it to use ~/.codex, or choose All Access.`;
+  return `Codex Auto can't start: this agent's Codex home (${shortenPathLeft(home)}) is inside a folder the sandbox can write to, so the agent could change its own Codex config and leave the sandbox. Set CODEX_HOME in its environment variables to a folder outside its workspace and temp folders, or remove it to use ~/.codex, or choose Full access.`;
 }
 
 const MAX_SHOWN_PATH = 80;
@@ -64,7 +64,7 @@ export function shortenPathLeft(value: string, max: number = MAX_SHOWN_PATH): st
   return `…${path.sep}${shown}`;
 }
 
-export const CODEX_SANDBOX_WINDOWS_TEXT = "Codex Auto isn't available on Windows yet: this computer can't run Codex's sandbox. Choose All Access or run the agent on a Mac or Linux computer.";
+export const CODEX_SANDBOX_WINDOWS_TEXT = "Codex Auto isn't available on Windows yet: this computer can't run Codex's sandbox. Choose Full access or run the agent on a Mac or Linux computer.";
 
 /** What the sandbox check knows about this computer (injected in tests). */
 export interface CodexSandboxHostFacts {

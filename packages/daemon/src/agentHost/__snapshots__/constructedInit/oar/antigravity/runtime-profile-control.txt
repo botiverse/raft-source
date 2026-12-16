@@ -20,7 +20,7 @@ note: standing prompt only as appendSystemPrompt (the OAR launch carries it nati
 +
 +Daemon updated from 1.0.0 to 1.0.1.
 +
-@@ -234,7 +242,0 @@
+@@ -233,7 +241,0 @@
 -## Working through sub-agents
 -
 -Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

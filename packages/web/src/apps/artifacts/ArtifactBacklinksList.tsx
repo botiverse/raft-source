@@ -155,7 +155,7 @@ function DocumentRow({ card, from, onOpened }: { card: ArtifactCard; from?: () =
       <ListRow variant="entry" cell render={<a href={artifactUrl(card.id, null)} aria-label={card.title} aria-describedby={lineId} />} onClick={open} className={ROW_CLASS} data-testid="artifact-backlinks-document" data-backlink-row="" data-artifact-id={card.id}>
         <span className="grid min-w-0 flex-1 gap-0.5">
           <ArtifactTitleLine kind={card.kind} title={<span className="min-w-0 flex-1 truncate text-callout font-semibold text-foreground">{card.title}</span>} />
-          <span id={lineId} className="min-w-0"><ArtifactMetaLine card={card} location comments={false} version={false} testId="artifact-backlinks-document-meta" /></span>
+          <span id={lineId} className="min-w-0"><ArtifactMetaLine card={card} location comments={false} version={false} interactive={false} testId="artifact-backlinks-document-meta" /></span>
         </span>
       </ListRow>
     </li>

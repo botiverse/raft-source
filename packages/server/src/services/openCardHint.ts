@@ -11,15 +11,23 @@
 // A message that is not delivered to the asking agent never reaches this
 // code with that agent among `recipientAgentIds`, so it uses up nothing.
 //
+// Only for an asking agent whose Computer declared OPEN_CARD_HINT_CAPABILITY
+// on its connection (it prints the line). Any other Computer drops the field
+// unprinted, so its agent's cards are neither named nor marked: the once is
+// kept for a message delivered after the Computer is upgraded.
+//
 // Statements, flag on, per chat message from a person with an agent recipient:
 //   1. one probe of idx_action_cards_open_question_unhinted (open question
 //      cards not hinted yet, by the person asked, then the asking agent), with
 //      the card's message and agent joined by primary key. For almost every
 //      message it returns nothing and that is all.
-//   2. (a candidate, rare) per card, the place rule the withdraw runs
+//   2. (a candidate, rare) per asking agent, what its Computer declared: the
+//      connection this replica holds (no statement), else its probe fact.
+//      `open_card_hint.checked` for each candidate card, with the outcome.
+//   3. (a candidate on a declaring Computer) per card, the place rule the withdraw runs
 //      (questionCardHandledBy.ts): `--handled-by <this message>` is printed
 //      only for a card that accepts it.
-//   3. (a card to name) one UPDATE by primary key.
+//   4. (a card to name) one UPDATE by primary key.
 // Flag off: the flag answer comes from the per-process cache
 // (featureFlagReadCache.ts), so a send adds no query at all.
 
@@ -57,7 +65,27 @@ export async function openCardHintEnabled(serverId: string | null | undefined): 
   }
 }
 
-type Candidate = { id: string; message_id: string; agent_id: string; runtime: string | null };
+/**
+ * One per candidate card, at the capability check and whatever it answered:
+ * the same hashes and runtime as the attached event, and `outcome`
+ * (OPEN_CARD_HINT_CHECK_OUTCOMES). Coverage is counted here: a card on a
+ * declaring Computer can still end without `attached` (the place rule, the
+ * cap on cards named, another send claiming it first). A card that is not
+ * marked is a candidate again on the person's next message, and is recorded again.
+ */
+export const OPEN_CARD_HINT_CHECKED_EVENT = "open_card_hint.checked";
+
+/**
+ * What the check answered for the asking agent: its Computer declared
+ * OPEN_CARD_HINT_CAPABILITY; a Computer some replica knows did not; no
+ * replica holds the Computer's connection now (a reconnect, a deploy), so
+ * what it declares can't be told; the agent is on no Computer; or the read
+ * of what the Computer declared failed. Only `declared` goes on to a hint.
+ */
+export const OPEN_CARD_HINT_CHECK_OUTCOMES = ["declared", "capability_not_declared", "capability_unknown", "no_computer", "capability_unreadable"] as const;
+export type OpenCardHintCheckOutcome = (typeof OPEN_CARD_HINT_CHECK_OUTCOMES)[number];
+
+type Candidate = { id: string; message_id: string; agent_id: string; machine_id: string | null; runtime: string | null };
 
 /**
  * The open question cards, not hinted yet, that one of `recipientAgentIds`
@@ -72,7 +100,7 @@ async function readCandidates(input: {
   threadParentMessageId: string | null;
 }): Promise<Candidate[]> {
   const result = await getDb().execute<Candidate>(sql`
-    SELECT c.id::text AS id, c.message_id::text AS message_id, c.requester_agent_id::text AS agent_id, a.runtime
+    SELECT c.id::text AS id, c.message_id::text AS message_id, c.requester_agent_id::text AS agent_id, a.daemon_id::text AS machine_id, a.runtime
     FROM action_cards c
     JOIN messages m ON m.id = c.message_id
     JOIN agents a ON a.id = c.requester_agent_id
@@ -87,13 +115,46 @@ async function readCandidates(input: {
   return result.rows;
 }
 
+/** What the asking agent's Computer answers to the capability check. Never throws. */
+async function checkComputerPrintsHint(
+  machineId: string | null,
+  computerPrintsHint: (machineId: string) => Promise<boolean | null>,
+): Promise<OpenCardHintCheckOutcome> {
+  if (machineId === null) return "no_computer";
+  try {
+    const declared = await computerPrintsHint(machineId);
+    if (declared === null) return "capability_unknown";
+    return declared === true ? "declared" : "capability_not_declared";
+  } catch {
+    return "capability_unreadable";
+  }
+}
+
+/** What the checked and the attached event say of one card: hashes and the asking agent's runtime, no ids, names or text. */
+function cardEventAttrs(input: { serverId: string; messageId: string; threadParentMessageId: string | null }, card: Candidate) {
+  const cardHash = traceIdentityHash("message_id_hash", card.message_id);
+  const messageHash = traceIdentityHash("message_id_hash", input.messageId);
+  return {
+    ...serverIdHashAttrs(input.serverId),
+    ...agentIdHashAttrs(card.agent_id),
+    ...(cardHash ? { card_message_id_hash: cardHash } : {}),
+    ...(messageHash ? { message_id_hash: messageHash } : {}),
+    runtime: card.runtime ?? "unknown",
+    in_card_thread: input.threadParentMessageId === card.message_id,
+  };
+}
+
 /**
  * A person's chat message was stored with the flag on: which of the agents it
  * is being delivered to get the hint, and with what. `recipientAgentIds` are
  * the deliveries already decided; an agent not among them gets nothing and
  * none of its cards is marked. `senderHandle` is the sender's handle from
  * their own row, or null when they have no live one (the line then names
- * nobody). Never throws: on a failure no one gets a hint.
+ * nobody). `computerPrintsHint` reads whether a Computer declared
+ * OPEN_CARD_HINT_CAPABILITY (null: no replica holds its connection now, so
+ * it can't be told); an agent on no Computer, on one that did not, on one
+ * that can't be told of, or on one whose answer can't be read gets nothing
+ * and none of its cards is marked. Never throws: on a failure no one gets a hint.
  */
 export async function planOpenCardHints(input: {
   serverId: string;
@@ -105,6 +166,7 @@ export async function planOpenCardHints(input: {
   senderUserId: string;
   senderHandle: string | null;
   recipientAgentIds: readonly string[];
+  computerPrintsHint: (machineId: string) => Promise<boolean | null>;
 }): Promise<Map<string, OpenCardHint>> {
   const hints = new Map<string, OpenCardHint>();
   if (input.recipientAgentIds.length === 0) return hints;
@@ -113,7 +175,18 @@ export async function planOpenCardHints(input: {
     if (candidates.length === 0) return hints;
     // Only a card whose withdraw accepts this message as `--handled-by` (the withdraw's own rule of place).
     const byAgent = new Map<string, Candidate[]>();
+    // What each asking agent's Computer declared, read once per agent.
+    const checks = new Map<string, OpenCardHintCheckOutcome>();
     for (const card of candidates) {
+      if (!checks.has(card.agent_id)) checks.set(card.agent_id, await checkComputerPrintsHint(card.machine_id, input.computerPrintsHint));
+      const outcome = checks.get(card.agent_id)!;
+      // Never into the send: a failure to record it changes no one's hint.
+      try {
+        addTraceEvent(OPEN_CARD_HINT_CHECKED_EVENT, { ...cardEventAttrs(input, card), outcome });
+      } catch (err) {
+        console.error("[OpenCardHint] checked event not recorded", serializeErrorForLog(err));
+      }
+      if (outcome !== "declared") continue;
       const place = await questionCardHandledByPlace(card.message_id, card.agent_id);
       if (typeof place === "string" || !isInQuestionCardHandledByPlace(place, { channelId: input.channelId, seq: input.messageSeq })) continue;
       byAgent.set(card.agent_id, [...(byAgent.get(card.agent_id) ?? []), card]);
@@ -135,18 +208,7 @@ export async function planOpenCardHints(input: {
         message: input.messageId.slice(0, 8),
         ...(more > 0 ? { more } : {}),
       });
-      for (const card of shown) {
-        const cardHash = traceIdentityHash("message_id_hash", card.message_id);
-        const messageHash = traceIdentityHash("message_id_hash", input.messageId);
-        addTraceEvent(OPEN_CARD_HINT_ATTACHED_EVENT, {
-          ...serverIdHashAttrs(input.serverId),
-          ...agentIdHashAttrs(agentId),
-          ...(cardHash ? { card_message_id_hash: cardHash } : {}),
-          ...(messageHash ? { message_id_hash: messageHash } : {}),
-          runtime: card.runtime ?? "unknown",
-          in_card_thread: input.threadParentMessageId === card.message_id,
-        });
-      }
+      for (const card of shown) addTraceEvent(OPEN_CARD_HINT_ATTACHED_EVENT, cardEventAttrs(input, card));
     }
   } catch (err) {
     console.error("[OpenCardHint] plan failed; no hint on this message", serializeErrorForLog(err));

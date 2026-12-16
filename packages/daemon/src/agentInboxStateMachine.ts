@@ -192,7 +192,12 @@ export function planAgentInboxSideEffect(input: AgentInboxSideEffectPlanInput): 
         heldMessageCount: 0,
         omittedMessageCount: 0,
       }, trace, {
-        forwardSeenUpToSeq: canAdvanceBoundary ? boundary.seenUpToSeq : undefined,
+        // Pending rows can be older than what the send already attests (a
+        // previewed row stays queued): raise the boundary, never lower it,
+        // or the Server holds the send for rows the model has seen.
+        forwardSeenUpToSeq: canAdvanceBoundary
+          ? Math.max(boundary.seenUpToSeq, input.existingSeenUpToSeq ?? 0)
+          : undefined,
         consumeEffect: {
           type: "consume_visible_messages",
           target: input.target,
@@ -570,7 +575,23 @@ function mergeDuplicateInboxVisibleMessage(
   };
 }
 
+// One pass can leave two entries for one message: an id-only entry and a
+// seq-only entry are both merged into by a later entry carrying both keys,
+// but only the first match takes it. Passes repeat until none merges, so the
+// result is final (a second dedupe changes nothing; Mira's Z3 audit,
+// #raft-airwing-1:#48). Each merging pass shortens the list: at most n passes.
 function dedupeInboxVisibleMessages(
+  messages: AgentInboxStateMachineMessage[],
+): AgentInboxStateMachineMessage[] {
+  let current = messages;
+  for (;;) {
+    const next = dedupeInboxVisibleMessagesOnce(current);
+    if (next.length === current.length) return next;
+    current = next;
+  }
+}
+
+function dedupeInboxVisibleMessagesOnce(
   messages: AgentInboxStateMachineMessage[],
 ): AgentInboxStateMachineMessage[] {
   const deduped: AgentInboxStateMachineMessage[] = [];

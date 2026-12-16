@@ -3,12 +3,13 @@ import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { MapPinOff } from "lucide-react";
 import { Badge, Button } from "@botiverse/raft-ui";
-import { CommentCard, CommentCardMeta, CommentCardTrigger, CommentEntryAuthor, CommentEntryHeader, CommentEntryTime } from "@botiverse/raft-ui/wip";
+import { CommentCard, CommentCardMeta, CommentCardTrigger, CommentEntryHeader, CommentEntryTime } from "@botiverse/raft-ui/wip";
 import type { ArtifactComment, ArtifactCommentId } from "@botiverse/raft-shared";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { isTextEditableElement } from "../../utils/keyboardShortcuts";
-import { AnchorMeta, ArtifactActorAvatar, AtPage, CommentPage } from "./ArtifactActorParts";
+import { AnchorMeta, AtPage, CommentPage } from "./ArtifactActorParts";
+import { ArtifactActorTrigger } from "./ArtifactActorLink";
 import ArtifactCommentBox from "./ArtifactCommentBox";
 import { CommentItem } from "./ArtifactCommentItem";
 import { anchorOf } from "./artifactComments";
@@ -268,8 +269,9 @@ function OneLineEntry({ comment, highlight }: { comment: ArtifactComment; highli
   const line = commentFirstLine(comment) || (images > 0 ? formatMessage({ id: "artifacts.activity.images" }, { count: images }) : "");
   return (
     <CommentEntryHeader data-testid="artifact-comment-line" data-comment-id={comment.id}>
-      <ArtifactActorAvatar actor={comment.author} context="comment-entry" />
-      <CommentEntryAuthor className="shrink-0"><ArtifactSearchMarks text={artifactActorName(comment.author, formatMessage)} terms={highlight} /></CommentEntryAuthor>
+      <ArtifactActorTrigger actor={comment.author} context="comment-entry" className="relative z-raised shrink-0" authorClassName="shrink-0">
+        <ArtifactSearchMarks text={artifactActorName(comment.author, formatMessage)} terms={highlight} />
+      </ArtifactActorTrigger>
       <span className="min-w-0 flex-1 truncate text-callout text-foreground-muted"><ArtifactSearchMarks text={line} terms={highlight} /></span>
       <CommentEntryTime dateTime={comment.createdAt} className="ms-auto ps-1">{formatRelativeTime(comment.createdAt, locale) ?? ""}</CommentEntryTime>
     </CommentEntryHeader>

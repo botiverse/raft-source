@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { asServerId, buildActionCardPresentation, buildActionCardSpec, buildPreparedRequestForms, buildQuestionAskCard, withActionCardForms } from "@botiverse/raft-shared";
+import { asServerId, withPlainCardClose, buildActionCardPresentation, buildActionCardSpec, buildPreparedRequestForms, buildQuestionAskCard, withActionCardForms } from "@botiverse/raft-shared";
 import type { ActionCardMetadata, ActionCardResult, ActionCardSpecNames, PreparedRequestAction, QuestionAskAction, StoredActionCardAction } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { ActionCard } from "../src/components/actions/ActionCard";
@@ -122,6 +122,10 @@ const MCP_CONNECT_CASE = "components.action-card.mcp-connect";
 const MCP_ACCOUNTS_CASE = "components.action-card.mcp-connect-accounts";
 const MCP_ASK_ADMIN_CASE = "components.action-card.mcp-connect-ask-admin";
 const AGENT_CREATE_CASE = "components.action-card.agent-create";
+// An agent's agent:create_external card (schemaVersion 15): the consent lines right above Create agent (one tap) and
+// Edit or sign in myself (the dialog), no seat line; at 640px and in a 390px window.
+const CREATE_EXTERNAL_CASE = "components.action-card.create-external-agent";
+const CREATE_EXTERNAL_PHONE_CASE = "components.action-card.create-external-agent-phone";
 const PLAN_UPGRADE_GENERAL_CASE = "components.action-card.plan-upgrade-general";
 const AGENT_MIGRATE_CASE = "components.action-card.agent-migrate";
 const AGENT_MIGRATE_BATCH_CASE = "components.action-card.agent-migrate-batch";
@@ -167,8 +171,17 @@ const QUESTION_ANSWERED_MANY_ZH_CASE = "components.action-card.question-answered
 const MCP_REQUEST_STATES = ["open", "waiting", "confirm-other", "confirm-signin", "confirm-choose", "granted", "declined", "expired", "not-given"] as const;
 type McpRequestState = (typeof MCP_REQUEST_STATES)[number];
 const MCP_REQUEST_CASES = MCP_REQUEST_STATES.flatMap((state) => [`components.action-card.mcp-request-${state}`, `components.action-card.mcp-request-${state}-zh`] as const);
+// A plain card (agent:create) with the server's Close (withPlainCardClose, as with PLAIN_CARD_CLOSE_BUTTON_ENABLED on):
+// drawn as the header × (#triage:#838), its Undo wait, and the card a person closed (and in a 390px window:
+// "Martin · <time>" stays together on the record line).
+const PLAIN_CLOSE_OPEN_CASE = "components.action-card.plain-close-open";
+const PLAIN_CLOSE_UNDO_CASE = "components.action-card.plain-close-undo";
+const PLAIN_CLOSED_CASE = "components.action-card.plain-closed";
+const PLAIN_CLOSED_PHONE_CASE = "components.action-card.plain-closed-phone";
 export const ACTION_CARD_CASE_IDS = [
+  PLAIN_CLOSE_OPEN_CASE, PLAIN_CLOSE_UNDO_CASE, PLAIN_CLOSED_CASE, PLAIN_CLOSED_PHONE_CASE,
   EXPIRED_CASE, MCP_CONNECT_CASE, MCP_ACCOUNTS_CASE, MCP_ASK_ADMIN_CASE, AGENT_CREATE_CASE, PLAN_UPGRADE_GENERAL_CASE, AGENT_MIGRATE_CASE,
+  CREATE_EXTERNAL_CASE, CREATE_EXTERNAL_PHONE_CASE,
   AGENT_MIGRATE_BATCH_CASE, AGENT_MIGRATE_BATCH_RUNNING_CASE,
   AGENT_MIGRATE_BATCH_DIALOG_CASE, AGENT_MIGRATE_BATCH_DIALOG_RUNNING_CASE, AGENT_MIGRATE_BATCH_DIALOG_PHONE_CASE,
   REQUEST_DECLINED_CASE, REQUEST_REFUSED_CASE, REQUEST_WAITING_CASE,
@@ -183,7 +196,7 @@ export const ACTION_CARD_CASE_IDS = [
   ...MCP_REQUEST_CASES,
 ] as const;
 /** The cases whose × is pressed and whose Undo wait is held for the capture. */
-const HELD_UNDO_CASES: readonly string[] = [QUESTION_UNDO_CASE, QUESTION_UNDO_ZH_CASE];
+const HELD_UNDO_CASES: readonly string[] = [QUESTION_UNDO_CASE, QUESTION_UNDO_ZH_CASE, PLAIN_CLOSE_UNDO_CASE];
 
 const SERVER_ID = asServerId("0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9");
 const CHANNEL_ID = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
@@ -306,6 +319,24 @@ function metadata(action: StoredActionCardAction, state: ActionCardMetadata["sta
     action,
     ...(result ? { result, executedByUserName: "Ava", executedAt: "2026-11-29T09:41:00.000Z" } : {}),
     presentation: { ...buildActionCardPresentation(action), card: buildActionCardSpec(action, { ...(names ? { names } : {}), ...(result ? { result } : {}) }) as never },
+  };
+}
+
+const CREATE_EXTERNAL_ACTION = {
+  type: "agent:create_external", name: "nightly-import", description: "Imports the nightly CRM export into the warehouse.",
+  runBy: "proposer", channels: [CHANNEL_ID], draftHint: "You asked me to take over the nightly import.",
+} as StoredActionCardAction;
+
+/** The card as Scout proposed it: Scout runs the new agent and gets its login. */
+function createExternalMetadata(): ActionCardMetadata {
+  const names = { agents: { [AGENT_ID]: "scout" }, channels: { [CHANNEL_ID]: "launch" } };
+  return {
+    ...metadata(CREATE_EXTERNAL_ACTION, "prepared"),
+    requesterAgentId: AGENT_ID,
+    presentation: {
+      ...buildActionCardPresentation(CREATE_EXTERNAL_ACTION),
+      card: buildActionCardSpec(CREATE_EXTERNAL_ACTION, { names, requesterAgentId: AGENT_ID }) as never,
+    },
   };
 }
 
@@ -493,7 +524,18 @@ const AN_HOUR_AGO = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 const QUESTION_PAST_DEADLINE = { expiresAt: AN_HOUR_AGO, answererCanClose: true } satisfies Partial<ActionCardMetadata>;
 const pastDeadlineAction = (zh: boolean): QuestionAskAction => ({ ...questionAction("viewer", zh), expiresInMinutes: 1440, expiresAt: AN_HOUR_AGO });
 
+/** An agent:create card with the server's Close (withPlainCardClose), served as `served` says. */
+function plainWithClose(served: Partial<ActionCardMetadata> = {}): ActionCardMetadata {
+  const presentation = { ...buildActionCardPresentation(AGENT_CREATE_ACTION), card: withPlainCardClose(buildActionCardSpec(AGENT_CREATE_ACTION)) as never };
+  return { ...metadata(AGENT_CREATE_ACTION, "prepared"), presentation, ...served };
+}
+const MARTIN_ID = "9c3d4e5f-6071-4829-8304-a5b6c7d8e9f0";
+const PLAIN_CLOSED_BY_MARTIN = { state: "expired", closedAt: "2026-12-12T09:44:00.000Z", closedBy: { userId: MARTIN_ID, handle: "martin" } } satisfies Partial<ActionCardMetadata>;
 const METADATA: Record<(typeof ACTION_CARD_CASE_IDS)[number], ActionCardMetadata> = {
+  [PLAIN_CLOSE_OPEN_CASE]: plainWithClose(),
+  [PLAIN_CLOSE_UNDO_CASE]: plainWithClose(),
+  [PLAIN_CLOSED_CASE]: plainWithClose(PLAIN_CLOSED_BY_MARTIN),
+  [PLAIN_CLOSED_PHONE_CASE]: plainWithClose(PLAIN_CLOSED_BY_MARTIN),
   ...Object.fromEntries(MCP_REQUEST_CASES.map((caseId) => [caseId, mcpRequestMetadata(mcpRequestState(caseId)!)])) as Record<(typeof MCP_REQUEST_CASES)[number], ActionCardMetadata>,
   [QUESTION_OPEN_CASE]: questionMetadata("viewer", false, QUESTION_OPEN),
   [QUESTION_OPEN_ZH_CASE]: questionMetadata("viewer", true, QUESTION_OPEN),
@@ -532,6 +574,8 @@ const METADATA: Record<(typeof ACTION_CARD_CASE_IDS)[number], ActionCardMetadata
   [MCP_ACCOUNTS_CASE]: metadata(MCP_CONNECT_ACTION, "prepared", { mcpApp: "Notion", agents: { [AGENT_ID]: "Scout" } }),
   [MCP_ASK_ADMIN_CASE]: metadata(MCP_CONNECT_ACTION, "prepared", { mcpApp: "Notion", agents: { [AGENT_ID]: "Scout" } }),
   [AGENT_CREATE_CASE]: metadata(AGENT_CREATE_ACTION, "prepared"),
+  [CREATE_EXTERNAL_CASE]: createExternalMetadata(),
+  [CREATE_EXTERNAL_PHONE_CASE]: createExternalMetadata(),
   [PLAN_UPGRADE_GENERAL_CASE]: metadata(PLAN_UPGRADE_GENERAL_ACTION, "prepared"),
   [AGENT_MIGRATE_CASE]: metadata(AGENT_MIGRATE_ACTION, "prepared", { agents: { [AGENT_ID]: "Scout" } }),
   [AGENT_MIGRATE_BATCH_CASE]: metadata(AGENT_MIGRATE_BATCH_ACTION, "prepared", BATCH_NAMES),
@@ -595,7 +639,7 @@ function primeStores(metadata: ActionCardMetadata, authorization: McpConnectionA
   useAuthStore.setState({ user: { id: VIEWER_ID, name: "ava", displayName: "Ava" } } as never);
   useServerStore.setState({
     current: { id: SERVER_ID, slug: "acme", name: "Acme", role: "owner", plan },
-    members: [{ userId: HUMAN_ID, name: "wendy", displayName: "Wendy" }, { userId: VIEWER_ID, name: "ava", displayName: "Ava" }],
+    members: [{ userId: MARTIN_ID, name: "martin", displayName: "Martin" }, { userId: HUMAN_ID, name: "wendy", displayName: "Wendy" }, { userId: VIEWER_ID, name: "ava", displayName: "Ava" }],
   } as never);
   useAgentStore.setState({ agents: [{ id: AGENT_ID, name: "scout", displayName: "Scout" }, { id: JUNO_ID, name: "juno", displayName: "Juno" }] } as never);
   // The viewer (an owner) lists the server's computers: a card names a computer only from this list.
@@ -628,7 +672,7 @@ function primeStores(metadata: ActionCardMetadata, authorization: McpConnectionA
       return new Promise(() => {});
     }) as typeof api.post;
   }
-  if (metadata.action.type === "question:ask") {
+  if (metadata.action.type === "question:ask" || metadata.action.type === "agent:create") {
     api.post = (async (url: string) => {
       if (url === `/actions/${MESSAGE_ID}/close`) return new Promise(() => {});
       throw new Error(`visual case: unexpected POST ${url}`);

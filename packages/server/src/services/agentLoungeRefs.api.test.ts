@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { agentLoungeSlug, SYNC_CAPABILITY_INBOX_ROW, type SyncChangesResponse, type SyncInboxRowChange } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agentLounges, agents, channels, featureFlags, messageMentions } from "../db/schema";
+import { agentLounges, agents, channels, messageMentions } from "../db/schema";
 import { withInboxLoungeAgents } from "../routes/channels";
 import { channelDoneBody } from "../routes/channels.api.fixtures";
 import { accessTokenForTest } from "../test/integration/credentials";
@@ -20,7 +20,6 @@ import { resolveLoungeRefs } from "./agentLoungeService";
 import { createAgent } from "./agentService";
 import { addMember } from "./serverService";
 import { addAgent, addHuman, createChannel, findOrCreateUserDM, getOrCreateThread, inboxItemRowId, recordThreadFollow, type InboxGroupCount, type InboxItem } from "./channelService";
-import { SYNC_INBOX_ROWS_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createTasks } from "./taskService";
 import { ensureTaskConversation } from "./taskConversationService";
@@ -258,8 +257,6 @@ test("withInboxLoungeAgents: one query for a page's rows and groups; none withou
 
 test("GET /sync/changes inbox_row upsert: a lounge's rows carry `loungeAgent` as ?ids= answers them, so a live upsert never drops the name", async ({ seed, http }) => {
   const { owner, server, peer, agent, lounge, thread, plain } = await seedLoungeActivity(seed);
-  await getDb().insert(featureFlags).values({ key: SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: true, randomizationUnit: "server", salt: "sync-inbox-rows" })
-    .onConflictDoUpdate({ target: featureFlags.key, set: { enabled: true } });
   const client = http.as(owner, server);
   const sync = async (since?: string) => {
     const query = new URLSearchParams({ capabilities: SYNC_CAPABILITY_INBOX_ROW });

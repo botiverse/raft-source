@@ -450,25 +450,43 @@ export const EXTERNAL_STOP_EXIT_CODE = 79;
  * The bundled `pi` runtime (`@earendil-works/pi-coding-agent`) reads its OWN
  * `package.json` at module-init (config.js → `JSON.parse(readFileSync(...))`)
  * just to learn its version. In a SEA single-binary there is no package.json
- * next to the executable, so that read throws ENOENT and crashes `__run` at
- * startup — the daemon's driver registry eager-loads pi the moment
- * `@botiverse/raft-daemon/core` is imported. pi honors `PI_PACKAGE_DIR` as an
- * override, so for a SEA binary we point it at a tiny generated dir holding a
- * minimal package.json BEFORE importing core. No-op for non-SEA installs
- * (a real package.json sits next to the dist) and when already set.
+ * next to the executable, so that read throws ENOENT (or falls back to 0.0.0)
+ * when `@botiverse/raft-daemon/core` eager-loads pi. pi honors `PI_PACKAGE_DIR`
+ * as an override, so for a SEA binary we point it at a tiny generated dir
+ * holding a minimal package.json ONLY while importing core, then clear
+ * `PI_PACKAGE_DIR` afterward so it never leaks into spawned child processes
+ * (otherwise an external `pi` CLI spawned by OAR reads the Computer's synthetic
+ * `package.json` and reports the Computer version from `pi --version`, falsely
+ * passing external Pi version gates). No-op for non-SEA installs (a real
+ * package.json sits next to the dist) and when already set.
  */
-async function ensureSeaRuntimePackageDir(): Promise<void> {
-  if (!isSeaBinary() || process.env.PI_PACKAGE_DIR) return;
+export async function ensureSeaRuntimePackageDir(opts?: {
+  isSea?: boolean;
+  env?: NodeJS.ProcessEnv;
+  raftHome?: string;
+}): Promise<() => void> {
+  const isSea = opts?.isSea ?? isSeaBinary();
+  const env = opts?.env ?? process.env;
+  const hadKey = Object.prototype.hasOwnProperty.call(env, "PI_PACKAGE_DIR");
+  const prevValue = env.PI_PACKAGE_DIR;
+  if (!isSea || (typeof prevValue === "string" && prevValue.length > 0)) return () => {};
   try {
-    const dir = joinPath(resolveRaftHome(), "runtime-pkg");
+    const dir = joinPath(opts?.raftHome ?? resolveRaftHome(), "runtime-pkg");
     await mkdir(dir, { recursive: true });
     await writeFile(
       joinPath(dir, "package.json"),
       `${JSON.stringify({ name: "raft-computer-sea-runtime", version: COMPUTER_VERSION })}\n`,
     );
-    process.env.PI_PACKAGE_DIR = dir;
+    env.PI_PACKAGE_DIR = dir;
+    return () => {
+      if (env.PI_PACKAGE_DIR === dir) {
+        if (hadKey) env.PI_PACKAGE_DIR = prevValue;
+        else delete env.PI_PACKAGE_DIR;
+      }
+    };
   } catch {
     // best-effort — if this fails, pi surfaces its own ENOENT as before.
+    return () => {};
   }
 }
 
@@ -532,7 +550,8 @@ export function residentDaemonStartupRefusalOrExit(
 const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
   const privacyMode = residentPrivacyModeOrExit();
   // Run before the dynamic core import, which eager-loads pi (see ensureSeaRuntimePackageDir).
-  await ensureSeaRuntimePackageDir();
+  // Clear PI_PACKAGE_DIR immediately afterward so it never leaks to external `pi` or agent processes.
+  const restoreSeaRuntimePackageDir = await ensureSeaRuntimePackageDir();
   let coreMod: {
     DaemonCore: new (o: DaemonCoreOptions) => ResidentCore;
     daemonStartupConfigRefusal: (env?: NodeJS.ProcessEnv) => string | null;
@@ -556,6 +575,8 @@ const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
       process.exit(EX_CONFIG_EXIT_CODE);
     }
     throw err;
+  } finally {
+    restoreSeaRuntimePackageDir();
   }
   residentDaemonStartupRefusalOrExit(coreMod.daemonStartupConfigRefusal(process.env), creds.serverId);
   // Tell the runner it is launched by a managed Computer so it reports the

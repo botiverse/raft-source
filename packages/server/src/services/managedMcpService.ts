@@ -477,6 +477,26 @@ async function loadDefaultConnection(serverId: string, mcpServerId: string, db: 
   return row ?? null;
 }
 
+/**
+ * The API key the App's own check sends: the default's, else (no default) the oldest ready shared
+ * one still valid for this address, so an App whose keys are only pinned to Agents can be checked.
+ */
+async function loadCatalogHeaderConnection(server: ServerRow, defaultConnection: CredentialRow | null): Promise<CredentialRow | null> {
+  if (defaultConnection || server.authMode !== "headers") return defaultConnection;
+  const shared = await getDb()
+    .select()
+    .from(managedMcpCredentials)
+    .where(and(
+      eq(managedMcpCredentials.serverId, server.serverId),
+      eq(managedMcpCredentials.mcpServerId, server.id),
+      eq(managedMcpCredentials.ownerKind, "shared"),
+      eq(managedMcpCredentials.authKind, "headers"),
+      eq(managedMcpCredentials.authStatus, "ready"),
+    ))
+    .orderBy(asc(managedMcpCredentials.createdAt), asc(managedMcpCredentials.id));
+  return shared.find((row) => connectionAudienceMatches(row, server)) ?? null;
+}
+
 function prepareHeaders(headers: Record<string, string>): Pick<CredentialRow, "encryptedHeaders" | "headerNames"> {
   const normalized = normalizeManagedMcpHeaders(headers);
   const headerNames = Object.keys(normalized).sort((left, right) => left.localeCompare(right));
@@ -1254,7 +1274,7 @@ async function refreshManagedMcpCatalogWithLoader(
       throw new ManagedMcpServiceError("The MCP server address changed; enter the API key again", "managed_mcp_login_required");
     }
     let serverInfo: McpStoredServerInfo | undefined;
-    const toolCatalog = await loader(server, credential, (info) => { serverInfo = info; });
+    const toolCatalog = await loader(server, await loadCatalogHeaderConnection(server, credential), (info) => { serverInfo = info; });
     const [updated] = await getDb().update(managedMcpServers).set({
       toolCatalog,
       ...(serverInfo ? { serverInfo } : {}),

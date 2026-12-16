@@ -5,13 +5,14 @@ import { useIntl } from "react-intl";
 import { EllipsisVertical, Pencil, Trash2 } from "lucide-react";
 import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
-import { CommentEntry, CommentEntryAuthor, CommentEntryBody, CommentEntryHeader, CommentEntryTime } from "@botiverse/raft-ui/wip";
+import { CommentEntry, CommentEntryBody, CommentEntryHeader, CommentEntryTime } from "@botiverse/raft-ui/wip";
 import type { ArtifactComment, ArtifactCommentId } from "@botiverse/raft-shared";
 
 import type { ArtifactCardListWay } from "./artifactCardHold";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
-import { AgentTag, ArtifactActorAvatar } from "./ArtifactActorParts";
+import { AgentTag } from "./ArtifactActorParts";
+import { ArtifactActorTrigger } from "./ArtifactActorLink";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { ArtifactCommentGallery } from "./ArtifactCommentGallery";
 import ArtifactCommentBox from "./ArtifactCommentBox";
@@ -86,8 +87,9 @@ export function CommentItem({
   return (
     <CommentEntry data-testid="artifact-comment" data-comment-id={comment.id} data-author={actorKey(comment.author)}>
       <CommentEntryHeader>
-        <ArtifactActorAvatar actor={comment.author} context="comment-entry" />
-        <CommentEntryAuthor><ArtifactSearchMarks text={authorName} terms={highlight} /></CommentEntryAuthor>
+        <ArtifactActorTrigger actor={comment.author} context="comment-entry">
+          <ArtifactSearchMarks text={authorName} terms={highlight} />
+        </ArtifactActorTrigger>
         {comment.author.type === "agent" ? <AgentTag /> : null}
         <CommentEntryTime dateTime={comment.createdAt}>{formatRelativeTime(comment.createdAt, locale) ?? ""}</CommentEntryTime>
         {comment.editedAt ? (

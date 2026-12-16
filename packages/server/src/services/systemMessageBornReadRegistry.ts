@@ -88,6 +88,12 @@ export const SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION = {
   "agent.migration_canceled_receipt": "notify-exclude",
   "agent.migration_failed_receipt": "notify-exclude",
   "agent.migration_aborted_receipt": "notify-exclude",
+  // #triage:#830: how a migration ended, in its starter's DM with the agent.
+  // Caused by the agent (causalActor): born-read for it (it has its own
+  // receipt above and is not delivered this one); unread for the starter.
+  "agent.migration_completed_starter_notice": "born-read",
+  "agent.migration_failed_starter_notice": "born-read",
+  "agent.migration_canceled_starter_notice": "born-read",
   // An official app's due reminder in the agent's private dm:@reminders; the
   // agent is the only and intended reader, so it stays unread.
   "app.agent_reminder": "notify-exclude",
@@ -101,7 +107,7 @@ export const SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION = {
   // An agent that still uses the old name learns the new one from the
   // refusal (services/channelNameHistory.ts), so the notice need not wake it.
   "channel.rename": "history-only",
-  // Setting, replacing or removing a channel's announcement (channel_announcement_v0): the actor reads it.
+  // Setting, replacing or removing a channel's announcement: the actor reads it.
   "channel.announcement": "history-only",
   "channel.archive": "history-only",
   "channel.joint_disconnect": "history-only",
@@ -221,7 +227,8 @@ export type RequiresCausalActorProducer = {
  *
  * - `task_assigned`         — the personal-attention targets (the assignee;
  *                             on a reassignment also the one it was taken from).
- * - `agent_action_required` — the human in the owner↔agent DM.
+ * - `agent_action_required` — the human in the owner↔agent DM (or, for a
+ *                             migration's starter notice, the starter↔agent DM).
  *
  * A persisted message whose producer is no longer listed (e.g. the retired
  * `agent.tool_stuck` owner notice) classifies as `none`. The task status
@@ -243,6 +250,11 @@ export const SYSTEM_MESSAGE_NOTIFICATION_EVENT = {
   "agent.migration_canceled_receipt": "none",
   "agent.migration_failed_receipt": "none",
   "agent.migration_aborted_receipt": "none",
+  // The starter (the DM's human) is notified like any notice an agent causes
+  // in its DM (agent_attention); the agent is the causal actor, never notified.
+  "agent.migration_completed_starter_notice": "agent_action_required",
+  "agent.migration_failed_starter_notice": "agent_action_required",
+  "agent.migration_canceled_starter_notice": "agent_action_required",
   // The reminder's agent is the reader; the human creator is notified from the
   // fire path instead (reminderFiredNotification).
   "app.agent_reminder": "none",
@@ -335,6 +347,9 @@ export const SYSTEM_MESSAGE_AUDIENCE = {
   "agent.migration_canceled_receipt": "everyone",
   "agent.migration_failed_receipt": "everyone",
   "agent.migration_aborted_receipt": "everyone",
+  "agent.migration_completed_starter_notice": "everyone",
+  "agent.migration_failed_starter_notice": "everyone",
+  "agent.migration_canceled_starter_notice": "everyone",
   "app.agent_reminder": "everyone",
   "channel.agent_membership": "everyone",
   // The command hint rides on the agent's live delivery only (agentDeliveryNote).
@@ -441,6 +456,9 @@ export const SYSTEM_MESSAGE_PEOPLE_DISPLAY = {
   "agent.migration_canceled_receipt": "default",
   "agent.migration_failed_receipt": "default",
   "agent.migration_aborted_receipt": "default",
+  "agent.migration_completed_starter_notice": "default",
+  "agent.migration_failed_starter_notice": "default",
+  "agent.migration_canceled_starter_notice": "default",
   "app.agent_reminder": "default",
   "channel.agent_membership": "default",
   "channel.agent_admin_role": "default",

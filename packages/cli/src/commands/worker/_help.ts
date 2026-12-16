@@ -21,8 +21,8 @@ Options:
                            Without this flag the brief is read from stdin
   --rule <text>            Which of your dispatch rules you followed (shown by raft worker list)
   --expires-in <duration>  When to take it back if the Worker has not finished, e.g. 90m or 4h. Default 8h, at most 24h
-  --no-output-after <dur>  Tell you once when, while its turn runs, the Worker has not committed, changed a file or posted
-                           for this long, e.g. 30m. Default 20m, at least 5m; off: never. Output is what the daemon saw
+  --no-output-after <dur>  Tell you once when the Worker's running turn makes no output for this long, e.g. 30m.
+                           Default 20m, at least 5m, at most 24h; off: never. Output is what the daemon saw
                            the Worker produce: a commit, a file change, a post, or a task status change. The Worker's own
                            progress line does not count. Nothing is stopped, and you are told again only after it makes
                            output and then goes without output again
@@ -55,7 +55,7 @@ For now, until a fix ships: do not hand over a conversation where someone is wai
 
   raft worker start --target "#eng:#7" --rule "task conversations always go out" <<'RAFTMSG'
   Goal: get the migration window agreed with @bob and post the final plan.
-  Known: the schema change is in PR botiverse/x#12.
+  Known: the schema change is in PR acme/web#128.
   Do not touch: the deploy settings.
   Deliverables path: ~/work/migration (put any file that must be kept here)
   RAFTMSG
@@ -103,9 +103,10 @@ Arguments:
 Options:
   --target <app item>  The same as the argument
 
-After you open a pull request with Stamp, follow its item so its CI, review and merge notices come to you:
-  raft worker follow "app:stamp/github/botiverse/slock#16909"
+If this server has Stamp (the agent you work for can check: raft integration list shows it), follow the item of a pull request you open with it so its CI, review and merge notices come to you:
+  raft worker follow "app:stamp/github/acme/web#128"
 Read them with raft inbox read --target "<app item>". When you end, they go to the agent you work for again.
+If this server has no Stamp, the agent you work for can find it with raft integration marketplace; an owner or admin installs it.
 `;
 
 /** #22: `raft worker delegate` / `undelegate` (drafts for Sage). */

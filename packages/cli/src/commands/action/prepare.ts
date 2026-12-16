@@ -24,13 +24,21 @@
 //     "description": "...",
 //     "requiredComputer": "tygg-ec2",
 //     "suggestedRuntime": "codex",
+//     "suggestedModel": "gpt-5.6-sol",
+//     "suggestedEffort": "high",
 //     "suggestedEnvVars": { "CODEX_HOME": "/Users/alice/.codex" },
 //     "draftHint": "..." }
 // ("suggestedRuntime" only starts the dialog on that runtime, marked as the
 // agent's suggestion; the person picks. The Server refuses an id it does not
-// offer for new agents and lists the ones it does. "suggestedEnvVars" are
-// non-secret variables the dialog shows open as the agent's proposal, for the
-// person to edit or remove; the Server refuses secrets, code-loading, proxy,
+// offer for new agents and lists the ones it does. "suggestedModel" and
+// "suggestedEffort" likewise only start the dialog there, and only where the
+// chosen Computer + runtime offer them; the effort goes with the model, so an
+// unoffered model drops both (the dialog's defaults), and both are dropped once
+// the person changes Computer or runtime; the Server checks only
+// their shape (effort: one of the known ids), not a Computer's model list.
+// Not with "hosting": "antiproton" (a cloud agent's model is "model").
+// "suggestedEnvVars" are non-secret variables the dialog shows open as the
+// agent's proposal, for the person to edit or remove; the Server refuses secrets, code-loading, proxy,
 // endpoint and TLS names, naming each variable; a config directory such as
 // CODEX_HOME is shown unticked with a warning (shared actionCardSuggestedEnvVars.ts).)
 // or
@@ -232,6 +240,9 @@ wrote, with --target "#channel:#N" (the task ref you reply to); the answers
 come back as a reply in that conversation.
 A card is one way to ask; ask where the person is already working on the
 matter. A card never pauses your work.
+If a step is part of what you were asked to do and can be undone, do it and
+say what you did: no card asking "OK to go on?". Ask before a step that
+needs an approval you don't have.
 A question with one option ("Seen it?", "OK to go on?") is refused: say it
 in a message, or before a step that can't be undone give two options (go
 ahead / don't).
@@ -285,12 +296,12 @@ on): one that runs outside Raft's Computers, such as a deploy bot, a monitor
 or a test agent. Fields: "name" (1-60), "description" (up to 500), "runBy"
 ("proposer", the default: you run and control it and get its login;
 "human": a person signs it in where it runs), "channels" (up to 10, by
-#name, joined when the person confirms) and "draftHint". The card says it
-takes a seat. A person with the right to create agents confirms it, and may
+#name, joined when the person confirms) and "draftHint". A person with the
+right to create agents confirms it, and may
 rename it, drop channels or switch "runBy" to "human". With "proposer",
 claim its login once, within 24 hours of the confirm, with
-raft agent login claim --card <the card's id>: it saves the key as a
-profile and never prints it; never post the key. At most 3 of your
+raft agent login claim --card <the card's message id>: it saves the key as
+a profile and never prints it; never post the key. At most 3 of your
 agent:create_external cards may wait for a person at once:
   raft action prepare --target "#deploys" <<'RAFTACTION'
   {"type":"agent:create_external","name":"deploy-bot","description":"Posts deploy results from CI.","runBy":"proposer","channels":["#deploys"],"draftHint":"CI needs its own identity to post deploy results."}

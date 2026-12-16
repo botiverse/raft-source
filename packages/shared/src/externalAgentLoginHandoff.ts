@@ -118,7 +118,8 @@ export interface ClaimExternalAgentLoginResponse {
  *   authority).
  * - `confirmer_signed_out`: the sign-in they confirmed from was ended or
  *   revoked (signed out, or revoked by a password change, a device revoke
- *   or the account's retirement). A sign-in does not age out inside the
+ *   or the account's retirement), or the confirm recorded none (it came
+ *   from a session other than the person's own web sign-in): fails closed. A sign-in does not age out inside the
  *   window: a full web sign-in refreshes for 30 days from its last use, and
  *   only `revoked_at` / `retired_at` count here, so the window stays 24 hours.
  * - `mint_rate_limited` (429, with `retryAfterSeconds`): the person who

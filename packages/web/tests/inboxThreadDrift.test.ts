@@ -227,6 +227,61 @@ test("a lagging neighbour does not make a caught-up row's order drift", async ()
   } finally { restore(); }
 });
 
+// #raft-architecture:#67: the mirror case. A neighbour the answer has at a newer
+// message than this page sorts above the judged row there and keeps its old
+// place here: it was an `order` conflict (0/1), with nothing the patch got wrong.
+test("a neighbour the answer has newer does not make the judged row's order drift", async () => {
+  serve();
+  const y = channel({ channelId: "channel-y", lastMessageId: "y-1", latestActivitySeq: "60", lastMessageAt: "2026-11-09T09:00:00.000Z" });
+  reset([channel(), y]);
+  try {
+    deliver(message({ id: "a-2", channelId: "channel-a", seq: 101, createdAt: "2026-11-09T10:05:00.000Z" }));
+    assert.deepEqual(keys(), ["channel-a", "channel-y"]);
+    // channel-y has a message this page never got: the answer lists it on top.
+    served = [
+      channel({ channelId: "channel-y", lastMessageId: "y-2", latestActivitySeq: "61", lastMessageAt: "2026-11-09T10:06:00.000Z", unreadCount: 1 }),
+      channel({ lastMessageId: "a-2", latestActivitySeq: "101", lastMessageAt: "2026-11-09T10:05:00.000Z", unreadCount: 1 }),
+    ];
+    await reread();
+    assert.equal(traces.length, 1, "channel-y was not patched here, so it is not judged");
+    assert.equal(traces[0].result, "match", traces[0].detail);
+    assert.match(traces[0].detail, /;order=0\/0;ahead=0;behind=1;/);
+  } finally { restore(); }
+});
+
+test("a row at another place with every neighbour at the same message is still an order drift", async () => {
+  serve();
+  const y = channel({ channelId: "channel-y", lastMessageId: "y-1", latestActivitySeq: "60", lastMessageAt: "2026-11-09T09:00:00.000Z" });
+  reset([channel(), y]);
+  try {
+    deliver(message({ id: "a-2", channelId: "channel-a", seq: 101, createdAt: "2026-11-09T10:05:00.000Z" }));
+    assert.deepEqual(keys(), ["channel-a", "channel-y"]);
+    // channel-y at the message listed here, yet the answer has it above channel-a.
+    served = [y, channel({ lastMessageId: "a-2", latestActivitySeq: "101", lastMessageAt: "2026-11-09T10:05:00.000Z", unreadCount: 1 })];
+    await reread();
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].outcome, "conflict");
+    assert.equal(traces[0].result, "order", traces[0].detail);
+    assert.match(traces[0].detail, /;order=0\/1;ahead=0;behind=0;/);
+  } finally { restore(); }
+});
+
+test("the judged row itself newer in the answer is still served_ahead, not left out as behind", async () => {
+  serve();
+  const y = channel({ channelId: "channel-y", lastMessageId: "y-1", latestActivitySeq: "60", lastMessageAt: "2026-11-09T09:00:00.000Z" });
+  reset([channel(), y]);
+  try {
+    deliver(message({ id: "a-2", channelId: "channel-a", seq: 101, createdAt: "2026-11-09T10:05:00.000Z" }));
+    // The answer is one message past the patched row, and counts it.
+    served = [channel({ lastMessageId: "a-3", latestActivitySeq: "102", lastMessageAt: "2026-11-09T10:07:00.000Z", unreadCount: 2 }), y];
+    await reread();
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].outcome, "noop", "the view ahead of the row, not a conflict");
+    assert.equal(traces[0].result, "served_ahead", traces[0].detail);
+    assert.match(traces[0].detail, /;unread=1\/2;mention=0\/0;order=0\/0;ahead=0;behind=0;/);
+  } finally { restore(); }
+});
+
 test("a system line counts on a thread row as the server counts it", () => {
   const cases: Array<[string, Record<string, unknown>, number]> = [
     ["caused by someone else", { systemSubtype: "task.status_changed", causalActorType: "user", causalActorId: "user-2" }, 1],
@@ -274,7 +329,7 @@ test("the check's detail says what the event was and whether a read came since",
     await reread();
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "conflict");
-    assert.match(traces[0].detail, /;ahead=0;field=unread;own=0;sender_type=user;message_type=chat;following=1;age_ms=\d+;read_state=1;loaded=0;counts=1;late=0;via=live;open=0;event=message:new$/);
+    assert.match(traces[0].detail, /;ahead=0;behind=0;field=unread;own=0;sender_type=user;message_type=chat;following=1;age_ms=\d+;read_state=1;loaded=0;counts=1;late=0;via=live;open=0;event=message:new$/);
 
     // On screen when it came (the current channel): open=1, and the socket event it came on.
     useMessageStore.setState({ currentChannelId: "channel-a" });
@@ -606,7 +661,10 @@ test("a mention in a loaded thread takes its mention fields and count from the p
 });
 
 // #triage:#244 under-count: a live message at or below its row's seq (it came
-// after a newer one) used to be dropped whole; it counts once, unread only.
+// after a newer one) used to be dropped whole, then counted once (lateLivePatch).
+// On a joint row (the rows this legacy patch serves) no seq is comparable between
+// live and served messages (#raft-architecture:#67, Tenny 9959d843): an older
+// message by createdAt is not counted; the list re-read decides.
 const t52 = () => message({ id: "t-3", seq: 52, content: "newest", createdAt: "2026-11-09T10:06:00.000Z" });
 const t51 = () => message({ id: "t-2", seq: 51, content: "older", createdAt: "2026-11-09T10:05:00.000Z" });
 const servedThreadAt52 = (unreadCount: number) => thread({ latestActivityMessageId: "t-3", latestActivitySeq: "52", lastActivityAt: "2026-11-09T10:06:00.000Z", unreadCount });
@@ -617,7 +675,7 @@ async function listServed(items: InboxItem[]) {
   traces = [];
 }
 
-test("a late older reply after a newer one counts once; the row's preview, seq and order stay", async () => {
+test("a late older reply after a newer one on a joint row is not counted: the list re-read decides", async () => {
   serve();
   reset([channel({ lastMessageAt: "2026-11-09T11:00:00.000Z" }), thread()]);
   try {
@@ -626,22 +684,21 @@ test("a late older reply after a newer one counts once; the row's preview, seq a
     assert.equal(threadRow().unreadCount, 1);
     const order = keys();
     reply(t51());
-    assert.equal(threadRow().unreadCount, 2, "the late reply counts");
+    assert.equal(threadRow().unreadCount, 1, "older by createdAt: no +1");
     assert.equal(threadRow().latestActivityMessageId, "t-3");
     assert.equal(threadRow().latestActivitySeq, "52");
     assert.equal(threadRow().latestActivityPreview, "newest");
     assert.equal(threadRow().replyCount, 2, "one more reply for the newer one only");
     assert.deepEqual(keys(), order);
-    assert.equal(useInboxStore.getState().totalUnreadCount, 2);
+    assert.equal(useInboxStore.getState().totalUnreadCount, 1);
+    // The answer with the newest reply decides the count.
     served = [servedThreadAt52(2), channel({ lastMessageAt: "2026-11-09T11:00:00.000Z" })];
     await reread();
-    assert.equal(traces.length, 1);
-    assert.equal(traces[0].result, "match", traces[0].detail);
-    assert.match(traces[0].detail, /;loaded=0;counts=1;late=1;via=live;open=0;event=thread:updated$/);
+    assert.equal(threadRow().unreadCount, 2, "the server's count, the older reply in it");
   } finally { restore(); }
 });
 
-test("a duplicate of the late reply does not count again, from either event", async () => {
+test("a duplicate or an older reply on a joint row does not count, from either event", async () => {
   serve();
   reset([thread()]);
   try {
@@ -651,27 +708,25 @@ test("a duplicate of the late reply does not count again, from either event", as
     reply(t51());
     deliver(t51());
     deliver(t52());
-    assert.equal(threadRow().unreadCount, 2);
-    assert.equal(useInboxStore.getState().totalUnreadCount, 2);
+    assert.equal(threadRow().unreadCount, 1);
+    assert.equal(useInboxStore.getState().totalUnreadCount, 1);
   } finally { restore(); }
 });
 
-test("a late message on a channel row counts once and the lagging answer keeps it", async () => {
+test("an older message on a joint channel row is not counted and the lagging answer keeps the row", async () => {
   serve();
   reset([channel()]);
   try {
     await listServed([channel()]);
-    // My own newest message moves the row without counting; the late one from someone else counts.
+    // My own newest message moves the row without counting; the older one from someone else is not placed.
     deliver(message({ id: "a-3", channelId: "channel-a", seq: 102, content: "newest", senderId: ME, createdAt: "2026-11-09T10:06:00.000Z" }));
     deliver(message({ id: "a-2", channelId: "channel-a", seq: 101, content: "older", createdAt: "2026-11-09T10:05:00.000Z" }));
-    deliver(message({ id: "a-2", channelId: "channel-a", seq: 101, content: "older", createdAt: "2026-11-09T10:05:00.000Z" }));
     const row = () => useInboxStore.getState().items[0] as ChannelItem;
-    assert.equal(row().unreadCount, 1);
-    assert.equal(row().firstUnreadMessageId, "a-2");
+    assert.equal(row().unreadCount, 0);
     assert.equal(row().lastMessageId, "a-3");
     assert.equal(row().lastMessagePreview, "newest");
     await listServed([channel()]);
-    assert.equal(row().unreadCount, 1, "an answer behind both keeps the in-place count");
+    assert.equal(row().lastMessageId, "a-3", "an answer behind the live message keeps it");
   } finally { restore(); }
 });
 
@@ -699,7 +754,7 @@ test("a served answer clears the row's counted set; past the cap a re-read is as
     cancelInboxBackgroundRefresh();
     triggers = [];
     for (let i = 0; i < COUNTED_IDS_PER_ROW + 1; i += 1) {
-      deliver(message({ id: `c-${i}`, channelId: "channel-a", seq: 200 + i, createdAt: "2026-11-09T10:10:00.000Z" }));
+      deliver(message({ id: `c-${i}`, channelId: "channel-a", seq: 200 + i, createdAt: new Date(Date.parse("2026-11-09T10:10:00.000Z") + i * 1000).toISOString() }));
     }
     assert.equal(inboxCountedIdsSizeForTests("channel-a"), COUNTED_IDS_PER_ROW, "bounded");
     assert.deepEqual(triggers, ["counted_cap"]);
@@ -711,20 +766,20 @@ test("a served answer clears the row's counted set; past the cap a re-read is as
   }
 });
 
-test("an answer still behind a late message leaves it counted: a repeat does not count again", async () => {
+test("an answer still behind the newer reply keeps the row; an older reply is never counted, by either event", async () => {
   serve();
   reset([thread()]);
   try {
     await listServed([thread()]);
     reply(t52());
     reply(t51());
-    assert.equal(threadRow().unreadCount, 2);
+    assert.equal(threadRow().unreadCount, 1);
     await listServed([thread()]);
-    assert.equal(threadRow().unreadCount, 2, "the lagging answer keeps the in-place count");
+    assert.equal(threadRow().unreadCount, 1, "the lagging answer keeps the in-place count");
     reply(t51());
     deliver(t51());
-    assert.equal(threadRow().unreadCount, 2, "counted once");
-    assert.equal(inboxCountedIdsSizeForTests("thread-t"), 2, "the answer covered neither");
+    assert.equal(threadRow().unreadCount, 1, "not counted");
+    assert.equal(inboxCountedIdsSizeForTests("thread-t"), 1, "only the newer reply was counted");
   } finally { restore(); }
 });
 

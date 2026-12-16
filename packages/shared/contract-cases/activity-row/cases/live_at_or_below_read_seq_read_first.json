@@ -1,0 +1,28 @@
+{
+  "formatVersion": 1,
+  "id": "live_at_or_below_read_seq_read_first",
+  "rule": "position",
+  "title": "A read from another device lands before the message: the message is read, no unread and no @",
+  "why": "The viewer read through 102 on another device; this client takes the read (read_state:updated) before message:new of 101 and 102. They are at or below the row's read seq, so they are read: applied (they move the row) but they do not count or light the @. Without the rule the row showed one unread (and an @) until the next answer zeroed it (#raft-architecture:#67, Tenny 7ff778c3; AndyLok's read_state=0 drift). A message above the read seq counts as usual.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: applyLive, readSeq)",
+      "packages/web/src/store/inboxInPlaceUnread.ts (liveUnreadFields: liveMessageReadBefore, the legacy live patch)"
+    ],
+    "app": [
+      "compose/shared/src/commonMain/kotlin/build/raft/app/data/ActivityRowPosition.kt (reduceActivityRow: applyLive, readSeq)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "read", "seq": "102" },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": true },
+    { "act": "liveMessage", "seq": "103", "counts": true, "mentionsViewer": false }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 0, "position": "100", "readSeq": "102" }, "reread": false },
+    { "afterStep": 2, "row": { "unreadCount": 0, "hasMention": false, "position": "101", "readSeq": "102" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": false, "position": "103", "readSeq": "102" }, "reread": false }
+}

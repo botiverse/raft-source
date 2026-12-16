@@ -934,8 +934,12 @@ export type DesktopWebPreviewTabIntent =
    * it was left (its rail icon). On a one-tab browser that is already there (a rail-owned App's, a web page tab's), its
    * tab in front goes to `url` unless it shows it already; absent, it lands there and loads nothing. Only on a shell
    * with `list.explicitOpen`; one before ignores it.
+   * `byPage`: a page in a tab asked for this address (its `window.open`, a `target=_blank` link, a link out of an App's
+   * tab: the shell's `open-tab` request), not Raft's own UI. A tab that already shows it loads it again as it comes to
+   * the front, as a browser's new tab would (#proj-workspace:#518); absent, that tab only comes to the front ("Switch
+   * to this tab"). A shell that predates it ignores it: the tab comes to the front, as before.
    */
-  | { type: "open"; owner: string; url: string; app?: DesktopWebPreviewAppTab; explicit?: true }
+  | { type: "open"; owner: string; url: string; app?: DesktopWebPreviewAppTab; explicit?: true; byPage?: true }
   | { type: "open-tab"; owner: string; url: string; background?: boolean; afterTabId?: string }
   | { type: "new-tab"; owner: string }
   | { type: "activate"; owner: string; tabId: string }
@@ -1633,8 +1637,14 @@ export interface DesktopDownloadsBridge {
    */
   start(request: { url: string; filename: string; key?: DesktopDownloadKey }): Promise<DesktopDownloadId | null>;
   onState(handler: (state: DesktopDownloadState) => void): () => void;
-  /** Shows the finished file in Finder / Explorer / the file manager. */
+  /** Shows the finished file in Finder / Explorer / the file manager. Says nothing when it can't: see `reveal`. */
   showInFolder(id: DesktopDownloadId): void;
+  /**
+   * As showInFolder (on macOS Finder also comes to the front), and answers how it went: "missing" when there is no
+   * finished file there any more (moved or deleted), "failed" when the file manager couldn't show it. The page says
+   * so; showInFolder can't. Absent on older shells: the page calls showInFolder.
+   */
+  reveal?(id: DesktopDownloadId): Promise<DesktopDownloadRevealResult>;
   /** Opens the finished file with its default app; resolves false when main won't (not openable, gone, failed). */
   open(id: DesktopDownloadId): Promise<boolean>;
   /**
@@ -1662,6 +1672,9 @@ export interface DesktopDownloadsBridge {
   /** Settings › Downloads (#triage:#786): where downloads go and whether each asks. Absent on older shells. */
   settings?: DesktopDownloadSettingsBridge;
 }
+
+/** How a download's Show in folder went (DesktopDownloadsBridge.reveal). */
+export type DesktopDownloadRevealResult = "shown" | "missing" | "failed";
 
 /** Where in-app downloads go (Settings › Downloads). */
 export interface DesktopDownloadSettings {

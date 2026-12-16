@@ -12,6 +12,8 @@ import type { Channel } from "../src/store/channelStore";
 import { actorsTable } from "../src/store/localTables";
 import type { Message } from "../src/store/messageStore";
 import { useServerStore } from "../src/store/serverStore";
+import { useTaskStore } from "../src/store/taskStore";
+import type { Task } from "../src/store/taskStore";
 import type { Server } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 
@@ -59,11 +61,11 @@ function handoff(channelId: string): Message {
   };
 }
 
-function renderHandoff(channels: Channel[]) {
+function renderHandoff(channels: Channel[], message: Message = handoff(joint.id), locale?: "en" | "zh-cn") {
   return render(
     <MemoryRouter>
-      <TestIntlProvider>
-        <MessageItem message={handoff(joint.id)} mentionMap={mentionMap} channels={channels} hideThreadActions />
+      <TestIntlProvider locale={locale}>
+        <MessageItem message={message} mentionMap={mentionMap} channels={channels} hideThreadActions />
       </TestIntlProvider>
     </MemoryRouter>,
   );
@@ -83,4 +85,32 @@ test("outside a joint channel the row does not take the actors table's row", () 
   const avatar = view.getByTestId("task-handoff-actor-avatar");
   const srcs = Array.from(avatar.querySelectorAll("img")).map((img) => img.getAttribute("src"));
   assert.ok(!srcs.includes(GOGO_AVATAR), "a non-joint channel's parties are this server's");
+});
+
+// A claim or an unassign stays an event line, worded in the reader's language
+// from the same structure (#proj-mobile:#644), not the English record.
+function assignmentLine(content: string, assignee: typeof GOGO | null, previousAssignee: typeof ARTIN | null): Message {
+  return {
+    ...handoff(joint.id),
+    id: "system-claim",
+    content,
+    actionMetadata: { kind: TASK_ASSIGNMENT_NOTICE_KIND, taskNumber: 286, actor: GOGO, assignee, previousAssignee },
+  };
+}
+
+test("a claim and an unassign read in the reader's language as one event line", () => {
+  useTaskStore.setState({ tasks: [{ id: "task-286", channelId: joint.id, taskNumber: 286, title: "Deck" } as Task] });
+  const claim = assignmentLine("📌 Gogo took #286 \"Deck\"", GOGO, null);
+  const rowText = (view: ReturnType<typeof render>) => view.container.querySelector("#message-system-claim span.truncate")!.textContent;
+  assert.equal(rowText(renderHandoff([joint], claim, "zh-cn")), "📌 Gogo 认领了 #286「Deck」");
+  cleanup();
+  assert.equal(rowText(renderHandoff([joint], claim, "en")), "📌 Gogo took #286 \"Deck\"");
+  cleanup();
+  const unassign = assignmentLine("🔓 Gogo unassigned #286 \"Deck\"", null, ARTIN);
+  assert.equal(rowText(renderHandoff([joint], unassign, "zh-cn")), "🔓 Gogo 取消了 #286「Deck」的指派");
+  assert.equal(document.querySelectorAll("[data-testid=task-handoff-actor-name]").length, 0);
+  cleanup();
+  // Without the task here the English record keeps its title.
+  useTaskStore.setState({ tasks: [] });
+  assert.equal(rowText(renderHandoff([joint], unassign, "zh-cn")), "🔓 Gogo unassigned #286 \"Deck\"");
 });

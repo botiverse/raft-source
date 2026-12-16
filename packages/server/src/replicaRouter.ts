@@ -43,6 +43,7 @@ import {
   type Tracer,
   parseActivityReasoningEffort,
   parseActivityServiceTier,
+  clientRaftCredentialHold,
 } from "@botiverse/raft-shared";
 import type { PersistedActivityTypedCarriers, PersistedAgentActivity } from "./services/replicaStateStore";
 import { normalizeDeliveryConsumptionActivityDiagnostic } from "./services/deliveryConsumptionActivityDiagnostic";
@@ -2010,6 +2011,7 @@ function encodeActivityTypedCarriers(carriers: PersistedActivityTypedCarriers | 
     ...(carriers.spawnFailure ? { spawnFailure: carriers.spawnFailure } : {}),
     ...(carriers.toolStuck ? { toolStuck: carriers.toolStuck } : {}),
     ...(carriers.credentialHold ? { credentialHold: carriers.credentialHold } : {}),
+    ...(carriers.raftCredentialHold ? { raftCredentialHold: carriers.raftCredentialHold } : {}),
     ...(carriers.serviceTier ? { serviceTier: carriers.serviceTier } : {}),
     ...(carriers.appliedReasoningEffort ? { appliedReasoningEffort: carriers.appliedReasoningEffort } : {}),
   };
@@ -2046,6 +2048,8 @@ export function decodeActivityTypedCarriers(raw: string | undefined): PersistedA
   if (toolStuck) carriers.toolStuck = toolStuck;
   const credentialHold = normalizeCredentialHoldActivityDiagnostic(record.credentialHold as Record<string, unknown> | null | undefined);
   if (credentialHold) carriers.credentialHold = credentialHold;
+  const raftCredentialHold = clientRaftCredentialHold(record.raftCredentialHold);
+  if (raftCredentialHold) carriers.raftCredentialHold = raftCredentialHold;
   const serviceTier = parseActivityServiceTier(record.serviceTier);
   if (serviceTier) carriers.serviceTier = serviceTier;
   const appliedReasoningEffort = parseActivityReasoningEffort(record.appliedReasoningEffort);

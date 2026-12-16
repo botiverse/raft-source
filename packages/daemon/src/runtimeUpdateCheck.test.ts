@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 
 import type { InstallationSnapshot, Runtime, UpdateCheck, UpgradeResult } from "@botiverse/oar";
-import type { RuntimeAuthRuntime, RuntimeAuthStatusReport } from "@botiverse/raft-shared";
+import { RUNTIME_UPDATE_CHECK_MAX_AGE_MS, type RuntimeAuthRuntime, type RuntimeAuthStatusReport } from "@botiverse/raft-shared";
 
 import { RuntimeAuthHost } from "./runtimeAuth/runtimeAuthHost";
 import {
   RUNTIME_UPDATE_CHECK_CACHE_MS,
   RUNTIME_UPDATE_CHECK_FAILURE_CACHE_MS,
+  RUNTIME_UPDATE_REFRESH_INTERVAL_MS,
+  RUNTIME_UPDATE_REFRESH_JITTER_MS,
   RuntimeUpdateChecks,
+  runtimeUpdateRefreshDelayMs,
   updateCheckForServer,
 } from "./runtimeUpdateCheck";
 import { RuntimeUpgradeHost } from "./runtimeUpgrade";
@@ -43,6 +46,41 @@ test("OAR's answer leaves without its source, channel or detail; an odd version 
   );
 });
 
+test("an installation managed elsewhere keeps OAR's installed and latest versions only when both are plain versions; no other reason carries them", () => {
+  const managed = (reason: string, installedVersion?: string, latest?: string) => updateCheckForServer({
+    kind: "unavailable",
+    reason,
+    source: "https://example.com/agy/latest",
+    detail: "brew at /opt/homebrew/bin/agy",
+    ...(installedVersion === undefined ? {} : { installed: installedVersion }),
+    ...(latest === undefined ? {} : { latest }),
+  } as UpdateCheck, AT);
+  for (const reason of ["package_manager", "unmanaged_installation", "updates_disabled", "unsupported_installation"]) {
+    assert.deepEqual(managed(reason, "1.5.10", "1.5.11"), { kind: "unavailable", reason, installed: "1.5.10", latest: "1.5.11", checkedAt: AT_ISO }, reason);
+    // An equal or older latest is passed as read: the web decides whether it is an update.
+    assert.deepEqual(managed(reason, "1.5.11", "1.5.10"), { kind: "unavailable", reason, installed: "1.5.11", latest: "1.5.10", checkedAt: AT_ISO }, reason);
+    assert.deepEqual(managed(reason, "1.5.10"), { kind: "unavailable", reason, checkedAt: AT_ISO }, reason);
+    assert.deepEqual(managed(reason, undefined, "1.5.11"), { kind: "unavailable", reason, checkedAt: AT_ISO }, reason);
+    assert.deepEqual(managed(reason, "/opt/homebrew/bin/agy 1.5.10", "1.5.11"), { kind: "unavailable", reason, checkedAt: AT_ISO }, reason);
+    assert.deepEqual(managed(reason, "1.5.10", "https://example.com/1.5.11"), { kind: "unavailable", reason, checkedAt: AT_ISO }, reason);
+  }
+  // A failed lookup (or a reason this build does not know) never carries them, even if a newer OAR sent them.
+  for (const reason of ["lookup_failed", "version_unreadable", "some_future_reason"]) {
+    assert.equal("installed" in managed(reason, "1.5.10", "1.5.11"), false, reason);
+    assert.equal("latest" in managed(reason, "1.5.10", "1.5.11"), false, reason);
+  }
+});
+
+test("a kept managed-elsewhere answer with versions is carried as it was kept, and seeded the same way", async () => {
+  const t = checker();
+  const check = async (): Promise<UpdateCheck> => ({ kind: "unavailable", reason: "package_manager", installed: "1.5.10", latest: "1.5.11", source: "/opt/homebrew/bin/agy" });
+  assert.equal(t.checks.start("antigravity", { installation: async () => AGY, checkUpdate: check }, AGY), true);
+  await settle();
+  assert.deepEqual(t.checks.keptFor("antigravity", AGY), { kind: "unavailable", reason: "package_manager", installed: "1.5.10", latest: "1.5.11", checkedAt: AT_ISO });
+  t.checks.seed("claude", AGY, { kind: "unavailable", reason: "updates_disabled", installed: "1.5.10", latest: "1.5.12", detail: "DISABLE_AUTOUPDATER=1" });
+  assert.deepEqual(t.checks.keptFor("claude", AGY), { kind: "unavailable", reason: "updates_disabled", installed: "1.5.10", latest: "1.5.12", checkedAt: AT_ISO });
+});
+
 /** Lets background checks and the reports they ask for run. */
 async function settle(rounds = 20): Promise<void> {
   for (let round = 0; round < rounds; round += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -57,7 +95,7 @@ function checker(options: { timeoutMs?: number } = {}) {
 
 const AGY = { kind: "available" as const, via: "executable" as const, command: "/usr/local/bin/agy", version: "1.5.10" };
 
-test("an answer is kept a day for the same installation; a new version, a forget or a day later checks again", async () => {
+test("an answer is fresh an hour for the same installation, then checked again and carried until replaced or a day old", async () => {
   const { checks, time, settled } = checker();
   let calls = 0;
   const runtime: Pick<Runtime, "installation" | "checkUpdate"> = {
@@ -90,10 +128,96 @@ test("an answer is kept a day for the same installation; a new version, a forget
   checks.start("antigravity", runtime, upgraded);
   await settle();
   time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS - 1);
-  assert.notEqual(checks.keptFor("antigravity", upgraded), null);
+  assert.equal(checks.freshFor("antigravity", upgraded), true);
+  assert.equal(checks.start("antigravity", runtime, upgraded), false);
   time.advance(1);
-  assert.equal(checks.keptFor("antigravity", upgraded), null, "a day later: stale");
-  assert.equal(calls, 3);
+  assert.equal(checks.freshFor("antigravity", upgraded), false, "an hour later: stale");
+  assert.equal(checks.keptFor("antigravity", upgraded)?.kind, "ok", "still carried until a new answer replaces it");
+  assert.equal(checks.start("antigravity", runtime, upgraded), true, "and checked again");
+  await settle();
+  assert.equal(calls, 4);
+  time.advance(RUNTIME_UPDATE_CHECK_MAX_AGE_MS - 1);
+  assert.equal(checks.keptFor("antigravity", upgraded)?.kind, "ok");
+  time.advance(1);
+  assert.equal(checks.keptFor("antigravity", upgraded), null, "a day old: the web would not show it either");
+  assert.ok(RUNTIME_UPDATE_CHECK_CACHE_MS < RUNTIME_UPDATE_CHECK_MAX_AGE_MS, "the daemon keeps an answer well under the day the web accepts one for");
+});
+
+test("expired: only a kept answer past its hour with no check running; nothing kept is not expired", async () => {
+  const { checks, time } = checker();
+  let finish!: (check: UpdateCheck) => void;
+  const runtime: Pick<Runtime, "installation" | "checkUpdate"> = {
+    installation: async () => AGY,
+    checkUpdate: () => new Promise((resolve) => { finish = resolve; }),
+  };
+  assert.equal(checks.expired("antigravity") || checks.expired("claude"), false, "nothing kept: nothing to refresh");
+  checks.start("antigravity", runtime, AGY);
+  await settle(2);
+  finish({ kind: "ok", installed: "1.5.10", latest: "1.5.10", updateAvailable: false, source: "x" });
+  await settle();
+  assert.equal(checks.expired("antigravity"), false, "fresh");
+  time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+  assert.equal(checks.expired("claude"), false, "only the runtimes asked about");
+  assert.equal(checks.expired("antigravity"), true);
+  checks.start("antigravity", runtime, AGY);
+  assert.equal(checks.expired("antigravity"), false, "its check is running");
+  await settle(2);
+  finish({ kind: "ok", installed: "1.5.10", latest: "1.5.11", updateAvailable: true, source: "x" });
+  await settle();
+  assert.equal(checks.expired("antigravity"), false, "checked again");
+  checks.forget("antigravity");
+  assert.equal(checks.expired("antigravity"), false, "forgotten: its rescan or Upgrade reports itself");
+});
+
+test("an expired answer whose check can no longer run is dropped, so it is not looked at again", async () => {
+  const { checks, time, settled } = checker();
+  const answers: Pick<Runtime, "installation" | "checkUpdate"> = {
+    installation: async () => AGY,
+    checkUpdate: async () => ({ kind: "ok", installed: "1.5.10", latest: "1.5.10", updateAvailable: false, source: "x" }),
+  };
+  const keepFresh = async (id: RuntimeAuthRuntime) => {
+    checks.start(id, answers, AGY);
+    await settle();
+  };
+
+  // The installation is no longer one OAR can check.
+  await keepFresh("antigravity");
+  time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+  assert.equal(checks.expired("antigravity"), true);
+  assert.equal(checks.start("antigravity", answers, { kind: "available", via: "bundled" }), false);
+  assert.equal(checks.expired("antigravity"), false);
+  assert.equal(checks.keptFor("antigravity", undefined), null);
+
+  // The runtime has no checker any more.
+  await keepFresh("claude");
+  time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+  assert.equal(checks.start("claude", { installation: async () => AGY }, AGY), false);
+  assert.equal(checks.expired("claude"), false);
+
+  // The probe finds nothing to check: the old answer is dropped, and the report that carried it is told once.
+  await keepFresh("codex");
+  const before = settled();
+  time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+  assert.equal(checks.start("codex", { installation: async () => ({ kind: "not_found" }), checkUpdate: answers.checkUpdate! }), true);
+  await settle();
+  assert.equal(checks.expired("codex"), false);
+  assert.equal(checks.keptFor("codex", undefined), null);
+  assert.equal(settled(), before + 1);
+
+  // A fresh answer is never dropped this way.
+  await keepFresh("grok");
+  checks.dropExpired("grok");
+  assert.equal(checks.keptFor("grok", AGY)?.kind, "ok");
+});
+
+test("the refresh waits about 20 minutes, within the jitter either way", () => {
+  assert.equal(runtimeUpdateRefreshDelayMs(() => 0), RUNTIME_UPDATE_REFRESH_INTERVAL_MS - RUNTIME_UPDATE_REFRESH_JITTER_MS);
+  assert.equal(runtimeUpdateRefreshDelayMs(() => 0.5), RUNTIME_UPDATE_REFRESH_INTERVAL_MS);
+  assert.equal(runtimeUpdateRefreshDelayMs(() => 0.999999), RUNTIME_UPDATE_REFRESH_INTERVAL_MS + RUNTIME_UPDATE_REFRESH_JITTER_MS - 1);
+  for (let i = 0; i < 100; i += 1) {
+    const delay = runtimeUpdateRefreshDelayMs();
+    assert.ok(delay >= 15 * 60_000 && delay <= 25 * 60_000, String(delay));
+  }
 });
 
 test("a check forgotten while it runs is not kept; forgetting another runtime leaves it alone", async () => {
@@ -183,7 +307,15 @@ test("nothing to ask: no checker, or an installation that is not an executable; 
   assert.equal(checks.keptFor("antigravity", tooOld)?.kind, "ok");
 });
 
-function authHost(options: { serverReadsUpdates: boolean; checkUpdate?: Runtime["checkUpdate"]; claudeInstallation?: Runtime["installation"] }) {
+function authHost(options: {
+  serverReadsUpdates: boolean | (() => boolean);
+  claudeLoadFails?: () => boolean;
+  checkUpdate?: Runtime["checkUpdate"];
+  claudeInstallation?: Runtime["installation"];
+  now?: () => number;
+  connected?: () => boolean;
+  updateRefreshDelayMs?: () => number;
+}) {
   const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
   const sent: Array<{ report: RuntimeAuthStatusReport }> = [];
   const runtimes: Record<string, Partial<Runtime>> = {
@@ -204,17 +336,21 @@ function authHost(options: { serverReadsUpdates: boolean; checkUpdate?: Runtime[
     codex: { installation: installed("0.1.0", "/usr/bin/codex"), authStatus: async () => ({ kind: "logged_out", source: "x" }), checkUpdate: async () => assert.fail("not upgradable: not checked") },
   };
   const host = new RuntimeAuthHost({
-    loadRuntime: async (id) => (runtimes[id] ?? {}) as Runtime,
+    loadRuntime: async (id) => {
+      if (id === "claude" && options.claudeLoadFails?.()) throw new Error("load failed");
+      return (runtimes[id] ?? {}) as Runtime;
+    },
     loadProviderAuth: async () => null,
     kimiStatus: async () => ({ kind: "logged_out" }),
     loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
     send: (message) => { if (message.type === "machine:runtime_auth:status") sent.push({ report: message.report }); },
     recordEvent: (name, attrs) => events.push({ name, attrs }),
-    now: () => AT,
-    serverReads: () => ["claude", "codex", "antigravity", "grok"],
+    now: options.now ?? (() => AT),
+    serverReads: () => (options.connected?.() ?? true) ? ["claude", "codex", "antigravity", "grok"] : null,
     serverReadsUpgradable: () => true,
-    serverReadsUpdates: () => options.serverReadsUpdates,
+    serverReadsUpdates: typeof options.serverReadsUpdates === "function" ? options.serverReadsUpdates : () => options.serverReadsUpdates as boolean,
     platform: "linux",
+    ...(options.updateRefreshDelayMs ? { updateRefreshDelayMs: options.updateRefreshDelayMs } : {}),
   });
   return { host, events, sent };
 }
@@ -244,6 +380,161 @@ test("a report never waits on a check: the follow-up report carries it, traced b
 
   await settle();
   assert.equal(t.sent.length, 2, "the follow-up found every answer kept and started nothing");
+});
+
+const REFRESH_MS = 5;
+const afterRefresh = () => new Promise((resolve) => setTimeout(resolve, REFRESH_MS * 6));
+
+function refreshingHost(options: { serverReadsUpdates?: () => boolean; connected?: () => boolean; claudeLoadFails?: () => boolean; latest?: () => string } = {}) {
+  const time = clock();
+  let checks = 0;
+  const t = authHost({
+    serverReadsUpdates: options.serverReadsUpdates ?? true,
+    ...(options.connected ? { connected: options.connected } : {}),
+    ...(options.claudeLoadFails ? { claudeLoadFails: options.claudeLoadFails } : {}),
+    now: time.now,
+    updateRefreshDelayMs: () => REFRESH_MS,
+    checkUpdate: async () => {
+      checks += 1;
+      const latest = options.latest?.() ?? (checks === 1 ? "2.0.1" : "2.0.3");
+      return { kind: "ok", installed: "2.0.1", latest, updateAvailable: latest !== "2.0.1", source: "/usr/bin/claude" };
+    },
+  });
+  const triggers = () => t.events.filter((event) => event.name === "daemon.runtime_auth.status.reported").map((event) => event.attrs.trigger);
+  return { ...t, time, checks: () => checks, triggers };
+}
+
+test("while connected, an expired answer is checked again with no status query: one report carries the new answer, and none goes out before", async () => {
+  const t = refreshingHost();
+  try {
+    await t.host.reportStatus("ready", ["claude", "antigravity"]);
+    await settle();
+    assert.deepEqual(t.triggers(), ["ready", "update_check"]);
+    assert.equal(t.checks(), 1);
+
+    await afterRefresh();
+    assert.deepEqual(t.triggers(), ["ready", "update_check"], "nothing expired: no report, no lookup");
+    assert.equal(t.checks(), 1);
+
+    // Expired, not yet checked again: a report in between still carries the old answer (no flicker on the card).
+    t.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    const between = await t.host.collectStatus(["claude", "antigravity"], ["claude", "antigravity"]);
+    assert.equal(between.updates?.claude?.kind === "ok" && between.updates.claude.latest, "2.0.1");
+    await settle();
+    t.sent.length = 0;
+    t.events.length = 0;
+    t.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+
+    await afterRefresh();
+    await settle();
+    assert.deepEqual(t.triggers(), ["update_check"], "only the settled check's report: the refresh sends none of its own");
+    assert.equal(t.sent.length, 1);
+    const last = t.sent[0]!.report.updates?.claude;
+    assert.equal(last?.kind === "ok" && last.latest, "2.0.3", "the newer version reaches the server");
+    assert.equal(last?.checkedAt, new Date(t.time.now()).toISOString());
+
+    await afterRefresh();
+    await settle();
+    assert.equal(t.sent.length, 1, "fresh again: nothing more");
+
+    t.host.cancelAll();
+    t.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    await afterRefresh();
+    assert.equal(t.sent.length, 1, "disconnect (or shutdown) stops the look");
+  } finally {
+    t.host.cancelAll();
+  }
+});
+
+test("a re-check that finds the same answer still reports once, renewing its checkedAt for the web's day", async () => {
+  const t = refreshingHost({ latest: () => "2.0.1" });
+  try {
+    await t.host.reportStatus("ready", ["claude", "antigravity"]);
+    await settle();
+    t.sent.length = 0;
+    t.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    await afterRefresh();
+    await settle();
+    await afterRefresh();
+    await settle();
+    assert.equal(t.sent.length, 1, "one report for the refresh round, not more");
+    assert.equal(t.sent[0]!.report.updates?.claude?.checkedAt, new Date(t.time.now()).toISOString());
+  } finally {
+    t.host.cancelAll();
+  }
+});
+
+test("an expired answer whose runtime no longer loads is dropped, not re-tried by every look", async () => {
+  let fails = false;
+  let failedLoads = 0;
+  const t = refreshingHost({ claudeLoadFails: () => { if (fails) failedLoads += 1; return fails; } });
+  try {
+    await t.host.reportStatus("ready", ["claude", "antigravity"]);
+    await settle();
+    fails = true;
+    t.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    // Only claude's answer expired.
+    t.host.keepUpdateCheck("antigravity", await installed("1.5.10")(), { kind: "ok", installed: "1.5.10", latest: "1.5.11", updateAvailable: true, source: "x" });
+    await afterRefresh();
+    await settle();
+    const afterFirstRound = t.sent.length;
+    assert.equal(t.checks(), 1, "claude not checked: its runtime did not load");
+    assert.equal(failedLoads, 1);
+    const loadsAfterFirstRound = failedLoads;
+    await afterRefresh();
+    await settle();
+    await afterRefresh();
+    await settle();
+    assert.equal(t.sent.length, afterFirstRound, "nothing left expired: the following looks send nothing");
+    assert.equal(failedLoads, loadsAfterFirstRound, "and do not try it again");
+  } finally {
+    t.host.cancelAll();
+  }
+});
+
+test("no refresh for a server that does not read update checks, nor after it stops reading them or the connection is gone", async () => {
+  const older = refreshingHost({ serverReadsUpdates: () => false });
+  try {
+    await older.host.reportStatus("ready", ["claude", "antigravity"]);
+    older.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    await afterRefresh();
+    assert.deepEqual(older.triggers(), ["ready"], "never armed");
+    assert.equal(older.checks(), 0);
+  } finally {
+    older.host.cancelAll();
+  }
+
+  let readsUpdates = true;
+  const downgraded = refreshingHost({ serverReadsUpdates: () => readsUpdates });
+  try {
+    await downgraded.host.reportStatus("ready", ["claude", "antigravity"]);
+    await settle();
+    readsUpdates = false;
+    downgraded.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    await afterRefresh();
+    readsUpdates = true;
+    await afterRefresh();
+    await settle();
+    assert.deepEqual(downgraded.triggers(), ["ready", "update_check"], "not re-armed until a report to a server that reads them");
+    assert.equal(downgraded.checks(), 1);
+  } finally {
+    downgraded.host.cancelAll();
+  }
+
+  let connected = true;
+  const dropped = refreshingHost({ connected: () => connected });
+  try {
+    await dropped.host.reportStatus("ready", ["claude", "antigravity"]);
+    await settle();
+    connected = false;
+    dropped.time.advance(RUNTIME_UPDATE_CHECK_CACHE_MS);
+    await afterRefresh();
+    await settle();
+    assert.deepEqual(dropped.triggers(), ["ready", "update_check"], "no server reads a report: nothing sent");
+    assert.equal(dropped.checks(), 1, "and nothing checked");
+  } finally {
+    dropped.host.cancelAll();
+  }
 });
 
 test("an older server gets no `updates` and no checks", async () => {

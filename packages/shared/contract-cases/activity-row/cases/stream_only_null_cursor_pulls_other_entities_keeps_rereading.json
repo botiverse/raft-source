@@ -1,0 +1,278 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_null_cursor_pulls_other_entities_keeps_rereading",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: after a first window with syncCursor null the client keeps pulling from the cursor it holds and applies its inbox_row changes and totals, but is not caught up: it re-reads the first window on the backoff, sending its current cursor, until a non-null syncCursor arrives",
+  "why": "Contract §6.2c (c) (Tenny daef4b18): the other entities must not stop because the inbox has no position. Pulls go on from the cursor held (step 4: a socket event), and their inbox_row changes and totals apply as usual. The client still does not count itself caught up and re-reads the first window on the §6.1 backoff, each time with since= the cursor it holds then (c3 after the pull, not c2). A non-null syncCursor ends it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ],
+      "totals": {
+        "totalCount": 12,
+        "totalUnreadCount": 5,
+        "activeUnreadCount": 5,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 8,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [],
+      "inboxReset": {
+        "reason": "too_many"
+      }
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ],
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "trigger",
+      "trigger": "socket"
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "b",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ],
+      "inboxTotals": {
+        "totalCount": 3,
+        "totalUnreadCount": 2,
+        "activeUnreadCount": 2,
+        "groups": [
+          {
+            "key": "today",
+            "count": 3,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101",
+          "unreadCount": 1,
+          "group": "today"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ]
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c3",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101",
+          "unreadCount": 1,
+          "group": "today"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102",
+          "unreadCount": 1,
+          "group": "today"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "session": {
+        "cursor": "c2",
+        "caughtUp": false,
+        "next": {
+          "request": "snapshot",
+          "afterMs": 5000,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 3,
+      "session": {
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    },
+    {
+      "afterStep": 4,
+      "session": {
+        "cursor": "c3",
+        "caughtUp": false,
+        "totals": {
+          "totalCount": 3,
+          "totalUnreadCount": 2,
+          "activeUnreadCount": 2,
+          "groups": [
+            {
+              "key": "today",
+              "count": 3,
+              "unreadCount": 2
+            }
+          ],
+          "objectCount": 0,
+          "objectUnreadCount": 0
+        },
+        "rows": [
+          {
+            "id": "a",
+            "position": "101"
+          },
+          {
+            "id": "b",
+            "position": "102"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 60000
+        }
+      }
+    },
+    {
+      "afterStep": 5,
+      "session": {
+        "cursor": "c3",
+        "caughtUp": false,
+        "next": {
+          "request": "snapshot",
+          "afterMs": 15000,
+          "since": "c3"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c3",
+      "caughtUp": true,
+      "rows": [
+        {
+          "id": "a"
+        },
+        {
+          "id": "b"
+        }
+      ],
+      "totals": {
+        "totalCount": 3,
+        "totalUnreadCount": 2,
+        "activeUnreadCount": 2,
+        "groups": [
+          {
+            "key": "today",
+            "count": 3,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "next": {
+        "request": "pull",
+        "afterMs": 0
+      }
+    }
+  }
+}

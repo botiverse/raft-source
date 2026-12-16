@@ -11,6 +11,7 @@ import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { ActionCardError, bindMarketplaceAppName, executeActionCard, prepareActionCard } from "../services/actionCardsService";
 import { createOAuthClientShareLink } from "../services/oauthService";
+import { ensureCurrentTextRevision } from "../services/appPromptTextService";
 
 // Installing an app or approving its update
 // records exactly the login scopes and data groups the admin was shown, and
@@ -53,10 +54,13 @@ async function seedApp(label: string) {
     .update(oauthClients).set(values).where(eq(oauthClients.id, client.id));
   const installRows = () => getDb().select().from(oauthClientInstalls)
     .where(and(eq(oauthClientInstalls.clientId, client.id), eq(oauthClientInstalls.serverId, server.id)));
-  return { owner, server, client, headers, developerSets, installRows };
+  // The prompt text the install page shows next to the set (an install names it).
+  const { revisionId: textRevisionId } = await getDb().transaction((tx) => ensureCurrentTextRevision(tx, client!.id));
+  return { owner, server, client, headers, developerSets, installRows, textRevisionId };
 }
 
-const shown = (scopes: string[], groups: string[]) => JSON.stringify({ expected_scopes: scopes, expected_groups: groups });
+const shown = (scopes: string[], groups: string[], textRevisionId?: string) =>
+  JSON.stringify({ expected_scopes: scopes, expected_groups: groups, ...(textRevisionId ? { expected_text_revision_id: textRevisionId } : {}) });
 
 test("marketplace install records the shown set and rejects a set that changed after it was shown", async ({ app }) => {
   const f = await seedApp("v85-market");
@@ -72,7 +76,7 @@ test("marketplace install records the shown set and rejects a set that changed a
 
   // The admin was shown openid + profile; the developer then adds a scope.
   await f.developerSets({ allowedScopes: ["openid", "profile", "agent:notification:write"] });
-  const added = await install(shown(["openid", "profile"], ["channel"]));
+  const added = await install(shown(["openid", "profile"], ["channel"], f.textRevisionId));
   assert.equal(added.status, 409);
   const addedBody = await added.json() as { code: string; current_scopes: string[]; current_groups: string[] };
   assert.equal(addedBody.code, "APP_PERMISSIONS_CHANGED");
@@ -81,15 +85,15 @@ test("marketplace install records the shown set and rejects a set that changed a
 
   // Fewer scopes than shown is a mismatch too: only an exact match passes.
   await f.developerSets({ allowedScopes: ["openid"] });
-  assert.equal((await install(shown(["openid", "profile"], ["channel"]))).status, 409);
+  assert.equal((await install(shown(["openid", "profile"], ["channel"], f.textRevisionId))).status, 409);
 
   // A data group added after it was shown.
   await f.developerSets({ allowedScopes: ["openid", "profile"], outboundCurrentGroups: ["channel", "agent"] });
-  assert.equal((await install(shown(["openid", "profile"], ["channel"]))).status, 409);
+  assert.equal((await install(shown(["openid", "profile"], ["channel"], f.textRevisionId))).status, 409);
   assert.equal((await f.installRows()).length, 0, "no rejected attempt installed the app");
 
   // Positive control: confirming what is current installs and records it.
-  const ok = await install(shown(["profile", "openid"], ["agent", "channel"]));
+  const ok = await install(shown(["profile", "openid"], ["agent", "channel"], f.textRevisionId));
   assert.equal(ok.status, 200, await ok.clone().text());
   const [row] = await f.installRows();
   assert.deepEqual(row?.approvedScopes, ["openid", "profile"]);
@@ -99,7 +103,7 @@ test("marketplace install records the shown set and rejects a set that changed a
 test("approve update records the shown set and rejects a scope added after the page loaded", async ({ app }) => {
   const f = await seedApp("v85-approve");
   const installed = await fetch(`${app.baseUrl}/api/integrations/marketplace/${f.client.id}/install`, {
-    method: "POST", headers: f.headers, body: shown(["openid", "profile"], ["channel"]),
+    method: "POST", headers: f.headers, body: shown(["openid", "profile"], ["channel"], f.textRevisionId),
   });
   assert.equal(installed.status, 200, await installed.clone().text());
 
@@ -201,7 +205,7 @@ test("the login page's install button gets the app's whole set and installs only
   assert.deepEqual(entry.appNotificationGroups, ["channel"]);
 
   const install = () => fetch(`${app.baseUrl}/api/integrations/marketplace/${f.client.id}/install`, {
-    method: "POST", headers: f.headers, body: shown(entry.allowedScopes, entry.appNotificationGroups),
+    method: "POST", headers: f.headers, body: shown(entry.allowedScopes, entry.appNotificationGroups, f.textRevisionId),
   });
   await f.developerSets({ outboundCurrentGroups: ["channel", "server"] });
   assert.equal((await install()).status, 409, "a group added after the page loaded");
@@ -237,7 +241,7 @@ test("private share invite install records the shown set and rejects a set that 
 
   // The admin was shown openid + profile and channel; the developer then adds a group.
   await f.developerSets({ outboundCurrentGroups: ["channel", "agent"] });
-  const stale = await install({ expected_scopes: ["openid", "profile"], expected_groups: ["channel"] });
+  const stale = await install({ expected_scopes: ["openid", "profile"], expected_groups: ["channel"], expected_text_revision_id: f.textRevisionId });
   assert.equal(stale.status, 409);
   const staleBody = await stale.json() as { code: string; current_scopes: string[]; current_groups: string[] };
   assert.equal(staleBody.code, "APP_PERMISSIONS_CHANGED");
@@ -246,7 +250,7 @@ test("private share invite install records the shown set and rejects a set that 
   assert.equal((await f.installRows()).length, 0, "the rejected attempt did not install the app");
 
   // Positive control: confirming what is current installs and records it.
-  const ok = await install({ expected_scopes: ["openid", "profile"], expected_groups: ["agent", "channel"] });
+  const ok = await install({ expected_scopes: ["openid", "profile"], expected_groups: ["agent", "channel"], expected_text_revision_id: f.textRevisionId });
   assert.equal(ok.status, 200, await ok.clone().text());
   const [row] = await f.installRows();
   assert.deepEqual(row?.approvedScopes, ["openid", "profile"]);

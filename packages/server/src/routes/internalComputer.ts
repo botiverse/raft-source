@@ -21,6 +21,7 @@ import type { Server as SocketServer } from "socket.io";
 import {
   AGENT_MIGRATION_TERMINAL_FAILURE_CODES,
   DAEMON_CAPABILITY_RUNNER_CREDENTIAL_RENEW_V1,
+  agentMigrationSkippedLinksSchema,
   currentDate,
   type AgentMigrationControlManifest,
   type AgentMigrationSourceQuiesceReceipt,
@@ -1646,6 +1647,15 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/arrived", asyn
       refuse(res, 400, { code: "report_sha256_invalid", error: "Raft couldn't read the checksum of the move's report. Upgrade Raft on this Computer, then try again." });
       return;
     }
+    // The flip already committed: a skippedLinks report this Server cannot read
+    // is left out of the receipt rather than failing the arrival.
+    const skippedLinksParsed = body.skippedLinks === undefined || body.skippedLinks === null
+      ? null
+      : agentMigrationSkippedLinksSchema.safeParse(body.skippedLinks);
+    const skippedLinks = skippedLinksParsed?.data ?? null;
+    if (skippedLinksParsed && !skippedLinksParsed.success) {
+      addTraceEvent("server.agent_migration.skipped_links_invalid", { migration_id: req.params.migrationId });
+    }
     const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
     const arrivalStartedAt = currentDate();
     const current = await assertAgentMigrationTargetArrivalArchivable({
@@ -1683,6 +1693,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/arrived", asyn
       targetMachineId: ctx.targetMachineId,
       reportPath,
       reportSha256,
+      skippedLinks,
       now: archiveConfirmedAt,
     });
     const arrived = arrival.migration;

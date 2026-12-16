@@ -83,7 +83,7 @@ function reportReadStateIngressCorrupt(
   return null;
 }
 
-type ChannelReadListener = (channelId: string) => void;
+type ChannelReadListener = (channelId: string, throughSeq?: number) => void;
 export type PersistedChannelRead = {
   channelId: string;
   serverId: string | null;
@@ -145,6 +145,14 @@ export interface ReadStateProjection {
   loadedSeqsAboveRead?: readonly number[];
   /** The read cursor the projection counted from (diagnostics, #244). */
   readSeq?: number;
+  /**
+   * The newest loaded message it counted unread, by id, seq and server-stored
+   * createdAt (#raft-architecture:#67): which message a re-count stood on,
+   * where the row's display pair may name another one (Tenny 6943c809). The
+   * in-flight read hold judges a re-count by its seq (inFlightReadKeepsRead):
+   * `throughSeq` is the newest loaded message, counted or not.
+   */
+  newestCountedMessage?: { id: string; seq: number | null; createdAt: string | null };
   /** How many loaded messages, and the lowest loaded seq, it looked at (diagnostics, #244). */
   loadedCount?: number;
   loadedMinSeq?: number | null;
@@ -192,9 +200,16 @@ function readStateKey(serverId: string, scopeId: string): string {
   return `${serverId}:${scopeId}`;
 }
 
-export function notifyChannelReadLocally(channelId: string) {
+/**
+ * The conversation was read here. `throughSeq` is the seq of the read that was
+ * sent, so a listener clears no more than that read covers (an @ on a message
+ * past it stays, as the server keeps it). Omitted: a read-all, which covers
+ * everything. `NO_READ_SENT`: only the count is cleared, no read went out yet.
+ */
+export const NO_READ_SENT = 0;
+export function notifyChannelReadLocally(channelId: string, throughSeq?: number) {
   for (const listener of channelReadListeners) {
-    listener(channelId);
+    listener(channelId, throughSeq);
   }
 }
 

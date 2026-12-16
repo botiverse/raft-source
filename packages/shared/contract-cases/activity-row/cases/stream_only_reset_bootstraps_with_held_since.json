@@ -1,0 +1,244 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_reset_bootstraps_with_held_since",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: an inboxReset is a gap: keep showing the rows and bootstrap with since= the cursor held; the bootstrap's rows and totals replace everything",
+  "why": "Contract §6.1: a gap is only what the server says it is (inboxReset; too_old is the whole-sync reset, which retakes every snapshot anyway). The client keeps the rows on screen until the bootstrap answers, sends since= the cursor it holds so the server answers the older of it and its own position (§1), takes that cursor as it is and pulls at once. A stream-only bootstrap keeps only the first window (§6.2c (b)): b, left out of it, goes. The bootstrap answer's totals replace the shown ones (§6.2).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100",
+          "unreadCount": 3
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T09:00:00.000Z",
+          "position": "90",
+          "unreadCount": 2
+        }
+      ],
+      "totals": {
+        "totalCount": 12,
+        "totalUnreadCount": 5,
+        "activeUnreadCount": 5,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 8,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "a",
+          "activityAt": "2026-12-01T10:03:00.000Z",
+          "position": "103",
+          "unreadCount": 3
+        }
+      ],
+      "inboxReset": {
+        "reason": "too_many"
+      }
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c2",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:03:00.000Z",
+          "position": "103",
+          "unreadCount": 3
+        },
+        {
+          "id": "c",
+          "activityAt": "2026-12-01T10:04:00.000Z",
+          "position": "104",
+          "unreadCount": 1
+        }
+      ],
+      "totals": {
+        "totalCount": 11,
+        "totalUnreadCount": 4,
+        "activeUnreadCount": 4,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": []
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "a",
+            "position": "103"
+          },
+          {
+            "id": "b",
+            "position": "90"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "cursor": "c2",
+        "caughtUp": true,
+        "rows": [
+          {
+            "id": "a",
+            "position": "103"
+          },
+          {
+            "id": "c",
+            "position": "104"
+          }
+        ],
+        "totals": {
+          "totalCount": 11,
+          "totalUnreadCount": 4,
+          "activeUnreadCount": 4,
+          "groups": [
+            {
+              "key": "today",
+              "count": 4,
+              "unreadCount": 3
+            },
+            {
+              "key": "earlier",
+              "count": 7,
+              "unreadCount": 1
+            }
+          ],
+          "objectCount": 0,
+          "objectUnreadCount": 0
+        },
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c3",
+      "rows": [
+        {
+          "id": "a"
+        },
+        {
+          "id": "c"
+        }
+      ],
+      "totals": {
+        "totalCount": 11,
+        "totalUnreadCount": 4,
+        "activeUnreadCount": 4,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "next": {
+        "request": "pull",
+        "afterMs": 60000
+      }
+    }
+  }
+}

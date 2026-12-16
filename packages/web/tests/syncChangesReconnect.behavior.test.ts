@@ -9,6 +9,8 @@ import {
   __setSyncPullJitterMsForTests,
   buildMainLayoutSocketBindings,
 } from "../src/store/socketBridge";
+import { SYNC_MAX_PAGES } from "../src/store/syncChangesClient";
+import { SYNC_CURSOR_MAX_AGE_MS, SYNC_CURSOR_STORAGE_KEY } from "../src/store/syncPageLoadCursor";
 import type {
   MainLayoutSocketBridgeSocket,
   SocketBinding,
@@ -22,9 +24,10 @@ import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
 
 /**
- * Reconnect with incremental sync: the first connect takes no cursor (it
- * reuses the boot lists); the first reconnect takes one before its snapshots;
- * later reconnects pull instead of the full reloads.
+ * Reconnect with incremental sync: the first connect reuses the boot lists and
+ * takes its cursor after a short random delay (#proj-deploy:#102), reading no
+ * list again after it; a reconnect without a cursor takes one, in its jittered
+ * batch, before its snapshots; later reconnects pull instead of the full reloads.
  *
  * (Harness copied from reconnectNoDuplicateLoads.behavior.test.ts.)
  * One reconnect must fetch each thing once.
@@ -195,8 +198,8 @@ async function startSync(connect: () => void, roomsJoined: () => void) {
   await settle();
 }
 
-test("the first connect takes no cursor: its lists load at once, without GET /sync/changes", SERIAL, async () => {
-  const t = setup([page("c0")]);
+test("the first connect loads its lists at once and takes its cursor after the page-load delay, then reads only the sidebar order again, once", SERIAL, async () => {
+  const t = setup([page("c0"), page("c1")]);
   try {
     const { connect, roomsJoined } = bind(new FakeSocket());
     connect();
@@ -204,9 +207,69 @@ test("the first connect takes no cursor: its lists load at once, without GET /sy
     assert.equal(t.probe.calls.machines, 1, "the connect snapshot loads at once");
     assert.equal(t.probe.calls.channels, 1, "the first join reads the channel list at once");
     await settle();
+    const loaded = { ...t.probe.calls };
+    // Math.random is 0.5: half of the 10 s page-load window.
+    vi.advanceTimersByTime(4_999);
+    await settle();
+    assert.deepEqual(t.syncCalls, [], "no cursor before the delay ends");
+    vi.advanceTimersByTime(1);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null], "the cursor is taken once the delay ends");
     vi.advanceTimersByTime(60_000);
     await settle();
-    assert.deepEqual(t.syncCalls, [], "no cursor before the first reconnect");
+    // No push carries another device's sidebar order: one read after the new cursor.
+    assert.deepEqual(t.probe.calls, { ...loaded, sidebarOrder: loaded.sidebarOrder + 1 }, "only the sidebar order is read again, once");
+    const afterCursor = { ...t.probe.calls };
+
+    // The first reconnect is one pull, not a cursor plus every list.
+    connect();
+    roomsJoined();
+    vi.advanceTimersByTime(2_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0"]);
+    vi.advanceTimersByTime(20_000);
+    await settle();
+    for (const key of ["channels", "sidebarOrder", "followedThreads"]) {
+      assert.equal(t.probe.calls[key], afterCursor[key], `${key} is not reloaded without a change`);
+    }
+    assert.equal(t.probe.calls.inbox, afterCursor.inbox + 1, "the inbox is read once, in the jittered batch");
+  } finally {
+    t.restore();
+  }
+});
+
+test("a reconnect before the page-load delay ends takes the cursor in its own batch, once", SERIAL, async () => {
+  const t = setup([page("c0"), page("c1")]);
+  try {
+    const socket = new FakeSocket();
+    const { connect, roomsJoined } = bind(socket);
+    connect();
+    roomsJoined();
+    await settle();
+    connect();
+    roomsJoined();
+    await settle();
+    vi.advanceTimersByTime(60_000);
+    await settle();
+    await settle();
+    assert.deepEqual(t.syncCalls, [null], "one cursor: the reconnect's, the page-load one was cancelled");
+  } finally {
+    t.restore();
+  }
+});
+
+test("a page-load delay that ends while the socket is down takes no cursor", SERIAL, async () => {
+  const t = setup([page("c0")]);
+  try {
+    const socket = new FakeSocket();
+    const { connect, roomsJoined } = bind(socket);
+    connect();
+    roomsJoined();
+    await settle();
+    socket.connected = false;
+    vi.advanceTimersByTime(60_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, []);
   } finally {
     t.restore();
   }
@@ -318,6 +381,9 @@ test("sync on: two failed pulls in a row on one cursor drop it and reload in ful
     assert.deepEqual(fullReloads(t.probe.calls), { sidebarOrder: before.sidebarOrder + 1, channels: before.channels + 1 });
     connect();
     await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0", "c0"], "the new cursor waits for the jittered batch");
+    vi.advanceTimersByTime(20_000);
+    await settle();
     assert.deepEqual(t.syncCalls, [null, "c0", "c0", null], "the next connect takes a new cursor");
   } finally {
     t.restore();
@@ -346,15 +412,16 @@ test("the first reconnect starts sync: cursor first, then every list (DMs and me
     connect();
     roomsJoined();
     await settle();
-    assert.deepEqual(t.syncCalls, [], "the first connect takes no cursor");
+    assert.deepEqual(t.syncCalls, [], "the first connect takes no cursor at once");
     const before = { ...t.probe.calls, dms: t.probe.calls.dms ?? 0, members: t.probe.calls.members ?? 0 };
 
     t.order.length = 0;
     connect();
     roomsJoined();
     await settle();
-    assert.deepEqual(t.syncCalls, [null], "the cursor is taken at once");
+    assert.deepEqual(t.syncCalls, [], "the cursor request waits for the jittered batch too (#proj-deploy:#102)");
     assert.equal(t.probe.calls.channels, before.channels, "no channel read before the cursor's jittered resnapshot");
+    assert.equal(t.probe.calls.inbox, before.inbox, "no inbox read before the cursor");
     vi.advanceTimersByTime(20_000);
     await settle();
     await settle();
@@ -382,6 +449,8 @@ test("a session for another server is replaced, not reused", SERIAL, async () =>
     useServerStore.setState({ current: { id: "srv-other", slug: "o", name: "O", role: "member", plan: "free" } } as never);
     connect();
     await settle();
+    vi.advanceTimersByTime(20_000);
+    await settle();
     assert.deepEqual(t.syncCalls, [null, null], "a new cursor for the other server, not a pull with c0");
   } finally {
     t.restore();
@@ -408,6 +477,226 @@ test("sync on: a reset reads agents/servers once, in the same batch as the recon
     assert.equal(t.probe.calls.servers, before.servers + 1, "servers once");
     assert.equal(t.probe.calls.machines, before.machines + 1, "the reset's other lists are read");
   } finally {
+    t.restore();
+  }
+});
+
+/** sessionStorage for the node runner: what a reload of the same tab keeps. */
+function stubSessionStorage() {
+  const items = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => { items.set(key, value); },
+    removeItem: (key: string) => { items.delete(key); },
+  });
+  const savedUser = useMessageStore.getState().currentUserId;
+  return {
+    items,
+    setUser(id: string | null) { useMessageStore.setState({ currentUserId: id } as never); },
+    restore() {
+      useMessageStore.setState({ currentUserId: savedUser } as never);
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+/** A page reload: the old page's session goes (disposed, as on unload), a new bridge connects. */
+function reloadPage() {
+  __setSyncPullJitterMsForTests(2_000)();
+  return bind(new FakeSocket());
+}
+
+test("a reload adopts the cursor this tab saved: the page-load delay pulls from it, and the first reconnect is a pull", SERIAL, async () => {
+  const t = setup([page("c0"), page("c1"), page("c2")]);
+  const storage = stubSessionStorage();
+  try {
+    storage.setUser("u1");
+    const first = bind(new FakeSocket());
+    first.connect();
+    first.roomsJoined();
+    vi.advanceTimersByTime(5_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null]);
+    const saved = JSON.parse(storage.items.get(SYNC_CURSOR_STORAGE_KEY) ?? "null");
+    assert.equal(saved?.cursor, "c0", "the cursor is saved for this tab");
+    assert.equal(saved?.userId, "u1");
+    assert.equal(saved?.serverId, SERVER_ID);
+
+    const second = reloadPage();
+    second.connect();
+    second.roomsJoined();
+    await settle();
+    const loaded = { ...t.probe.calls };
+    vi.advanceTimersByTime(5_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0"], "brought up to date from the saved cursor, no new one");
+    assert.equal(JSON.parse(storage.items.get(SYNC_CURSOR_STORAGE_KEY) ?? "null")?.cursor, "c1", "the moved cursor is saved");
+    vi.advanceTimersByTime(60_000);
+    await settle();
+    assert.deepEqual(t.probe.calls, loaded, "no list is read again after the adopted pull");
+
+    second.connect();
+    second.roomsJoined();
+    vi.advanceTimersByTime(2_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0", "c1"], "the first reconnect after the reload pulls");
+  } finally {
+    storage.restore();
+    t.restore();
+  }
+});
+
+test("a saved cursor is not adopted by another person, by another server, or once it is too old", SERIAL, async () => {
+  const cases: Array<{ name: string; change: (storage: ReturnType<typeof stubSessionStorage>) => void }> = [
+    { name: "another person", change: (storage) => storage.setUser("u2") },
+    { name: "another server", change: () => useServerStore.setState({ current: { id: "srv-other", slug: "o", name: "O", role: "member", plan: "free" } } as never) },
+    { name: "too old", change: () => vi.advanceTimersByTime(SYNC_CURSOR_MAX_AGE_MS + 1) },
+  ];
+  for (const { name, change } of cases) {
+    const t = setup([page("c0"), page("n0")]);
+    const storage = stubSessionStorage();
+    try {
+      storage.setUser("u1");
+      const first = bind(new FakeSocket());
+      first.connect();
+      first.roomsJoined();
+      vi.advanceTimersByTime(5_000);
+      await settle();
+      change(storage);
+      const second = reloadPage();
+      second.connect();
+      second.roomsJoined();
+      vi.advanceTimersByTime(5_000);
+      await settle();
+      assert.deepEqual(t.syncCalls, [null, null], `${name}: a new cursor, not a pull from the saved one`);
+    } finally {
+      storage.restore();
+      t.restore();
+    }
+  }
+});
+
+/** Saves cursor `c0` from a first page, then reloads; the second page's lists are loaded. */
+async function reloadWithSavedCursor(t: ReturnType<typeof setup>, storage: ReturnType<typeof stubSessionStorage>) {
+  storage.setUser("u1");
+  const first = bind(new FakeSocket());
+  first.connect();
+  first.roomsJoined();
+  vi.advanceTimersByTime(5_000);
+  await settle();
+  assert.deepEqual(t.syncCalls, [null]);
+  const second = reloadPage();
+  second.connect();
+  second.roomsJoined();
+  await settle();
+  return { second, loaded: { ...t.probe.calls } };
+}
+
+test("a reload whose saved cursor the server refuses (invalid_cursor) reads every list again, in the jittered batch", SERIAL, async () => {
+  const t = setup([page("c0"), httpError(400, { error: "since must be a cursor this endpoint returned", code: "invalid_cursor" })]);
+  const storage = stubSessionStorage();
+  try {
+    const { loaded } = await reloadWithSavedCursor(t, storage);
+    vi.advanceTimersByTime(5_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0"]);
+    assert.equal(storage.items.get(SYNC_CURSOR_STORAGE_KEY), undefined, "the refused cursor is not kept for the next reload");
+    assert.deepEqual(t.probe.calls, loaded, "nothing read at once");
+    // Math.random 0.5 of the 20 s reconnect jitter.
+    vi.advanceTimersByTime(10_000);
+    await settle();
+    for (const key of ["sidebarOrder", "machines", "agents", "servers", "followedThreads", "channels"]) {
+      assert.equal(t.probe.calls[key], loaded[key] + 1, `${key} read once, in the batch`);
+    }
+  } finally {
+    storage.restore();
+    t.restore();
+  }
+});
+
+test("a reload whose saved cursor is answered with a reset reads the reset's lists in the jittered batch", SERIAL, async () => {
+  const t = setup([
+    page("c0"),
+    () => ({ cursor: "c1", hasMore: false, changes: [], reset: { reason: "forced", snapshots: ["sidebar_order", "followed_threads"] } }),
+  ]);
+  const storage = stubSessionStorage();
+  try {
+    const { loaded } = await reloadWithSavedCursor(t, storage);
+    vi.advanceTimersByTime(5_000);
+    await settle();
+    assert.deepEqual(t.syncCalls, [null, "c0"]);
+    assert.equal(JSON.parse(storage.items.get(SYNC_CURSOR_STORAGE_KEY) ?? "null")?.cursor, "c1", "the reset's cursor is saved");
+    assert.deepEqual(t.probe.calls, loaded, "the reset waits for the batch");
+    vi.advanceTimersByTime(10_000);
+    await settle();
+    assert.equal(t.probe.calls.sidebarOrder, loaded.sidebarOrder + 1);
+    assert.equal(t.probe.calls.followedThreads, loaded.followedThreads + 1);
+    for (const key of ["channels", "inbox", "machines", "agents", "servers"]) {
+      assert.equal(t.probe.calls[key], loaded[key], `${key} is not in the reset`);
+    }
+  } finally {
+    storage.restore();
+    t.restore();
+  }
+});
+
+test("a reload whose saved cursor is SYNC_MAX_PAGES behind reads every list once and keeps the last page's cursor", SERIAL, async () => {
+  const more = (cursor: string) => () => ({ cursor, hasMore: true, changes: [], reset: null });
+  const t = setup([page("c0"), ...Array.from({ length: SYNC_MAX_PAGES }, (_, i) => more(`m${i}`))]);
+  const storage = stubSessionStorage();
+  try {
+    const { loaded } = await reloadWithSavedCursor(t, storage);
+    vi.advanceTimersByTime(5_000);
+    for (let i = 0; i < SYNC_MAX_PAGES; i += 1) await settle();
+    assert.equal(t.syncCalls.length, 1 + SYNC_MAX_PAGES, "one pull of SYNC_MAX_PAGES pages, then it stops");
+    assert.equal(JSON.parse(storage.items.get(SYNC_CURSOR_STORAGE_KEY) ?? "null")?.cursor, `m${SYNC_MAX_PAGES - 1}`);
+    for (const key of ["channels", "inbox", "unread", "followedThreads", "sidebarOrder", "machines", "agents", "servers"]) {
+      assert.equal(t.probe.calls[key], loaded[key] + 1, `${key} read once`);
+    }
+    vi.advanceTimersByTime(60_000);
+    await settle();
+    assert.equal(t.syncCalls.length, 1 + SYNC_MAX_PAGES, "no further pull");
+  } finally {
+    storage.restore();
+    t.restore();
+  }
+});
+
+/** A document whose visibility the test sets (the node runner has none). */
+function stubDocument() {
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+  vi.stubGlobal("document", doc);
+  return {
+    set(state: DocumentVisibilityState) {
+      doc.visibilityState = state;
+      doc.dispatchEvent(new Event("visibilitychange"));
+    },
+    restore() { vi.unstubAllGlobals(); },
+  };
+}
+
+test("hidden: a reconnect's inbox read is owed, not put in the batch; showing the page reads it at once, once", SERIAL, async () => {
+  const t = setup([page("c0"), page("c1")]);
+  const doc = stubDocument();
+  try {
+    const { connect, roomsJoined } = bind(new FakeSocket());
+    await startSync(connect, roomsJoined);
+    const before = t.probe.calls.inbox;
+    doc.set("hidden");
+    connect();
+    roomsJoined();
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    assert.equal(t.probe.calls.inbox, before, "nothing read while hidden");
+    // Shown before the batch's 10 s: the owed read goes now, not with the batch.
+    doc.set("visible");
+    await settle();
+    assert.equal(t.probe.calls.inbox, before + 1, "one read on show");
+    vi.advanceTimersByTime(60_000);
+    await settle();
+    assert.equal(t.probe.calls.inbox, before + 1, "the batch does not read it again");
+  } finally {
+    doc.restore();
     t.restore();
   }
 });

@@ -30,7 +30,7 @@ afterEach(() => cleanup());
 
 const TEXT = "Worker w3 of @Sage finished (ran 47m): PR opened, waiting on @alice · 1 message handed back to @Sage";
 
-function mount(extra: Record<string, unknown>) {
+function mount(extra: Record<string, unknown>, locale?: "en" | "zh-cn") {
   const message = {
     id: "system-ended-1",
     channelId: "task-conversation",
@@ -44,7 +44,7 @@ function mount(extra: Record<string, unknown>) {
   } as unknown as Message;
   return render(
     <MemoryRouter>
-      <TestIntlProvider>
+      <TestIntlProvider locale={locale}>
         <MessageItem message={message} mentionMap={new Map()} channels={[]} hideThreadActions />
       </TestIntlProvider>
     </MemoryRouter>,
@@ -76,4 +76,29 @@ test("flag off: a worker.ended message is the plain system line as before", () =
   const view = mount({ systemSubtype: "worker.ended", countsUnread: false });
   expect(screen.queryAllByTestId("worker-ended-record").length).toBe(0);
   expect(view.container.querySelector("#message-system-ended-1")!.textContent).toContain(TEXT);
+});
+
+// An older migration starter notice (#proj-mobile:#644): English, Chinese and
+// the support ref in one body, no metadata. The row shows one language.
+const MIGRATION_EN = "Migration completed: Ada moved from Old Box to New Box, in 16 minutes.";
+const MIGRATION_ZH = "迁移完成：Ada 已从 Old Box 迁移到 New Box，用时16分钟。";
+const MIGRATION = { content: [MIGRATION_EN, MIGRATION_ZH, "Migration support ref / 迁移支持编号: mig_7Kq2"].join("\n"), systemSubtype: "agent.migration_completed_starter_notice" };
+
+test("a legacy bilingual migration notice shows only the reader's language", () => {
+  const zh = mount(MIGRATION, "zh-cn").container.querySelector("#message-system-ended-1")!.textContent!;
+  expect(zh).toContain(MIGRATION_ZH);
+  expect(zh).toContain("迁移支持编号：mig_7Kq2");
+  expect(zh).not.toContain("Migration");
+  cleanup();
+  const en = mount(MIGRATION, "en").container.querySelector("#message-system-ended-1")!.textContent!;
+  expect(en).toContain(MIGRATION_EN);
+  expect(en).toContain("Migration support ref: mig_7Kq2");
+  expect(en).not.toMatch(/[\u4e00-\u9fff]/u);
+});
+
+test("a body that is not exactly that shape is shown as stored", () => {
+  const content = [MIGRATION_EN, MIGRATION_ZH, "Support ref: mig_7Kq2"].join("\n");
+  const text = mount({ ...MIGRATION, content }, "zh-cn").container.querySelector("#message-system-ended-1")!.textContent!;
+  expect(text).toContain(MIGRATION_EN);
+  expect(text).toContain(MIGRATION_ZH);
 });

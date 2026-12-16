@@ -5101,8 +5101,9 @@ test("relevance search above the documented boundary answers newest first, marke
     __setSearchServiceDepsForTests({
       executeSearchSql: (async (statement: SQL, options?: { signal?: AbortSignal; deadlineAt?: number }) => {
         const rendered = dialect.sqlToQuery(statement).sql.replace(/\s+/g, " ").trim();
-        // The capped relevance count has its own, nearer deadline (2 s).
-        if (!rendered.startsWith(`SELECT count(*)::int AS "matches"`)) deadlines.push(options?.deadlineAt);
+        // The capped relevance count has its own, nearer deadline (2 s). It is
+        // the visible count since #raft-architecture:#74, so it starts WITH visible_channels.
+        if (!rendered.includes(`SELECT count(*)::int AS "matches"`)) deadlines.push(options?.deadlineAt);
         if (rendered.startsWith("EXPLAIN (FORMAT JSON)")) {
           const planRows = rendered.startsWith("EXPLAIN (FORMAT JSON) WITH visible_channels") ? injectedEstimate : injectedTextMatchEstimate;
           return {
@@ -5233,6 +5234,8 @@ test("relevance count gate (search_text_match_count_gate_v0): the trace records 
     assert.equal(recordOnly.finished?.attrs?.relevance_text_match_count_gate, "record_only");
     assert.equal(recordOnly.finished?.attrs?.relevance_text_match_count_would_fallback, true);
     assert.equal(recordOnly.finished?.attrs?.relevance_fallback, undefined);
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_count_timeout_outcome, undefined, "flag off: no bounded ranking");
+    assert.equal(recordOnly.finished?.attrs?.relevance_count_timeout_outcome, undefined);
 
     // Over the cap, flag on: answered newest first under a recent plan, the reason on the trace.
     const enforced = await searchWith({ enforced: true, cap: 1 });
@@ -5466,7 +5469,13 @@ test("the server timeline walk stops at its row budget: incomplete page, exact c
     assert.deepEqual(relevancePage.results.map((r) => r.content), ["walkbudget B"]);
     assert.equal(relevancePage.relevanceFallback, "too_broad");
     const noQuery = await fetch(`${app.baseUrl}/api/messages/search?sort=recent&channelId=${channel.id}&cursor=${encodeURIComponent(first.nextCursor!)}`, { headers });
-    assert.equal(noQuery.status, 400, "a cursor continues a text search only");
+    // A text-free cursor continues a channel's walk (#proj-o11y:#72): taken
+    // with a channel filter, refused without one or with an offset.
+    assert.equal(noQuery.status, 200, "a text-free channel search continues by cursor");
+    const noQueryNoChannel = await fetch(`${app.baseUrl}/api/messages/search?sort=recent&senderType=user&cursor=${encodeURIComponent(first.nextCursor!)}`, { headers });
+    assert.equal(noQueryNoChannel.status, 400, "a text-free cursor needs a channel filter");
+    const noQueryOffset = await fetch(`${app.baseUrl}/api/messages/search?sort=recent&channelId=${channel.id}&offset=20&cursor=${encodeURIComponent(first.nextCursor!)}`, { headers });
+    assert.equal(noQueryOffset.status, 400, "no offset with a text-free cursor");
   } finally {
     __resetSearchServiceDepsForTests();
     await app.close();

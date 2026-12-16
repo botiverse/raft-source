@@ -100,6 +100,81 @@ test("renaming an App queues one row and every bot takes the new display name", 
   }
   assert.deepEqual(updated.sort(), bots.map((bot) => `${bot.serverId}:${bot.agentId}`).sort());
   assert.deepEqual(await auditRows(db, client.id, "app.bot_handle_changed"), []);
+  // Each Server records the new name, its admins having done nothing (#proj-apps:#165).
+  const named = await auditRows(db, client.id, "app.bot_name_changed");
+  assert.deepEqual(named.map((row) => row.serverId).sort(), bots.map((bot) => bot.serverId).sort());
+  const first = bots.find((bot) => bot.serverId === named[0]!.serverId)!;
+  assert.deepEqual(named[0]!.metadata, { clientKey: client.clientId, installationId: first.installId, previousHandle: client.clientId, handle: client.clientId, previousDisplayName: "Vault", displayName: "Secrets" });
+  assert.equal(named[0]!.outcome, "success");
+});
+
+test("a new App name that looks like someone on a Server is kept off the bot there, audited once, and tried again later", async ({ db, seed }) => {
+  const { client, bots } = await appWithBots(db, seed, 3);
+  const [plain, personServer, agentServer] = bots;
+  // Server 2: a member person shows "Ian Li"; "Iаn LI" (a Cyrillic а, other
+  // case) reads as it. Server 3: another agent's handle is "ianli".
+  const person = await seed.human({ displayName: "Ian Li" });
+  await db.insert(serverMembers).values({ serverId: personServer!.serverId, userId: person.id, role: "member" });
+  await createAgent(agentServer!.serverId, `ianli`, { runtime: "claude" });
+
+  await db.update(oauthClients).set({ name: "Iаn LI" }).where(eq(oauthClients.id, client.id));
+  const { sinks, updated } = recordingSinks();
+  await drainMarketplaceReviewOutboxApp({ clientId: client.id, sinks });
+
+  assert.equal((await agentRow(db, plain!.agentId)).displayName, "Iаn LI");
+  assert.equal((await agentRow(db, personServer!.agentId)).displayName, "Vault", "kept where it looks like a member");
+  assert.equal((await agentRow(db, agentServer!.agentId)).displayName, "Vault", "kept where it looks like an agent");
+  assert.deepEqual(updated, [`${plain!.serverId}:${plain!.agentId}`], "only the bot that changed is broadcast");
+  const kept = await auditRows(db, client.id, "app.bot_name_kept");
+  assert.deepEqual(
+    kept.map((row) => [row.serverId, row.outcome, (row.metadata as { displayNameReason: string }).displayNameReason]).sort(),
+    [[personServer!.serverId, "failure", "person"], [agentServer!.serverId, "failure", "agent"]].sort(),
+  );
+  const personRow = kept.find((row) => row.serverId === personServer!.serverId)!;
+  assert.deepEqual(personRow.metadata, {
+    clientKey: client.clientId, installationId: personServer!.installId, previousHandle: client.clientId, handle: client.clientId,
+    previousDisplayName: "Vault", displayName: "Vault", wantedDisplayName: "Iаn LI", displayNameReason: "person",
+  });
+  assert.deepEqual((await auditRows(db, client.id, "app.bot_name_changed")).map((row) => row.serverId), [plain!.serverId]);
+
+  // Delivered again (a crash before the commit, or a key change queued with it): no second row.
+  await db.insert(marketplaceReviewOutbox).values({ clientId: client.id, kind: "app_bot_identity_changed", serverId: client.serverId, cause: "test" });
+  await drainMarketplaceReviewOutboxApp({ clientId: client.id, sinks });
+  assert.equal((await auditRows(db, client.id, "app.bot_name_kept")).length, 2);
+
+  // Once the member has another name, the next sync gives the bot the App's name there.
+  await db.update(users).set({ displayName: "Someone Else" }).where(eq(users.id, person.id));
+  await db.insert(marketplaceReviewOutbox).values({ clientId: client.id, kind: "app_bot_identity_changed", serverId: client.serverId, cause: "test" });
+  await drainMarketplaceReviewOutboxApp({ clientId: client.id, sinks });
+  assert.equal((await agentRow(db, personServer!.agentId)).displayName, "Iаn LI");
+  assert.equal((await agentRow(db, agentServer!.agentId)).displayName, "Vault");
+  assert.deepEqual((await auditRows(db, client.id, "app.bot_name_changed")).map((row) => row.serverId).sort(), [plain!.serverId, personServer!.serverId].sort());
+});
+
+test("a rename and a key change synced together write one row per bot, the handle's, carrying the name", async ({ db, seed }) => {
+  const { owner, client, key, bots } = await appWithBots(db, seed);
+  const newKey = `secrets-${randomUUID().slice(0, 8)}`;
+  await db.update(oauthClients).set({ name: "Secrets" }).where(eq(oauthClients.id, client.id));
+  await db.transaction((tx) => renameOAuthClientKey(tx, { clientId: client.id, newKey, actor: { type: "human", id: owner.id } }));
+  await drainMarketplaceReviewOutboxApp({ clientId: client.id, sinks: recordingSinks().sinks });
+  assert.deepEqual(await auditRows(db, client.id, "app.bot_name_changed"), []);
+  const [row, ...rest] = await auditRows(db, client.id, "app.bot_handle_changed");
+  assert.deepEqual(rest, []);
+  assert.deepEqual(row!.metadata, { clientKey: newKey, installationId: bots[0]!.installId, previousHandle: key, handle: newKey, previousDisplayName: "Vault", displayName: "Secrets" });
+  assert.equal(row!.outcome, "success");
+
+  // The handle moves again while the new name is refused there: still the handle's row, a success, carrying the refusal.
+  const member = await seed.human({ displayName: "Ledger" });
+  await db.insert(serverMembers).values({ serverId: bots[0]!.serverId, userId: member.id, role: "member" });
+  const thirdKey = `ledger-${randomUUID().slice(0, 8)}`;
+  await db.update(oauthClients).set({ name: "Ledger" }).where(eq(oauthClients.id, client.id));
+  await db.transaction((tx) => renameOAuthClientKey(tx, { clientId: client.id, newKey: thirdKey, actor: { type: "human", id: owner.id } }));
+  await drainMarketplaceReviewOutboxApp({ clientId: client.id, sinks: recordingSinks().sinks });
+  assert.deepEqual(await agentRow(db, bots[0]!.agentId), { name: thirdKey, displayName: "Secrets", handleKeysExempt: true });
+  const moved = (await auditRows(db, client.id, "app.bot_handle_changed")).find((audit) => (audit.metadata as { handle: string }).handle === thirdKey)!;
+  assert.equal(moved.outcome, "success");
+  assert.deepEqual(moved.metadata, { clientKey: thirdKey, installationId: bots[0]!.installId, previousHandle: newKey, handle: thirdKey, previousDisplayName: "Secrets", displayName: "Secrets", wantedDisplayName: "Ledger", displayNameReason: "person" });
+  assert.deepEqual(await auditRows(db, client.id, "app.bot_name_kept"), []);
 });
 
 test("an App without a live bot queues nothing", async ({ db, seed }) => {
@@ -129,7 +204,7 @@ test("a client id change moves the handle on every Server, keeps the old one as 
   }
   const changed = await auditRows(db, client.id, "app.bot_handle_changed");
   assert.deepEqual(changed.map((row) => row.serverId).sort(), bots.map((bot) => bot.serverId).sort());
-  assert.deepEqual(changed[0]!.metadata, { clientKey: newKey, installationId: bots.find((bot) => bot.serverId === changed[0]!.serverId)!.installId, previousHandle: key, handle: newKey });
+  assert.deepEqual(changed[0]!.metadata, { clientKey: newKey, installationId: bots.find((bot) => bot.serverId === changed[0]!.serverId)!.installId, previousHandle: key, handle: newKey, previousDisplayName: "Vault", displayName: "Vault" });
 
   // A second delivery (a crash before the commit) changes nothing.
   await db.insert(marketplaceReviewOutbox).values({ clientId: client.id, kind: "app_bot_identity_changed", serverId: client.serverId, cause: "test" });

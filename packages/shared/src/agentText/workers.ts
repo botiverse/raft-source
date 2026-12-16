@@ -33,7 +33,9 @@ export type WorkerEndItemReason =
   /** S-8: its parent's Codex access changed to one it ran outside of (another runtime, or another Codex access). */
   | { kind: "codex_access_changed" }
   /** #40: the directory it started in (`--cwd`) was gone when it was to take its next input; `path` as the start resolved it. */
-  | { kind: "cwd_gone"; path: string };
+  | { kind: "cwd_gone"; path: string }
+  /** #45 (Tenny ecf3fa74): the directory it started in is still there but leads elsewhere (`now`: its real path, or the repository outside the workspace). */
+  | { kind: "cwd_moved"; path: string; now: string };
 
 function endPhrase(reason: WorkerEndItemReason): string {
   switch (reason.kind) {
@@ -58,6 +60,9 @@ function endPhrase(reason: WorkerEndItemReason): string {
     case "cwd_gone":
       // Sage (f998a997).
       return `the directory it started in is gone (${workerOneLine(reason.path)})`;
+    case "cwd_moved":
+      // Sage (a4ff5955).
+      return `the directory it started in now leads somewhere else (${workerOneLine(reason.path)} is now ${workerOneLine(reason.now)})`;
   }
 }
 
@@ -310,6 +315,9 @@ export function workerCwdGoneNextLine(readable: boolean): string {
   return `Next: its own notes are kept as for any ended Worker${readable ? "." : "; what it changed in that directory went with it."} Start another with --cwd on a directory that exists.`;
 }
 
+/** #45 `cwd_moved` (Sage, a4ff5955): the end item's next step. */
+export const WORKER_CWD_MOVED_NEXT_LINE = "Next: its own notes are kept as for any ended Worker. Start another with --cwd on the directory you mean.";
+
 /** The row's summary of such a report: `ended: turn failed`. */
 export function workerEndItemSummaryFromReason(reason: WorkerEventEndReason | null): string {
   return reason ? `ended: ${reasonPhrase(reason).replace(/^its? /u, "")}` : "ended";
@@ -375,7 +383,7 @@ export function workerEndUnpushedRefusal(state: WorkerWorkState, note: string): 
   if (!repo) return null;
   const path = foldAgentOneLineText(repo.path);
   const where = repo.branch ? `${foldAgentOneLineText(repo.branch)} (${path})` : `a detached HEAD in ${path}`;
-  const next = "Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.";
+  const next = "Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.";
   if (!repo.upstream) return `Not ended: ${where} has no upstream, so its commits are not pushed. ${next}`;
   const count = repo.unpushed!.count;
   return `Not ended: ${plural(count, "commit", "commits")} on ${where} ${count === 1 ? "is" : "are"} not pushed. ${next}`;
@@ -399,6 +407,7 @@ export function workerEndItemSummary(reason: WorkerEndItemReason | { kind: "done
     case "parent_moved": return "ended: you moved to another Computer";
     case "codex_access_changed": return "ended: your Codex access changed";
     case "cwd_gone": return "ended: its directory is gone";
+    case "cwd_moved": return "ended: its directory changed";
     case "done": return "ended: done";
     case "stopped": return "ended: stopped";
     case "waiting_on": return `ended: waiting for ${who}`;

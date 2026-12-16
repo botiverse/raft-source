@@ -9,7 +9,6 @@ import {
   CommentCardQuote,
   CommentCardTrigger,
   CommentEntry,
-  CommentEntryAuthor,
   CommentEntryBody,
   CommentEntryHeader,
   CommentEntryTime,
@@ -23,7 +22,8 @@ import type { AnnotationRect } from "@botiverse/porthole";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { focusLost } from "../../utils/focusGuard";
 import { intersectionObserverOf, isElementNode, resizeObserverOf } from "../../utils/ownerDocument";
-import { ArtifactActorAvatar, anchorLabel } from "./ArtifactActorParts";
+import { anchorLabel } from "./ArtifactActorParts";
+import { ArtifactActorTrigger } from "./ArtifactActorLink";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { MarginThreadCard } from "./ArtifactCommentBubble";
 import { anchorOf } from "./artifactComments";
@@ -429,6 +429,14 @@ function MarginThreadSummary({ thread }: { thread: ArtifactCommentThread }) {
   }, [openThreadBubble, thread.id]);
   return (
     <CommentCard data-thread-id={thread.id} data-testid="artifact-margin-thread">
+      {/* Collapsed: this thread's card is closed (opened, MarginThreadCard takes its place). Placed before content so the actor trigger stays above it. */}
+      <CommentCardTrigger
+        aria-label={label}
+        aria-expanded={false}
+        aria-describedby={anchor ? quoteId : undefined}
+        onClick={open}
+        data-testid="artifact-margin-thread-open"
+      />
       {anchor ? <CommentCardQuote id={quoteId}>{anchorLabel(anchor, intl)}</CommentCardQuote> : null}
       <CommentEntry>
         {first.deletedAt ? (
@@ -436,8 +444,9 @@ function MarginThreadSummary({ thread }: { thread: ArtifactCommentThread }) {
         ) : (
           <>
             <CommentEntryHeader>
-              <ArtifactActorAvatar actor={first.author} context="comment-entry" />
-              <CommentEntryAuthor>{name}</CommentEntryAuthor>
+              <ArtifactActorTrigger actor={first.author} context="comment-entry" className="relative z-raised">
+                {name}
+              </ArtifactActorTrigger>
               <CommentEntryTime dateTime={first.createdAt}>{formatRelativeTime(first.createdAt, locale) ?? ""}</CommentEntryTime>
             </CommentEntryHeader>
             <CommentEntryBody clamp>
@@ -452,14 +461,6 @@ function MarginThreadSummary({ thread }: { thread: ArtifactCommentThread }) {
           {formatMessage({ id: "artifacts.comments.margin.replyCount" }, { count: replies })}
         </CommentCardMeta>
       ) : null}
-      {/* Collapsed: this thread's card is closed (opened, MarginThreadCard takes its place). */}
-      <CommentCardTrigger
-        aria-label={label}
-        aria-expanded={false}
-        aria-describedby={anchor ? quoteId : undefined}
-        onClick={open}
-        data-testid="artifact-margin-thread-open"
-      />
     </CommentCard>
   );
 }

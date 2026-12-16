@@ -44,7 +44,7 @@ function updateState(overrides: Partial<AppNotificationsInstallationState> = {})
   };
 }
 
-type Options = { canManage?: boolean; promptTextConsent?: boolean; onApprovalUpdated?: (info: { actionEndpoint: boolean }) => void };
+type Options = { canManage?: boolean; onApprovalUpdated?: (info: { actionEndpoint: boolean }) => void };
 
 function renderInstalled(state: AppNotificationsInstallationState | (() => AppNotificationsInstallationState), options: Options = {}) {
   const putBodies: unknown[] = [];
@@ -62,7 +62,6 @@ function renderInstalled(state: AppNotificationsInstallationState | (() => AppNo
       clientId="stamp"
       app={APP}
       canManage={options.canManage ?? true}
-      promptTextConsent={options.promptTextConsent ?? false}
       onError={() => {}}
       onApprovalUpdated={options.onApprovalUpdated}
       presentation="review"
@@ -119,12 +118,12 @@ test("no banner while nothing waits", async () => {
 });
 
 test("the banner names only the kinds of change the update has", async () => {
-  for (const [state, consent, kinds, text] of [
-    [updateState(), false, "scopes groups", "Stamp asks for one more sign-in permission and reads more server data. Until you approve, none of this takes effect and agents keep using the current version."],
-    [endpointChangedState(), false, "endpoint", "Stamp changed where its card buttons send presses. Until you approve, none of this takes effect and agents keep using the current version."],
-    [textChangedState(), true, "text", "Stamp changed its text for agents. Until you approve, none of this takes effect and agents keep using the current version."],
+  for (const [state, kinds, text] of [
+    [updateState(), "scopes groups", "Stamp asks for one more sign-in permission and reads more server data. Until you approve, none of this takes effect and agents keep using the current version."],
+    [endpointChangedState(), "endpoint", "Stamp changed where its card buttons send presses. Until you approve, none of this takes effect and agents keep using the current version."],
+    [textChangedState(), "text", "Stamp changed its text for agents. Until you approve, none of this takes effect and agents keep using the current version."],
   ] as const) {
-    renderInstalled(state, { promptTextConsent: consent });
+    renderInstalled(state);
     const banner = await screen.findByTestId("app-update-pending");
     assert.equal(banner.getAttribute("data-app-update-kinds"), kinds);
     assert.ok(within(banner).getByText("Update waiting for approval."));
@@ -196,7 +195,7 @@ test("scopes and groups: what it adds and removes, marked, each in plain words w
 });
 
 test("the agent text: each field as agents read it, the changed words marked, When to use's length", async () => {
-  renderInstalled(textChangedState(), { promptTextConsent: true });
+  renderInstalled(textChangedState());
   const dialog = await openAppUpdateReview();
   const text = within(dialog).getByTestId("app-update-review-text");
   const fields = [...text.querySelectorAll("[data-app-update-text-field]")].map((row) => `${row.getAttribute("data-app-update-text-field")}:${row.getAttribute("data-app-update-change")}`);

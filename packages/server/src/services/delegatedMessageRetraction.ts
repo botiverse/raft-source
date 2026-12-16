@@ -133,7 +133,7 @@ export async function retractDelegatedMessage(input: {
     // Activity rows showing it (its preview) changed: incremental sync's inbox_row
     // capability rebuilds them (logged here so a rollback logs nothing; the
     // realtime update goes after the commit, below).
-    await logInboxRowChanged(tx, { channelId: row.channelId });
+    await logInboxRowChanged(tx, { channelId: row.channelId, messageId: row.id });
     const queuedGcObjectIds = await revokeDeletedMessageDependents(tx, row.id, input.serverId, { type: "user", id: input.userId }, now, DELEGATED_RETRACT_REVOKE_REASON);
     // The receipt(s) in the owner's DM with this assistant say "retracted" from now on.
     const receipts = ownDmId ? await delegatedReceiptsQuery(tx, ownDmId, row.id) : [];

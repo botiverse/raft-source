@@ -121,7 +121,7 @@ test("agent start asks for app config only while the owner has none, once per co
     cleanerClock,
     getInbox: () => createAgentAppInboxStore(),
     notifyInbox: async () => false,
-    send: (message) => sent.push(message as { type: string; agentId?: string }),
+    send: (message) => { sent.push(message as { type: string; agentId?: string }); },
     tracer: noopTracer,
   });
   const configRequests = () =>

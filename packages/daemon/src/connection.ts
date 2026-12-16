@@ -8,6 +8,7 @@ import {
   MACHINE_DUPLICATE_CONNECTION_CLOSE_REASON,
   HANDSHAKE_REFUSAL_CODE_HEADER,
   MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON,
+  MACHINE_WS_MAX_PAYLOAD_BYTES,
   noopTracer,
   setClockTimeout,
   type ActiveSpan,
@@ -91,6 +92,8 @@ export interface ConnectionOptions {
   connectTimeoutMs?: number;
   /** Override minimum reconnect delay for testing. Default: 1_000 ms. */
   minReconnectDelayMs?: number;
+  /** Maximum encoded UTF-8 byte size for a single outbound WS frame. Default: `MACHINE_WS_MAX_PAYLOAD_BYTES`. */
+  maxPayloadBytes?: number;
   /** Override WebSocket constructor for testing. Default: ws.WebSocket. */
   wsFactory?: (url: string, options?: WebSocketOptions) => WebSocketLike;
   /** Override proxy env resolution for testing. Default: process.env. */
@@ -311,6 +314,81 @@ export type HeldFrameFate = "sent" | "dropped";
 export const PRE_READY_HOLD_MAX_FRAMES = 1_000;
 export const PRE_READY_HOLD_MAX_BYTES = 4 * 1024 * 1024;
 
+interface PreparedOutboundFrame {
+  msg: MachineToServerMessage;
+  data: string;
+  bytes: number;
+}
+
+/**
+ * When a request/response frame exceeds the WebSocket `maxPayload` limit after
+ * JSON encoding, build a small typed error result so the server caller fails
+ * cleanly instead of hanging until timeout or getting disconnected with 1009.
+ * Returns `null` for frames with no request/response error shape (caller drops).
+ */
+export function oversizedOutboundFrameFallback(
+  msg: MachineToServerMessage,
+  encodedBytes: number,
+  maxPayloadBytes: number,
+): MachineToServerMessage | null {
+  const error = `Encoded frame (${encodedBytes} bytes) exceeds WebSocket max payload (${maxPayloadBytes} bytes)`;
+  switch (msg.type) {
+    case "agent:diagnostic:session_transcript_result":
+      return {
+        type: "agent:diagnostic:session_transcript_result",
+        agentId: msg.agentId,
+        requestId: msg.requestId,
+        runtime: msg.runtime,
+        sessionId: msg.sessionId,
+        reachable: false,
+        path: null,
+        transcript: null,
+        sizeBytes: msg.sizeBytes,
+        truncated: false,
+        redacted: false,
+        tier: msg.tier,
+        error,
+      };
+    case "agent:diagnostic:feedback_transcript_result":
+      return {
+        type: "agent:diagnostic:feedback_transcript_result",
+        agentId: msg.agentId,
+        feedbackReportId: msg.feedbackReportId,
+        requestId: msg.requestId,
+        ...(msg.traceBundleId ? { traceBundleId: msg.traceBundleId } : {}),
+        reachable: false,
+        error,
+      };
+    case "agent:workspace:file_content":
+      return {
+        type: "agent:workspace:file_content",
+        agentId: msg.agentId,
+        requestId: msg.requestId,
+        content: null,
+        binary: false,
+        size: 0,
+      };
+    case "machine:runtime_models:result":
+      return {
+        type: "machine:runtime_models:result",
+        requestId: msg.requestId,
+        outcome: { kind: "error", retryable: false },
+        error,
+      };
+    case "agent:skills:list_result":
+      return {
+        type: "agent:skills:list_result",
+        agentId: msg.agentId,
+        ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+        global: [],
+        workspace: [],
+        unavailable: { reason: "payload_too_large" },
+      };
+    default:
+      return null;
+  }
+}
+
 interface HeldFrame {
   msg: MachineToServerMessage;
   /** Serialized once, when it was produced: the hold sends what was sent to it. */
@@ -341,6 +419,7 @@ export class DaemonConnection {
   private options: ConnectionOptions;
   private readonly clock: Clock;
   private readonly tracer: Tracer;
+  private readonly maxPayloadBytes: number;
   private reconnectTimer: unknown = null;
   private watchdogTimer: unknown = null;
   private connectTimeoutTimer: unknown = null;
@@ -432,6 +511,7 @@ export class DaemonConnection {
     this.options = options;
     this.clock = options.clock ?? systemClock;
     this.tracer = options.tracer ?? noopTracer;
+    this.maxPayloadBytes = Math.max(1024, Math.floor(options.maxPayloadBytes ?? MACHINE_WS_MAX_PAYLOAD_BYTES));
     this.reconnectDelay = options.minReconnectDelayMs ?? 1000;
   }
 
@@ -491,10 +571,12 @@ export class DaemonConnection {
       && (msg.type === "agent:status" || msg.type === "agent:activity" || msg.type === "agent:runtime:ready" || msg.type === "agent:credential:restored")
       && this.readySentOn !== this.ws
     ) {
-      this.observeLaunchIdentity(msg);
-      const disposition = this.queueReplayableMessage(msg);
+      const prepared = this.encodeOutboundFrame(msg);
+      if (!prepared) return "dropped";
+      this.observeLaunchIdentity(prepared.msg);
+      const disposition = this.queueReplayableMessage(prepared.msg);
       this.trace(disposition.kind === "queued" ? "daemon.connection.outbound_queued" : "daemon.connection.outbound_dropped", {
-        outbound_message_kind: msg.type,
+        outbound_message_kind: prepared.msg.type,
         ...(disposition.kind === "queued"
           ? {
               agentId: disposition.agentId,
@@ -508,30 +590,35 @@ export class DaemonConnection {
       return disposition.kind === "queued" ? "held" : "dropped";
     }
     if (this.ws?.readyState === WebSocket.OPEN && this.readySentOn !== this.ws && !sendsBeforeReady(msg.type)) {
-      this.observeLaunchIdentity(msg);
-      this.holdFrame(msg, onLeave);
+      const prepared = this.encodeOutboundFrame(msg);
+      if (!prepared) return "dropped";
+      this.observeLaunchIdentity(prepared.msg);
+      this.holdFrame(prepared, onLeave);
       return "held";
     }
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.observeLaunchIdentity(msg);
-      if (msg.type === "agent:activity") {
-        this.pendingActivityByAgent.delete(msg.agentId);
+      const prepared = this.encodeOutboundFrame(msg);
+      if (!prepared) return "dropped";
+      const outbound = prepared.msg;
+      this.observeLaunchIdentity(outbound);
+      if (outbound.type === "agent:activity") {
+        this.pendingActivityByAgent.delete(outbound.agentId);
       }
-      if (msg.type === "agent:status") {
-        this.pendingStatusByAgent.delete(msg.agentId);
+      if (outbound.type === "agent:status") {
+        this.pendingStatusByAgent.delete(outbound.agentId);
       }
-      if (msg.type === "agent:runtime:ready") {
-        this.pendingRuntimeReadyByAgent.delete(msg.agentId);
+      if (outbound.type === "agent:runtime:ready") {
+        this.pendingRuntimeReadyByAgent.delete(outbound.agentId);
       }
-      if (msg.type === "agent:credential:restored") {
-        this.pendingCredentialRestored.delete(credentialRestoredKey(msg));
+      if (outbound.type === "agent:credential:restored") {
+        this.pendingCredentialRestored.delete(credentialRestoredKey(outbound));
       }
-      if (msg.type === "agent:session:invalidate") {
-        this.pendingSessionInvalidationByAgent.delete(msg.agentId);
+      if (outbound.type === "agent:session:invalidate") {
+        this.pendingSessionInvalidationByAgent.delete(outbound.agentId);
       }
-      this.ws.send(JSON.stringify(msg));
-      this.traceActivitySent(msg, "websocket_open");
-      if (msg.type === "ready") {
+      this.ws.send(prepared.data);
+      this.traceActivitySent(outbound, "websocket_open");
+      if (outbound.type === "ready") {
         this.readySentOn = this.ws;
         this.flushHeldUntilReady(this.ws);
       }
@@ -541,7 +628,9 @@ export class DaemonConnection {
     this.observeLaunchIdentity(msg);
     // Not after disconnect(): there is no next socket to carry it to.
     if (carriedAcrossReconnect(msg.type) && this.shouldConnect) {
-      this.holdFrame(msg, onLeave);
+      const prepared = this.encodeOutboundFrame(msg);
+      if (!prepared) return "dropped";
+      this.holdFrame(prepared, onLeave);
       return "held";
     }
     const disposition = this.queueReplayableMessage(msg);
@@ -593,10 +682,48 @@ export class DaemonConnection {
     return this.heldFrames.length;
   }
 
-  private holdFrame(msg: MachineToServerMessage, onLeave: ((fate: HeldFrameFate) => void) | undefined) {
-    const order = this.nextEnqueueOrder++;
+  private encodeOutboundFrame(msg: MachineToServerMessage): PreparedOutboundFrame | null {
     const data = JSON.stringify(msg);
     const bytes = Buffer.byteLength(data, "utf8");
+    if (bytes <= this.maxPayloadBytes) {
+      return { msg, data, bytes };
+    }
+    const fallback = oversizedOutboundFrameFallback(msg, bytes, this.maxPayloadBytes);
+    if (fallback) {
+      const fallbackData = JSON.stringify(fallback);
+      const fallbackBytes = Buffer.byteLength(fallbackData, "utf8");
+      if (fallbackBytes <= this.maxPayloadBytes) {
+        logger.warn(
+          `[Daemon] Outbound ${msg.type} frame (${bytes} bytes) exceeds ${this.maxPayloadBytes}-byte WebSocket limit; sending error result instead`,
+        );
+        this.trace("daemon.connection.outbound_dropped", {
+          outbound_message_kind: msg.type,
+          reason: "payload_too_large",
+          payload_bytes: bytes,
+          max_payload_bytes: this.maxPayloadBytes,
+          fallback_sent: true,
+          ws_ready_state: this.ws?.readyState ?? null,
+        });
+        return { msg: fallback, data: fallbackData, bytes: fallbackBytes };
+      }
+    }
+    logger.warn(
+      `[Daemon] Dropping oversized outbound ${msg.type} frame (${bytes} bytes > ${this.maxPayloadBytes}-byte WebSocket limit)`,
+    );
+    this.trace("daemon.connection.outbound_dropped", {
+      outbound_message_kind: msg.type,
+      reason: "payload_too_large",
+      payload_bytes: bytes,
+      max_payload_bytes: this.maxPayloadBytes,
+      fallback_sent: false,
+      ws_ready_state: this.ws?.readyState ?? null,
+    });
+    return null;
+  }
+
+  private holdFrame(prepared: PreparedOutboundFrame, onLeave: ((fate: HeldFrameFate) => void) | undefined) {
+    const order = this.nextEnqueueOrder++;
+    const { msg, data, bytes } = prepared;
     this.heldFrames.push({ msg, data, bytes, order, ...(onLeave ? { onLeave } : {}) });
     this.heldBytes += bytes;
     this.trace("daemon.connection.outbound_queued", {

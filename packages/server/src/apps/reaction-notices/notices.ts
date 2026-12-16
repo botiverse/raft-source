@@ -7,7 +7,12 @@
 // - Who: the agent that sent the message. A message a person sent (an
 //   assistant sending as its owner included), a system message and one
 //   mirrored from outside Raft tell nobody. Every reactor counts, a person or
-//   another agent; the agent's own reaction tells it nothing.
+//   another agent; the agent's own reaction tells it nothing. A person's
+//   reaction wakes the author (`queue` + `push`, coalesced per unread item by
+//   core); another agent's reaction is queued inbox-only (`queueInboxOnly`,
+//   `delivery: "inbox"`) so it shows on the inbox row (and on message read)
+//   without waking the author, and is dropped rather than waking when the
+//   author's CLI cannot list app inbox items (#wg-ax:#125).
 // - Where: one inbox item per message, `app:system.reaction-notices/msg/<id>`
 //   (`object.ref` `msg/<id>`), about the message's conversation as the
 //   author's own server has it (a Joint Channel by its copy). A reaction
@@ -37,14 +42,15 @@
 //    flag off for the author's server it answers nothing, and nothing of ours
 //    runs in the transaction.
 // 2. The write it answers, inside the transaction, in a savepoint of its
-//    own: only the outbox's queue or withdrawUnread, through the executor it
-//    is handed. So a notice exists exactly when its reaction committed, and a
-//    removal takes its notice back or neither happens. It reads nothing
-//    itself (core refuses any other use of the database there).
-// 3. The push, after the commit; a failed one leaves the notice queued for
-//    the agent's next pull.
+//    own: only the outbox's queue, queueInboxOnly or withdrawUnread, through
+//    the executor it is handed. So a notice exists exactly when its reaction
+//    committed, and a removal takes its notice back or neither happens (core
+//    refuses any other use of the database there).
+// 3. The push, after the commit (for a person's reaction only); a failed one
+//    leaves the notice queued for the agent's next pull.
 import {
   AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY,
+  REACTION_NOTICES_APP_ID,
   REACTION_NOTICE_EXCERPT_MAX_CHARS,
   REACTION_NOTICE_KIND,
   REACTION_NOTICE_READD_WINDOW_MS,
@@ -61,6 +67,10 @@ import type { AppActor, AppMessageReactionContext, AppMessageReactionRequest, Ap
 import { agentConversationTargets, localConversationIds, topLevelConversationOf } from "../../platform/conversations";
 import { agentInboxItemsEnabled, appEnabled, appEnabledOnCached } from "../../platform/flags";
 import { messageSource } from "../../platform/messages";
+import { countAppOperation, recordAppEvent } from "../../platform/tracing";
+
+/** The trace event of an inbox-only reaction notice nobody could list, so none was queued. */
+export const REACTION_NOTICE_DROPPED_EVENT = `server.${REACTION_NOTICES_APP_ID}.notice_dropped`;
 
 /** The notice of one reaction within its message's item: who reacted with which emoji (the outbox's `key`). */
 export function reactionNoticeKey(reactor: AppActor, emoji: string): string {
@@ -70,7 +80,7 @@ export function reactionNoticeKey(reactor: AppActor, emoji: string): string {
 /** Whether reaction notices are on for a server: its flag, and inbox items (the flag does nothing without them). Read now, never cached: what the delivery guard decides by. */
 export async function reactionNoticesOn(serverId: ServerId): Promise<boolean> {
   if (!await appEnabled(serverId, AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY)) return false;
-  return agentInboxItemsEnabled(serverId);
+  return agentInboxItemsEnabled();
 }
 
 /**
@@ -162,7 +172,7 @@ export async function prepareReactionNotice(
       emoji: request.emoji,
       reactedAt: at.toISOString(),
     };
-    const { eventId } = await noticeOutbox.queue(executor, {
+    const input = {
       serverId,
       agentId: author.id,
       summary: formatReactionNoticeSummary(notice),
@@ -175,7 +185,17 @@ export async function prepareReactionNotice(
       key,
       // Removed and added again soon after: the notice it already has (unread again if it was taken back), never a second.
       onceWithinMs: REACTION_NOTICE_READD_WINDOW_MS,
-    });
+    };
+    if (request.reactor.type === "agent") {
+      // Agent-added reactions stay inbox-only (#wg-ax:#125): listed on the inbox row without waking the author.
+      const [answer] = await noticeOutbox.queueInboxOnly(executor, [input]);
+      if (answer?.dropped) {
+        recordAppEvent(REACTION_NOTICE_DROPPED_EVENT, { reason: answer.dropped });
+        countAppOperation(REACTION_NOTICES_APP_ID, "notice", `dropped_${answer.dropped}`);
+      }
+      return;
+    }
+    const { eventId } = await noticeOutbox.queue(executor, input);
     // Core pushes nothing for a notice that joined an unread item, or that was already pushed once.
     return () => noticeOutbox.push(eventId);
   };

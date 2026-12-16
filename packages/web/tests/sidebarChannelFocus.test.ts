@@ -9,6 +9,7 @@ import {
   implicitSidebarFocusRequest,
   nearestSidebarScrollTop,
 } from "../src/components/layout/sidebarChannelFocus";
+import { sidebarSectionsOpenedByRoute } from "../src/features/sidebar/expandSidebarSections";
 
 test("sidebar channel focus navigation state is exact and fail closed", () => {
   const state = buildSidebarChannelFocusState("channel-42");
@@ -94,4 +95,14 @@ test("focus state round-trips DM kind and the nearest alignment, still fail clos
   assert.deepEqual(readSidebarChannelFocusRequest({ sidebarChannelFocus: { kind: "channel", id: "c1", align: "nearest" } }), { kind: "channel", id: "c1", align: "nearest" });
   assert.equal(readSidebarChannelFocusRequest({ sidebarChannelFocus: { kind: "agent", id: "a1", align: "center" } }), null);
   assert.equal(readSidebarChannelFocusRequest({ sidebarChannelFocus: { kind: "channel", id: "c1", align: "top" } }), null);
+});
+
+test("a route change opens no section for a conversation: its row's own section is opened by the reveal (#Anton-X-Raft:#32)", () => {
+  // A channel in Pinned or a custom section must not open a collapsed Channels, nor a DM there Direct Messages.
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/channel/ch-1"), []);
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/channel/ch-1/search"), []);
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/dm/dm-1"), []);
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/agent/agent-1"), ["agents", "machinesAgents"]);
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/machine/m-1"), ["machinesAgents"]);
+  assert.deepEqual(sidebarSectionsOpenedByRoute("/s/raft/activity"), []);
 });

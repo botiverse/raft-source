@@ -177,12 +177,13 @@ export function keepWorkerWorkingDirectory(agentsDir: string, parentAgentId: str
  * that is itself a plain directory of the workspace; never through a link.
  * Returns how many went.
  */
-export function sweepEndedWorkerDirectories(agentsDir: string, now: number = Date.now(), parentAgentId?: string): number {
+export function sweepEndedWorkerDirectories(agentsDir: string, now: number = Date.now(), parentAgentId?: string, owns: (agentId: string) => boolean = () => true): number {
   let parents: string[];
   if (parentAgentId) parents = [parentAgentId];
   else {
     try {
-      parents = readdirSync(agentsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith(".")).map((entry) => entry.name);
+      // #200: the agents dir is shared by every server's runner: another server's agents are its own runner's to sweep.
+      parents = readdirSync(agentsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && owns(entry.name)).map((entry) => entry.name);
     } catch {
       return 0;
     }

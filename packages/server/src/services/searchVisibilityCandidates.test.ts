@@ -13,6 +13,7 @@ import {
 } from "../db/schema";
 import { asServerId } from "@botiverse/raft-shared";
 import {
+  buildMessageSearchChannelScopeSql,
   buildMessageSearchStatement,
   buildVisibleConversationChannelsSql,
   buildVisibleConversationRowCheckByKeySql,
@@ -20,6 +21,7 @@ import {
   buildVisibleConversationRowKeyCtes,
   searchMessagesForAgent,
   searchMessagesForUser,
+  summarizeMessageSearchChannelScope,
   visibleConversationRowKeys,
 } from "./searchService";
 import { intersectVisibleRoots, visibleRootChannelIds, type VisibleRoots } from "./visibilityService";
@@ -306,6 +308,7 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
   let relevanceRows = 0;
   let recentTextRows = 0;
   let timelineWalkRows = 0;
+  let scopeHeadRows = 0;
   for (const { label, principal } of principals) {
     const roots = await rootsOf(principal);
     const visibleSql = () => buildVisibleConversationChannelsSql(roots);
@@ -344,6 +347,31 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
                 unfiltered.filter((row) => row.channelId === channelId || row.parentChannelId === channelId).map((row) => row.id).sort(),
                 `${label} / "${text ?? ""}" / ${sort} / channel=${channelId} / ${JSON.stringify(filters)}: channel filter must equal filtering the unfiltered rows`,
               );
+            }
+            if (!tsQuery && channelId) {
+              // Text-free with a channel filter reads each scope channel
+              // newest first through the row-check visible set
+              // (#proj-o11y:#72): the same page, in order, at every offset.
+              const scope = summarizeMessageSearchChannelScope((await db.execute(buildMessageSearchChannelScopeSql({ serverId: server.id, channelId }))).rows as Array<{ id: string; type: string }>, channelId);
+              for (const [limit, offset] of [[100, 0], [2, 0], [2, 1], [2, 3]] as const) {
+                const paged = { ...params, limit, offset };
+                const expectedPage = (await db.execute(buildMessageSearchStatement(visibleSql(), paged, null))).rows as Array<{ id: string }>;
+                const heads = (await db.execute(buildMessageSearchStatement(rowCheckSql(), { ...paged, channelScopeIds: scope.ids }, null))).rows as Array<{ id: string }>;
+                assert.deepEqual(
+                  heads.map((row) => row.id),
+                  expectedPage.map((row) => row.id),
+                  `${label} / channel=${channelId} / ${JSON.stringify(filters)} / limit ${limit} offset ${offset}: the per-channel heads must equal the scope join, in order`,
+                );
+                // The server timeline walk over a window holding every row
+                // (trigger-maintained timeline): the same page, in order.
+                const walk = (await db.execute(buildMessageSearchStatement(rowCheckSql(), { ...paged, channelScopeIds: scope.ids, channelScopePlan: "timeline_walk", walkWindow: {} }, null))).rows as Array<{ id: string }>;
+                assert.deepEqual(
+                  walk.map((row) => row.id),
+                  expectedPage.map((row) => row.id),
+                  `${label} / channel=${channelId} / ${JSON.stringify(filters)} / limit ${limit} offset ${offset}: the channel timeline walk must equal the scope join, in order`,
+                );
+                scopeHeadRows += heads.length;
+              }
             }
             if (sort === "recent" && tsQuery) {
               // Recent sort takes text matches first for a bounded term and
@@ -413,6 +441,7 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
   assert.ok(recentTextRows > 0, "fixture: recent text search found rows to compare");
   assert.ok(timelineWalkRows > 0, "fixture: the server timeline walk found rows to compare");
   assert.ok(laneRows > 0, "fixture: the joint walk's lanes found rows to compare");
+  assert.ok(scopeHeadRows > 0, "fixture: the text-free channel heads found rows to compare");
 
   // The visible set itself, row for row: identical except the intended drops,
   // and the row-check form (recent walks) is the same set as the UNION form.

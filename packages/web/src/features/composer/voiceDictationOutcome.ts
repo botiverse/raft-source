@@ -3,8 +3,7 @@
 //
 // Automatic implicit outcomes carry ONLY numbers, booleans, and closed enums
 // (zero transcript text) and strictly obey `RAFT_PRIVACY_MODE`
-// (`privacyAllowsSend()`). Explicit bad-case sample payloads are only sent
-// when an internal user explicitly clicks submit with consent checked.
+// (`privacyAllowsSend()`). No transcript sample is ever sent.
 import type {
   VoiceDictationClientMetrics,
   VoiceDictationFeedbackRequest,

@@ -199,6 +199,9 @@ interface GeneratedModel {
   id: string;
   label: string;
   contextWindow: number;
+  maxTokens: number;
+  reasoning: boolean;
+  input: readonly ("text" | "image")[];
 }
 
 interface PiSdkModel {
@@ -209,7 +212,9 @@ interface PiSdkModel {
   baseUrl: string;
   headers?: Record<string, string>;
   reasoning?: boolean;
+  input?: readonly string[];
   contextWindow?: number;
+  maxTokens?: number;
 }
 
 type PiSdkModelsByProvider = Record<string, Record<string, PiSdkModel>>;
@@ -331,7 +336,9 @@ async function loadPiModelsByProvider(): Promise<PiSdkModelsByProvider> {
       api: entry.api,
       baseUrl: entry.baseUrl,
       reasoning: entry.reasoning,
+      input: entry.input,
       contextWindow: entry.contextWindow,
+      maxTokens: entry.maxTokens,
     };
   }
   return merged;
@@ -348,11 +355,27 @@ function buildModelList(
   const sdkModels = Object.values(modelsByProvider[providerId] ?? {});
   const list: GeneratedModel[] = sdkModels.map((m) => {
     // The model's context window in tokens: Bottega's context-size choices
-    // (bottegaContextSizes) stop at it.
+    // (bottegaContextSizes) stop at it, and optimistic Built-in launches use
+    // these server-catalog metadata hints when a Computer's local pi-ai lacks
+    // the model entry (#proj-runtime:#165).
     if (typeof m.contextWindow !== "number" || !Number.isSafeInteger(m.contextWindow) || m.contextWindow <= 0) {
       throw new Error(`Pi SDK model ${m.provider}/${m.id} has no positive integer contextWindow`);
     }
-    return { id: `${m.provider}/${m.id}`, label: m.name ?? m.id, contextWindow: m.contextWindow };
+    if (typeof m.maxTokens !== "number" || !Number.isSafeInteger(m.maxTokens) || m.maxTokens <= 0) {
+      throw new Error(`Pi SDK model ${m.provider}/${m.id} has no positive integer maxTokens`);
+    }
+    const rawInput = Array.isArray(m.input)
+      ? m.input.filter((kind): kind is "text" | "image" => kind === "text" || kind === "image")
+      : [];
+    const input: ("text" | "image")[] = rawInput.includes("text") ? [...new Set(rawInput)] : ["text", ...new Set(rawInput)];
+    return {
+      id: `${m.provider}/${m.id}`,
+      label: m.name ?? m.id,
+      contextWindow: m.contextWindow,
+      maxTokens: m.maxTokens,
+      reasoning: m.reasoning === true,
+      input,
+    };
   });
   // The UI list is sorted by a stable "newer/stronger first" heuristic so
   // users are not forced to scroll through older/cheaper models before seeing
@@ -556,7 +579,9 @@ function buildSource(providers: readonly GeneratedProvider[], versions: PiSdkVer
   const connectionProbeEntries: string[] = [];
   for (const provider of providers) {
     const { providerId, apiKeyEnvKey, blockedHostEnvKeys, defaultModelId, connectionProbe, models } = provider;
-    const entries = models.map((m) => `    { id: ${JSON.stringify(m.id)}, label: ${JSON.stringify(m.label)}, contextWindow: ${m.contextWindow} },`);
+    const entries = models.map((m) =>
+      `    { id: ${JSON.stringify(m.id)}, label: ${JSON.stringify(m.label)}, contextWindow: ${m.contextWindow}, maxTokens: ${m.maxTokens}, reasoning: ${m.reasoning}, input: [${m.input.map((k) => JSON.stringify(k)).join(", ")}] },`,
+    );
     modelBlocks.push(`  ${JSON.stringify(providerId)}: [\n${entries.join("\n")}\n  ],`);
     apiKeyEnvEntries.push(`  ${JSON.stringify(providerId)}: ${JSON.stringify(apiKeyEnvKey)},`);
     blockedHostEnvEntries.push(
@@ -587,6 +612,12 @@ function buildSource(providers: readonly GeneratedProvider[], versions: PiSdkVer
     "  label: string;",
     "  /** The model's context window in tokens (pi-ai `contextWindow`). */",
     "  contextWindow: number;",
+    "  /** The model's max output tokens (pi-ai `maxTokens`). */",
+    "  maxTokens: number;",
+    "  /** Whether the model supports reasoning (pi-ai `reasoning`). */",
+    "  reasoning: boolean;",
+    "  /** Supported input modalities (pi-ai `input`). */",
+    "  input: readonly (\"text\" | \"image\")[];",
     "}",
     "",
     "export const PI_BUILTIN_PROVIDER_API_KEY_ENV_KEYS_GENERATED = {",
@@ -613,6 +644,15 @@ function buildSource(providers: readonly GeneratedProvider[], versions: PiSdkVer
     "// headers: a typed model id outside the catalog runs on that transport.",
     "export const PI_BUILTIN_UNIFORM_TRANSPORT_PROVIDER_IDS_GENERATED = [",
     ...providers.filter((provider) => provider.uniformTransport).map((provider) => `  ${JSON.stringify(provider.providerId)},`),
+    "] as const;",
+    "",
+    "// Providers whose catalog models mix multiple transports (api/baseUrl/headers)",
+    "// other than OpenRouter (which has an explicit OpenAI-compatible fallback):",
+    "// an unlisted model id cannot safely guess transport on these providers.",
+    "export const PI_BUILTIN_MIXED_TRANSPORT_PROVIDER_IDS_GENERATED = [",
+    ...providers
+      .filter((provider) => !provider.uniformTransport && provider.providerId !== "openrouter")
+      .map((provider) => `  ${JSON.stringify(provider.providerId)},`),
     "] as const;",
     "",
     "// Providers every catalog model of which reasons: a typed model id on one of",

@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import {
   attachArtifactOrientationBridge,
+  BACK_INTERCEPT_CAPABILITY,
+  HOST_BACK_REQUEST_TYPE,
+  HOST_BACK_RESULT_TYPE,
   isArtifactOrientationBridgeEnabled,
   ORIENTATION_CAPABILITY_TYPE,
   ORIENTATION_QUERY_TYPE,
+  OVERLAY_STATE_TYPE,
+  TABLE_VIEWER_STATE_TYPE,
+  VIEWPORT_ORIENTATION_CAPABILITY,
   VIEWPORT_ORIENTATION_TYPE,
 } from "../src/apps/artifacts/artifactOrientationBridge";
-import type { ArtifactOrientation } from "../src/apps/artifacts/artifactOrientationBridge";
+import type { ArtifactOrientation, HostBackResult } from "../src/apps/artifacts/artifactOrientationBridge";
+import { RAFT_HOST_BACK_EVENT } from "../src/embed/hostBridge";
 
 function createFakeFrame(src: string): {
   root: HTMLElement;
@@ -46,7 +53,7 @@ test("advertises orientation capability, forwards valid landscape/auto messages,
   });
 
   assert.deepEqual(posted, [
-    { data: { type: ORIENTATION_CAPABILITY_TYPE, supported: true }, targetOrigin: origin },
+    { data: { type: ORIENTATION_CAPABILITY_TYPE, supported: true, backIntercept: false }, targetOrigin: origin },
   ]);
 
   // Frame queries capability after load.
@@ -91,7 +98,7 @@ test("when host lacks viewport:orientation capability, advertises supported=fals
   });
 
   assert.deepEqual(posted, [
-    { data: { type: ORIENTATION_CAPABILITY_TYPE, supported: false }, targetOrigin: origin },
+    { data: { type: ORIENTATION_CAPABILITY_TYPE, supported: false, backIntercept: false }, targetOrigin: origin },
   ]);
 
   dispatchFrameMessage(frameWindow, origin, {
@@ -205,7 +212,7 @@ test("re-emits landscape on visibilitychange (visible) and pageshow when cached 
     window.dispatchEvent(new window.Event("pageshow"));
     assert.equal(posted.length, postedBeforePageShow + 1);
     assert.deepEqual(posted.at(-1), {
-      data: { type: ORIENTATION_CAPABILITY_TYPE, supported: true },
+      data: { type: ORIENTATION_CAPABILITY_TYPE, supported: true, backIntercept: true },
       targetOrigin: origin,
     });
 
@@ -217,4 +224,163 @@ test("re-emits landscape on visibilitychange (visible) and pageshow when cached 
       delete (document as unknown as Record<string, unknown>).visibilityState;
     }
   }
+});
+
+test("bridges navigation:back-intercept state, forwards raft:host-back {id} and echoes navigation:back-result, and resets on reload/pagehide/dispose", () => {
+  const origin = "https://abc.w.raftusercontent.com";
+  const { root, frameWindow, posted } = createFakeFrame(`${origin}/v1/doc.md.html`);
+  const backEmits: boolean[] = [];
+  const backResults: HostBackResult[] = [];
+
+  const dispose = attachArtifactOrientationBridge(root, window, {
+    hasCapability: (cap) => cap === BACK_INTERCEPT_CAPABILITY,
+    emit: () => {},
+    emitBackIntercept: (active) => backEmits.push(active),
+    emitBackResult: (result) => backResults.push(result),
+  });
+
+  // Works even when viewport:orientation is not advertised (e.g. tablet host).
+  assert.deepEqual(posted, [
+    { data: { type: ORIENTATION_CAPABILITY_TYPE, supported: false, backIntercept: true }, targetOrigin: origin },
+  ]);
+
+  // Host Back while inactive immediately replies handled=false without posting into iframe.
+  window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "idle-1" } }));
+  assert.equal(posted.length, 1);
+  assert.deepEqual(backResults, [{ id: "idle-1", handled: false }]);
+
+  // Wrong origin is ignored.
+  dispatchFrameMessage(frameWindow, "https://evil.example", {
+    type: OVERLAY_STATE_TYPE,
+    open: true,
+  });
+  assert.deepEqual(backEmits, []);
+
+  // Opening overlay emits active=true once (idempotent against duplicate open:true).
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+  dispatchFrameMessage(frameWindow, origin, { type: TABLE_VIEWER_STATE_TYPE, open: true });
+  assert.deepEqual(backEmits, [true]);
+
+  // Iframe cannot forge a back-result for an id the host never dispatched.
+  dispatchFrameMessage(frameWindow, origin, {
+    type: HOST_BACK_RESULT_TYPE,
+    id: "forged-1",
+    handled: true,
+  });
+  assert.deepEqual(backResults, [{ id: "idle-1", handled: false }]);
+
+  // Host Back while active posts raft:host-back {id} to the Markdown iframe origin.
+  window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "req-1" } }));
+  assert.deepEqual(posted.at(-1), {
+    data: { type: HOST_BACK_REQUEST_TYPE, id: "req-1" },
+    targetOrigin: origin,
+  });
+
+  // Iframe closes overlay and replies handled=true -> echoed once (duplicate result ignored).
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: false });
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: false });
+  dispatchFrameMessage(frameWindow, origin, { type: HOST_BACK_RESULT_TYPE, id: "req-1", handled: true });
+  dispatchFrameMessage(frameWindow, origin, { type: HOST_BACK_RESULT_TYPE, id: "req-1", handled: true });
+  assert.deepEqual(backEmits, [true, false]);
+  assert.deepEqual(backResults, [
+    { id: "idle-1", handled: false },
+    { id: "req-1", handled: true },
+  ]);
+
+  // Reopen, dispatch Back, then iframe reloads before replying -> releases active and resolves handled=false.
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+  window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "req-reload" } }));
+  dispatchFrameMessage(frameWindow, origin, { type: ORIENTATION_QUERY_TYPE });
+  assert.deepEqual(backEmits, [true, false, true, false]);
+  assert.deepEqual(backResults.at(-1), { id: "req-reload", handled: false });
+
+  // Reopen, then pagehide -> releases back-intercept; pageshow re-advertises so iframe can re-sync.
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+  window.dispatchEvent(new window.Event("pagehide"));
+  assert.deepEqual(backEmits, [true, false, true, false, true, false]);
+  const postedBeforeShow = posted.length;
+  window.dispatchEvent(new window.Event("pageshow"));
+  assert.equal(posted.length, postedBeforeShow + 1);
+  assert.deepEqual(posted.at(-1), {
+    data: { type: ORIENTATION_CAPABILITY_TYPE, supported: false, backIntercept: true },
+    targetOrigin: origin,
+  });
+
+  // Reopen, dispatch Back, then dispose before reply -> releases back-intercept and resolves handled=false.
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+  window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "req-dispose" } }));
+  dispose();
+  assert.deepEqual(backEmits, [true, false, true, false, true, false, true, false]);
+  assert.deepEqual(backResults.at(-1), { id: "req-dispose", handled: false });
+});
+
+test("re-emits navigation:back-intercept on visibilitychange (visible) and pageshow, and fails safe if iframe detaches before raft:host-back", () => {
+  const origin = "https://abc.w.raftusercontent.com";
+  const { root, iframe, frameWindow } = createFakeFrame(`${origin}/v1/doc.md.html`);
+  const backEmits: boolean[] = [];
+  const backResults: HostBackResult[] = [];
+  let visibilityState: DocumentVisibilityState = "visible";
+  const origDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibilityState,
+  });
+
+  try {
+    const dispose = attachArtifactOrientationBridge(root, window, {
+      hasCapability: (cap) => cap === VIEWPORT_ORIENTATION_CAPABILITY || cap === BACK_INTERCEPT_CAPABILITY,
+      emit: () => {},
+      emitBackIntercept: (active) => backEmits.push(active),
+      emitBackResult: (result) => backResults.push(result),
+    });
+
+    dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+    assert.deepEqual(backEmits, [true]);
+
+    visibilityState = "hidden";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    visibilityState = "visible";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    assert.deepEqual(backEmits, [true, true]);
+
+    window.dispatchEvent(new window.Event("pageshow"));
+    assert.deepEqual(backEmits, [true, true, true]);
+
+    // If iframe is removed before host dispatches Back, bridge clears active=false and replies handled=false.
+    iframe.remove();
+    window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "detached-1" } }));
+    assert.deepEqual(backEmits, [true, true, true, false]);
+    assert.deepEqual(backResults, [{ id: "detached-1", handled: false }]);
+
+    dispose();
+  } finally {
+    if (origDescriptor) {
+      Object.defineProperty(document, "visibilityState", origDescriptor);
+    } else {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+  }
+});
+
+test("when host lacks navigation:back-intercept capability, ignores overlay-state and raft:host-back", () => {
+  const origin = "https://abc.w.raftusercontent.com";
+  const { root, frameWindow, posted } = createFakeFrame(`${origin}/v1/doc.md.html`);
+  const backEmits: boolean[] = [];
+  const backResults: HostBackResult[] = [];
+
+  const dispose = attachArtifactOrientationBridge(root, window, {
+    hasCapability: (cap) => cap === VIEWPORT_ORIENTATION_CAPABILITY,
+    emit: () => {},
+    emitBackIntercept: (active) => backEmits.push(active),
+    emitBackResult: (result) => backResults.push(result),
+  });
+
+  dispatchFrameMessage(frameWindow, origin, { type: OVERLAY_STATE_TYPE, open: true });
+  assert.deepEqual(backEmits, []);
+  const postedCount = posted.length;
+  window.dispatchEvent(new window.CustomEvent(RAFT_HOST_BACK_EVENT, { detail: { id: "no-cap-1" } }));
+  assert.equal(posted.length, postedCount);
+  assert.deepEqual(backResults, []);
+
+  dispose();
 });

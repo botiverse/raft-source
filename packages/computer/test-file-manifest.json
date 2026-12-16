@@ -81,6 +81,7 @@
     "src/runnerSpawnRecord.test.ts",
     "src/runners.test.ts",
     "src/runtimeCliNotices.test.ts",
+    "src/seaRuntimePackageDir.test.ts",
     "src/serverState.test.ts",
     "src/serverUrl.test.ts",
     "src/serviceControl.test.ts",

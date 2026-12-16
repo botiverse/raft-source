@@ -48,14 +48,6 @@ export const FEATURE_FLAG_BUCKET_GOLDEN_VECTORS: readonly FeatureFlagBucketGolde
     "bucket": 3633
   },
   {
-    "note": "seeded:0147_disable_community_onboarding_wizard.sql",
-    "salt": "onboarding_owner_wizard_v0",
-    "key": "onboarding_owner_wizard_v0",
-    "unit": "server",
-    "unitId": "bccd5969-5c94-498c-9221-625f87d5ca12",
-    "bucket": 9272
-  },
-  {
     "note": "seeded:0150_agent_migration_flag.sql",
     "salt": "agent_migration_v0",
     "key": "agent_migration_v0",

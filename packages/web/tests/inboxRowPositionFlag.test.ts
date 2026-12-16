@@ -22,8 +22,9 @@ Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), 
 Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage(), configurable: true });
 
 const { useInboxStore, requestInboxBackgroundRefresh, cancelInboxBackgroundRefresh, INBOX_BACKGROUND_REFRESH_INTERVAL_MS } = await import("../src/store/inboxStore");
-const { resetInPlaceDriftForTests } = await import("../src/store/inboxInPlaceUnread");
-const { AUDIT_FOLLOWUP_DELAY_MS, POSITION_AUDIT_EVERY, ROW_REREAD_DELAY_MS, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
+const { checkRowAnswerDrift, resetInPlaceDriftForTests } = await import("../src/store/inboxInPlaceUnread");
+const { POSITION_AUDIT_EVERY, ROW_REREAD_DELAY_MS, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
+const { AUDIT_FOLLOWUP_DELAY_MS } = await import("../src/store/inboxAuditFollowup");
 const { consumeReadStateSnapshot, consumeReadStateUpdate, notifyChannelReadLocally, notifyChannelReadPersistedLocally } = await import("../src/store/readStateSync");
 const { applyReadStateUpdate } = await import("../src/store/applyReadStateUpdate");
 const { getCurrentPrincipalId, setCurrentPrincipalId } = await import("../src/store/principalRuntime");
@@ -346,23 +347,95 @@ test("a row re-read's answer that disagrees is a conflict row check (unread, men
   } finally { restore(); }
 });
 
-test("a row conflict on the position alone says field=position; on the position and the unread, field=both", async () => {
+test("a row conflict on the position alone says field=position; on the position and the unread, field=both", () => {
   reset([servedA(101, 1), rowB()]);
   try {
-    socketHandler("message:new")(message(100));
-    served = [servedA(100, 1), rowB()];
-    await settle();
+    // Judged against the answer as served (no merged row to judge up to).
+    checkRowAnswerDrift(servedA(101, 1), servedA(100, 1), "ambiguous_seq", null);
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "conflict");
     assert.equal(traces[0].attrs["inbox.inplace.result"], "position");
     assert.equal(traces[0].attrs["inbox.inplace.field"], "position");
 
-    socketHandler("message:new")(message(99, { id: "message-99b" }));
-    served = [servedA(100, 4), rowB()];
-    await settle();
+    checkRowAnswerDrift(servedA(101, 1), servedA(100, 4), "ambiguous_seq", null);
     assert.equal(traces.length, 2);
     assert.equal(traces[1].attrs["inbox.inplace.result"], "unread+position");
     assert.equal(traces[1].attrs["inbox.inplace.field"], "both");
+  } finally { restore(); }
+});
+
+// #raft-architecture:#82 (Tenny 5b99c150, as the App): any row read's answer older than the row
+// shown is judged only up to the answer, never counted as a conflict, and the next full judgment
+// of the row is marked after_up_to_answer=1.
+test("a row re-read's answer behind the row is match_up_to_answer (noop, always sent); the next full judgment says after_up_to_answer=1", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [servedA(100, 1), rowB()];
+    await settle();
+    assert.deepEqual(reads.map((read) => read.trigger), ["ambiguous_seq"]);
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].outcome, "noop");
+    assert.equal(traces[0].attrs["inbox.inplace.trigger"], "ambiguous_seq");
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "match_up_to_answer");
+    assert.equal(traces[0].attrs["inbox.inplace.sample_rate"], "1");
+    assert.match(traces[0].detail, /;position=101\/100;answer_behind=1;merged=1\/101/);
+    assert.equal(rowA().latestActivitySeq, "101", "the older answer leaves the row");
+
+    // Taken in full: always sent (not sampled), marked as the judgment after the partial one.
+    socketHandler("message:new")(message(99, { id: "message-99b" }));
+    served = [servedA(101, 1), rowB()];
+    await settle();
+    assert.equal(traces.length, 2);
+    assert.equal(traces[1].attrs["inbox.inplace.result"], "match");
+    assert.equal(traces[1].attrs["inbox.inplace.sample_rate"], "1");
+    assert.match(traces[1].detail, /;after_up_to_answer=1/);
+
+    // Once: the next agreement is an ordinary sampled one.
+    socketHandler("message:new")(message(98, { id: "message-98b" }));
+    await settle();
+    assert.equal(traces.length, 3);
+    assert.equal(traces[2].attrs["inbox.inplace.sample_rate"], "20");
+    assert.doesNotMatch(traces[2].detail, /after_up_to_answer/);
+  } finally { restore(); }
+});
+
+test("a row re-read's answer behind the row whose count disagrees up to it is unread_up_to_answer, still noop", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(102));
+    await vi.advanceTimersByTimeAsync(0);
+    // A re-read for another message while the row shows 102: the answer at 101 says 5 unread by then.
+    socketHandler("message:new")(message(100));
+    served = [servedA(101, 5), rowB()];
+    await settle();
+    const rowChecks = traces.filter((trace) => trace.attrs["inbox.inplace.scope"] === "row");
+    assert.equal(rowChecks.length, 1);
+    assert.equal(rowChecks[0].outcome, "noop");
+    assert.equal(rowChecks[0].attrs["inbox.inplace.result"], "unread_up_to_answer");
+    assert.equal(rowChecks[0].attrs["inbox.inplace.field"], "unread");
+    assert.match(rowChecks[0].detail, /;position=102\/101;answer_behind=1;merged=6\/102/);
+  } finally { restore(); }
+});
+
+test("a list answer that judges a row in full after a check up to an older answer says after_up_to_answer=1", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [servedA(100, 1), rowB()];
+    await settle();
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "match_up_to_answer");
+
+    socketHandler("message:new")(message(102));
+    await settle();
+    served = [servedA(102, 2), rowB()];
+    requestInboxBackgroundRefresh("activity_changed");
+    await settle();
+    const list = traces.filter((trace) => trace.attrs["inbox.inplace.scope"] === "list");
+    assert.equal(list.length, 1);
+    assert.equal(list[0].attrs["inbox.inplace.result"], "match");
+    assert.equal(list[0].attrs["inbox.inplace.sample_rate"], "1");
+    assert.match(list[0].detail, /;after_up_to_answer=1/);
   } finally { restore(); }
 });
 
@@ -565,7 +638,8 @@ test("an audit that agrees is a noop row check; one that disagrees a conflict; b
   } finally { restore(); }
 });
 
-test("an audited row that moved again before the answer is recorded not judged", async () => {
+// #raft-architecture:#67: `moved` was 17.8% of audits, so a moved row is read once more and judged on that answer.
+test("an audited row that moved again before the answer is read once more and judged on the follow-up's answer", async () => {
   reset([channelRow(), rowB()]);
   try {
     served = [servedA(120, 22), rowB()];
@@ -574,12 +648,127 @@ test("an audited row that moved again before the answer is recorded not judged",
     liveInOrder(1, 121);
     await settle();
     assert.deepEqual(reads.map((read) => read.reason), ["position_audit"]);
+    assert.equal(traces.length, 0, "the moved audit waits for its follow-up");
+    assert.equal(rowA().unreadCount, 23, "the answer behind the row does not undo the newer message");
+
+    served = [servedA(121, 23), rowB()];
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS);
+    await settle();
+    assert.deepEqual(reads.map((read) => [read.ids, read.reason, read.trigger]), [
+      ["channel-a", "position_audit", "position_audit"],
+      ["channel-a", "position_audit", "position_audit"],
+    ]);
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].outcome, "noop");
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "match");
+    assert.equal(traces[0].attrs["inbox.inplace.trigger"], "position_audit");
+    assert.match(traces[0].detail, /;position=121\/121;followup=moved;/);
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS * 2);
+    assert.equal(reads.length, 2, "a follow-up judged schedules nothing more");
+  } finally { restore(); }
+});
+
+test("an audited row that moved again before its follow-up's answer too is recorded not judged (moved, followup=moved)", async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    served = [servedA(120, 22), rowB()];
+    liveInOrder(POSITION_AUDIT_EVERY);
+    liveInOrder(1, 121);
+    await settle();
+    assert.equal(traces.length, 0);
+
+    served = [servedA(121, 23), rowB()];
+    // The follow-up's read is in flight; another live message before its answer.
+    const release = holdReads();
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS);
+    await settle();
+    assert.equal(reads.length, 2);
+    liveInOrder(1, 122);
+    release();
+    await settle();
+    assert.equal(reads.length, 2);
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "noop");
     assert.equal(traces[0].attrs["inbox.inplace.result"], "not_judged");
     assert.equal(traces[0].attrs["inbox.inplace.not_judged_cause"], "moved");
     assert.equal(traces[0].attrs["inbox.inplace.sample_rate"], "1");
-    assert.equal(rowA().unreadCount, 23, "the answer behind the row does not undo the newer message");
+    assert.match(traces[0].detail, /;followup=moved;/);
+    assert.equal(rowA().unreadCount, 24, "the answer behind the row does not undo the newer message");
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS * 2);
+    assert.equal(reads.length, 2, "no second follow-up");
+  } finally { restore(); }
+});
+
+test("a moved audit whose follow-up finds the row no longer listed is recorded not judged (row_unlisted, followup=moved)", async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    served = [servedA(120, 22), rowB()];
+    liveInOrder(POSITION_AUDIT_EVERY);
+    liveInOrder(1, 121);
+    await settle();
+    assert.equal(traces.length, 0, "the moved audit waits for its follow-up");
+    useInboxStore.setState({ items: [rowB()] });
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS);
+    await settle();
+    assert.equal(reads.length, 1, "no follow-up read for a row no longer listed");
+    assertOneNotJudged("row_unlisted");
+    assert.match(auditChecks()[0].detail, /;followup=moved/);
+  } finally { restore(); }
+});
+
+test("a moved audit whose follow-up a re-read of its row supersedes is recorded not judged (superseded_by_reread, followup=moved)", async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    served = [servedA(121, 23), rowB()];
+    liveInOrder(POSITION_AUDIT_EVERY);
+    liveInOrder(1, 121);
+    await vi.advanceTimersByTimeAsync(ROW_REREAD_DELAY_MS);
+    assert.equal(reads.length, 1);
+    assert.equal(traces.length, 0, "the moved audit waits for its follow-up");
+    // A re-read of the row asked for shortly before the follow-up is due: it waits when the follow-up comes.
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS - 1_000);
+    socketHandler("message:new")(message(100));
+    await settle();
+    assert.deepEqual(reads.map((read) => [read.reason, read.trigger]), [["position_audit", "position_audit"], ["position_reread", "ambiguous_seq"]]);
+    assertOneNotJudged("superseded_by_reread");
+    assert.match(auditChecks()[0].detail, /;followup=moved/);
+  } finally { restore(); }
+});
+
+// Every audit scheduled is one check: a second moved audit of a row whose first audit's follow-up still waits
+// cannot schedule its own, so it ends not judged at once.
+test("a moved audit while an earlier audit's follow-up of the row waits is recorded not judged at once (moved, followup_dropped=1)", async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    served = [servedA(141, 43), rowB()];
+    liveInOrder(POSITION_AUDIT_EVERY);
+    const release = holdReads();
+    await vi.advanceTimersByTimeAsync(ROW_REREAD_DELAY_MS);
+    assert.equal(reads.length, 1, "the first audit's read is in flight");
+    // The first audit's row moves; the 40th live message schedules a second audit of the row, which moves too.
+    liveInOrder(1, 121);
+    liveInOrder(POSITION_AUDIT_EVERY - 1, 122);
+    liveInOrder(1, 141);
+    release();
+    await settle();
+    assert.deepEqual(reads.map((read) => [read.ids, read.reason]), [["channel-a", "position_audit"], ["channel-a", "position_audit"]]);
+    const dropped = auditChecks();
+    assert.equal(dropped.length, 1, "the second audit ends in its check at once");
+    assert.equal(dropped[0].attrs["inbox.inplace.result"], "not_judged");
+    assert.equal(dropped[0].attrs["inbox.inplace.not_judged_cause"], "moved");
+    assert.equal(dropped[0].attrs["inbox.inplace.backend"], "risingwave");
+    assert.match(dropped[0].detail, /;position=141\/141;followup_dropped=1/);
+    assert.doesNotMatch(dropped[0].detail, /;followup=/);
+
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS);
+    await settle();
+    assert.equal(reads.length, 3, "the first audit's follow-up read");
+    const audits = auditChecks();
+    assert.equal(audits.length, 2, "two audits scheduled, two checks");
+    assert.equal(audits[1].attrs["inbox.inplace.result"], "match");
+    assert.match(audits[1].detail, /;position=141\/141;followup=moved/);
+    await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS * 2);
+    assert.equal(reads.length, 3);
   } finally { restore(); }
 });
 
@@ -630,14 +819,15 @@ test("an audit answer one message behind is match_up_to_answer (answer_behind=1)
     assert.equal(traces.length, 2);
     assert.equal(traces[1].outcome, "noop");
     assert.equal(traces[1].attrs["inbox.inplace.result"], "match");
-    assert.match(traces[1].detail, /;followup=1/);
+    assert.match(traces[1].detail, /;followup=behind;/);
+    assert.match(traces[1].detail, /;after_up_to_answer=1/);
     assert.doesNotMatch(traces[1].detail, /answer_behind/);
     await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS * 2);
     assert.equal(reads.length, 2, "a follow-up judged in full schedules nothing more");
   } finally { restore(); }
 });
 
-test("an audit answer behind whose count below its position disagrees is a conflict up to the answer", async () => {
+test("an audit answer behind whose count below its position disagrees is drift up to the answer, not a conflict", async () => {
   reset([channelRow(), rowB()]);
   try {
     // The answer says 25 unread by 119; with 120 on top that is 26, not the 22 shown.
@@ -645,8 +835,9 @@ test("an audit answer behind whose count below its position disagrees is a confl
     liveInOrder(POSITION_AUDIT_EVERY);
     await settle();
     assert.equal(traces.length, 1);
-    assert.equal(traces[0].outcome, "conflict");
+    assert.equal(traces[0].outcome, "noop");
     assert.equal(traces[0].attrs["inbox.inplace.result"], "unread_up_to_answer");
+    assert.equal(traces[0].attrs["inbox.inplace.field"], "unread");
     assert.match(traces[0].detail, /;answer_behind=1;merged=26\/120/);
   } finally { restore(); }
 });
@@ -663,7 +854,7 @@ test("a follow-up whose answer is still behind is recorded not judged (answer_be
     assert.equal(traces.length, 2);
     assert.equal(traces[1].attrs["inbox.inplace.result"], "not_judged");
     assert.equal(traces[1].attrs["inbox.inplace.not_judged_cause"], "answer_behind");
-    assert.match(traces[1].detail, /;followup=1/);
+    assert.match(traces[1].detail, /;followup=behind;/);
     await vi.advanceTimersByTimeAsync(AUDIT_FOLLOWUP_DELAY_MS * 2);
     assert.equal(reads.length, 2, "no second follow-up");
   } finally { restore(); }
@@ -681,7 +872,7 @@ test("a follow-up still waiting when the server switches is recorded not judged 
     assert.equal(reads.length, 1, "no follow-up read after the switch");
     assert.equal(traces.length, 2);
     assert.equal(traces[1].attrs["inbox.inplace.not_judged_cause"], "server_switched");
-    assert.match(traces[1].detail, /;followup=1/);
+    assert.match(traces[1].detail, /;followup=behind;/);
   } finally { restore(); }
 });
 
@@ -1132,6 +1323,28 @@ test("an answer at or below a read that landed does not bring the unread back (t
     requestInboxBackgroundRefresh("activity_changed");
     await settle();
     assert.equal(rowA().unreadCount, 1);
+  } finally { restore(); }
+});
+
+// #raft-architecture:#67 (live_at_or_below_read_seq_read_first, _equal): a read from another
+// device lands (read_state:updated) before the message's message:new: the message is read.
+test("a live message at or below a read that landed first adds no unread or @, and moves the row", async () => {
+  reset([servedA(100, 0), rowB()]);
+  try {
+    // Its loaded messages cannot project the read (a gap): the live patch alone decides (live.loaded false).
+    useMessageStore.setState((state) => ({
+      channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, hasGap: true, loading: false } as never },
+    }));
+    applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 101, readStateVersion: 9 });
+    socketHandler("message:new")(message(101, { mentions: [{ type: "user", id: ME }] as Message["mentions"] }));
+    await settle();
+    assert.deepEqual(reads, [], "no list read, no row read");
+    assert.equal(rowA().latestActivitySeq, "101", "the row moves");
+    assert.equal(rowA().unreadCount, 0);
+    assert.equal(rowA().hasMention, false);
+    socketHandler("message:new")(message(102));
+    await settle();
+    assert.equal(rowA().unreadCount, 1, "a message past the read counts");
   } finally { restore(); }
 });
 

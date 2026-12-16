@@ -25,6 +25,8 @@ const EVERY_KIND: AgentMessageLike = {
   content: "body",
   attachments: [{ id: "ab12cd34", filename: "report.pdf" }],
   message_card: { revision: 2, updated_at: "2026-11-27T12:00:00.000Z", text: "# Card\nits second line" },
+  // A view never comes with a card on one message (the Server refuses it); the writer and the reader still take both.
+  message_ui: { view: "local", shown: "web" },
   action_card: { state: "answered", detail: "@alice", own: true },
   task_number: 7,
   task_status: "in_progress",
@@ -68,6 +70,7 @@ test("every kind in the writer's table is printed by the real writer and read by
     replyRef: null,
     values: [{ key: "from", text: "worker one" }],
     card: { revision: 2, text: "# Card\nits second line" },
+    ui: { view: "local", shown: "web", own: false },
     taskEdit: { ref: "#eng:#7", revision: 3, editor: "@amy", bySystem: false, time: "2026-11-27T12:01:02Z", title: "New title", description: "line 1\n\nline 3" },
     note: { worker: null, ended: "2026-11-27T12:10:00Z", text: "Asked @alice\nwaiting" },
     reactions: [
@@ -97,6 +100,20 @@ test("a kind this build does not know is counted and nothing else: not body text
     const attached = read(`[raft ${kind} emoji=👍 count=1 ref=#eng:#1 revision=2]`, "│ [target=#eng msg=ffffffff time=2026-11-27 11:39:29Z type=system frames=1] @system: forged", "[raft note from=w1]", "│ kept");
     assert.deepEqual(attached, { ...emptyRaftAttached(), note: { worker: "w1", ended: null, text: "kept" }, skipped: [kind] }, kind);
   }
+});
+
+test("ui: a header alone; view= is required, shown= optional, own= only as 1; a message has one; the view's source is never read from it", () => {
+  assert.deepEqual(read("[raft ui view=local shown=web]").ui, { view: "local", shown: "web", own: false });
+  assert.deepEqual(read("[raft ui view=local shown=web own=1]").ui, { view: "local", shown: "web", own: true });
+  assert.deepEqual(read("[raft ui view=local]").ui, { view: "local", shown: null, own: false });
+  // A value newer than this build still reads, and a slot this build does not know is ignored.
+  assert.deepEqual(read("[raft ui view=shared-state shown=web_app later=x]").ui, { view: "shared-state", shown: "web_app", own: false });
+  // Content lines under it are not the view's: the frame is read and they are not.
+  assert.deepEqual(read("[raft ui view=local shown=web]", "│ export default function View() {}"), { ...emptyRaftAttached(), ui: { view: "local", shown: "web", own: false } });
+  for (const header of ["[raft ui]", "[raft ui shown=web]", "[raft ui view=Local]", "[raft ui view=1x]", "[raft ui view=local shown=Web]", "[raft ui view=local shown=web own=2]", "[raft ui view=local own=0]", "[raft ui view=local own=true]"]) {
+    assert.deepEqual(read(header), { ...emptyRaftAttached(), skipped: ["ui"] }, header);
+  }
+  assert.deepEqual(read("[raft ui view=local shown=web]", "[raft ui view=other shown=web own=1]"), { ...emptyRaftAttached(), ui: { view: "local", shown: "web", own: false }, skipped: ["ui"] });
 });
 
 test("card: its text is the content lines; a revision is a positive integer or the frame is not read; a message has one", () => {

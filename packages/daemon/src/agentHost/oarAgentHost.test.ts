@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { utcInstantFromDate, type AccountUsageSnapshot, type AccountUsageWindow, type Event, type EventObserver, type EventsOptions, type FailedTurn, type FailureClass, type Session } from "@botiverse/oar";
@@ -41,6 +42,7 @@ import { classifiedFailure, errorClassFromOarFailure, fullWindowsResetAt, GROK_W
 import type { OarLaunch } from "./oarLaunch";
 import { ProviderLimitLedger, providerLimitCredentialKey } from "../providerLimitLedger";
 import { __resetManagedMcpRuntimeProxyForTest, registerManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
+import { registerAgentCredentialProxy, setAgentProxyServerChecksTaskWriteLanding, unregisterAgentCredentialProxiesForAgent, type AgentProxyTaskWriteFreshness } from "../agentCredentialProxy";
 import { createAgentAppInboxStore } from "../agentAppInbox";
 import { REMINDER_AGENT_INBOX_REGISTRY } from "../apps/reminder/inboxDefinition";
 import { createSystemCleanerAppRegistry } from "../apps/cleaner/definition";
@@ -1318,10 +1320,11 @@ test("supports(): every case it cannot run is named", async () => {
     for (const runtime of ["codex", "antigravity", "claude", "grok", "kimi-sdk", "opencode", "pi", "qwen", "qoder", "dsh"]) {
       assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime }) })), { ok: true }, runtime);
     }
-    // Bottega, Muse Code and Devin CLI: OAR has not verified them on Windows (#oar-raft:#79, #oar-raft:#102, #oar-raft:#105).
+    // Bottega, Muse Code, Devin CLI and MiniMax Code: OAR has not verified them on Windows (#oar-raft:#79, #oar-raft:#102, #oar-raft:#105, #oar-raft:#116).
     assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "bottega" }) })), { ok: false, reason: "platform_unsupported" });
     assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "muse" }) })), { ok: false, reason: "platform_unsupported" });
     assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "devin" }) })), { ok: false, reason: "platform_unsupported" });
+    assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "minimax-code" }) })), { ok: false, reason: "platform_unsupported" });
   } finally {
     await windows.cleanup();
   }
@@ -1357,7 +1360,7 @@ test("supports(): Grok runs here only as Grok Build itself at a checked version;
 test("supports(): an OAR-only runtime runs here what the legacy host would have taken", async () => {
   const h = await harness();
   try {
-    for (const runtime of ["codex", "dsh", "qwen", "qoder", "bottega", "muse", "devin"]) {
+    for (const runtime of ["codex", "dsh", "qwen", "qoder", "bottega", "muse", "devin", "minimax-code"]) {
       assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime }) })), { ok: true });
       assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime, runtimeProfileControl: { kind: "daemon_release_notice", key: "k", message: "m" } as never }) })), { ok: true });
       assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime }), recoveryGrant: { grantId: "g" } as never })), { ok: true });
@@ -1378,6 +1381,8 @@ test("supports(): an OAR-only runtime runs here what the legacy host would have 
     assert.equal(isOarRuntimeSupportedOnPlatform("muse", "linux"), true);
     assert.equal(isOarRuntimeSupportedOnPlatform("devin", "win32"), false, "Devin CLI is not verified on Windows (#oar-raft:#105)");
     assert.equal(isOarRuntimeSupportedOnPlatform("devin", "linux"), true);
+    assert.equal(isOarRuntimeSupportedOnPlatform("minimax-code", "win32"), false, "MiniMax Code is not verified on Windows (#oar-raft:#116)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("minimax-code", "linux"), true);
   } finally {
     await h.cleanup();
   }
@@ -1964,6 +1969,208 @@ test("glimpse G0: the opened session is bound to the published context id, and c
     // A later resume of this session gets the post-compaction id.
     assert.equal((await g0Sessions(h))[session.id]!.contextId, compacted.contextId);
   } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-raft-computer:#204: OAR host exposes current context id to credential proxy (X-Agent-Context-Id), updates on compaction, and clears after session end", async () => {
+  const taps: EventObserver[] = [];
+  let capturedGetContextId: (() => string | null) | undefined;
+  let capturedLaunchId: string | null | undefined;
+  const h = await harness({
+    wrapSession: withEventTap(taps),
+    deps: {
+      prepareLaunch: async (ctx) => {
+        capturedGetContextId = ctx.agentCredentialProxyContextId;
+        capturedLaunchId = ctx.launchId;
+        return PUBLISHING_LAUNCH()!(ctx);
+      },
+    },
+  });
+  const seenHeaders: Array<string | undefined> = [];
+  const upstream = createServer((req: IncomingMessage, res) => {
+    seenHeaders.push(req.headers["x-agent-context-id"] as string | undefined);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ messages: [] }));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address === "object");
+  const serverUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    await h.host.start(request({ config: codexShared({ passiveAx: true }) }));
+    await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn");
+    assert.equal(typeof capturedGetContextId, "function");
+    const spawned = readContextGeneration(g0Dir(h))!;
+    assert.equal(capturedGetContextId!(), spawned.contextId);
+
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: capturedLaunchId,
+      serverUrl,
+      apiKey: "sk_agent_test",
+      activeCapabilities: "send,read",
+      getContextId: capturedGetContextId,
+    });
+    const req = () => fetch(`${handle.proxyUrl}/internal/agent-api/history?channel=%23general`, {
+      headers: { Authorization: `Bearer ${handle.proxyToken}` },
+    });
+
+    assert.equal((await req()).status, 200);
+
+    const session = h.sessions[0]!;
+    for (const tap of taps) tap(reported(session, { kind: "compaction_started" }));
+    const compacted = readContextGeneration(g0Dir(h))!;
+    assert.notEqual(compacted.contextId, spawned.contextId);
+    assert.equal(capturedGetContextId!(), compacted.contextId);
+    assert.equal((await req()).status, 200);
+
+    await h.host.stopAgent("agent-1");
+    assert.equal(capturedGetContextId!(), null, "ended session returns no context id");
+    // Re-register briefly after stop (stop cleans up launch proxies) to confirm a post-session callback omits the header.
+    const postStopHandle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: capturedLaunchId,
+      serverUrl,
+      apiKey: "sk_agent_test",
+      activeCapabilities: "send,read",
+      getContextId: capturedGetContextId,
+    });
+    assert.equal((await fetch(`${postStopHandle.proxyUrl}/internal/agent-api/history?channel=%23general`, {
+      headers: { Authorization: `Bearer ${postStopHandle.proxyToken}` },
+    })).status, 200);
+    unregisterAgentCredentialProxiesForAgent("agent-1");
+
+    assert.deepEqual(seenHeaders, [spawned.contextId, compacted.contextId, undefined]);
+  } finally {
+    unregisterAgentCredentialProxiesForAgent("agent-1");
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await h.cleanup();
+  }
+});
+
+test("#proj-raft-computer:#206: OAR host attests task writes when oarTaskWriteFreshness flips on without restart, survives compaction for 10m, and clears after stop", async () => {
+  setAgentProxyServerChecksTaskWriteLanding(true);
+  let nowMs = Date.now();
+  const taps: EventObserver[] = [];
+  let capturedTaskWriteFreshness: AgentProxyTaskWriteFreshness | undefined;
+  let capturedLaunchId: string | null | undefined;
+  const h = await harness({
+    wrapSession: withEventTap(taps),
+    deps: {
+      now: () => nowMs,
+      prepareLaunch: async (ctx) => {
+        capturedTaskWriteFreshness = ctx.agentCredentialProxyTaskWriteFreshness;
+        capturedLaunchId = ctx.launchId;
+        return PUBLISHING_LAUNCH()!(ctx);
+      },
+    },
+  });
+  const received: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const upstream = createServer((req: IncomingMessage, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/internal/agent-api/tasks/read") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        target: "#proj:#7",
+        conversation_id: "conv-task-7",
+        messages: [
+          { id: "m-30", seq: 30, senderType: "human", senderName: "alice", content: "read this first" },
+        ],
+      }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+      received.push({ path: pathname, body: parsed });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (pathname === "/internal/agent-api/tasks/assign" && parsed.seenFor === "task_conversation" && Number(parsed.seenUpToSeq ?? 0) < 12) {
+        res.end(JSON.stringify({
+          state: "held",
+          seenUpToSeq: 12,
+          conversationId: "conv-task-7",
+          heldMessages: [
+            { id: "m-12", seq: 12, senderType: "human", senderName: "alice", content: "hold on" },
+          ],
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, state: "applied" }));
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address === "object");
+  const serverUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    await h.host.start(request({ config: codexShared({ passiveAx: true }) }));
+    await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn");
+    assert.ok(capturedTaskWriteFreshness, "OAR host provides taskWriteFreshness");
+    assert.equal(capturedTaskWriteFreshness.isEnabled(), false, "default OFF");
+
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: capturedLaunchId,
+      serverUrl,
+      apiKey: "sk_agent_test",
+      activeCapabilities: "send,read,tasks",
+      taskWriteFreshness: capturedTaskWriteFreshness,
+    });
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const response = await fetch(`${handle.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.proxyToken}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return response.json() as Promise<Record<string, unknown>>;
+    };
+
+    // Flag OFF: unattested task write passes straight through.
+    const offRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+    assert.equal(offRes.state, "applied");
+    assert.equal(received[0]!.body.seenFor, undefined);
+
+    // Live server:features flip turns oarTaskWriteFreshness on without restarting the session.
+    const sessionBefore = h.sessions[0]!;
+    h.host.applyServerFeatures({ passiveAx: true, oarTaskWriteFreshness: true });
+    assert.equal(h.sessions.length, 1, "flipping oarTaskWriteFreshness does not restart session");
+    assert.equal(capturedTaskWriteFreshness.isEnabled(), true);
+
+    // First task write with flag ON attests 0 -> held (seenUpToSeq=12).
+    const heldRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+    assert.equal(heldRes.state, "held");
+    assert.equal(received[1]!.body.seenFor, "task_conversation");
+    assert.equal(received[1]!.body.seenUpToSeq, 0);
+
+    // Compaction rotates contextId; identical rerun within 10 minutes STILL attests seenUpToSeq=12 (#18989).
+    for (const tap of taps) tap(reported(sessionBefore, { kind: "compaction_started" }));
+    const rerunRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+    assert.equal(rerunRes.state, "applied");
+    assert.equal(received[2]!.body.seenFor, "task_conversation");
+    assert.equal(received[2]!.body.seenUpToSeq, 12);
+
+    // Past 10 minutes, the held-write span expires.
+    nowMs += 10 * 60 * 1000 + 1;
+    const expiredRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+    assert.equal(expiredRes.state, "held");
+    assert.equal(received[3]!.body.seenUpToSeq, 0);
+
+    // Reading /tasks/read books exact seen seq 30 (alongside seq 12 shown by the expired hold in this context) for a different write (tasks/update-status).
+    assert.equal((await fetch(`${handle.proxyUrl}/internal/agent-api/tasks/read?channel=%23proj&task_number=7`, {
+      headers: { Authorization: `Bearer ${handle.proxyToken}` },
+    })).status, 200);
+    await post("/internal/agent-api/tasks/update-status", { channel: "#proj", task_number: 7, status: "in_progress" });
+    assert.equal(received[4]!.body.seenFor, "task_conversation");
+    assert.deepEqual(received[4]!.body.seenExactSeqs, [12, 30]);
+
+    // After stop, taskWriteFreshness reports disabled.
+    await h.host.stopAgent("agent-1");
+    assert.equal(capturedTaskWriteFreshness.isEnabled(), false);
+  } finally {
+    unregisterAgentCredentialProxiesForAgent("agent-1");
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
     await h.cleanup();
   }
 });
@@ -2611,7 +2818,10 @@ test("#proj-runtime:#75: a used-up quota with no reset holds until the full wind
     assert.equal(ledger.get("shared:codex", Date.now())?.resetsAt, resetsAt);
     assert.ok((ledger.get("shared:codex", Date.now())?.untilMs ?? 0) >= Date.parse(resetsAt), "held until the reset");
     assert.equal(reads.length, 1);
-    assert.equal(reads[0], h.opened[0], "the session's own launch (installation and env)");
+    // The open gets a copy of the launch with OAR's open-step telemetry added (#proj-raft-computer:#151).
+    assert.equal(reads[0]!.installation, h.opened[0]!.installation, "the session's own launch (installation and env)");
+    assert.equal(reads[0]!.options.env, h.opened[0]!.options.env);
+    assert.equal(reads[0]!.options.cwd, h.opened[0]!.options.cwd);
     const read = h.events.find((event) => event.name === "daemon.agent.provider_limit.account_usage_read");
     assert.deepEqual([read?.attrs.snapshot_kind, read?.attrs.reset_found], ["available", true]);
   } finally {
@@ -3163,34 +3373,39 @@ test("oarFailureProviderLimit: quota, rate_limited, overloaded and an unknown fa
   assert.equal(oarFailureProviderLimit("billing", failed("billing")), null);
 });
 
-// #proj-runtime:#102: a Claude per-model window (Fable) holds only that model's agents on the sign-in.
+// #proj-runtime:#102, #proj-runtime:#161: Claude quota holds are isolated per
+// `(credential, model)` pool — never broadcast across different models on the
+// same sign-in, regardless of `rateLimitType` or error wording.
 const FABLE_TEXT = "You've reached your Fable limit. Switch to another model, or manage usage credits at claude.ai.";
 
-test("#proj-runtime:#102: oarFailureProviderLimit names the Claude model window a refusal names", () => {
+test("#proj-runtime:#102 / #161: oarFailureProviderLimit extracts modelWindow only from structured seven_day_<model> rateLimitType", () => {
   const failed = (failure: FailureClass, extra: Record<string, unknown> = {}) => ({ kind: "failed", failure, reason: "boom", ...extra }) as FailedTurn;
-  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "structured" });
   assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day_opus" }), "claude"), { kind: "quota_exhausted", rateLimitType: "seven_day_opus", modelWindow: "Opus", source: "structured" });
-  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day", reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", rateLimitType: "seven_day", source: "structured" }, "the account's window");
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day_fable" }), "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "structured" });
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day", reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", rateLimitType: "seven_day", source: "structured" });
+  assert.deepEqual(
+    oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day_overage_included", reason: FABLE_TEXT }), "claude"),
+    { kind: "quota_exhausted", rateLimitType: "seven_day_overage_included", source: "structured" },
+  );
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", source: "structured" });
   assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "fortnight" }), "claude"), { kind: "quota_exhausted", source: "structured" }, "#106: a window this daemon does not know is dropped");
-  assert.deepEqual(oarFailureProviderLimit("rate_limited", failed("rate_limited", { reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "text" });
-  assert.deepEqual(oarFailureProviderLimit("unknown", { kind: "failed", failure: "unknown", reason: FABLE_TEXT }, "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "text" });
-  // Another runtime: unchanged.
+  // Non-quota failures rely on structured classification or generic usage-limit text, never Claude family names.
   assert.deepEqual(oarFailureProviderLimit("rate_limited", failed("rate_limited", { reason: FABLE_TEXT }), "antigravity"), { kind: "transient_rate_limit", source: "structured" });
   assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { reason: FABLE_TEXT })), { kind: "quota_exhausted", source: "structured" });
 });
 
-/** Kirby, Ray and another Fable agent on one Claude sign-in; Kirby's first turn hits the Fable window when `kirbyFails`. */
-async function fableHarness(options: { kirbyFails: boolean; resetsAt: string; ledger: ProviderLimitLedger; readAccountUsage?: OarAgentHostDeps["readAccountUsage"] }) {
+/** Kirby, Ray and another Fable agent on one Claude sign-in; Kirby's first turn hits quota when `kirbyFails`. */
+async function fableHarness(options: { kirbyFails: boolean; resetsAt: string; ledger: ProviderLimitLedger; rateLimitType?: string; failureText?: string; readAccountUsage?: OarAgentHostDeps["readAccountUsage"] }) {
   const turnInputs = new Map<string, string[]>();
   const h = await harness({
     turn: (turn) => {
       const agentId = path.basename(String(turn.options.cwd));
       const seen = [...(turnInputs.get(agentId) ?? []), turn.input];
       turnInputs.set(agentId, seen);
-      if (options.kirbyFails && agentId === "kirby" && seen.length === 1) throw new Error(FABLE_TEXT);
+      if (options.kirbyFails && agentId === "kirby" && seen.length === 1) throw new Error(options.failureText ?? FABLE_TEXT);
       turn.say("ok");
     },
-    wrapSession: (session) => withFailure(session, "quota", { resetsAt: options.resetsAt }),
+    wrapSession: (session) => withFailure(session, "quota", { resetsAt: options.resetsAt, ...(options.rateLimitType ? { rateLimitType: options.rateLimitType } : {}) }),
     deps: {
       providerLimits: options.ledger,
       providerLimitBackoff: { baseMs: 300, jitterRatio: 0 },
@@ -3202,10 +3417,10 @@ async function fableHarness(options: { kirbyFails: boolean; resetsAt: string; le
 }
 const claudeAgent = (model: string) => makeConfig({ runtime: "claude", model });
 
-test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable agent until the Fable reset and not Ray on Opus", async () => {
+test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable agent until the reset and not Ray on Opus", async () => {
   const resetsAt = new Date(Date.now() + 20 * 60 * 60_000).toISOString();
   const ledger = new ProviderLimitLedger();
-  const { h, turnInputs } = await fableHarness({ kirbyFails: true, resetsAt, ledger });
+  const { h, turnInputs } = await fableHarness({ kirbyFails: true, resetsAt, ledger, rateLimitType: "seven_day_fable" });
   try {
     await h.host.start(startRequest("ray", claudeAgent("opus")));
     await h.host.start(startRequest("fable-peer", claudeAgent("fable")));
@@ -3226,7 +3441,6 @@ test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable age
     await sleep(25);
     assert.equal(turnInputs.get("fable-peer")?.length, 1, "the other Fable agent is held");
 
-    // #proj-runtime:#106: the OAR host's frames name the model, its window's reset; Ray's state no hold.
     const lastFrame = (agentId: string) => h.framesOf("agent:activity").filter((frame) => frame.agentId === agentId).at(-1);
     assert.deepEqual(lastFrame("fable-peer")?.deliveryHold, {
       reason: "provider_limit",
@@ -3237,7 +3451,6 @@ test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable age
       resetsAtMs: Date.parse(resetsAt),
     });
     assert.equal(lastFrame("ray")?.deliveryHold, undefined);
-    // #106 (telemetry): the first hit names its pool and model window, not only its error text.
     assert.equal(limitEvents(h, "kirby")[0]?.attrs.pool, "model:fable");
     assert.equal(limitEvents(h, "kirby")[0]?.attrs.modelWindow, "Fable");
   } finally {
@@ -3245,50 +3458,31 @@ test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable age
   }
 });
 
-test("#proj-runtime:#102 (OAR host): the incident's whole-sign-in hold: a re-check with its usage reading releases Ray on Opus and keeps Fable held until its reset", async () => {
-  const resetsAt = new Date(Date.now() + 20 * 60 * 60_000).toISOString();
+test("#proj-runtime:#161 (OAR host): Fable hit with seven_day_overage_included and arbitrary wording holds Fable only and never pauses Opus peers", async () => {
+  const resetsAt = new Date(Date.now() + 90 * 60_000).toISOString();
   const ledger = new ProviderLimitLedger();
   const { h, turnInputs } = await fableHarness({
-    kirbyFails: false,
+    kirbyFails: true,
     resetsAt,
     ledger,
-    readAccountUsage: async () => ({
-      kind: "available",
-      rateLimited: false,
-      windows: [
-        { label: "Current week (all models)", id: "seven_day", usedRatio: 0.77, resetsAt: utcInstantFromDate(new Date(resetsAt))!, scope: { kind: "account" } },
-        { label: "Current week (Fable)", id: "model_scoped:Fable", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(resetsAt))!, scope: { kind: "model", name: "Fable" } },
-      ],
-    } as AccountUsageSnapshot),
+    rateLimitType: "seven_day_overage_included",
+    failureText: "Quota limit reached · resets 4am (UTC)",
   });
   try {
     await h.host.start(startRequest("ray", claudeAgent("opus")));
     await h.host.start(startRequest("fable-peer", claudeAgent("fable")));
     await until(() => turnInputs.get("ray")?.length === 1 && turnInputs.get("fable-peer")?.length === 1, "both idle");
-    // As 1.25.13 recorded Kirby's hit: for the whole sign-in, until the Fable reset.
-    ledger.record("shared:claude", {
-      attempts: 1,
-      reason: "rate_limited",
-      untilMs: Date.parse(resetsAt),
-      providerLimitKind: "quota_exhausted",
-      resetsAt,
-      recordedAtMs: Date.now() - 1_000,
-    }, { host: "legacy", agentId: "kirby" });
-    assert.equal(await h.host.deliverMessage("fable-peer", message("m-fable")), true);
-    assert.equal(await h.host.deliverMessage("ray", message("m-ray")), true);
-    await until(() => turnInputs.get("ray")?.length === 2, "the re-check released Ray on Opus");
+    await h.host.start(startRequest("kirby", claudeAgent("fable")));
+    await until(() => limitEvents(h, "kirby").length === 1, "Kirby's Fable hit recorded");
 
-    assert.equal(ledger.get("shared:claude", Date.now(), "model:opus"), undefined);
-    const fable = ledger.get("shared:claude", Date.now(), "model:fable");
-    assert.equal(fable?.modelWindow, "Fable");
-    assert.equal(fable?.untilMs, Date.parse(resetsAt), "the Fable agents wait until the Fable reset");
+    assert.equal(ledger.get("shared:claude", Date.now(), "model:fable")?.pool, "model:fable");
+    assert.equal(ledger.get("shared:claude", Date.now(), "model:opus"), undefined, "Opus peer is never held");
+    assert.equal(h.events.filter((event) => event.name === "daemon.agent.delivery_hold.began" && event.attrs.agentId === "ray").length, 0);
+    assert.equal(await h.host.deliverMessage("ray", message("m-ray")), true);
+    await until(() => turnInputs.get("ray")?.length === 2, "Opus peer keeps receiving messages");
+    assert.equal(await h.host.deliverMessage("fable-peer", message("m-fable")), true);
     await sleep(25);
-    assert.equal(turnInputs.get("fable-peer")?.length, 1, "the Fable agent is still held");
-    // Whichever held agent's message re-checked first moved the hold to Fable's pool.
-    const recheck = h.events.find((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.rescoped_to_model_windows === true);
-    assert.ok(recheck, "a re-check re-scoped the hold");
-    assert.equal(recheck.attrs.recheck_outcome, recheck.attrs.agentId === "ray" ? "released" : "still_exhausted");
-    assert.equal(h.events.filter((event) => event.name === "daemon.agent.provider_limit.rescoped_to_model_windows").length, 1);
+    assert.equal(turnInputs.get("fable-peer")?.length, 1, "Fable peer is held");
   } finally {
     await h.cleanup();
   }
@@ -4916,6 +5110,20 @@ test("OarAgentHost records requested vs actual effort telemetry, ignores open-ha
       assert.equal(fallbacks[0]!.attrs.requested, "high");
       assert.equal(fallbacks[0]!.attrs.actual, "medium");
       assert.equal(h.framesOf("agent:activity").at(-1)?.appliedReasoningEffort, "low");
+
+      // OAR #1395: authoritative `effort: null` clears appliedReasoningEffort and republishes once.
+      const beforeNullCount = h.framesOf("agent:activity").length;
+      for (const listener of eventListeners) {
+        listener({ kind: "effort", effort: null, sessionId: openedSessionId, agentPath: [], seq: 1001, receivedAt: Date.now() });
+      }
+      assert.equal(h.framesOf("agent:activity").length, beforeNullCount + 1, "effort: null publishes fact frame to clear stale level");
+      assert.equal(h.framesOf("agent:activity").at(-1)?.appliedReasoningEffort, undefined);
+
+      // A repeated `effort: null` when already cleared is a no-op.
+      for (const listener of eventListeners) {
+        listener({ kind: "effort", effort: null, sessionId: openedSessionId, agentPath: [], seq: 1002, receivedAt: Date.now() });
+      }
+      assert.equal(h.framesOf("agent:activity").length, beforeNullCount + 1, "repeated effort: null emits no extra frame");
     } finally {
       await h.cleanup();
     }

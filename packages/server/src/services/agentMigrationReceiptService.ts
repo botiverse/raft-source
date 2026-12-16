@@ -35,7 +35,7 @@ import {
   messages,
 } from "../db/schema";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import { notifyStarterOfAgentMigrationRetry } from "./agentMigrationRetryNotice";
+import { enqueueAgentMigrationStarterNotice } from "./agentMigrationStarterNotice";
 import { enqueueNotificationRows } from "./notifications/enqueue";
 import type { NotificationNoticePayload } from "./notifications/envelope";
 import {
@@ -234,41 +234,36 @@ function formatCapCount(count: number): string {
 }
 
 /** What was measured against which limit, for the receipt and the starter's notice. */
-function describeCapUse(use: AgentMigrationCapUse): { en: string; zh: string; short: string } {
+function describeCapUse(use: AgentMigrationCapUse): { en: string; short: string } {
   switch (use.kind) {
     case "bytes":
       return {
         en: `this move was ${formatReceiptBytes(use.used)} before compression, against a ${formatReceiptBytes(use.limit)} limit`,
-        zh: `这次迁移的内容压缩前有 ${formatReceiptBytes(use.used)}，上限是 ${formatReceiptBytes(use.limit)}`,
         short: `${formatReceiptBytes(use.used)} of ${formatReceiptBytes(use.limit)}`,
       };
     case "bundle_bytes":
       return {
         en: `this move's packed bundle was ${formatReceiptBytes(use.used)}, against a ${formatReceiptBytes(use.limit)} limit`,
-        zh: `这次迁移打包后有 ${formatReceiptBytes(use.used)}，上限是 ${formatReceiptBytes(use.limit)}`,
         short: `${formatReceiptBytes(use.used)} of ${formatReceiptBytes(use.limit)} packed`,
       };
     case "entries":
       return {
         en: `this move had ${formatCapCount(use.used)} files and links, against a limit of ${formatCapCount(use.limit)}`,
-        zh: `这次迁移有 ${formatCapCount(use.used)} 个文件和链接，上限是 ${formatCapCount(use.limit)} 个`,
         short: `${formatCapCount(use.used)} of ${formatCapCount(use.limit)} files and links`,
       };
     case "files":
       return {
         en: `this move had ${formatCapCount(use.used)} files, against a limit of ${formatCapCount(use.limit)}`,
-        zh: `这次迁移有 ${formatCapCount(use.used)} 个文件，上限是 ${formatCapCount(use.limit)} 个`,
         short: `${formatCapCount(use.used)} of ${formatCapCount(use.limit)} files`,
       };
   }
 }
 
-/** The completed receipt's warning to the agent, English and Chinese. */
+/** The completed receipt's warning to the agent (English only: a system row is never bilingual). */
 export function formatAgentMigrationNearCapReceiptLines(use: AgentMigrationCapUse): string[] {
   const measured = describeCapUse(use);
   return [
     `Near the migration limit: ${measured.en} (${use.percent}%). The next migration fails once the workspace goes over it, so before then delete what you no longer need (merged worktrees, old screenshots) or list it in .raftbackupignore.`,
-    `接近迁移上限：${measured.zh}（${use.percent}%）。工作区一旦超过上限，下次迁移就会失败；请在那之前删掉不需要的内容（已合并的 worktree、旧截图等），或写进 .raftbackupignore。`,
   ];
 }
 
@@ -330,12 +325,12 @@ const IGNORE_FILE_NAMES = [
   ["legacyFile", ".raftmigrateignore"],
 ] as const;
 
-const IGNORE_LINE_NOT_APPLIED_REASON_TEXT: Record<AgentMigrationIgnoreLineNotAppliedReason, { en: string; zh: string }> = {
-  pattern: { en: "unsupported pattern", zh: "不支持的写法" },
-  unsafe: { en: "not a path in the workspace", zh: "不是工作区内的路径" },
-  too_broad: { en: "would match nearly everything", zh: "范围过大" },
-  always_moved: { en: "names what always moves", zh: "指向总会迁移的内容" },
-  limit: { en: "too many pattern lines", zh: "通配行过多" },
+const IGNORE_LINE_NOT_APPLIED_REASON_TEXT: Record<AgentMigrationIgnoreLineNotAppliedReason, string> = {
+  pattern: "unsupported pattern",
+  unsafe: "not a path in the workspace",
+  too_broad: "would match nearly everything",
+  always_moved: "names what always moves",
+  limit: "too many pattern lines",
 };
 
 /**
@@ -348,54 +343,71 @@ const IGNORE_LINE_NOT_APPLIED_REASON_TEXT: Record<AgentMigrationIgnoreLineNotApp
  * tell which Computer it was, so a line that is fine on a current one says to
  * update Raft Computer.
  */
-function ignoreLineFix(entry: { source: AgentMigrationIgnoreLineSource; line: string; reason: AgentMigrationIgnoreLineNotAppliedReason }): { en: string; zh: string } {
+function ignoreLineFix(entry: { source: AgentMigrationIgnoreLineSource; line: string; reason: AgentMigrationIgnoreLineNotAppliedReason }): string {
   switch (entry.reason) {
     case "pattern": {
       if (entry.line.startsWith("!")) {
-        return { en: "! is not supported: delete the line and list only what should stay behind", zh: "不支持 !：删掉这一行，只列要留下不迁的路径" };
+        return "! is not supported: delete the line and list only what should stay behind";
       }
       if (entry.line.includes("\\")) {
-        return { en: "write / between folders, no backslashes", zh: "目录之间用 /，不要用反斜杠" };
+        return "write / between folders, no backslashes";
       }
       // `**/` in front and `/**` at the end are read; anywhere else is not.
       if (entry.line.replace(/^(\.\/)?\*\*\//, "").replace(/(\/\*\*)+\/?$/, "").includes("**")) {
-        return { en: "** works only at the start (**/<name>, **/a/b): write an exact path or use * within one segment", zh: "** 只能写在开头（**/<name>、**/a/b）：改成精确路径或在一段内用 *" };
+        return "** works only at the start (**/<name>, **/a/b): write an exact path or use * within one segment";
       }
       if (/[[\]]/.test(entry.line)) {
-        return { en: "[...] needs an up-to-date Raft Computer (update it) and a complete class within one name, such as shots[0-9]*/; or list each path", zh: "[...] 需要较新的 Raft Computer（请更新），且须是一段内完整的写法，如 shots[0-9]*/；或逐条写路径" };
+        return "[...] needs an up-to-date Raft Computer (update it) and a complete class within one name, such as shots[0-9]*/; or list each path";
       }
       if (entry.source === "legacyFile") {
-        return { en: "older Raft Computers read only exact paths from .raftmigrateignore: update Raft Computer, or move the line to .raftbackupignore", zh: "旧版 Raft Computer 的 .raftmigrateignore 只认精确路径：请更新 Raft Computer，或改写到 .raftbackupignore" };
+        return "older Raft Computers read only exact paths from .raftmigrateignore: update Raft Computer, or move the line to .raftbackupignore";
       }
-      return { en: "use an exact path, * within one segment, or **/<name>", zh: "改用精确路径、一段内的 * 或 **/<name>" };
+      return "use an exact path, * within one segment, or **/<name>";
     }
     case "unsafe":
-      return { en: "write a path relative to the workspace", zh: "写相对工作区的路径" };
+      return "write a path relative to the workspace";
     case "too_broad":
-      return { en: "name the folders to leave out", zh: "写出具体要留下的目录" };
+      return "name the folders to leave out";
     case "always_moved":
-      return { en: "MEMORY.md, notes/, the ignore files and .raft/activity always move; delete the line", zh: "MEMORY.md、notes/、忽略文件和 .raft/activity 总会迁移，删掉这一行" };
+      return "MEMORY.md, notes/, the ignore files and .raft/activity always move; delete the line";
     case "limit":
-      return { en: "a file applies at most 256 pattern lines: merge lines with *", zh: "每个文件最多 256 行通配：用 * 合并" };
+      return "a file applies at most 256 pattern lines: merge lines with *";
   }
 }
 
-/** The receipt's sentence on ignore-file lines that were not applied (`ignoreLinesNotApplied`), English and Chinese, each with what would work. */
+/** The receipt's sentence on ignore-file lines that were not applied (`ignoreLinesNotApplied`), each with what would work. */
 function describeIgnoreLinesNotApplied(notApplied: AgentMigrationTransferSummary["ignoreLinesNotApplied"]): string[] {
   if (!notApplied) return [];
   const fileName = (source: AgentMigrationIgnoreLineSource) =>
     IGNORE_FILE_NAMES.find(([key]) => key === source)?.[1] ?? source;
   const more = notApplied.count > notApplied.lines.length;
   const english = notApplied.lines
-    .map((entry) => `${JSON.stringify(entry.line)} in ${fileName(entry.source)} (${IGNORE_LINE_NOT_APPLIED_REASON_TEXT[entry.reason].en}: ${ignoreLineFix(entry).en})`)
+    .map((entry) => `${receiptPath(entry.line)} in ${fileName(entry.source)} (${IGNORE_LINE_NOT_APPLIED_REASON_TEXT[entry.reason]}: ${ignoreLineFix(entry)})`)
     .join("; ");
-  const chinese = notApplied.lines
-    .map((entry) => `${fileName(entry.source)} 中的 ${JSON.stringify(entry.line)}（${IGNORE_LINE_NOT_APPLIED_REASON_TEXT[entry.reason].zh}：${ignoreLineFix(entry).zh}）`)
-    .join("；");
   return [
     `${countNoun(notApplied.count, "ignore-file line")} ${notApplied.count === 1 ? "was" : "were"} not applied, so what ${notApplied.count === 1 ? "it names" : "they name"} moved anyway: ${english}${more ? "; …" : ""}.`,
-    `有 ${notApplied.count} 行忽略规则没有生效，${notApplied.count === 1 ? "它" : "它们"}指向的内容照常迁移了：${chinese}${more ? "；…" : ""}。`,
   ];
+}
+
+/** Longest path (or ignore line) a receipt names, in characters; longer ones are cut with "…". */
+export const RECEIPT_PATH_MAX_CHARS = 160;
+
+/**
+ * A path the Computer reported, as a receipt names it (#wg-agent-migration:#50).
+ * JSON quoting keeps it on one line (a newline
+ * becomes `\n`), the code span stops markdown and links in it from rendering,
+ * bidirectional controls are escaped so the path reads as it is,
+ * and the cut bounds the message: the summary caps how many paths there are,
+ * not how long each is. The fence is one backtick longer than any run inside.
+ */
+export function receiptPath(path: string): string {
+  const cut = [...path].length > RECEIPT_PATH_MAX_CHARS ? `${[...path].slice(0, RECEIPT_PATH_MAX_CHARS).join("")}…` : path;
+  // Bidirectional controls render invisibly and can make a path read as another: shown as \uXXXX like JSON's own escapes.
+  const quoted = JSON.stringify(cut).replace(/[\u202A-\u202E\u2066-\u2069]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  const longestRun = Math.max(0, ...(quoted.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longestRun + 1);
+  // JSON quoting starts and ends with `"`, so no padding is needed next to the fence.
+  return `${fence}${quoted}${fence}`;
 }
 
 /**
@@ -406,18 +418,15 @@ function describeIgnoreLinesNotApplied(notApplied: AgentMigrationTransferSummary
 function describeIncludedLargest(largest: AgentMigrationTransferSummary["includedLargest"], afterStop = false): string[] {
   if (!largest || largest.length === 0) return [];
   const size = (entry: { bytes: number; fileCount: number }) => `${formatReceiptBytes(entry.bytes)}, ${countNoun(entry.fileCount, "file")}`;
-  const chineseSize = (entry: { bytes: number; fileCount: number }) => `${formatReceiptBytes(entry.bytes)}，${entry.fileCount} 个文件`;
   const parent = largest[0]!.path;
   const isInside = (entry: { path: string }) => parent.endsWith("/") && entry.path !== parent && entry.path.startsWith(parent);
   const top = largest.filter((entry) => !isInside(entry));
   const inside = largest.filter(isInside);
-  // A file name can hold a newline, `*` or `_`: quoted like the ignore lines above, it stays one line and is not read as markdown.
-  const quoted = (path: string) => JSON.stringify(path);
+  // A file name can hold a newline, `*`, `_` or a link: receiptPath keeps it one line and plain text.
+  const quoted = receiptPath;
   const english = `${top.map((entry) => `${quoted(entry.path)} (${size(entry)})`).join(", ")}${inside.length > 0 ? `; inside ${quoted(parent)}: ${inside.map((entry) => `${quoted(entry.path)} (${size(entry)})`).join(", ")}` : ""}`;
-  const chinese = `${top.map((entry) => `${quoted(entry.path)}（${chineseSize(entry)}）`).join("、")}${inside.length > 0 ? `；${quoted(parent)} 里：${inside.map((entry) => `${quoted(entry.path)}（${chineseSize(entry)}）`).join("、")}` : ""}`;
   return [
     `${afterStop ? "Largest sent after the agent stopped" : "Largest that moved"}: ${english}. What can be regenerated or re-downloaded can go in .raftbackupignore; never keys, notes, drafts or unpushed work.`,
-    `${afterStop ? "agent 停下后补传的内容中最大的" : "迁移内容中最大的"}：${chinese}。可以重新生成或重新下载的内容可以写进 .raftbackupignore；密钥、笔记、草稿和未推送的工作不要写。`,
   ];
 }
 
@@ -428,17 +437,14 @@ function describeIncludedLargest(largest: AgentMigrationTransferSummary["include
  */
 function describeIgnoredSources(bySource: AgentMigrationTransferSummary["excludedIgnoredBySource"]): {
   files: string;
-  chineseFiles: string;
   breakdown: string;
-  chineseBreakdown: string;
 } {
-  if (!bySource) return { files: ".raftmigrateignore", chineseFiles: ".raftmigrateignore", breakdown: "", chineseBreakdown: "" };
+  if (!bySource) return { files: ".raftmigrateignore", breakdown: "" };
   const used = IGNORE_FILE_NAMES.filter(([key]) => bySource[key].count > 0);
   const names = used.map(([, name]) => name);
   // Sources sum to excludedIgnored, so at least one is used; the fallback only
   // keeps the sentence whole if a summary ever says otherwise.
   const files = names.length > 0 ? joinWithAnd(names, ", ", " and ") : "the ignore files";
-  const chineseFiles = names.length > 0 ? joinWithAnd(names, "、", " 和 ") : "忽略文件";
   const perFile = used.length > 1 ? used.map(([key, name]) => `${name} ${bySource[key].count}`) : [];
   const wildcard = bySource.wildcard.count;
   // Wildcard matches are a subset of the per-file paths, not another bucket.
@@ -446,25 +452,19 @@ function describeIgnoredSources(bySource: AgentMigrationTransferSummary["exclude
     perFile.length > 0 ? perFile.join(", ") : null,
     wildcard > 0 ? `${perFile.length > 0 ? "of which " : ""}${wildcard} through pattern lines` : null,
   ].filter((part): part is string => part !== null);
-  const chineseBreakdown = [
-    perFile.length > 0 ? perFile.join("，") : null,
-    wildcard > 0 ? `其中 ${wildcard} 个来自通配行` : null,
-  ].filter((part): part is string => part !== null);
   return {
     files,
-    chineseFiles,
     breakdown: breakdown.length > 0 ? ` (${breakdown.join("; ")})` : "",
-    chineseBreakdown: chineseBreakdown.length > 0 ? `（${chineseBreakdown.join("；")}）` : "",
   };
 }
 
 /** How long a step of the move took, for the receipt: "under a minute", "about 16 minutes". */
-function formatReceiptDuration(ms: number): { en: string; zh: string } {
-  if (ms < 60_000) return { en: "under a minute", zh: "不到 1 分钟" };
+function formatReceiptDuration(ms: number): string {
+  if (ms < 60_000) return "under a minute";
   const minutes = Math.round(ms / 60_000);
-  if (minutes < 90) return { en: `about ${countNoun(minutes, "minute")}`, zh: `约 ${minutes} 分钟` };
+  if (minutes < 90) return `about ${countNoun(minutes, "minute")}`;
   const hours = Math.round(minutes / 6) / 10;
-  return { en: `about ${hours} hours`, zh: `约 ${hours} 小时` };
+  return `about ${hours} hours`;
 }
 
 /** When the steps of a completed move happened (agentMigrationMoveTimes): only what its row records. */
@@ -489,14 +489,10 @@ function describePrecopy(summary: AgentMigrationTransferSummary, times: AgentMig
   const downtime = times?.downtimeMs != null ? formatReceiptDuration(times.downtimeMs) : null;
   const deleted = precopy.deletedCount;
   const resent = precopy.resentFileCount === 0
-    ? { en: "nothing had changed, so no file was sent again", zh: "没有变化，没有补传文件" }
-    : {
-      en: `only ${countNoun(precopy.resentFileCount, "changed or new file")} (${formatReceiptBytes(precopy.resentBytes)}) ${precopy.resentFileCount === 1 ? "was" : "were"} sent`,
-      zh: `只补传了 ${precopy.resentFileCount} 个变化或新增的文件（${formatReceiptBytes(precopy.resentBytes)}）`,
-    };
+    ? "nothing had changed, so no file was sent again"
+    : `only ${countNoun(precopy.resentFileCount, "changed or new file")} (${formatReceiptBytes(precopy.resentBytes)}) ${precopy.resentFileCount === 1 ? "was" : "were"} sent`;
   return [
-    `Copied ahead while the agent kept working: ${countNoun(precopy.keptFileCount, "file")} (${formatReceiptBytes(precopy.keptBytes)})${pass1 ? `, in ${pass1.en}` : ""}. After it stopped, ${resent.en}${deleted > 0 ? `, and ${countNoun(deleted, "path")} that no longer existed ${deleted === 1 ? "was" : "were"} removed` : ""}.${downtime ? ` The agent was stopped for ${downtime.en}.` : ""}`,
-    `agent 运行期间已预先复制：${precopy.keptFileCount} 个文件（${formatReceiptBytes(precopy.keptBytes)}）${pass1 ? `，用时${pass1.zh}` : ""}。停下后${resent.zh}${deleted > 0 ? `，删除了 ${deleted} 个已不存在的路径` : ""}。${downtime ? `agent 停了${downtime.zh}。` : ""}`,
+    `Copied ahead while the agent kept working: ${countNoun(precopy.keptFileCount, "file")} (${formatReceiptBytes(precopy.keptBytes)})${pass1 ? `, in ${pass1}` : ""}. After it stopped, ${resent}${deleted > 0 ? `, and ${countNoun(deleted, "path")} that no longer existed ${deleted === 1 ? "was" : "were"} removed` : ""}.${downtime ? ` The agent was stopped for ${downtime}.` : ""}`,
   ];
 }
 
@@ -522,11 +518,12 @@ function formatCompletedReceiptBody(input: {
       `Migration support ref: ${input.supportRef}.`,
       "Transfer details are unavailable for this legacy migration.",
       "The workspace moved successfully.",
-      "工作区已迁移；该历史迁移没有记录传输明细。",
     ].join("\n");
   }
   const excluded = summary.excludedRegenerableByCategory;
-  const moved = agentMigrationMovedTotals(summary);
+  const movedTotals = agentMigrationMovedTotals(summary);
+  // The bundle counts the links a Windows target could not create; they did not arrive.
+  const moved = { ...movedTotals, fileCount: Math.max(0, movedTotals.fileCount - (summary.skippedLinks?.count ?? 0)) };
   const keyEntries = [
     summary.keyWorkspaceEntries.memoryMdPresent ? "MEMORY.md" : null,
     summary.keyWorkspaceEntries.notesPresent ? "notes" : null,
@@ -534,12 +531,9 @@ function formatCompletedReceiptBody(input: {
   const keyEntrySentence = keyEntries.length > 0
     ? ` ${keyEntries.join(" and ")} existed in the workspace and moved with it.`
     : "";
-  const chineseKeyEntrySentence = keyEntries.length > 0
-    ? `；其中原本存在的 ${keyEntries.join(" 和 ")} 已随工作区迁移。`
-    : "。";
 
   const ignored = summary.excludedIgnored;
-  const ignoredLargest = ignored?.largest.map((entry) => `${entry.path} (${formatReceiptBytes(entry.bytes)})`).join(", ");
+  const ignoredLargest = ignored?.largest.map((entry) => `${receiptPath(entry.path)} (${formatReceiptBytes(entry.bytes)})`).join(", ");
   const ignoredSources = ignored ? describeIgnoredSources(summary.excludedIgnoredBySource) : null;
   // The source stops counting at the schema bound, so a count at the bound
   // (and the bytes counted with it) is a lower bound; so is one it marks
@@ -550,15 +544,21 @@ function formatCompletedReceiptBody(input: {
   const ignoredLines = ignored && ignoredSources
     ? [
       `Not moved, as listed in ${ignoredSources.files}: ${countNoun(ignored.count, "path")}${ignoredSources.breakdown}, ${ignoredAtBound ? "at least " : ""}${countNoun(ignored.fileCount, "file")} (${formatReceiptBytes(ignored.bytes)}${ignoredAtBound ? " or more" : ""})${ignoredLargest ? `; largest: ${ignoredLargest}` : ""}. The old workspace is archived on ${input.sourceMachineName} and kept for up to 7 days, so anything missing can be recovered from there.`,
-      `按 ${ignoredSources.chineseFiles} 未迁移：${ignored.count} 个路径${ignoredSources.chineseBreakdown}，${ignoredAtBound ? "至少 " : ""}${ignored.fileCount} 个文件（${formatReceiptBytes(ignored.bytes)}${ignoredAtBound ? " 以上" : ""}）。旧工作区归档在 ${input.sourceMachineName} 上，最多保留 7 天，缺了可以从那里找回。`,
     ]
     : [];
   const unreadable = summary.skippedUnreadable;
-  const unreadableNamed = unreadable ? `${unreadable.paths.join(", ")}${unreadable.count > unreadable.paths.length ? ", …" : ""}` : "";
+  const unreadableNamed = unreadable ? `${unreadable.paths.map(receiptPath).join(", ")}${unreadable.count > unreadable.paths.length ? ", …" : ""}` : "";
   const unreadableLines = unreadable
     ? [
       `Not moved, because the source had no permission to read them: ${countNoun(unreadable.count, "path")} (${unreadableNamed}). They are still in the old workspace archived on ${input.sourceMachineName} for up to 7 days.`,
-      `没有读取权限、未迁移：${unreadable.count} 个路径（${unreadableNamed}）。它们还在 ${input.sourceMachineName} 上归档的旧工作区里，最多保留 7 天。`,
+    ]
+    : [];
+  // Reported by a Windows target on arrival: it was not allowed to create these symlinks.
+  const links = summary.skippedLinks;
+  const linksNamed = links ? `${links.paths.map(receiptPath).join(", ")}${links.count > links.paths.length ? ", …" : ""}` : "";
+  const skippedLinkLines = links
+    ? [
+      `Not created, because Windows on ${input.targetMachineName} did not allow Raft to create symbolic links: ${countNoun(links.count, "link")} (${linksNamed}). To create them, turn on Developer Mode in Windows settings or run Raft Computer as administrator; the old workspace archived on ${input.sourceMachineName} for up to 7 days still has them.`,
     ]
     : [];
 
@@ -569,11 +569,11 @@ function formatCompletedReceiptBody(input: {
     ...describePrecopy(summary, input.times),
     ...ignoredLines,
     ...unreadableLines,
+    ...skippedLinkLines,
     // A two-pass bundle is pass 2 only: its largest paths are what was sent after the stop.
     ...describeIncludedLargest(summary.includedLargest, summary.precopy?.used === true),
     ...describeIgnoreLinesNotApplied(summary.ignoreLinesNotApplied),
     `The workspace moved successfully.${keyEntrySentence}`,
-    `迁移过程中会过滤部分第三方依赖、缓存、构建产物等可重新生成的非关键文件；工作区已迁移${chineseKeyEntrySentence}`,
   ].join("\n");
 }
 
@@ -682,10 +682,8 @@ export function formatAgentMigrationKeyPathUnreadableLines(rawMessage: string | 
   }
   if (!unreadable || unreadable.length > 256 || /[\u0000-\u001f\u007f]/.test(unreadable)) return [];
   const shown = unreadable === "." ? "the workspace folder" : unreadable;
-  const chineseShown = unreadable === "." ? "工作区目录" : unreadable;
   return [
     `The source had no permission to read ${shown}. MEMORY.md and notes/ always move with the agent, so the migration stopped instead of leaving it behind. Make it readable by the agent's user (for example with chown or chmod), then start the migration again.`,
-    `源电脑没有权限读取 ${chineseShown}。MEMORY.md 和 notes/ 必须随 agent 一起迁移，所以迁移停止了，没有把它留下。请让 agent 的用户能读取它（比如用 chown 或 chmod），再重新开始迁移。`,
   ];
 }
 
@@ -704,7 +702,6 @@ export function formatAgentMigrationTargetDiskFullLines(
   const required = formatAgentMigrationDiskBytes(shortfall.requiredBytes);
   return [
     `${targetMachineName} has ${available} free; this move needs at least ${required} (the workspace plus room to work there), so it stopped before you were stopped. Ask a person to free disk space there or to move you to another computer.`,
-    `${targetMachineName} 只有 ${available} 可用空间，这次迁移至少需要 ${required}（工作区加上在那里工作所需的空间），所以在你被停止之前就终止了。请让人在那台电脑上释放磁盘空间，或者把你迁移到另一台电脑。`,
   ];
 }
 
@@ -856,6 +853,9 @@ async function enqueueAgentMigrationReceipt(
     createdAt: now,
     updatedAt: now,
   });
+  // A new receipt only (a replay returned above): its starter hears how it
+  // ended, in their DM with the agent (#triage:#830). An abort is not told.
+  if (receiptKind !== "aborted") await enqueueAgentMigrationStarterNotice(executor, migration, receiptKind, now);
   return message;
 }
 
@@ -893,8 +893,8 @@ export function formatHostedMigrationCompletedReceipt(input: {
   const skippedLines = skipped.length > 0
     ? [
       `Not brought over: ${skipped.map((group) => {
-        // A file name can hold a newline, `*` or `_`: quoted like the paths of the other receipt (describeIncludedLargest), it stays one line and is not read as markdown.
-        const examples = group.largestPaths.length > 0 ? ` (e.g. ${group.largestPaths.slice(0, 3).map((path) => JSON.stringify(path)).join(", ")})` : "";
+        // A file name can hold a newline, `*`, `_` or a link: receiptPath keeps it one line and plain text.
+        const examples = group.largestPaths.length > 0 ? ` (e.g. ${group.largestPaths.slice(0, 3).map(receiptPath).join(", ")})` : "";
         return `${group.count} ${HOSTED_SKIP_REASON_LABELS[group.reason]}, ${formatReceiptBytes(group.bytes)}${examples}`;
       }).join("; ")}.`,
       `The old workspace is archived on ${input.sourceMachineName} and kept for up to 7 days, so anything missing can be recovered from there.`,
@@ -913,7 +913,6 @@ export function formatHostedMigrationCompletedReceipt(input: {
     `Your session context from ${input.sourceMachineName} did not come over; pick up from MEMORY.md and notes/.`,
     "GitHub needs to be reconnected once for this agent. MCP connections are unchanged.",
     cleanupLine,
-    "已迁移到云端：会话上下文没有带过来，请从 MEMORY.md 和 notes/ 继续；GitHub 需要重新连接一次。",
   ].filter((line): line is string => line !== null).join("\n");
 }
 
@@ -1009,8 +1008,8 @@ export async function enqueueAgentMigrationFailedReceipt(
   sourceCapabilities?: readonly string[] | null,
 ): Promise<typeof messages.$inferSelect> {
   if (migration.state !== "failed") throw new Error("MIGRATION_RECEIPT_NOT_FAILED");
-  // The agent's own retry failed too: its starter hears it (the receipt is the agent's).
-  if (migration.retryOfMigrationId) await notifyStarterOfAgentMigrationRetry(migration, "failed", executor);
+  // The agent's own retry failing too reaches its starter through the starter
+  // notice in their DM (enqueueAgentMigrationReceipt), which says it was the retry.
   return enqueueAgentMigrationReceipt(
     executor,
     migration,

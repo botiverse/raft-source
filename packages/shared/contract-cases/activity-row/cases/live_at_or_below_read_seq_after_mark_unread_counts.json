@@ -1,0 +1,28 @@
+{
+  "formatVersion": 1,
+  "id": "live_at_or_below_read_seq_after_mark_unread_counts",
+  "rule": "position",
+  "title": "After Mark as Unread, a late message at or below the old read counts",
+  "why": "Mark as Unread lowers the read position: the row's read seq goes (kept only as a ceiling, which a late read ack cannot pass). A message that arrives after it, even one at or below the old read, is unread again: it counts and lights the @. Only the read seq makes a live message read, never the ceiling (#raft-architecture:#67, Tenny 7ff778c3).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: applyLive, readSeq)",
+      "packages/web/src/store/inboxInPlaceUnread.ts (liveUnreadFields: liveMessageReadBefore, the legacy live patch)"
+    ],
+    "app": [
+      "compose/shared/src/commonMain/kotlin/build/raft/app/data/ActivityRowPosition.kt (reduceActivityRow: applyLive, readSeq)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "read", "seq": "101" },
+    { "act": "markUnread" },
+    { "act": "read", "seq": "101" },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": true }
+  ],
+  "checkpoints": [
+    { "afterStep": 3, "row": { "unreadCount": 0, "readSeq": null, "readSeqCeiling": "101" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": true, "position": "101", "readSeq": null, "readSeqCeiling": "101" }, "reread": false }
+}

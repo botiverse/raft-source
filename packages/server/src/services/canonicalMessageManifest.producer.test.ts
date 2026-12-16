@@ -25,13 +25,13 @@ type ManifestNestedNames<S extends keyof typeof CANONICAL_MESSAGE_MANIFEST.neste
 // Both directions per shape: producer key set == manifest nested field set.
 const ATTACHMENT_FORWARD: { [K in ManifestNestedNames<"attachment">]: K & keyof EnrichedAttachment } = {
   filename: "filename", hasThumbnail: "hasThumbnail", height: "height", id: "id",
-  mimeType: "mimeType", sizeBytes: "sizeBytes", thumbnailUrl: "thumbnailUrl", width: "width",
+  mimeType: "mimeType", presentation: "presentation", sizeBytes: "sizeBytes", thumbnailUrl: "thumbnailUrl", width: "width",
 };
 // commentCount is producer-emitted but viewer-scoped (manifest exclusions
 // .viewerScopedFields) — exempted from the canonical shape both directions.
 const ATTACHMENT_REVERSE: { [K in Exclude<keyof EnrichedAttachment, "commentCount">]: K & ManifestNestedNames<"attachment"> } = {
   filename: "filename", hasThumbnail: "hasThumbnail", height: "height", id: "id",
-  mimeType: "mimeType", sizeBytes: "sizeBytes", thumbnailUrl: "thumbnailUrl", width: "width",
+  mimeType: "mimeType", presentation: "presentation", sizeBytes: "sizeBytes", thumbnailUrl: "thumbnailUrl", width: "width",
 };
 
 const REACTION_FORWARD: { [K in ManifestNestedNames<"reaction">]: K & keyof EnrichedReaction } = {

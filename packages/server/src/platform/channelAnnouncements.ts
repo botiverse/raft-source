@@ -1,5 +1,4 @@
-// Platform entry point: channel announcements (#proj-chat:#29, flag
-// channel_announcement_v0). A channel's announcement is one object homed in
+// Platform entry point: channel announcements (#proj-chat:#29). A channel's announcement is one object homed in
 // it, of the kind that declares `channelAnnouncement` (AppObjectKind); core
 // stores which (channels.announcement_artifact_id) and decides who may set it
 // (services/channelAnnouncements.ts). The app owning the object asks here,

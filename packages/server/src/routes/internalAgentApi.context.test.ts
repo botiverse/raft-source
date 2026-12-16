@@ -13,6 +13,7 @@ import {
   buildRaftCliGuideMarkdown as buildGuideInTheDefaultWriting,
   COLUMN_ZERO_CAPABILITY,
   MESSAGE_FRAMES_CAPABILITY,
+  RAFT_NOTICE_LINES_EXCEPTION_SENTENCE,
   RAFT_NOTICE_LINES_SENTENCE,
   SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE,
   SELF_HOSTED_RAFT_NOTICE_LEAD_IN,
@@ -33,7 +34,7 @@ import { agents, oauthClientInstalls, oauthClients, reminderAppMigrations, users
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, getFeatureFlag, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, getFeatureFlag, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { __answerFlagForTests } from "../services/deploymentAnsweredFlags";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -156,8 +157,8 @@ test("GET /context says where a [Raft …] notice counts only to a CLI that decl
     assert.equal(said, buildGuideInTheDefaultWriting(identity, { messageFrames: true, columnZero: true }), capabilities);
     assert.equal(said!.split(RAFT_NOTICE_LINES_SENTENCE).length, 2, capabilities);
     assert.equal(said!.split(SELF_HOSTED_RAFT_NOTICE_LEAD_IN).length, 2, capabilities);
-    assert.ok(said!.includes(`${SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE} ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE}\n\nYour description, as it was set:\n`), capabilities);
-    assert.equal(said!.replace(` ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE}`, ""), frames, capabilities);
+    assert.ok(said!.includes(`${SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE} ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE} ${RAFT_NOTICE_LINES_EXCEPTION_SENTENCE}\n\nYour description, as it was set:\n`), capabilities);
+    assert.equal(said!.replace(` ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE} ${RAFT_NOTICE_LINES_EXCEPTION_SENTENCE}`, ""), frames, capabilities);
   }
   // The frames writing without the token, or with a spelling that is not the token: the frames guide as it was.
   for (const capabilities of [FRAMES, `${FRAMES},column-zero`, `${FRAMES},column-zero@0`, `${FRAMES},COLUMN-ZERO@1`, `${FRAMES},Column-Zero@1`, `${FRAMES},column_zero@1`, `${FRAMES},column-zero@1x`]) {
@@ -353,8 +354,8 @@ test("GET /context names an app's commands only to a client built with them; no 
 });
 
 test("GET /context teaches raft inbox read only to a CLI that declares it, on a server with inbox items on; otherwise the historical guide byte for byte", async ({ app, onTestFinished }) => {
-  // Inbox items are on only with a launch time as well as the flag.
-  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
+  // Inbox items are on only with a launch time.
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   onTestFinished(() => { vi.unstubAllEnvs(); });
   const { server } = await seed();
   const agent = await createAgent(server.id, "ctx-inbox", { runtime: "external", model: "external" });
@@ -366,10 +367,9 @@ test("GET /context teaches raft inbox read only to a CLI that declares it, on a 
   assert.notEqual(withInboxItems, historical);
   const declared = `${MANUAL_CONTEXT_CAPABILITY},${INBOX_ITEMS_CAPABILITY}`;
 
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  assert.equal(await context(declared), historical, "declared, but inbox items are off for the server");
+  assert.equal(await context(declared), historical, "declared, but inbox items are off (no launch time)");
 
-  await createFeatureFlagRule({ flagKey: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
   for (const [capabilities, why] of [
     [undefined, "no header: an older CLI, or the SDK"],
     [MANUAL_CONTEXT_CAPABILITY, "a CLI from before raft inbox read"],

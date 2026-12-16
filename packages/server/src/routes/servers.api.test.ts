@@ -4786,8 +4786,8 @@ test("server runtime catalog: any member reads it, a non-member is refused", asy
     assert.equal(res.status, 200);
     const catalog = await res.json() as ServerRuntimeCatalog;
     assert.equal(catalog.catalogVersion, SERVER_RUNTIME_CATALOG_VERSION);
-    // Flag-gated OAR-only runtimes (Bottega, Muse Code, Devin CLI) are listed only where their flags are on (no flag row here: off).
-    assert.deepEqual(catalog.runtimes.map((runtime) => runtime.id), RUNTIMES.map((runtime) => runtime.id).filter((id) => id !== "bottega" && id !== "muse" && id !== "devin"));
+    // Flag-gated OAR-only runtimes (Bottega, Muse Code, Devin CLI, MiniMax Code) are listed only where their flags are on (no flag row here: off).
+    assert.deepEqual(catalog.runtimes.map((runtime) => runtime.id), RUNTIMES.map((runtime) => runtime.id).filter((id) => id !== "bottega" && id !== "muse" && id !== "devin" && id !== "minimax-code"));
     assert.deepEqual(catalog.runtimes.find((runtime) => runtime.id === "kimi-sdk")?.forms, [
       { kind: "v1", schemaVersion: KIMI_SDK_FORM_DEFINITION_REF.schemaVersion },
       { kind: "v2" },
@@ -8643,6 +8643,9 @@ test("model label catalog is member-readable and carries only ids, labels and ti
       { id: "gpt-6-astra", label: "GPT-6-Astra" },
       { id: "gpt-5.6-sol", label: "GPT-5.6-Sol" },
     ]);
+    await machineRuntimeModelCatalogService.writeRuntime(machine.id, "builtin", [
+      { id: "openrouter/openrouter/free", label: "Free Models Router" },
+    ]);
     const [outsider] = await db.insert(users).values({
       email: "outsider-model-label-catalog@slock.test",
       name: "outsider-model-label-catalog",
@@ -8673,6 +8676,11 @@ test("model label catalog is member-readable and carries only ids, labels and ti
       { id: "gpt-6-astra", label: "GPT-6-Astra" },
       { id: "gpt-5.6-sol", label: "GPT-5.6-Sol" },
     ]);
+    assert.equal(
+      body.machines[machine.id].runtimes.builtin,
+      undefined,
+      "builtin static catalog is omitted from /model-label-catalog while kept in Redis for readiness",
+    );
 
     // Field whitelist: nothing but ids, labels and report timestamps may
     // leave the server through the member-readable endpoint.

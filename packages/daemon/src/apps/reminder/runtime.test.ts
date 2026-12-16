@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,6 +79,8 @@ function findLatestRequest(messages: readonly MachineToServerMessage[], agentId?
 function createHarness(options: {
   synchronize?: boolean;
   notifyInbox?: (agentId: string) => Promise<boolean>;
+  /** The connection's outcome for each frame; absent: the frame is taken. */
+  sendResult?: () => "sent" | "held" | "dropped";
 } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "reminder-owner-envelope-"));
   const clock = new FakeClock();
@@ -126,7 +129,7 @@ function createHarness(options: {
       wakes.push(agentId);
       return options.notifyInbox ? options.notifyInbox(agentId) : true;
     },
-    send: (message) => sent.push(message),
+    send: (message) => { sent.push(message); return options.sendResult?.(); },
     tracer,
   });
   const storageFactory = createScopedAppStorageFactory({
@@ -641,6 +644,8 @@ test("Reminder waits for Server acceptance before item/wake and keeps one conten
 });
 
 test("unanswered fire request exhausts with one privacy-safe typed retry trace", async () => {
+  // No resend jitter: the exact exhaustion time below.
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
   const harness = createHarness();
   try {
     const job = makeJob({
@@ -652,7 +657,9 @@ test("unanswered fire request exhausts with one privacy-safe typed retry trace",
       agentId: AGENT_B,
       reminder: job,
     });
-    for (const delay of [5, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000]) {
+    // An unanswered request is sent again only after the Server's own limit
+    // (20 s floor), then on the doubling backoff (#proj-o11y:#69).
+    for (const delay of [5, 20_000, 20_000, 20_000, 20_000, 20_000, 32_000, 60_000]) {
       harness.clock.advanceBy(delay);
       await new Promise((resolve) => setImmediate(resolve));
     }
@@ -677,7 +684,7 @@ test("unanswered fire request exhausts with one privacy-safe typed retry trace",
         stage: "fire_request",
         attempts: 8,
         deadline_at: new Date(900_005).toISOString(),
-        exhausted_at: new Date(123_005).toISOString(),
+        exhausted_at: new Date(192_005).toISOString(),
         acceptance: "unknown",
       },
       status: "error",
@@ -719,6 +726,7 @@ test("unanswered fire request exhausts with one privacy-safe typed retry trace",
     }]);
   } finally {
     harness.cleanup();
+    random.mockRestore();
   }
 });
 
@@ -1154,6 +1162,31 @@ const ownerEnvelopeCases: Array<{
   },
 ];
 
+// #proj-o11y:#69: a request the connection dropped (no socket) cannot be
+// answered, so it is not held for the 20 s response window.
+test("a dropped fire request retries on the short backoff, not after the response window", async () => {
+  let drop = true;
+  const harness = createHarness({ sendResult: () => (drop ? "dropped" : "sent") });
+  try {
+    const job = makeJob({ ownerAgentId: AGENT_B, fireAt: new Date(5).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: job });
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    const requests = () => harness.sent.filter((message) => message.type === "reminder.fire_request").length;
+    assert.equal(requests(), 1);
+    drop = false;
+    // 1 s backoff plus at most 20% jitter.
+    harness.clock.advanceBy(1_200);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests(), 2, "a dropped request is sent again within the short backoff");
+    harness.clock.advanceBy(10_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests(), 2, "the taken request then waits for its result");
+  } finally {
+    harness.cleanup();
+  }
+});
+
 test("a v1 fire receipt ack from an older Server is no Reminder frame: passed on, the receipt stays pending", async () => {
   const harness = createHarness();
   try {
@@ -1175,7 +1208,8 @@ test("a v1 fire receipt ack from an older Server is no Reminder frame: passed on
     assert.equal(handled, false, "the runtime leaves it to the core, which ignores unknown frames");
     assert.deepEqual(harness.traces, []);
     harness.runtime.replayPendingReceipts();
-    harness.clock.advanceBy(1_000);
+    // The resend waits out the Server's limit, at most 20 s plus 20% jitter.
+    harness.clock.advanceBy(24_000);
     assert.ok(harness.sent.some((message) =>
       message.type === "reminder.fire_request" && message.agentId === AGENT_B
     ), "only a fire request result settles the receipt");
@@ -1310,7 +1344,7 @@ test("production beforeAck forwards the per-agent owner into local receipt consu
       clock,
       getInbox,
       notifyInbox: async () => true,
-      send: (message) => sent.push(message),
+      send: (message) => { sent.push(message); },
       tracer,
     });
     runtime.bindStorageProvider((agentId) =>

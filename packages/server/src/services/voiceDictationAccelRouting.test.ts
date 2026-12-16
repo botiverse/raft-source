@@ -256,8 +256,8 @@ describe("selectDictationStreamRoute", () => {
       stopPostRollMs: 300,
       preReadyBufferMs: 15_000,
       quotaWarning: "low",
-      audioCodecs: ["pcm16"],
-      httpFallback: false,
+      audioCodecs: ["opus", "pcm16"],
+      httpFallback: true,
       reusablePermit: false,
     });
     expect((accelWithFallback.fallbackAfterMs ?? 0) + (accelWithFallback.connectTimeoutMs ?? 0))
@@ -266,7 +266,7 @@ describe("selectDictationStreamRoute", () => {
     // Without fallbackUrl (e.g. accel === direct), omits fallbackAfterMs and keeps 10 s buffer.
     const accelNoFallback = buildDictationRouteClientPolicy(
       { streamUrlSource: "accel" },
-      { version: 2, quotaWarning: "none", opusEnabled: true, httpFallbackEnabled: true, reusablePermitEnabled: true },
+      { version: 2, quotaWarning: "none", reusablePermitEnabled: true },
     );
     expect(accelNoFallback.fallbackAfterMs).toBeUndefined();
     expect(accelNoFallback.preReadyBufferMs).toBe(10_000);
@@ -277,7 +277,7 @@ describe("selectDictationStreamRoute", () => {
     // Direct v1 uses 6.5 s refine finish timeout, omits fallbackAfterMs, and always emits httpFallback: false & reusablePermit: false.
     const directV1 = buildDictationRouteClientPolicy(
       { streamUrlSource: "direct" },
-      { version: 1, quotaWarning: "critical", httpFallbackEnabled: true, reusablePermitEnabled: true },
+      { version: 1, quotaWarning: "critical", reusablePermitEnabled: true },
     );
     expect(directV1).toEqual({
       connectTimeoutMs: 10_000,
@@ -285,7 +285,7 @@ describe("selectDictationStreamRoute", () => {
       stopPostRollMs: 300,
       preReadyBufferMs: 10_000,
       quotaWarning: "critical",
-      audioCodecs: ["pcm16"],
+      audioCodecs: ["opus", "pcm16"],
       httpFallback: false,
       reusablePermit: false,
     });

@@ -21,6 +21,12 @@
 // resume (`ResumeCwdError`, `not_listed`). That start opens a new OAR session
 // instead of falling back (`newSessionOnResumeNotListed`): the agent moves here
 // once, losing its runtime context but not its memory or Raft history.
+// A session `agy` lists under another folder (`other_cwd`: the agent's workspace
+// folder changed on this Computer) does the same
+// (`newSessionOnResumeConfirmedElsewhere`, #proj-raft-computer:#151): `agy`
+// resumes only in its saved folder, so the driver was its only way back. An
+// unconfirmed read (`listing_unavailable`, `cwd_unreported`) or a refusal with
+// no reason is still handed back.
 
 import type { InstallationSnapshot } from "@botiverse/oar";
 import { getRuntimeDisplayName, hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
@@ -62,6 +68,7 @@ export function antigravityOarLaunch(
     // A second native prompt steers the same loop (OAR runtimes/antigravity/session.js).
     busyDelivery: "now",
     newSessionOnResumeNotListed: true,
+    newSessionOnResumeConfirmedElsewhere: true,
   };
 }
 

@@ -46,7 +46,7 @@ import type { ComposerKeyboardEvent } from "./composerSendKey";
 import { handleComposerFormatShortcut } from "./composerFormatShortcuts";
 import { ComposerSendKeyHint } from "./ComposerSendKeyHint";
 import api from "../../api/client";
-import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import { primaryUnavailableMessageId } from "../../api/primaryUnavailable";
 import {
   buildMentionCandidateGroupsFromRankedCandidates,
@@ -103,9 +103,7 @@ import { ComposerExpandButton } from "./ComposerExpandButton";
 import { useComposerExpand } from "./useComposerExpand";
 import { SortableAttachment } from "./SortableAttachment";
 import { UploadFailureBanner } from "./UploadFailureBanner";
-import { FailedSendAsideBanner } from "./FailedSendAsideBanner";
-import { useFailedSendAside } from "./useFailedSendAside";
-import { isDeadAttachmentSendError, markDeadAttachmentsForReupload } from "./deadAttachmentSend";
+import { dropDeadAttachmentIds, markSendFailed } from "./failedSendRetry";
 import { isSendAlreadyEchoed } from "./echoedSend";
 import { preventSendButtonPointerDownBlur, preventTaskTogglePointerDownBlur, preventToolbarButtonPointerDownBlur } from "./composerPointerHandlers";
 import { useTouchSend } from "./useTouchSend";
@@ -134,8 +132,12 @@ export interface MessageInputProps {
    * Thread panels use this to keep a view-only open from creating storage.
    */
   resolveChannelId?: () => Promise<string>;
-  /** Called only after a message has been durably accepted. */
-  onChannelResolved?: (channelId: string) => void;
+  /**
+   * Called once the delivery conversation is known to exist: after a message
+   * was durably accepted, or with `sent: false` when the send failed after it
+   * was created (its row is there, "Not sent"; a Retry that lands calls it again).
+   */
+  onChannelResolved?: (channelId: string, outcome?: { sent: boolean }) => void;
   /** Channel ID to use for @mention autocomplete (defaults to channelId). Use parent channel ID in threads. */
   mentionChannelId?: string;
   /** Channel type for mention autocomplete when the scoped channel is not present in the local channel store. */
@@ -419,9 +421,6 @@ export function MessageInput({
   const pendingMentionActionBatchInFlightRef = useRef(false);
   const pendingMentionActionRemovalTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>[]>>(new Map());
   const pendingFilesRef = useRef<PendingFile[]>([]);
-  // Before the draft restore and the unmount save below: an aside leaving with its draft is folded into them first.
-  const failedSendAside = useFailedSendAside({ channelId, draftCacheKey: draftPendingFilesCacheKey, migrateDraftFromChannelId, contentRef, fieldRef, pendingFilesRef, setContent, setSelectedMentions, setPendingFiles });
-  const { keepAside: keepFailedSendAside } = failedSendAside;
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const attachmentSelectionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const attachmentSelectionGenerationRef = useRef(0);
@@ -1598,8 +1597,7 @@ export function MessageInput({
     failedMentions: MessageMention[],
     targetChannelId: string,
     targetDraftCacheKey: string,
-    failedFiles: PendingFile[] = [],
-  ): "restored" | "aside" | "elsewhere" => {
+  ): boolean => {
     // The request may settle after the user has switched threads. Restore into
     // the channel that owned the send, never into whichever composer happens
     // to be visible when the failure callback runs.
@@ -1608,10 +1606,6 @@ export function MessageInput({
     const currentDraft = isCurrentComposer
       ? contentRef.current
       : useMessageStore.getState().drafts[targetChannelId] ?? "";
-    if (isCurrentComposer && currentDraft && committedOwner) { // Typed since: aside, never merged (#triage:#791).
-      keepFailedSendAside({ channelId: committedOwner.channelId, draftCacheKey: committedOwner.draftCacheKey, text: failedContent, mentions: failedMentions, files: failedFiles });
-      return "aside";
-    }
     const restoredContent = mergeFailedSendIntoDraft(failedContent, currentDraft);
     if (isCurrentComposer && committedOwner && committedOwner.channelId !== targetChannelId) {
       useMessageStore.getState().setDraft(committedOwner.channelId, restoredContent);
@@ -1626,7 +1620,7 @@ export function MessageInput({
         targetDraftCacheKey,
         mergedMentions.filter((mention) => mentionStillAppears(restoredContent, mention)),
       );
-      return "elsewhere";
+      return false;
     }
     failedSendMentionsByDraftKey.delete(targetDraftCacheKey);
     const currentDraftCacheKey = committedOwner?.draftCacheKey;
@@ -1642,8 +1636,8 @@ export function MessageInput({
       return mergeFailedSendMentions(mergedMentions, currentMentions)
         .filter((mention) => mentionStillAppears(restoredContent, mention));
     });
-    return "restored";
-  }, [isCommittedComposerOwner, keepFailedSendAside]);
+    return true;
+  }, [isCommittedComposerOwner]);
 
   const handleSubmit = useCallback(async (e: React.FormEvent | ComposerKeyboardEvent, options?: { forceAsTask?: boolean }) => {
     // Taken before any await: a tap on Send set it just before this submit.
@@ -1826,7 +1820,7 @@ export function MessageInput({
           mentionsToSend,
           submittedComposerChannelId,
           submittedDraftPendingFilesCacheKey,
-        ) !== "elsewhere";
+        );
         if (isCurrentComposer && submittedInput && mayTakeFocus(submittedInput.element)) submittedInput.focus();
         // The server's sentence (peer_not_member only picked wording), else the generic line.
         const errorMessage = err instanceof ComposerSendRefusal
@@ -1846,6 +1840,7 @@ export function MessageInput({
     const optimisticResolvedQuotes = segmentedPayload?.optimisticResolvedQuotes;
     const optimisticDraft = createOptimisticMessageDraft();
     const optimisticId = optimisticDraft.id;
+    let optimisticRowShown = false;
 
     try {
       await onWillSend?.();
@@ -1883,6 +1878,7 @@ export function MessageInput({
         // Stryker disable next-line all: optimistic attachment shape is covered by reconciliation/attachment tests outside this mobile keyboard oracle.
         attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
       });
+      optimisticRowShown = true;
 
       // Send message with already-uploaded attachment ids — server response
       // arrives via socket, which auto-replaces the optimistic message.
@@ -1914,39 +1910,35 @@ export function MessageInput({
         console.error("Send reply failed after its echo landed:", err);
         return;
       }
-      // Remove optimistic message on failure, restore content
       submittedDraftIntentRef.current = releaseSubmittedDraftIntent(
         submittedDraftIntentRef.current,
         submittedDraftIntent,
       );
-      removeOptimisticMessage(optimisticId, deliveryChannelId);
-      const response = getApiErrorResponse(err);
-      // A dead attachment id fails every resend: those files come back as failed uploads to re-upload.
-      const restoredFiles = markDeadAttachmentsForReupload(filesToSend, response, formatMessage);
-      // Kept aside (text typed since): its files stay with its text, out of the box (#triage:#791).
-      const restored = restoreFailedSendDraft(
-        msg,
-        mentionsToSend,
-        submittedComposerChannelId,
-        submittedDraftPendingFilesCacheKey,
-        restoredFiles,
-      );
-      const isCurrentComposer = restored !== "elsewhere";
-      if (isCurrentComposer) {
-        if (restored === "restored") setPendingFiles(restoredFiles);
-        const focusInput = fieldRef.current ?? submittedInput;
-        if (focusInput && mayTakeFocus(focusInput.element)) focusInput.focus();
-      } else {
-        saveDraftPendingFiles(
-          submittedDraftPendingFilesCacheKey,
-          restoredFiles,
-        );
+      // It stays in the list as "Not sent" with Retry / Delete; the composer stays
+      // empty for the next message (#customer-support:#276). Retry resends this
+      // exact content with the same randomId, so a send that did land is not doubled.
+      const markedInList = optimisticRowShown && markSendFailed(optimisticId, {
+        channelId: deliveryChannelId,
+        content: messageContent,
+        files: dropDeadAttachmentIds(filesToSend.map((file) => ({ attachmentId: file.attachmentId ?? null, file: file.file })), err),
+        asTask: Boolean(submitAsTask),
+        randomId: optimisticDraft.randomId,
+        mentions: hasContent ? mentionsToSend : undefined,
+        onDelivered: onChannelResolved,
+      }, err);
+      if (!markedInList) {
+        // No row carries it (refused before it reached the list: onWillSend, a
+        // conversion block; or its list was dropped meanwhile): never let it vanish, the text goes back to its box.
+        const isCurrentComposer = restoreFailedSendDraft(msg, mentionsToSend, submittedComposerChannelId, submittedDraftPendingFilesCacheKey);
+        if (isCurrentComposer) setPendingFiles(filesToSend);
+        else saveDraftPendingFiles(submittedDraftPendingFilesCacheKey, filesToSend);
+        if (isCurrentComposer) setError(refusalSentenceOf(err) ?? formatMessage({ id: primaryUnavailableMessageId(err, "write") ?? "message.composer.failedToSendMessage" }));
+        return;
       }
-      // 503 primary_unavailable: the send may have landed, so "unconfirmed", not "failed"; the draft is back either way.
-      const errorMessage = isDeadAttachmentSendError(response)
-        ? formatMessage({ id: "message.composer.attachmentsNeedReupload" })
-        : refusalSentenceOf(err) ?? formatMessage({ id: primaryUnavailableMessageId(err, "write") ?? "message.composer.failedToSendMessage" });
-      if (isCurrentComposer) setError(errorMessage);
+      // A first reply: its thread (or task conversation) was created before the send failed.
+      // Bind the panel to it, or the row sits in a bucket the panel does not show.
+      onChannelResolved?.(deliveryChannelId, { sent: false });
+      if (alsoCreateTask) setAlsoCreateTask(false);
       console.error("Failed to send message:", err);
     }
   }, [
@@ -2339,18 +2331,11 @@ export function MessageInput({
             {error}
           </Banner>
         )}
-        <FailedSendAsideBanner aside={failedSendAside.controls} />
         {handoffNotice ? (
           <Banner intent="info" density="sm" data-testid="composer-handoff-notice">
             {helperText(handoffNotice.text, { why: "recovery", about: "message edit" })}
           </Banner>
         ) : null}
-
-        {mentionActionNotice && (
-          <div className="rounded-control bg-fill-muted px-2.5 py-1.5 text-caption font-semibold text-foreground-muted">
-            {mentionActionNotice}
-          </div>
-        )}
 
         {isDmComposer && deliveryWarnings.length > 0 && (
           <Banner
@@ -2381,9 +2366,11 @@ export function MessageInput({
           </Banner>
         )}
 
-        {pendingMentionActions.length > 0 && (
+        {/* The mention-action notice is part of the floating card (it says why an add or notify failed). */}
+        {(pendingMentionActions.length > 0 || mentionActionNotice) && (
           <PendingMentionActionStrip
             actions={pendingMentionActions}
+            notice={mentionActionNotice}
             actionState={pendingMentionActionState}
             actionRemoving={pendingMentionActionRemoving}
             actionExecuting={pendingMentionActionExecuting}

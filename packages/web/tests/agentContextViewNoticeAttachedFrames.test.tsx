@@ -125,6 +125,8 @@ const EVERY_KIND: AgentMessageLike = {
   content: "first body line\nlast body line",
   attachments: [{ id: "ab12cd34", filename: "report.pdf" }],
   message_card: { revision: 2, updated_at: "2026-11-27T12:00:00.000Z", text: "# Card\nits second line" },
+  // A view never comes with a card on one message (the Server refuses it); the writer and the reader still take both.
+  message_ui: { view: "local", shown: "web", own: true },
   action_card: { state: "answered", detail: "@alice", own: true },
   task_number: 7,
   task_status: "in_progress",
@@ -169,6 +171,8 @@ test("every kind in the writer's table, printed by the real writer, has a row un
     { frame: "attachment", term: "Attachment", entries: [{ values: "id:ab12cd34", quote: "report.pdf" }] },
     { frame: "task", term: "Task", entries: [values("#eng:#7 · in_progress")] },
     { frame: "card", term: "Card text", entries: [{ values: "revision 2", quote: "# Card\nits second line" }] },
+    // A generated view's marker: the frame's own closed words, never the view's source.
+    { frame: "ui", term: "Interactive view", entries: [values("view:local · shown:web · own")] },
     { frame: "task-edit", term: "Task edit", entries: [values("#eng:#7 · revision 3 · edited by @amy · 2026-11-27 12:01:02Z")] },
     { frame: "title", term: "Current title", entries: [quote("New title")] },
     { frame: "description", term: "Current description", entries: [quote("line 1\n\nline 3")] },
@@ -203,6 +207,7 @@ test("the same message in the writing from before (switched off) shows as before
       "card:",
       "# Card",
       "its second line",
+      "  · view: an interactive view, shown on the web (yours)",
       "[task edited by @amy at 2026-11-27 12:01:02Z; the text above is the original]",
       "Current title: New title",
       "Current description: line 1",

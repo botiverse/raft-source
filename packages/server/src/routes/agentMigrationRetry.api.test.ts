@@ -39,6 +39,16 @@ const test = createApiTest();
 const ENTRY_COUNT_FAILURE = "MIGRATION_OBJECT_STORE_ENTRY_COUNT_LIMIT_EXCEEDED:entryCount=2500000:maxEntries=2000000"
   + ":topPathCounts=node_modules%2F,1900000;.cache%2F,400000";
 
+async function waitForStarterNotice(supportRef: string) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const rows = await getDb().select().from(messages).where(eq(messages.systemSubtype, "agent.migration_failed_starter_notice"));
+    const notice = rows.find((row) => row.content.includes(supportRef));
+    if (notice) return notice;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`no starter notice for ${supportRef}`);
+}
+
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
     email: `${label}-${randomUUID()}@slock.test`,
@@ -250,11 +260,15 @@ test("retries a size-failed migration once: everything copied, on behalf of the 
   const [receipt] = await getDb().select().from(messages).where(eq(messages.id, receiptRow!.messageId));
   assert.match(receipt!.content, /The automatic retry also failed; a person needs to start the next migration\./);
   assert.doesNotMatch(receipt!.content, /raft migration retry/);
-  const failedNotice = await getDb().select().from(notificationOutbox).where(and(
+  // The starter hears it in their DM with the agent (#triage:#830), posted
+  // right after the failure commits; no separate retry_failed push any more.
+  const failedNotice = await waitForStarterNotice(retry.supportRef);
+  assert.equal(failedNotice.systemSubtype, "agent.migration_failed_starter_notice");
+  assert.match(failedNotice.content, /This was the agent's own retry; it can't retry again, so start the next migration yourself\./);
+  assert.equal((await getDb().select().from(notificationOutbox).where(and(
     eq(notificationOutbox.receiverId, fx.admin.id),
     eq(notificationOutbox.eventKey, `migration:${retry.id}:retry_failed`),
-  ));
-  assert.equal(failedNotice.length, 1);
+  ))).length, 0);
 
   const again = await postRetry(app, fx.agentKey);
   assert.equal(again.status, 409, again.text);

@@ -137,6 +137,7 @@ const HELP_PATHS: string[][] = [
   ["channel", "members"],
   ["server"],
   ["server", "info"],
+  ["server", "runtimes"],
   ["user"],
   ["user", "info"],
   ["task"],

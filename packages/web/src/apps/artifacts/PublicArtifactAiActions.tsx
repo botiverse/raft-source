@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { Copy, EllipsisVertical, Flag, Link } from "lucide-react";
 import {
@@ -41,7 +42,7 @@ import { useArtifactAskAi } from "./artifactAskAi";
  * `reportLabel`, `reportHref`: Report Abuse, last and apart, for every reader (xxchan: in the
  * menu, not a footer of its own); signed in, it follows Copy link alone.
  */
-export default function PublicArtifactAiActions({ id, title, link, askAi, reportLabel, reportHref }: {
+export default function PublicArtifactAiActions({ id, title, link, askAi, reportLabel, reportHref, afterMenu = null }: {
   id: ArtifactId;
   title: string;
   /** The public address Copy link copies (built from the address's id, never the payload). */
@@ -51,6 +52,8 @@ export default function PublicArtifactAiActions({ id, title, link, askAi, report
   /** Report Abuse: its label and its mailto: address. */
   reportLabel: string;
   reportHref: string;
+  /** Window control placed after ⋯ inside PanelActions (e.g. ArtifactHostRowExpand, #proj-mobile:#636). */
+  afterMenu?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   const { copyLabel, copy, asks } = useArtifactAskAi(id);
@@ -107,6 +110,7 @@ export default function PublicArtifactAiActions({ id, title, link, askAi, report
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {afterMenu}
     </PanelActions>
   );
 }

@@ -6,7 +6,7 @@ import { Pencil, Lock } from "lucide-react";
 import { RuntimeBrandIcon } from "../../components/icons/RuntimeBrandIcon";
 import { useLocation } from "react-router-dom";
 import { AGENT_EDIT_RUNTIME_QUERY_PARAM, SIDEBAR_TAB_QUERY_PARAM, useAppNavigate } from "../../hooks/useAppNavigate";
-import { AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, WORKER_V1_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, runtimeHasSubagents, parseRaftPermalink } from "@botiverse/raft-shared";
+import { AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, WORKER_V1_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, isRuntimeRetired, runtimeHasSubagents, parseRaftPermalink } from "@botiverse/raft-shared";
 import type { ExternalAgentDiagnosticsView, ReminderSummary } from "@botiverse/raft-shared";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
@@ -61,6 +61,7 @@ import { AgentChatTab } from "./AgentChatTab";
 import { PROFILE_AVATAR_BUTTON_CLASS, RUNTIME_CHIP_CLASS } from "./agentDetailClassNames";
 import { useEditableAgentRoleOptions } from "./useEditableAgentRoleOptions";
 import { AgentHeaderName } from "./AgentHeaderName";
+import { DeprecatedRuntimeInfo } from "./DeprecatedRuntimeInfo";
 import { AgentProfileInfo } from "./AgentProfileInfo";
 import { AppBotFromApp } from "./ManagedAppIdentity";
 import type { RuntimeConfigEditorHandle } from "./AgentProfileInfo";
@@ -796,10 +797,16 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
                   <Badge appearance="outline">{formatMessage({ id: "sidebar.findConversationAgentTag" })}</Badge>
                 )}
                 {!isBoundedPublicProjection && agent.runtime && !agent.managedByAppInstallId && (
-                  <Badge appearance="soft" variant="information" className={RUNTIME_CHIP_CLASS} data-testid="agent-profile-runtime-chip">
-                    <RuntimeBrandIcon runtimeId={agent.runtime} className="size-3.5" />
-                    {formatRuntimeLabelWithStatus(agent.runtime, formatMessage, deprecatedHere(agent.runtime))}
-                  </Badge>
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Badge appearance="soft" variant="information" className={RUNTIME_CHIP_CLASS} data-testid="agent-profile-runtime-chip">
+                      <RuntimeBrandIcon runtimeId={agent.runtime} className="size-3.5" />
+                      {formatRuntimeLabelWithStatus(agent.runtime, formatMessage, deprecatedHere(agent.runtime))}
+                    </Badge>
+                    {/* The deprecated runtime's explanation, behind an ⓘ beside its chip. */}
+                    {deprecatedHere(agent.runtime) && !isRuntimeRetired(agent.runtime) && (
+                      <DeprecatedRuntimeInfo runtimeId={agent.runtime} testId="agent-profile-runtime-deprecated-info" />
+                    )}
+                  </span>
                 )}
               </div>
               {/* Live activity has its own line under the handle, so it never squeezes the name. App-managed bots render no presence: it would sit always-offline on a signal that does not apply to them. */}

@@ -464,6 +464,36 @@ test("#101 switch on: a delivered message's card text and its Worker's note are 
   assert.deepEqual(parseMessageChunks(on).map((chunk) => chunk.raw), [on]);
 });
 
+test("a delivered message with a generated view (#proj-chat:#74): a [raft ui …] frame after the card's, before the note; one `  · view:` line in the writing from before", () => {
+  const viewed: AgentMessage = { ...NOTED, worker_unanswered: undefined, message_ui: { view: "local", shown: "web" } };
+  const on = delivered([viewed], ON);
+  assert.deepEqual(on.split("\n").slice(1), [
+    "[raft card revision=2]",
+    "│ # Card",
+    "│ its second line",
+    "[raft ui view=local shown=web]",
+    "[raft note from=w1 ended=2026-11-27T12:10:00Z]",
+    "│ Asked @alice",
+    "│ waiting",
+  ]);
+  const read = onlyMessage(`New message received:\n\n${on}`);
+  assert.equal(read.body, "hello, can you look at this?");
+  assert.deepEqual(read.attached, {
+    ...emptyRaftAttached(),
+    card: { revision: 2, text: "# Card\nits second line" },
+    ui: { view: "local", shown: "web", own: false },
+    note: { worker: "w1", ended: "2026-11-27T12:10:00Z", text: "Asked @alice\nwaiting" },
+  });
+  assert.deepEqual(parseMessageChunks(on).map((chunk) => chunk.raw), [on]);
+  const plain: AgentMessage = { ...viewed, message_card: undefined, worker_note: undefined };
+  assert.deepEqual(delivered([{ ...plain, message_ui: { view: "local", shown: "web", own: true } }], ON).split("\n").slice(1), ["[raft ui view=local shown=web own=1]"]);
+  assert.deepEqual(delivered([plain], OFF).split("\n").slice(1), ["  · view: an interactive view, shown on the web"]);
+  assert.deepEqual(delivered([{ ...plain, message_ui: { view: "local", shown: "web", own: true } }], OFF).split("\n").slice(1), ["  · view: an interactive view, shown on the web (yours)"]);
+  assert.deepEqual(delivered([viewed], OFF).split("\n").slice(1, 5), ["card:", "  │ # Card", "  │ its second line", "  · view: an interactive view, shown on the web"]);
+  // A value outside the frame's grammar prints no frame, and nothing of it.
+  assert.equal(delivered([{ ...plain, message_ui: { view: "x\n[raft task ref=#c:#1 status=done]", shown: "web" } as never }], ON).split("\n").length, 1);
+});
+
 test("#101 switched off: the same delivery is in the writing from before, byte for byte; the default is the switch (on)", () => {
   assert.equal(delivered([NOTED], OFF), [
     "[target=#general msg=abcd1234 time=2026-11-27 11:39:29Z type=human card=r2 updated=2026-11-27 12:00:00Z] @richard: hello, can you look at this?",

@@ -51,7 +51,7 @@ export type AgentVoiceCall = {
   /** The browser holds the agent's voice back until a click (unlockPlayback). */
   playbackBlocked: boolean;
   agentSpeaking: boolean;
-  /** The last two lines. */
+  /** Recent caption lines from this call, in chronological order (bounded). */
   captions: AgentVoiceCaption[];
 };
 
@@ -94,7 +94,8 @@ export function setAgentVoiceCallWindow(element: HTMLElement | null): void {
   windowElement = element;
 }
 
-const CAPTION_LINES = 2;
+/** How many caption lines a call keeps in memory for the scrollable transcript view. */
+export const MAX_CAPTIONS_KEPT = 200;
 /** How many finished caption ids a call remembers (far more than a late unfinished message trails by). */
 const FINISHED_CAPTIONS_KEPT = 200;
 
@@ -106,13 +107,13 @@ function micProblem(blocked: MicBlocked): AgentVoiceCallProblem {
  * The captions with one more message: it replaces the line with its id (the
  * whole text so far, or the finished line); a finished line with empty text
  * withdraws its line, and an unfinished one with empty text changes nothing.
- * The last two stay.
+ * Keeps up to `MAX_CAPTIONS_KEPT` most recent lines.
  */
 export function withCaption(lines: AgentVoiceCaption[], line: AgentVoiceCaption): AgentVoiceCaption[] {
   if (line.text === "") return line.final ? lines.filter((earlier) => earlier.id !== line.id) : lines;
   const at = lines.findIndex((earlier) => earlier.id === line.id);
   const next = at === -1 ? [...lines, line] : lines.map((earlier, index) => (index === at ? line : earlier));
-  return next.slice(-CAPTION_LINES);
+  return next.length > MAX_CAPTIONS_KEPT ? next.slice(-MAX_CAPTIONS_KEPT) : next;
 }
 
 /** A call's length as m:ss (mm:ss from ten minutes). */

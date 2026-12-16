@@ -247,16 +247,16 @@ test("server setup never offers an OAR-only runtime", () => {
   assert.equal(projectSetupRuntimeOptions(["qwen", "qoder", "dsh", "bottega", "codex"]).some((option) => ["qwen", "qoder", "dsh", "bottega"].includes(option.runtimeId)), false);
 });
 
-test("a failing flag store disables exactly the flag-gated runtimes (Bottega, Muse Code, Devin CLI): fail closed", async () => {
+test("a failing flag store disables exactly the flag-gated runtimes (Bottega, Muse Code, Devin CLI, MiniMax Code): fail closed", async () => {
   const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, async () => { throw new Error("db down"); });
-  assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin"]);
+  assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin", "minimax-code"]);
 });
 
-// #oar-raft:#79, #oar-raft:#102, #oar-raft:#105: Bottega, Muse Code and Devin CLI
+// #oar-raft:#79, #oar-raft:#102, #oar-raft:#105, #oar-raft:#116: Bottega, Muse Code, Devin CLI and MiniMax Code
 // are OAR-only like Qwen Code, Qoder and DeepSeek Harness, but admitted only behind their default-off flags.
-test("the flag-gated runtimes are Bottega, Muse Code and Devin CLI, behind agent_runtime_oar_bottega, agent_runtime_oar_muse and agent_runtime_oar_devin", () => {
-  assert.deepEqual(runtimeAdmissionFlagKeys(), ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin"]);
-  assert.deepEqual([...DEFAULT_RUNTIME_ADMISSION_POLICY.disabledRuntimeIds], ["bottega", "muse", "devin"]);
+test("the flag-gated runtimes are Bottega, Muse Code, Devin CLI and MiniMax Code, behind agent_runtime_oar_bottega, agent_runtime_oar_muse, agent_runtime_oar_devin and agent_runtime_oar_minimax_code", () => {
+  assert.deepEqual(runtimeAdmissionFlagKeys(), ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin", "agent_runtime_oar_minimax_code"]);
+  assert.deepEqual([...DEFAULT_RUNTIME_ADMISSION_POLICY.disabledRuntimeIds], ["bottega", "muse", "devin", "minimax-code"]);
   assert.deepEqual(
     RUNTIMES.filter((runtime) => runtime.flagGated).map((runtime) => runtime.id),
     [...DEFAULT_RUNTIME_ADMISSION_POLICY.disabledRuntimeIds],
@@ -270,8 +270,8 @@ for (const flag of [true, false]) {
       asked.push(...requests.map((request) => request.key));
       return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_bottega" }));
     }) as never);
-    assert.deepEqual(asked, ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin"]);
-    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["muse", "devin"] : ["bottega", "muse", "devin"]);
+    assert.deepEqual(asked, ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin", "agent_runtime_oar_minimax_code"]);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["muse", "devin", "minimax-code"] : ["bottega", "muse", "devin", "minimax-code"]);
     assert.deepEqual(runtimeAdmissionPolicyFrom((key) => flag && key === "agent_runtime_oar_bottega"), policy);
 
     const created = projectNewAgentRuntimeOptionsFor(["bottega", "codex"], WEB, policy).find((option) => option.runtimeId === "bottega");
@@ -299,7 +299,7 @@ for (const flag of [true, false]) {
     const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
       return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_muse" }));
     }) as never);
-    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "devin"] : ["bottega", "muse", "devin"]);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "devin", "minimax-code"] : ["bottega", "muse", "devin", "minimax-code"]);
     const created = projectNewAgentRuntimeOptionsFor(["muse", "codex"], WEB, policy).find((option) => option.runtimeId === "muse");
     if (flag) {
       assert.equal(created?.canSelectInThisContext, true);
@@ -323,7 +323,7 @@ for (const flag of [true, false]) {
     const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
       return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_devin" }));
     }) as never);
-    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "muse"] : ["bottega", "muse", "devin"]);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "muse", "minimax-code"] : ["bottega", "muse", "devin", "minimax-code"]);
     const created = projectNewAgentRuntimeOptionsFor(["devin", "codex"], WEB, policy).find((option) => option.runtimeId === "devin");
     if (flag) {
       assert.equal(created?.canSelectInThisContext, true);
@@ -342,6 +342,30 @@ for (const flag of [true, false]) {
   });
 }
 
+for (const flag of [true, false]) {
+  test(`MiniMax Code with agent_runtime_oar_minimax_code ${flag ? "on" : "off"}: ${flag ? "offered where the Computer reports it" : "never offered for a new agent or a switch; an agent on it keeps it"}`, async () => {
+    const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
+      return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_minimax_code" }));
+    }) as never);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "muse", "devin"] : ["bottega", "muse", "devin", "minimax-code"]);
+    const created = projectNewAgentRuntimeOptionsFor(["minimax-code", "codex"], WEB, policy).find((option) => option.runtimeId === "minimax-code");
+    if (flag) {
+      assert.equal(created?.canSelectInThisContext, true);
+      assert.deepEqual(created?.runtimeFormV2, { protocolVersion: 2 });
+      assert.equal(projectNewAgentRuntimeOptionsFor([], WEB, policy).find((option) => option.runtimeId === "minimax-code")?.canSelectInThisContext, false);
+    } else {
+      assert.equal(created, undefined);
+    }
+    assert.equal(newAgentAdmittedRuntimeIds(policy).includes("minimax-code"), flag);
+    const switchable = projectExistingAgentRuntimeOptionsFor(["minimax-code", "codex"], "codex", WEB, policy);
+    assert.equal(switchable.some((option) => option.runtimeId === "minimax-code"), flag);
+    const current = projectExistingAgentRuntimeOptionsFor(["minimax-code"], "minimax-code", WEB, policy).find((option) => option.runtimeId === "minimax-code");
+    assert.equal(current?.current, true);
+    assert.equal(current?.canSelectInThisContext, true);
+    assert.equal(current?.admissionReason, flag ? null : "feature_flag_off");
+  });
+}
+
 const evaluateAntigravity = (enabled: boolean) => async (requests: Array<{ key: string }>) =>
   requests.map((request) => ({ key: request.key, enabled: enabled && request.key === "agent_runtime_oar_antigravity" }));
 
@@ -351,7 +375,7 @@ for (const flag of [true, false]) {
   test(`Antigravity is offered for new agents and switches with agent_runtime_oar_antigravity ${flag ? "on" : "off"}`, async () => {
     const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, evaluateAntigravity(flag) as never);
     // Only the default-off flag-gated runtimes (off here) are disabled.
-    assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin"]);
+    assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin", "minimax-code"]);
 
     const created = projectNewAgentRuntimeOptionsFor(["antigravity"], WEB, policy).find((option) => option.runtimeId === "antigravity");
     assert.equal(created?.availableForNew, true);

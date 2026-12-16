@@ -159,7 +159,7 @@ export function serverReadsMessageLinks(message: { id: string; messageType?: str
 }
 
 /**
- * One read of a message's App links. With a view (the flag is on): the batched
+ * One read of a message's App links. With a view: the batched
  * read, with this client's capabilities, the UI's language, the view's tickets
  * and, to read some links again, `urls`. Tickets in the answer replace the
  * view's. A card message's answer brings `message_card` instead of items. An answer to a request that is no longer the view's latest is null.

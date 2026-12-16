@@ -31,7 +31,6 @@ import {
   isExpectedPermissionsRequiredError,
 } from "../lib/appPermissionExpectation";
 import { appTextChangedCurrent, expectedTextRevisionBody, installEntryPromptText, readPromptTextRevisionId } from "../lib/appPromptText";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../store/serverFeatureFlags";
 
 type OAuthClientShareInvite = {
   client: {
@@ -51,7 +50,7 @@ type OAuthClientShareInvite = {
     setupUrl?: string | null;
     setupDescription?: string | null;
     whenToUse?: string | null;
-    /** The text revision name / description / whenToUse are (app_prompt_text_consent); installing confirms it. */
+    /** The text revision name / description / whenToUse are in; installing confirms it. */
     promptTextRevisionId?: string | null;
     /** The App's bot on the link's target Server, as the App lists carry it; absent when it ships none (or an older server). */
     bot?: AppBotOffer;
@@ -158,9 +157,7 @@ export default function IntegrationInvitePage() {
   // install sends as expected_scopes / expected_groups.
   const installScopes = useMemo(() => effectiveAllowedOAuthScopes(invite?.client.allowedScopes), [invite?.client.allowedScopes]);
   const installGroups = useMemo(() => invite?.client.appNotificationGroups ?? [], [invite?.client.appNotificationGroups]);
-  // The flag of the Server picked as the install target.
-  const promptTextConsent = useServerFeatureFlag(APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, { serverId: selectedServerId || null }).enabled;
-  const shownTextRevisionId = promptTextConsent && invite ? readPromptTextRevisionId(invite.client) : null;
+  const shownTextRevisionId = invite ? readPromptTextRevisionId(invite.client) : null;
   const shownText = shownTextRevisionId && invite ? installEntryPromptText(invite.client) : null;
   // As the marketplace install: offered for an App that ships a bot. Not
   // offered, the install sends no `bot`.

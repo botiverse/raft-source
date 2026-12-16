@@ -65,9 +65,12 @@ import { VisualMessageRow } from "./VisualMessageRow";
 import SelectSharePreviewPrototype from "./SelectSharePreviewPrototype";
 import { FILE_VIEWER_CASE_IDS, FileViewerCase } from "./FileViewerCases";
 import { MESSAGE_CARD_CASE_IDS, MessageCardCase } from "./MessageCardCases";
+import { MESSAGE_UI_CASE_IDS, MessageUiCase } from "./MessageUiCases";
 import { AppLinkInRaftCase, isAppLinkInRaftCase } from "./AppLinkInRaftCases";
 import { WebLinkChoiceCase, isWebLinkChoiceCase } from "./WebLinkChoiceCases";
 import { QUOTE_CHIPS_CASE_IDS, QuoteChipsCase, SelectionRefsCase } from "./QuoteChipsCases";
+import { isPendingMentionFloatCase, PendingMentionFloatCase } from "./PendingMentionFloatCases";
+import { FloatStackListEndCase, isFloatStackListEndCase } from "./FloatStackListEndCases";
 import { ACTION_CARD_CASE_IDS, ActionCardCase } from "./ActionCardCases";
 import { CARD_LONG_BADGE_CASE_IDS, CardLongBadgeCase } from "./CardLongBadgeCases";
 import { MCP_ACCOUNT_AGENT_PICKER_CASE_IDS, McpAccountAgentPickerCase } from "./McpAccountAgentPickerCases";
@@ -80,6 +83,7 @@ import { AUTHORIZED_ACCOUNTS_CASE_IDS, AuthorizedAccountsCase } from "./Authoriz
 import { EXTERNAL_AGENT_CREATE_CASE_IDS, ExternalAgentCreateCase } from "./ExternalAgentCreateCases";
 import { isRuntimePickerHintsCase, RuntimePickerHintsCase } from "./RuntimePickerHintCases";
 import { isRuntimeRetiredCase, RuntimeRetiredCase } from "./RuntimeRetiredCases";
+import { DeprecatedRuntimeInfoCase, isDeprecatedRuntimeInfoCase } from "./DeprecatedRuntimeInfoCases";
 import { RUNTIME_FORM_CASE_IDS, RuntimeFormCase } from "./RuntimeFormCases";
 import { EXTERNAL_AGENT_PAGE_CASE_IDS, ExternalAgentPageCase } from "./ExternalAgentPageCases";
 import { AGENT_CONTEXT_VIEW_CASE_IDS, AgentContextViewCase } from "./AgentContextViewCases";
@@ -107,6 +111,7 @@ import { ARTIFACT_COMMENT_VOICE_CASE_IDS, ArtifactCommentVoiceCase } from "./Art
 import { ARTIFACT_SHARE_SHEET_CASE_IDS, ArtifactShareSheetCase } from "./ArtifactShareSheetCases";
 import { ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS, ArtifactSettleOpenCommentsCase } from "./ArtifactSettleOpenCommentsCases";
 import { ARTIFACT_AGENT_FOLLOWERS_CASE_IDS, ArtifactAgentFollowersCase } from "./ArtifactAgentFollowersCases";
+import { ARTIFACT_FRAME_BLOCKED_CASE_IDS, ArtifactFrameBlockedCase } from "./ArtifactFrameStateCases";
 import { ARTIFACT_LONG_POPUP_CASE_IDS, ArtifactLongPopupCase } from "./ArtifactLongPopupCases";
 import { WARNING_BESIDE_DANGER_CASE_ID, WarningBesideDangerCase } from "./WarningBesideDangerCases";
 import { RUNTIME_USAGE_STALE_CASE_IDS, RuntimeUsageStaleCase } from "./RuntimeUsageStaleCases";
@@ -146,6 +151,7 @@ import { TaskCreatedByAppCase, isTaskCreatedByAppCase } from "./TaskCreatedByApp
 import { ComputerWorkerRuntimesCase, isComputerWorkerRuntimesCase } from "./ComputerWorkerRuntimesCases";
 import { AgentWorkerObservabilityCase, isAgentWorkerObservabilityCase } from "./AgentWorkerObservabilityCases";
 import { FailedTurnNoticeCase, isFailedTurnNoticeCase } from "./FailedTurnNoticeCases";
+import { AgentStatusChipsCase, isAgentStatusChipsCase } from "./AgentStatusChipsCases";
 import { isWorkspaceNewTabCase, WorkspaceNewTabCase } from "./WorkspaceNewTabCases";
 import { isPaneSeamsCase, PaneSeamsCase } from "./PaneSeamsCases";
 import { isOpenInAppOfferCase, OPEN_IN_APP_OFFER_CASE_PATH, OpenInAppOfferCase } from "./OpenInAppOfferCases";
@@ -278,14 +284,6 @@ const COMPOSER_CASES: Record<string, ComposerVisualCase> = {
     visualCaseAttr: "components.thread.composer.states",
     draft: fxMessages.composerSeed,
     placeholder: fxMessages.composerPlaceholder,
-  },
-  "components.thread.composer.pending-mention-actions": {
-    id: "components.thread.composer.pending-mention-actions",
-    visualCaseAttr: "components.thread.composer.pending-mention-actions",
-    draft: "@Android-Developer-4 please review the visual diff",
-    placeholder: fxMessages.composerPlaceholder,
-    height: 290,
-    pendingMentionActionsAfterSend: true,
   },
   "components.thread.composer.as-task-selected": {
     id: "components.thread.composer.as-task-selected",
@@ -456,6 +454,7 @@ type DirectVisualCase = {
     | "notification-center"
     | "thread-message"
     | "thread-message-deleted-human"
+    | "thread-message-send-failed"
     | "thread-message-menu"
     | "thread-message-share-selection"
     | "thread-message-share-preview"
@@ -840,6 +839,10 @@ const DIRECT_CASES: Record<string, DirectVisualCase> = {
   "components.thread.message-row.deleted-human": {
     id: "components.thread.message-row.deleted-human",
     kind: "thread-message-deleted-human",
+  },
+  "components.thread.message-row.send-failed": {
+    id: "components.thread.message-row.send-failed",
+    kind: "thread-message-send-failed",
   },
   "components.thread.message-menu.default": {
     id: "components.thread.message-menu.default",
@@ -2592,10 +2595,13 @@ export default function VisualTestingCases() {
   if (caseId === "screens.feedback-sdk.detail.narrow") return <FeedbackSdkTrial detail narrow />;
   if ((FILE_VIEWER_CASE_IDS as readonly string[]).includes(caseId)) return <FileViewerCase caseId={caseId} />;
   if ((MESSAGE_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <MessageCardCase caseId={caseId} />;
+  if ((MESSAGE_UI_CASE_IDS as readonly string[]).includes(caseId)) return <MessageUiCase caseId={caseId} />;
   if (isAppLinkInRaftCase(caseId)) return <AppLinkInRaftCase caseId={caseId} />;
   if (isWebLinkChoiceCase(caseId)) return <WebLinkChoiceCase caseId={caseId} />;
   if (caseId === "components.message.selection-refs") return <SelectionRefsCase />;
   if ((QUOTE_CHIPS_CASE_IDS as readonly string[]).includes(caseId)) return <QuoteChipsCase caseId={caseId as (typeof QUOTE_CHIPS_CASE_IDS)[number]} />;
+  if (isPendingMentionFloatCase(caseId)) return <PendingMentionFloatCase caseId={caseId} />;
+  if (isFloatStackListEndCase(caseId)) return <FloatStackListEndCase caseId={caseId} />;
   if ((ACTION_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <ActionCardCase caseId={caseId as (typeof ACTION_CARD_CASE_IDS)[number]} />;
   if ((CARD_LONG_BADGE_CASE_IDS as readonly string[]).includes(caseId)) return <CardLongBadgeCase caseId={caseId} />;
   if ((MCP_ACCOUNT_AGENT_PICKER_CASE_IDS as readonly string[]).includes(caseId)) return <McpAccountAgentPickerCase caseId={caseId as (typeof MCP_ACCOUNT_AGENT_PICKER_CASE_IDS)[number]} />;
@@ -2610,6 +2616,7 @@ export default function VisualTestingCases() {
   if (RUNTIME_FORM_CASE_IDS.includes(caseId)) return <RuntimeFormCase caseId={caseId} />;
   if (isRuntimePickerHintsCase(caseId)) return <RuntimePickerHintsCase caseId={caseId} />;
   if (isRuntimeRetiredCase(caseId)) return <RuntimeRetiredCase caseId={caseId} />;
+  if (isDeprecatedRuntimeInfoCase(caseId)) return <DeprecatedRuntimeInfoCase caseId={caseId} />;
   if ((EXTERNAL_AGENT_PAGE_CASE_IDS as readonly string[]).includes(caseId)) return <ExternalAgentPageCase caseId={caseId} />;
   if ((AGENT_CONTEXT_VIEW_CASE_IDS as readonly string[]).includes(caseId)) return <AgentContextViewCase caseId={caseId} />;
   if ((AGENT_ACTIVITY_LOG_CASE_IDS as readonly string[]).includes(caseId)) return <AgentActivityLogCase caseId={caseId} />;
@@ -2630,6 +2637,7 @@ export default function VisualTestingCases() {
   if ((ARTIFACT_SHARE_SHEET_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactShareSheetCase caseId={caseId as (typeof ARTIFACT_SHARE_SHEET_CASE_IDS)[number]} />;
   if ((ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactSettleOpenCommentsCase caseId={caseId as (typeof ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS)[number]} />;
   if ((ARTIFACT_AGENT_FOLLOWERS_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactAgentFollowersCase caseId={caseId as (typeof ARTIFACT_AGENT_FOLLOWERS_CASE_IDS)[number]} />;
+  if ((ARTIFACT_FRAME_BLOCKED_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactFrameBlockedCase caseId={caseId as (typeof ARTIFACT_FRAME_BLOCKED_CASE_IDS)[number]} />;
   if ((ARTIFACT_LONG_POPUP_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactLongPopupCase caseId={caseId as (typeof ARTIFACT_LONG_POPUP_CASE_IDS)[number]} />;
   if (caseId === WARNING_BESIDE_DANGER_CASE_ID) return <WarningBesideDangerCase />;
   if ((RUNTIME_USAGE_STALE_CASE_IDS as readonly string[]).includes(caseId)) return <RuntimeUsageStaleCase caseId={caseId} />;
@@ -2672,6 +2680,7 @@ export default function VisualTestingCases() {
   if (isComputerWorkerRuntimesCase(caseId)) return <ComputerWorkerRuntimesCase caseId={caseId} />;
   if (isAgentWorkerObservabilityCase(caseId)) return <AgentWorkerObservabilityCase caseId={caseId} />;
   if (isFailedTurnNoticeCase(caseId)) return <FailedTurnNoticeCase caseId={caseId} />;
+  if (isAgentStatusChipsCase(caseId)) return <AgentStatusChipsCase caseId={caseId} />;
   if (isWorkspaceNewTabCase(caseId)) return <WorkspaceNewTabCase caseId={caseId} />;
   if (isPaneSeamsCase(caseId)) return <PaneSeamsCase caseId={caseId} />;
   if (isOpenInAppOfferCase(caseId)) return <OpenInAppOfferCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
@@ -3072,6 +3081,22 @@ const THREAD_MESSAGE_DELETED_HUMAN: Message = {
 
 const THREAD_MESSAGE_DELETED_HUMAN_FIXTURE: VisualMessageRowFixture = {
   message: THREAD_MESSAGE_DELETED_HUMAN,
+  hideThreadActions: true,
+};
+
+// A send that failed stays in the list, "Not sent" with Retry / Delete (#customer-support:#276).
+const THREAD_MESSAGE_SEND_FAILED_FIXTURE: VisualMessageRowFixture = {
+  message: {
+    id: "optimistic-visual-send-failed",
+    channelId: fxChannels.design.id,
+    randomId: "msg-visual-send-failed",
+    senderType: "user",
+    senderId: fxOwner.id,
+    senderName: fxOwner.name,
+    content: "今晚八点发版，发版前记得再看一眼 changelog。",
+    createdAt: "2026-06-22T03:12:00.000Z",
+    sendFailure: { reason: "对方已不在此服务器中。" },
+  },
   hideThreadActions: true,
 };
 
@@ -4265,6 +4290,16 @@ function DirectVisualCaseView({ caseConfig }: { caseConfig: DirectVisualCase }) 
             clamp cut its right edge (the timestamp read "10:3"). */}
         <div data-visual-case={caseConfig.id} style={{ width: 374, overflow: "hidden" }}>
           <VisualMessageRow fixture={THREAD_MESSAGE_DELETED_HUMAN_FIXTURE} />
+        </div>
+      </main>
+    );
+  }
+
+  if (caseConfig.kind === "thread-message-send-failed") {
+    return (
+      <main className="min-h-screen bg-layer-canvas p-4 font-display text-foreground">
+        <div data-visual-case={caseConfig.id} style={{ width: 374, overflow: "hidden" }}>
+          <VisualMessageRow fixture={THREAD_MESSAGE_SEND_FAILED_FIXTURE} />
         </div>
       </main>
     );

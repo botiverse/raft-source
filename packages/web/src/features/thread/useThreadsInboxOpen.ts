@@ -5,7 +5,7 @@ import type { IntlShape } from "react-intl";
 import { useInboxStore } from "../../store/inboxStore";
 import { isChatNewWindowClick, tryOpenActivityItemInWindow } from "../objectWindows";
 import type { InboxItem, ObjectActivityItem } from "../../store/inboxStore";
-import { activityThreadUnreadFocusId, inboxItemChannelId } from "../../store/inboxItem";
+import { activityThreadUnreadFocusId, inboxItemChannelId, mentionNeedsReadOnOpen } from "../../store/inboxItem";
 import { isScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { rememberArtifactCard } from "../../apps/artifacts";
 import { useMessageStore } from "../../store/messageStore";
@@ -180,7 +180,7 @@ export function useThreadsInboxOpen({
     releaseAutoRead({ read: false });
     if (!automatic) {
       trackActivityItemOpen(item.kind);
-      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void readActivityRowOnOpen(item, () => markRead(item));
+      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item)) || mentionNeedsReadOnOpen(item)) void readActivityRowOnOpen(item, () => markRead(item));
       else noteActivityRowOpened(item);
     }
     // Every width opens the conversation in Activity's detail slot, the same
@@ -270,7 +270,7 @@ export function useThreadsInboxOpen({
       read: () => {
         // Read it the way picking the row does, with the row as it is now.
         const fresh = useInboxStore.getState().items.find((candidate) => itemKey(candidate) === key) ?? item;
-        if (fresh.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(fresh))) void readActivityRowOnOpen(fresh, () => markRead(fresh));
+        if (fresh.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(fresh)) || mentionNeedsReadOnOpen(fresh)) void readActivityRowOnOpen(fresh, () => markRead(fresh));
         if (item.kind === "thread") {
           if (fresh.unreadCount === 0) useThreadStore.getState().clearThreadUnread(id);
         } else if (useMessageStore.getState().currentChannelId === id) {

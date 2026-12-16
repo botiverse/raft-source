@@ -1,6 +1,19 @@
 import { APPSUMO_PLAN_LIMITS, type AppSumoEntitlement } from "./appsumoPlans";
 export { isSingleScriptHandle } from "./handleScript";
 export { MEDIA_CAPABILITIES_HEADER, SIGNED_THUMBNAILS_CAPABILITY } from "./mediaSignedUrl";
+export {
+  ATTACHMENT_PRESENTATIONS,
+  IMAGE_HEADER_BYTES,
+  STICKER_LIMITS,
+  STICKER_REFUSAL_CODES,
+  isAttachmentPresentation,
+  readImageHeaderDimensions,
+  stickerRefusal,
+  stickerRefusalMessage,
+  type AttachmentPresentation,
+  type StickerCandidate,
+  type StickerRefusalCode,
+} from "./attachmentPresentation";
 export { confusableSkeleton, handleConfusableKeys, handlesAreConfusable, type HandleConfusableKeys } from "./handleSkeleton";
 export { NAME_REGEX } from "./nameRegex";
 export { AI_TRAINING_CRAWLERS, aiTrainingCrawlerRobotsLines } from "./aiTrainingCrawlers";
@@ -35,10 +48,12 @@ import { currentDate } from "./clock";
 export { builtInModelSuccessor } from "./piBuiltinModelSuccessors";
 import type { BuiltInRuntimeAnyProviderId, BuiltInRuntimeGatewayProviderId, BuiltInRuntimeProviderId } from "./runtimeConfigEngine";
 import type { ClaudeCustomProviderAuthType, CodexAccess, KnownReasoningEffort, ReasoningEffort, RuntimeReasoningEffort, RUNTIME_CONFIG_VERSION } from "./runtimeConfigPrimitives";
+import { parseActivityReasoningEffort, runtimeServiceTierText } from "./runtimeConfigPrimitives";
 export * from "./runtimeConfigPrimitives";
 export { STATIC_RUNTIME_MODEL_SOURCE_IDS, STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION, hasStaticRuntimeModelSource, getStaticNonBuiltinModelLabel } from "./staticRuntimeModels";
 export * from "./runtimeConfigEngine";
 import type { AttentionHint } from "./attentionDependencyOracle";
+import type { BuiltInModelHint } from "./builtinModelCapability";
 import type { OpenCardHint } from "./openCardHint";
 import type { AgentExternalSender, AgentSenderOriginWire } from "./agentMessageText";
 import type { ReadinessCode, RuntimeReadinessReport } from "./readiness";
@@ -111,6 +126,7 @@ export {
   type AgentMigrationPrecopyEnd,
   agentMigrationSupportRefSchema,
   agentMigrationTransferSummarySchema,
+  agentMigrationSkippedLinksSchema,
   agentMigrationMovedTotals,
   agentMigrationUpdatedPayloadSchema,
   AGENT_MIGRATION_TARGET_KINDS,
@@ -218,6 +234,7 @@ import type { RuntimePreflightResult } from "./runtimePreflight";
 import type { RuntimeModelCatalogEntry } from "./runtimeModelCatalog";
 import type { AgentVisibleExternalMessageProvenance } from "./externalProjection";
 import type { AgentMessageCardMarker } from "./messageCard";
+import type { AgentMessageUiMarker } from "./messageUi";
 import type { FeedbackTranscriptLookupOutcome, FeedbackTranscriptOutcomeObjectPlan, FeedbackTranscriptUploadOutcome } from "./feedbackTranscriptOutcome";
 
 // Joint channel limits (contract v0.3 §18.6). Servers include the host and
@@ -360,6 +377,13 @@ export interface AgentMessage {
    * Absent on every other message; older daemons ignore it.
    */
   message_card?: AgentMessageCardMarker | null;
+  /**
+   * #proj-chat:#74: set on a message with a generated view. `content` is the
+   * sender's own text; renderers add a `[raft ui …]` frame under it. The
+   * view's source is never here. Absent on every other message; older
+   * daemons ignore it.
+   */
+  message_ui?: AgentMessageUiMarker | null;
   /**
    * A system message whose text holds values someone else wrote (a task's
    * title, a reason, a Worker's note): the text cut into Raft's own segments
@@ -570,8 +594,7 @@ export interface AgentMessage {
      * RFC 081, on a push to the daemon only: the inbox item this event is
      * listed under, `app:<client_id>/<object.ref>` or `app:<client_id>` (the
      * app's fallback item). Set exactly when `inbox check` lists it as an app
-     * item: inbox items on for the server (the flag and
-     * RAFT_INBOX_ITEMS_LAUNCH_AT), the event from launch on (or from
+     * item: inbox items on (RAFT_INBOX_ITEMS_LAUNCH_AT set), the event from launch on (or from
      * RAFT_INBOX_ITEMS_APP_EVENTS_FROM, when set earlier), and not
      * RaftBench's (`system.raftbench`). Absent otherwise, and from older
      * servers.
@@ -642,6 +665,8 @@ export * from "./runtimeErrorVisibility";
 export * from "./agentActivitySubscriptions";
 export * from "./objectWatch";
 export * from "./diagnosticRedaction";
+export * from "./leftContextRegExp";
+export * from "./loneSurrogates";
 export * from "./feedbackMachineEvidence";
 export * from "./machineDuplicateConnection";
 export * from "./computerUpgradeDrain";
@@ -660,6 +685,8 @@ export * from "./shortcutOverrides";
 export * from "./channelPermissions";
 export * from "./channelAnnouncement";
 export * from "./deliveryHoldNotice";
+export * from "./systemNotice";
+export * from "./systemNoticeMessages";
 export * from "./raftPermalinks";
 export * from "./notificationDisplay";
 export * from "./notificationCopy";
@@ -707,6 +734,8 @@ export * from "./delegatedReceipt";
 export * from "./messageCard";
 export * from "./messageCardActions";
 export * from "./messageCardMarkdown";
+export * from "./messageUi";
+export * from "./messageUiGuide";
 export * from "./featureFlags";
 export * from "./quoteReply";
 export * from "./traceSampling";
@@ -767,6 +796,7 @@ export {
   type ForwardedBundleTargetSnapshot,
 } from "./messageForward";
 export * from "./agentApiDescription";
+export * from "./oneLinePreview";
 export * from "./agentMessageText";
 export * from "./agentText/systemParts";
 export * from "./systemText";
@@ -797,6 +827,7 @@ export * from "./agentInboxItemRow";
 export * from "./agentInboxWaiting";
 export * from "./attentionDependencyOracle";
 export * from "./channelMuteHint";
+export * from "./builtinModelCapability";
 export * from "./openCardHint";
 export * from "./runtimeProviderDisplay";
 export * from "./runtimeAccountUsage";
@@ -851,6 +882,7 @@ export * from "./procJobs";
 export * from "./procJobsSnapshot";
 export * from "./workersSnapshot";
 export * from "./agentMigrationWorkers";
+export * from "./workerConstants";
 export * from "./workerEvents";
 export * from "./workerHoldings";
 export * from "./agentScreen";
@@ -1228,6 +1260,13 @@ export const DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE = "machine:runtime-auth:ope
  * `$XDG_CONFIG_HOME/muse/auth.json` + `muse usage --json`).
  */
 export const DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE = "machine:runtime-auth:muse";
+/**
+ * The daemon signs MiniMax Code (`minimax-code`) in from the web through OAR
+ * 0.150+ (`mcode login --no-browser [--region global|cn]`, device code). No
+ * sign-out and no status query: OAR has neither for it, so its card reads
+ * `unknown` once installed.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE = "machine:runtime-auth:minimax-code";
 
 /**
  * The daemon also logs Antigravity out (OAR 0.98 agy ACP `logout`, confirmed
@@ -1301,6 +1340,7 @@ const RUNTIME_AUTH_OPTIONAL_CAPABILITIES: ReadonlyArray<readonly [RuntimeAuthRun
   ["grok", DAEMON_CAPABILITY_RUNTIME_AUTH_GROK],
   ["opencode", DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE],
   ["muse", DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE],
+  ["minimax-code", DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE],
 ];
 const runtimeAuthRuntimeLists = new Map<string, readonly RuntimeAuthRuntime[]>();
 
@@ -1358,6 +1398,15 @@ export const SERVER_CAPABILITY_RUNTIME_UPGRADE_V1 = "machine:runtime-upgrade-v1"
  * reject it as an internal error.
  */
 export const SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1 = "machine:runtime-upgrade-broken-v1";
+/**
+ * Upgrade on the web (server capability, on `machine:context.capabilities`):
+ * the server's `runtimeUpgradeResultSchema` reads `reason` on `kind:
+ * "failed"` (OAR 0.149: `timed_out`, `permission_denied`, `unknown`; a word
+ * it does not know reads as `unknown`). Without this capability, the Computer
+ * leaves `reason` out so an older server's strict schema does not reject the
+ * answer as an internal error.
+ */
+export const SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1 = "machine:runtime-upgrade-failed-reason-v1";
 /**
  * Install on the web (server capability, on `machine:context.capabilities`):
  * the server's status report schema reads `installable` (the runtimes not on
@@ -1580,8 +1629,8 @@ export const DAEMON_CAPABILITY_TURN_END_COMPACTION_V2 = "turn-end-compaction:v2"
  * sub-agents (#proj-runtime:#92). Older Computers obey `wakeRecycleWarm`
  * without those guards, so the server sends `wakeRecycleWarm` (at
  * `agent:start`, `agent:config` and in `server:features`) only to a
- * connection that advertised this; every other daemon stays off whatever the
- * `wake_recycle_warm` flag says.
+ * connection that advertised this; every other daemon stays off (the server
+ * otherwise always sends it true; the `wake_recycle_warm` flag is retired).
  */
 export const DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 = "wake-recycle-warm:v2";
 /**
@@ -1792,6 +1841,15 @@ export const SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1 = "migration:ignored
  * unreadable files either way.
  */
 export const SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1 = "migration:skipped-unreadable-v1";
+/**
+ * Server capability (on `machine:context.capabilities`): the server reads
+ * `skippedLinks` (shared agentMigrationSkippedLinksSchema) on a target's
+ * `/arrived`, the symlinks a Windows target could not create (EPERM), stores
+ * it as `transferSummary.skippedLinks` and names those paths in the receipt.
+ * A target Computer sends it only when the Server advertises this; it leaves
+ * those links out either way.
+ */
+export const SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1 = "migration:skipped-links-v1";
 /**
  * Server capability (on `machine:context.capabilities`): the server accepts
  * `transferSummary.ignoreLinesNotApplied` (shared agentMigration.ts) in a
@@ -3312,6 +3370,53 @@ export interface CredentialHoldActivityDiagnostic {
 }
 
 /**
+ * #proj-o11y:#47 — which refusal of the agent's Raft credential (runner key)
+ * the daemon now answers locally: the server's 401 `agent_credential_revoked`
+ * / `agent_credential_unknown` or 429 `agent_credential_refusals_limited`,
+ * without the `agent_credential_` prefix.
+ */
+export const RAFT_CREDENTIAL_REFUSAL_CODES = ["revoked", "unknown", "refusals_limited"] as const;
+export type RaftCredentialRefusalCode = (typeof RAFT_CREDENTIAL_REFUSAL_CODES)[number];
+
+export function isRaftCredentialRefusalCode(value: unknown): value is RaftCredentialRefusalCode {
+  return typeof value === "string" && (RAFT_CREDENTIAL_REFUSAL_CODES as readonly string[]).includes(value);
+}
+
+/**
+ * #proj-o11y:#47 — typed carrier on the idle `agent:activity` frame while the
+ * server refuses the agent's Raft credential and this Computer could not get
+ * it a new one (the daemon answers its requests locally until it restarts or
+ * the key is taken again). On every idle frame of that launch while it lasts;
+ * a later frame without it means it ended. A sibling of `credentialHold`, not
+ * one of its reasons: a web that predates it ignores the field and shows the
+ * plain status (an unknown `credentialHold` reason would show an error).
+ * `code` is optional so a reader that does not know a newer daemon's code
+ * still shows the hold. Never error text or any part of the credential.
+ */
+export interface RaftCredentialHoldActivityDiagnostic {
+  reason: "raft_credential_refused";
+  code?: RaftCredentialRefusalCode;
+}
+
+/** Parse an untrusted `raftCredentialHold` (wire or stored JSON): an unknown reason is no hold (null); an unknown code is dropped. */
+export function parseRaftCredentialHoldActivityDiagnostic(value: unknown): RaftCredentialHoldActivityDiagnostic | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.reason !== "raft_credential_refused") return null;
+  return { reason: "raft_credential_refused", ...(isRaftCredentialRefusalCode(record.code) ? { code: record.code } : {}) };
+}
+
+/**
+ * What the server keeps and sends to clients: the reason only. `code` (why the
+ * key was refused) is a detail for whoever manages the agent; it stays in the
+ * daemon's trace event and never goes into the activity push, REST or the
+ * replica mirror, which every viewer of the agent receives (#proj-o11y:#47).
+ */
+export function clientRaftCredentialHold(value: unknown): RaftCredentialHoldActivityDiagnostic | null {
+  return parseRaftCredentialHoldActivityDiagnostic(value) ? { reason: "raft_credential_refused" } : null;
+}
+
+/**
  * Why the daemon holds an agent's deliveries (it delivers nothing to it until
  * the hold ends): its credential is counted invalid (`credential_invalid`:
  * rejected sign-in, plan without the model, exhausted balance), or a
@@ -3890,6 +3995,17 @@ export type AgentSessionInvalidateReason =
   | "runtime_host_migration"
   | "session_in_use";
 
+/**
+ * Maximum WebSocket frame payload accepted on `/daemon/connect` (32 MiB).
+ * Shared between the server's `WebSocketServer` (`maxPayload`) and the daemon's
+ * outbound size guard so the daemon never sends a frame that would cause `ws`
+ * to close the connection with 1009. Covers the largest legitimate frames
+ * including worst-case double-JSON escaping (`agent:diagnostic:session_transcript_result`
+ * up to 10 MiB raw JSONL ≈ 20 MiB escaped, `agent:workspace:file_content` 5 MiB
+ * image base64 ≈ 6.7 MiB, `machine:runtime_models:catalog` ≤ 2 MiB).
+ */
+export const MACHINE_WS_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024;
+
 export type MachineToServerMessage =
   /**
    * Reply to `machine:host_identity:request`: HMAC(key = this machine's
@@ -3984,7 +4100,7 @@ export type MachineToServerMessage =
   | { type: "machine:proc_job:stop:result"; requestId: string; agentId: string; name: string; outcome: ProcJobStopOutcome }
   /** The answer to `agent:worker:stop`. */
   | { type: "agent:worker:stop:result"; requestId: string; agentId: string; worker: string; outcome: import("./workersSnapshot").WorkerStopOutcome }
-  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic; deliveryHold?: DeliveryHoldActivityDiagnostic; /** Additive (#proj-runtime:#108): a wait the owner is told about (AgentWaitNoticeDiagnostic); older servers ignore it. */ waitNotice?: AgentWaitNoticeDiagnostic; /** Additive: the session's reported live service tier (e.g. `default`, `priority`, `fast`); older servers ignore it. */ serviceTier?: string; /** Additive (#raft-feature-flag:#41): the session's reported live applied reasoning effort (e.g. `medium`, `high`); older servers ignore it. */ appliedReasoningEffort?: string }
+  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic; /** Additive (#proj-o11y:#47): idle frames only (RaftCredentialHoldActivityDiagnostic); older servers ignore it. */ raftCredentialHold?: RaftCredentialHoldActivityDiagnostic; deliveryHold?: DeliveryHoldActivityDiagnostic; /** Additive (#proj-runtime:#108): a wait the owner is told about (AgentWaitNoticeDiagnostic); older servers ignore it. */ waitNotice?: AgentWaitNoticeDiagnostic; /** Additive: the session's reported live service tier (e.g. `default`, `priority`, `fast`); older servers ignore it. */ serviceTier?: string; /** Additive (#raft-feature-flag:#41): the session's reported live applied reasoning effort (e.g. `medium`, `high`); older servers ignore it. */ appliedReasoningEffort?: string }
   /** Agent typing line: see `./agentTyping` (`AgentSendIntentFrame`). */
   | import("./agentTyping").AgentSendIntentFrame
   /** Failed turn notice (#proj-runtime:#139): see `./failedTurnNotice` (`AgentTurnFailedFrame`, `AgentRetryTurnStartedFrame`). */
@@ -4319,6 +4435,12 @@ export type MachineToServerMessage =
        * predates it refuses the empty list and keeps its copy, as before.
        */
       authoritative?: true;
+      /**
+       * True when the daemon dropped valid entries past its per-frame cap.
+       * A truncated list is used ONLY for display names, NEVER to infer that
+       * an absent model is unsupported (#proj-runtime:#165).
+       */
+      truncated?: true;
     }
   /** task #17: each web-loginable runtime's auth status, sent unprompted after detection and after a login or logout. */
   | { type: "machine:runtime_auth:status"; report: RuntimeAuthStatusReport }
@@ -4514,6 +4636,7 @@ export type RuntimeId =
   | "bottega"
   | "muse"
   | "devin"
+  | "minimax-code"
   | "external";
 
 /**
@@ -4697,6 +4820,14 @@ export interface AgentConfig {
   runtime: string;
   runtimeConfig?: RuntimeConfig | null;
   /**
+   * Pure non-transport metadata hints from the Server's Built-in catalog
+   * (`contextWindow`, `maxTokens`, `reasoning`, `input`) used when a Computer's
+   * bundled `pi-ai` runs an unlisted Built-in preset model optimistically
+   * (#proj-runtime:#165). Transport (`api`, `baseUrl`, `headers`) always stays
+   * local on the Computer.
+   */
+  builtinModelHint?: BuiltInModelHint | null;
+  /**
    * task #1357 item 1: the server's revision of this config (`agent:start`
    * `configRevision`, `agent:config` `revision`), stamped by the daemon when
    * it takes the config so it travels with every copy of it; a Pi session
@@ -4837,12 +4968,13 @@ export interface AgentConfig {
    */
   agentContextView?: boolean;
   /**
-   * Server-evaluated `agent_inbox_items_v0` feature flag (RFC 081 inbox
-   * items). When true, the server lists inbox items (`inbox check` rows) and
+   * RFC 081 inbox items are on: true wherever the deployment has a launch
+   * time (`RAFT_INBOX_ITEMS_LAUNCH_AT`; the `agent_inbox_items_v0` flag is
+   * retired). When true, the server lists inbox items (`inbox check` rows) and
    * answers `inbox read` / `inbox dismiss`, so the daemon's wake-up notice and
    * the system prompt may teach `raft inbox read --target <item>`. Absent or
-   * false means off (an evaluation failure too): keep teaching the
-   * conversation-only list. Older servers never send it.
+   * false means off: keep teaching the conversation-only list. Older servers
+   * never send it.
    */
   inboxItems?: boolean;
   /**
@@ -4943,10 +5075,11 @@ export interface AgentConfig {
    */
   failedTurnNotice?: boolean;
   /**
-   * Server-evaluated `wake_recycle_warm` feature flag (#proj-runtime:#54,
-   * RFC 070 §6.5). When true, a session whose last model request carried more
-   * than 250k tokens of context, on a model whose window is at least 400k, is
-   * stopped at a clean turn end with nothing running, held or queued (after
+   * Warm wake recycle (#proj-runtime:#54, RFC 070 §6.5). Always true from a
+   * current server (the `wake_recycle_warm` flag is retired). When true, a
+   * session whose last model request carried more than 250k tokens of
+   * context, on a model whose window is at least 400k, is stopped at a clean
+   * turn end with nothing running, held or queued (after
    * two quiet minutes; at once past 500k), and the next start gives it a
    * fresh session with a briefing whatever the gap. Only for runtimes whose
    * resume facts the daemon reads (Claude; Codex, Grok, OpenCode, Cursor, Qwen
@@ -5044,6 +5177,16 @@ export interface AgentConfig {
    */
   agentFocus?: boolean;
   /**
+   * Server-evaluated `message_gen_ui_v0` flag (inline generative UI,
+   * #proj-chat:#74). When true, the prompt's command list has the Inline
+   * views entry (shared raftCliGuide.ts GEN_UI_COMMANDS_ENTRY): the agent may
+   * attach a generated view to a message (`raft message send --ui`). Only the
+   * instructions change, so a change restarts an idle agent's session onto
+   * the new prompt. Absent or false means off; older servers never send it
+   * and older daemons, whose CLI lacks `--ui`, ignore it.
+   */
+  genUi?: boolean;
+  /**
    * Server-evaluated `inbox_notice_server_rows_v0` flag. When true, beside
    * `inboxItems` and on a Server that advertises
    * SERVER_CAPABILITY_INBOX_ROWS_V1, the daemon asks the Server for the
@@ -5063,6 +5206,26 @@ export interface AgentConfig {
    * it and older daemons ignore it.
    */
   heldCutPreviewUnseen?: boolean;
+  /**
+   * Server-evaluated `oar_task_write_freshness_v0` flag (#proj-raft-computer:#206):
+   * the daemon's OAR host attests task writes (`seenFor` / `seenUpToSeq` /
+   * `seenExactSeqs`, plus the 10-minute held-write span of #18989) and books
+   * visible read/hold responses into its task-write freshness ledger. Read on
+   * each proxy request/response, so a change never restarts a session. Absent
+   * or false means off: OAR host forwards task writes without attestation, as
+   * before; older servers never send it and older daemons ignore it.
+   */
+  oarTaskWriteFreshness?: boolean;
+  /**
+   * Server-evaluated `oar_antigravity_list_timeout_trial_v0` flag
+   * (#proj-raft-computer:#151): the daemon's OAR host gives the treatment half
+   * of Antigravity agents (by agent id) a 60 s per-page budget for the
+   * pre-resume `session/list`, and records each Antigravity resume's cohort.
+   * Read at each open, so a change never restarts a session. Absent or false
+   * means off: no agent gets the budget and no cohort is recorded; older
+   * servers never send it and older daemons ignore it.
+   */
+  oarAntigravityListTimeoutTrial?: boolean;
   /**
    * Server-evaluated `open_tool_cap_v1` flag (#proj-raft-computer:#183): a
    * turn whose open tool call has been silent for 3 hours while messages wait
@@ -5976,6 +6139,19 @@ export interface RuntimeServiceTierChoice {
   description?: string;
 }
 
+/**
+ * One reasoning level's own copy as the runtime gives it (OAR `effortDetails`;
+ * Codex's `supportedReasoningEfforts[].description`). Untrusted plain text.
+ */
+export interface RuntimeReasoningEffortDetail {
+  /** One of the model's `supportedReasoningEfforts`. */
+  id: string;
+  /** The runtime's name for the level. */
+  label?: string;
+  /** The runtime's one-line description of the level. */
+  description?: string;
+}
+
 export interface RuntimeModelInfo {
   /** Model ID passed to CLI (e.g. "sonnet", "gpt-5.3-codex") */
   id: string;
@@ -5996,6 +6172,17 @@ export interface RuntimeModelInfo {
    * omitted. Absent from older Computers: treat absent as not reported.
    */
   reasoningEffortUnavailableReason?: string;
+  /**
+   * Additive: the runtime's own name and description for some of
+   * `supportedReasoningEfforts` (OAR `effortDetails`; Codex gives
+   * descriptions only), matched by id, in that list's order. Untrusted plain
+   * text, scrubbed and bounded (sanitizeRuntimeReasoningEffortDetails). Sent
+   * only with `supportedReasoningEfforts`, and omitted when no level has
+   * either. The form uses it only for a level Raft has no copy for on a
+   * pass-through runtime (Codex, #oar-raft:#117); known levels keep Raft's
+   * copy. Absent from older Computers; older readers ignore it.
+   */
+  reasoningEffortDetails?: RuntimeReasoningEffortDetail[];
   /** Runtime-reported service tier IDs accepted by this model, when known. */
   serviceTiers?: string[];
   /** Runtime-reported default service tier for this model, when known. */
@@ -6088,6 +6275,39 @@ export function sanitizeRuntimeModelUnavailable(value: unknown): RuntimeModelUna
     });
   }
   return entries.length > 0 ? entries : undefined;
+}
+
+const RUNTIME_REASONING_EFFORT_DETAIL_MAX_ENTRIES = 32;
+const RUNTIME_REASONING_EFFORT_LABEL_MAX = 40;
+const RUNTIME_REASONING_EFFORT_DESCRIPTION_MAX = 200;
+
+/**
+ * Validate runtime-reported reasoning level copy from any hop (daemon output,
+ * the wire, a cache): entries whose id is a well-formed level (and, given
+ * `efforts`, one of them), once each, with a label or a description; text on
+ * one line, control and bidi characters removed, length-capped; entry count
+ * capped. Undefined when nothing is left.
+ */
+export function sanitizeRuntimeReasoningEffortDetails(
+  value: unknown,
+  efforts?: readonly string[],
+): RuntimeReasoningEffortDetail[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const details: RuntimeReasoningEffortDetail[] = [];
+  const seen = new Set<string>();
+  for (const candidate of value) {
+    if (details.length >= RUNTIME_REASONING_EFFORT_DETAIL_MAX_ENTRIES) break;
+    if (!candidate || typeof candidate !== "object") continue;
+    const { id, label, description } = candidate as Record<string, unknown>;
+    const level = parseActivityReasoningEffort(id);
+    if (!level || seen.has(level) || (efforts && !efforts.includes(level))) continue;
+    const name = runtimeServiceTierText(label, RUNTIME_REASONING_EFFORT_LABEL_MAX);
+    const text = runtimeServiceTierText(description, RUNTIME_REASONING_EFFORT_DESCRIPTION_MAX);
+    if (!name && !text) continue;
+    seen.add(level);
+    details.push({ id: level, ...(name ? { label: name } : {}), ...(text ? { description: text } : {}) });
+  }
+  return details.length > 0 ? details : undefined;
 }
 
 export interface RuntimeModelCatalogCapability {
@@ -6357,6 +6577,7 @@ export * from "./taskStatusReason";
 export * from "./taskAssignReason";
 export * from "./taskAssignmentNotice";
 export * from "./taskAmendNotice";
+export * from "./taskStatusNotice";
 export * from "./taskWaitingOnYou";
 export const isTaskStatus = (s: string): s is TaskStatus =>
   (TASK_STATUSES as readonly string[]).includes(s);
@@ -7065,9 +7286,8 @@ export const ALL_CHANNEL_TEAM_THRESHOLD = 3;
 // ── Name Validation (re-exported from ./handleValidation so cold-boot consumers
 // don't eagerly pull handleSkeleton.ts / confusables.ts into startup bundles) ──
 
+export { NAME_MIN_LENGTH, NAME_MAX_LENGTH } from "./nameRegex";
 export {
-  NAME_MIN_LENGTH,
-  NAME_MAX_LENGTH,
   RESERVED_HANDLES,
   isReservedHandle,
   validateNameReason,
@@ -7659,6 +7879,7 @@ export function accountNeedsIdentitySetup(user: {
 export * from "./inboxScopeReadFrontier";
 export * from "./activityUnreadPredicate";
 export * from "./activityRowPosition";
+export * from "./activityJointRow";
 export * from "./inboxRowsPull";
 
 export * from "./channelConversionState";
@@ -7668,6 +7889,7 @@ export * from "./appWhenToUse";
 export * from "./appProfile";
 export * from "./appReleaseNotes";
 export * from "./agentStateHistory";
+export * from "./agentCreateChoices";
 
 export * from "./raftbenchContract";
 

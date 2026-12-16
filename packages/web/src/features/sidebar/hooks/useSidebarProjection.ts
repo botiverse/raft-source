@@ -159,8 +159,9 @@ export function useSidebarProjection(data: SidebarData, view: SidebarViewState, 
     if (ownerCollapsed) {
       // A reveal — explicit or implied by the navigation — may open the owning
       // section transiently (it never writes the user's disclosure preference;
-      // only a header click does). The route auto-expand above only opens
-      // `channels`, so pinned / joint / custom sections and DMs depend on this.
+      // only a header click does). It is the only thing that opens a section for
+      // a conversation: the route auto-expand (useSidebarSync) opens none, so a
+      // channel in Pinned or a custom section leaves a collapsed Channels shut.
       // The first render and the Chat-root restore redirect never get here:
       // they produce no request.
       if ("custom" in owner) {

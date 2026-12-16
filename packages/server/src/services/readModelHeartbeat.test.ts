@@ -12,6 +12,7 @@ import {
   READ_MODEL_HEARTBEAT_MAX_AGE_MS,
   READ_MODEL_HEARTBEAT_VIEW,
   visibleInSnapshot,
+  withBadgeProgress,
   withReadModelHeartbeatView,
   type ReadModelHeartbeat,
 } from "./readModelHeartbeat";
@@ -169,4 +170,49 @@ test("a failure the heartbeat did not cause (statement timeout, dropped connecti
     assert.deepEqual(shapes, [true, false], code);
   }
   __testReadModelHeartbeat.resetViewMemo();
+});
+
+test("badge progress shares the totals statement, preserves empty heartbeats and skips non-reconcile reads", async () => {
+  __testReadModelHeartbeat.resetViewMemo();
+  const sql = "SELECT $1 AS total";
+  const observed: number[] = [];
+  const calls: string[] = [];
+  const observe = (value: number) => observed.push(value);
+  for (const value of ["27030857", null, undefined, "malformed", "9007199254740992"]) {
+    const result = { result: { rows: [{ total: 3, heartbeatMessageSeq: value }] } };
+    assert.equal(await withBadgeProgress(sql, observe, async (text) => {
+      calls.push(text);
+      return result;
+    }), result);
+  }
+  assert.deepEqual(observed, [27030857]);
+  assert.equal(calls.length, 5);
+  for (const text of calls) {
+    assert.ok(text.includes(sql));
+    assert.match(text, /LEFT JOIN rw_read_model_heartbeat_latest AS hb ON true/);
+    assert.doesNotMatch(text, /rw_messages/);
+  }
+  await withBadgeProgress(sql, undefined, async (text) => {
+    assert.equal(text, sql);
+    return { result: { rows: [] } };
+  });
+});
+
+test("badge totals survive a missing heartbeat view without fabricating progress", async () => {
+  __testReadModelHeartbeat.resetViewMemo();
+  try {
+    const calls: string[] = [];
+    const read = await withBadgeProgress("SELECT 1", () => assert.fail(), async (text) => {
+      calls.push(text);
+      if (text.includes(READ_MODEL_HEARTBEAT_VIEW)) {
+        throw Object.assign(new Error(`table or source not found: ${READ_MODEL_HEARTBEAT_VIEW}`), { code: "42704" });
+      }
+      return { result: { rows: [{ total: 3 }] } };
+    });
+    assert.equal(read.result.rows[0]?.total, 3);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1], "SELECT 1");
+  } finally {
+    __testReadModelHeartbeat.resetViewMemo();
+  }
 });

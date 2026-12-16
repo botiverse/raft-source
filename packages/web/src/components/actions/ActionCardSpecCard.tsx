@@ -33,8 +33,9 @@
 // batch migration card (agent:migrate_batch) its View progress while the batch runs (agentMigrationBatchCard.tsx),
 // each only while the spec has none of its own (schemaVersion 11: `open` invite_external, `close`, and in a result
 // `open` migrate_agent_batch_progress). A spec `close` Button ends the card without acting after an Undo wait
-// (actionCardSpecClose.ts), shown only to a viewer who may act on the card. An agent:create_external card's Create
-// agent (`open` create_external_agent, schemaVersion 13) opens the external agent dialog from the card, and its
+// (actionCardSpecClose.ts), shown only to a viewer who may act on the card. An agent:create_external card's
+// `open` create_external_agent (schemaVersion 13; since 15 its secondary "Edit or sign in myself", beside the
+// Create agent execute) opens the external agent dialog from the card, and its
 // result's Cancel login (`open` cancel_external_agent_login, schemaVersion 14) cancels the waiting login, for anyone
 // who sees it (the server decides who may) (createExternalAgentCard.tsx).
 
@@ -69,6 +70,7 @@ import {
   useApplyActionCardMutation,
 } from "./actionCardCommon";
 import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
+import { readActionCardStaleVersionRefusal } from "./actionCardStaleVersionRefusal";
 import { isActionCardShownExpired, isQuestionCardPastDeadline, questionPastDeadlineStatus, useExpiredCardLine } from "./actionCardExpired";
 import { isSecondFactorStepUpCancelled } from "../settings/secondFactorStepUp";
 import { ActionCardServerContext } from "./actionCardEntities";
@@ -82,6 +84,8 @@ import { QuestionCardAnswers, QuestionCardAnsweredAt, QuestionCardAskLine, Quest
 import { QuestionInlineForm } from "./QuestionInlineForm";
 import { executeActionCardKeepalive } from "./actionCardKeepaliveExecute";
 import { useQuestionCardClose } from "./questionCardClose";
+import type { QuestionCardClose } from "./questionCardClose";
+import { hasRowCloseButton, headerCloseButtonId, isHeaderCloseButton } from "./actionCardHeaderClose";
 import { useActionCardSpecClose } from "./actionCardSpecClose";
 import { QuestionSubmitStatus } from "./QuestionSubmittedUndo";
 import { ActionCardSpecButton } from "./ActionCardSpecButton";
@@ -147,6 +151,9 @@ interface Props {
   card: ActionCardRenderedCard;
 }
 
+/** The header × of a card whose members are changing: in place, not pressable. */
+const FROZEN_HEADER_CLOSE: QuestionCardClose = { canClose: true, disabled: true, waiting: false, start: () => {}, undo: () => {} };
+
 export function ActionCardSpecCard({ messageId, metadata, channelId, parentChannelId, card }: Props) {
   const { formatMessage } = useIntl();
   const {
@@ -184,7 +191,13 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   const outcomeText = useSeatOutcomeText(metadata, requesterName);
   // Create Channel, Add Members or Create Agent: Raft's own dialog, its funnel and mark-executed.
   // The connect picker's grant marks the card executed too; its two MCP refusals show on this card.
-  const dialogFunnel = useActionCardDialogFunnel(emitEvent);
+  // A press this client made under an older version of the card (reopened, confirmed again since): the card as it
+  // is now, and a line asking the person to check it and press again. Never pressed again for them.
+  const redrawChangedCard = useCallback((current: ActionCardMetadata) => {
+    applyMutation({ messageId, metadata: current });
+    setError(formatMessage({ id: "actionCard.cardChanged" }));
+  }, [applyMutation, formatMessage, messageId]);
+  const dialogFunnel = useActionCardDialogFunnel(emitEvent, redrawChangedCard);
   const markExecuted = useMarkActionCardExecuted({ messageId, metadata, emitEvent, applyMutation, setError });
   // A move needs Pro on this server: the upgrade dialog, as an upgrade card opens it.
   const openUpgradeForMigration = useCallback((gate: UpgradeGate) => {
@@ -195,7 +208,8 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   // An action that grants permissions: its own dialog, by the card's action key (the rule: useActionCardNativeConfirm).
   const nativeConfirm = useActionCardNativeConfirm({ messageId, metadata, dialogFunnel, applyMutation, setError });
   const inviteCard = useInviteExternalCard({ messageId, metadata, dialogFunnel, markExecuted, applyMutation, setError });
-  // An agent:create_external card's Create agent (schemaVersion 13): the external agent dialog, confirmed through the card's route.
+  // An agent:create_external card's `open` create_external_agent (schemaVersion 13; since 15 its Edit button): the
+  // external agent dialog, confirmed through the card's route.
   const externalAgentCard = useCreateExternalAgentCard({ messageId, metadata, dialogFunnel, applyMutation, setError });
   // The buttons the frame draws by type, each only while the spec has none of its own (schemaVersion 11).
   const specInvites = treeHasButton(card.spec, (action) => action.kind === "open" && action.intent === "invite_external");
@@ -339,11 +353,17 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
         applyMutation({ messageId, metadata: ended });
         return;
       }
+      // Changed since this client drew it: drawn as it is now, for the person to check and press again.
+      const current = readActionCardStaleVersionRefusal(err);
+      if (current) {
+        redrawChangedCard(current);
+        return;
+      }
       setError(actionCardErrorText(err, formatMessage({ id: "actionCard.executeFailed" })));
     } finally {
       setBusyAction(null);
     }
-  }, [applyMutation, formatMessage, messageId, metadata.confirmationVersion]);
+  }, [applyMutation, formatMessage, messageId, metadata.confirmationVersion, redrawChangedCard]);
 
   const reconfirm = useCallback(async (buttonId: string) => {
     setError(null);
@@ -384,13 +404,20 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
         applyMutation({ messageId, metadata: ended });
         return;
       }
+      // Changed since this client drew it: the dialog closes with nothing done, and the card is drawn as it is
+      // now, asking the person to check it and press again.
+      const current = readActionCardStaleVersionRefusal(err);
+      if (current) {
+        redrawChangedCard(current);
+        return;
+      }
       // "Verify it's you" closed: not a failure; ConfirmDialog stays open as it was.
       if (!isSecondFactorStepUpCancelled(err)) emitEvent("action_card.execute_fail", classifyClientError(err));
       throw err;
     }
     applyMutation(out);
     confirmSucceededRef.current = true;
-  }, [applyMutation, emitEvent, messageId, metadata.confirmationVersion]);
+  }, [applyMutation, emitEvent, messageId, metadata.confirmationVersion, redrawChangedCard]);
 
   const openForm = useCallback((id: string) => {
     setError(null);
@@ -418,6 +445,13 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
       return null;
     } catch (err) {
       if (isSecondFactorStepUpCancelled(err)) return { kind: "cancelled" } as const;
+      // Changed since this client drew it: the card is drawn as it is now, and the sheet keeps the values
+      // and says to check the card and send again (under the card's new version).
+      const current = readActionCardStaleVersionRefusal(err);
+      if (current) {
+        applyMutation({ messageId, metadata: current });
+        return { kind: "failed", message: formatMessage({ id: "actionCard.cardChanged" }) } as const;
+      }
       const failure = readActionCardFormSubmitFailure(err, formatMessage({ id: "actionCard.executeFailed" }));
       if (failure.kind === "already_executed" || failure.kind === "ended") applyMutation({ messageId, metadata: failure.metadata });
       return failure;
@@ -431,6 +465,18 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   const specClose = useActionCardSpecClose({ messageId, channelId, enabled: mayAnswer, latestState: latestStateRef, applyMutation, setError });
   const specCloseWaiting = specClose.waitingId !== null;
   const canAnswer = mayAnswer && !closing.waiting && !specCloseWaiting;
+  // A plain card's Close (withPlainCardClose) is drawn as the header ×, as a question card's, not in its actions row
+  // (#triage:#838): known by its own fields (actionCardHeaderClose.ts); any other close stays in the row.
+  const headerCloseId = isQuestion ? null : headerCloseButtonId(card.spec);
+  const closeInHeader = headerCloseId !== null;
+  // While its members change, the × stays where it will be pressed, disabled, as the buttons do (raft-design, Ending a card without doing it).
+  // A question card's × isn't kept: the server serves `answererCanClose` only on an open card (actionCardExpiry.ts).
+  const frozenClose = canOperateCard && isFrozen && !isExpired && headerCloseId !== null && !specClose.refused;
+  const headerClose = useMemo<QuestionCardClose>(() => (frozenClose
+    ? FROZEN_HEADER_CLOSE
+    : headerCloseId !== null
+      ? { canClose: mayAnswer && !specClose.refused, disabled: busy, waiting: specClose.waitingId === headerCloseId, start: () => specClose.start(headerCloseId), undo: specClose.undo }
+      : closing), [busy, closing, frozenClose, headerCloseId, mayAnswer, specClose]);
 
   // Raft's own flow for an `open` (feedback_ticket is a link: ActionCardSpecButton).
   const openBatchPage = batchCard.open;
@@ -530,12 +576,12 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   // Connect my account is the account model's: not drawn while it is off here.
   const closeRefused = specClose.refused;
   const accountConnectHidden = accountConnect.hidden;
-  const shownSpec = useMemo(() => withoutButtons(card.spec, (button) => (button.action.kind === "close" && (!canOperateCard || closeRefused))
+  const shownSpec = useMemo(() => withoutButtons(card.spec, (button) => (button.action.kind === "close" && (!canOperateCard || closeRefused || (closeInHeader && isHeaderCloseButton(button))))
     || (accountConnectHidden && button.action.kind === "open" && button.action.intent === "mcp_account_connect")
     || (!canOperateCard && (addressedToOne
     ? button.action.kind === "open_form" || button.action.kind === "execute"
     : button.action.kind === "open" && (button.action.intent === "upgrade_dialog" || button.action.intent === "add_seats" || button.action.intent === "invite_external" || button.action.intent === "create_external_agent")))),
-  [accountConnectHidden, addressedToOne, canOperateCard, card.spec, closeRefused]);
+  [accountConnectHidden, addressedToOne, canOperateCard, card.spec, closeInHeader, closeRefused]);
   const renderButton = useCallback(
     (id: string, button: ActionCardRenderedButton) => <ActionCardSpecButton key={id} id={id} button={button} context={buttonContext} />,
     [buttonContext],
@@ -609,7 +655,7 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
               data-select-screenshot-action-control="true"
             />
           ) : null}
-          <QuestionCardCloseControl close={closing} scope={cardRef} />
+          <QuestionCardCloseControl close={headerClose} scope={cardRef} />
         </MessageActionCardHeader>
         <MessageActionCardContent data-select-screenshot-action-detail="true">
           {/* A done or ended card keeps its body as the record, without its buttons, then shows its result (buttons only once executed). */}
@@ -655,8 +701,10 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
           ) : null}
           {done || ended ? null : accountConnect.goneNote}
           {inviteCard.actions({ show: canOperateCard && !done && !ended, canMutate, needsReconfirmation, reconfirm: reconfirmClick, reconfirming: frameReconfirmBusy, specInvites, specCloses })}
-          {/* "Closed" said aloud while a spec close waits: mounted with the button, as a region mounted with its text may not be announced. */}
-          {specCloses && canOperateCard ? <QuestionSubmitStatus said="closed" waiting={specCloseWaiting} /> : null}
+          {/* "Closed" said aloud while a spec close waits: mounted with the button, as a region mounted with its text may not be announced.
+              A card whose Close is the header × says it there (QuestionCardCloseControl), once. */}
+          {(closeInHeader ? hasRowCloseButton(card.spec) : specCloses) && canOperateCard
+            ? <QuestionSubmitStatus said="closed" waiting={specCloseWaiting && specClose.waitingId !== headerCloseId} /> : null}
           {batchCard.actions}
           {waitingOnRow}
           {resultTrees ? (questionRecord ? <><QuestionCardAnswers tree={resultTrees.result} /><QuestionCardAnsweredAt metadata={metadata} /></> : <ActionCardSpecRenderer tree={resultTrees.result} renderButton={isExecuted ? renderButton : null} />) : null}

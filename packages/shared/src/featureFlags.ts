@@ -164,27 +164,6 @@ export const VOICE_DICTATION_FEATURE_FLAG_KEY = "voice_dictation_v1";
  */
 export const VOICE_DICTATION_VIA_ACCEL_FLAG_KEY = "dictation_via_accel_v0";
 /**
- * Composer voice dictation raw RFC 6716 Opus upload (#wg-live:#41): when on for
- * the Server/caller, `POST /api/voice/dictation/permits` advertises
- * `clientPolicy.audioCodecs: ["opus", "pcm16"]` so capable Web/Desktop
- * (`WebCodecs AudioEncoder`) and Mobile (`#wg-live:#39`) clients stream raw
- * Opus packets. Off / missing / kill-switch emits `["pcm16"]` (fail-closed to
- * PCM16) for staged rollout and instant rollback without client redeploy.
- * Default off in production, not seeded; missing = off.
- */
-export const VOICE_DICTATION_OPUS_FLAG_KEY = "dictation_opus_v0";
-/**
- * Composer voice dictation weak-network HTTP whole-utterance fallback
- * (#wg-live:#42): when on for the Server/caller, `POST /api/voice/dictation/permits`
- * advertises `clientPolicy.httpFallback: true` on `v: 2` permits and accepts
- * `v: 2, mode: "http"` permits targeting `https://.../v1/dictate`. Off /
- * missing / kill-switch / evaluation error emits `clientPolicy.httpFallback: false`
- * and refuses `mode: "http"` requests with `404 voice_dictation_http_fallback_disabled`
- * (never reusing `voice_dictation_disabled`, so clients only abandon fallback).
- * Default off in production, not seeded; missing = off.
- */
-export const VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY = "dictation_http_fallback_v0";
-/**
  * Composer voice dictation reusable 1-hour WebSocket token ("dictation v3",
  * #wg-live:#62): when on for the Server/caller, `POST /api/voice/dictation/permits`
  * advertises `clientPolicy.reusablePermit: true` on `v: 2` permits and accepts
@@ -200,13 +179,12 @@ export const VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY = "dictation_http_fallback_v
 export const VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY = "dictation_reusable_permit_v0";
 /**
  * Composer voice dictation user personal dictionary + local post-send edit
- * learning (#wg-live:#47): per-user dictionary entries injected into holt-live
- * `permit.hot` (up to 40 <= 20 cp, weight 4) and `context.terms` (up to 80
- * <= 60 cp), managed via `/api/voice/dictation/dictionary`.
- * Default off in production, not seeded; missing = off.
- * When off, writes (`POST` / `PATCH`) and permit injection are disabled, while
- * `GET` (view/export) and `DELETE` (single & clear-all) remain available so
- * users always retain access and deletion rights over existing entries.
+ * learning (#wg-live:#47). Retired: the dictionary (`/api/voice/dictation/dictionary`
+ * and permit injection, subject only to the user's own settings) is always
+ * on and no Server or web code reads this flag. Older App (1.34+) and
+ * Desktop (1.58+) builds still evaluate it by key, so the Server answers it
+ * from the deployment, always on (services/featureFlagService.ts), never from
+ * a Feature Flag Admin row.
  */
 export const VOICE_DICTATION_DICTIONARY_FLAG_KEY = "voice_dictation_dictionary_v0";
 /**
@@ -226,15 +204,6 @@ export const VOICE_DICTATION_DICTIONARY_FLAG_KEY = "voice_dictation_dictionary_v
  * is configured and no external `holt-live` dictation credentials exist.
  */
 export const VOICE_DICTATION_INTERNAL_FLAG_KEY = "dictation_internal_v0";
-/**
- * Internal-only voice dictation bad-case sample opt-in (#wg-call:#6): when on
- * for a Server, members may explicitly opt in on a negative dictation feedback
- * submission (`rating: "bad"`, `sample.consent: true`) to forward that single
- * raw/refined/sent sample to holt-live's 7-day internal review store.
- * Server-scoped, default off, not seeded; missing = off (Raft server strips
- * `sample` before forwarding for all other servers).
- */
-export const VOICE_FEEDBACK_SAMPLE_FLAG_KEY = "voice_feedback_sample_v0";
 /**
  * Rollout of a raised Computer version floor (COMPUTER_MIN_SUPPORTED_VERSION /
  * COMPUTER_MIN_VERSION_ENFORCE_AT on the server, above the built-in 1.0.53):
@@ -264,8 +233,10 @@ export const PUBLIC_SERVER_FEATURE_FLAG_KEY = "public_server_v0";
  * App prompt text consent (task #4, #proj-apps): an app's name, description
  * and When to use reach a Server's agents only as the revision its admin
  * confirmed, and a published app's edits wait for marketplace review.
- * Server-scoped, default off. While off for a Server it behaves as before:
- * agents read the app's current text and every change counts as confirmed.
+ * Retired, always on: neither the Server nor the web reads it. Mobile builds
+ * and web tabs from before the retirement still evaluate it by key, so the
+ * Server answers it from the deployment, always on
+ * (services/featureFlagService.ts), never from a Feature Flag Admin row.
  */
 export const APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY = "app_prompt_text_consent";
 /**
@@ -322,6 +293,48 @@ export const WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY = "workspace_artifacts_v0";
  */
 export const TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY = "task_v2_conversations_v0";
 /**
+ * Mobile Activity inbox in place (#triage:#245, #raft-feature-flag:#71).
+ * Retired: App 1.31 and later update Activity rows in place (reconciling with
+ * an inbox read sent as `X-Raft-Fetch-Reason: inplace_reconcile`) without
+ * reading it. Older App builds still evaluate it by key, so the Server answers
+ * it from the deployment, always on (services/featureFlagService.ts), never
+ * from a Feature Flag Admin row. Nothing reads it otherwise.
+ */
+export const MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY = "mobile_inbox_inplace_v0";
+/**
+ * Sync inbox rows (#triage:#244, #raft-feature-flag:#76). Retired: GET
+ * /api/sync/changes sends `inbox_row` changes and `inboxReset` to every
+ * request naming the `inbox_row` capability, with no flag read. Older App
+ * builds may still evaluate it by key, so the Server answers it from the
+ * deployment, always on (services/featureFlagService.ts), never from a
+ * Feature Flag Admin row.
+ */
+export const SYNC_INBOX_ROWS_FEATURE_FLAG_KEY = "sync_inbox_rows_v0";
+/**
+ * Interactive link cards (RFC 076 §9, #raft-feature-flag:#69). Retired: the
+ * batched read always sends version 2 to a card.v2 client whose App declared
+ * it, prepare and execute are never gated, and the web always reads App links
+ * with the batched read. Web tabs loaded before the retirement still evaluate
+ * it by key, so the Server answers it from the deployment, always on
+ * (services/featureFlagService.ts), never from a Feature Flag Admin row.
+ */
+export const INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY = "interactive_link_cards";
+/**
+ * Channel announcements (#proj-chat:#29): a channel's announcement is the one
+ * Artifact homed in that channel that the channel's owner (its channel admin)
+ * or a Server owner or admin set as its announcement (`channels.
+ * announcement_artifact_id`; the rule is editChannelMetadata, the one PATCH
+ * `/channels/:id` and `raft channel update` use). Its versions are the edit
+ * history and its comments the discussion; who sees it follows the channel.
+ * Public, private and joint channels only (a joint's every side shows the
+ * same one), never a DM, thread or task. Retired as a rollout flag: neither
+ * the Server nor the web reads it; announcements are on wherever Artifacts
+ * are (workspace_artifacts_v0). The key stays because old App builds still
+ * ask it: the Server answers it from the deployment, the same as Artifacts
+ * (server apps/artifacts/deployment.ts).
+ */
+export const CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY = "channel_announcement_v0";
+/**
  * Retired flag keys that the Server answers directly from deployment runtime
  * configuration (`answerFlagFromDeployment` / `answerAppFlagFromDeployment`)
  * rather than reading Feature Flag Admin rows, rules, kill switches, or defaults.
@@ -329,30 +342,17 @@ export const TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY = "task_v2_conversations_v0"
 export const DEPLOYMENT_ANSWERED_FEATURE_FLAG_KEYS = [
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
+  MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY,
+  SYNC_INBOX_ROWS_FEATURE_FLAG_KEY,
+  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
+  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
 ] as const;
 
 export function isDeploymentAnsweredFeatureFlagKey(key: string): boolean {
   return (DEPLOYMENT_ANSWERED_FEATURE_FLAG_KEYS as readonly string[]).includes(key);
 }
-/**
- * Interactive link cards (RFC 076 §9). Retired on the server
- * (#raft-architecture:#32): the batched read always sends version 2 to a
- * card.v2 client whose App declared it, and prepare and execute are never
- * gated. Only the web still reads this key, to choose the batched read over
- * the GET; its Feature Flag Admin row stays on until the web stops reading it.
- */
-export const INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY = "interactive_link_cards";
-/**
- * Link cards that update themselves (services/linkCardChangedHints.ts;
- * docs/development/app-link-previews.md, "Telling Raft a card changed").
- * Server-randomized, default off, not seeded: a missing flag or any evaluation
- * failure reads as off. Evaluated on the reader's Server, when a read records
- * its reader and again when a nudge would go to them: while off there, no
- * reader is recorded and no `link_card.changed` is sent there. The App's
- * `POST /api/oauth/link-preview/changed` is not gated (an App has no one
- * Server): it answers as usual and its changes reach only Servers with it on.
- */
-export const LINK_CARD_CHANGED_HINTS_FEATURE_FLAG_KEY = "link_card_changed_hints";
 /**
  * Adding Pro seats in place (task #10, #proj-commercial). Server-scoped,
  * default off; a missing flag or an evaluation failure reads as off. On: when
@@ -376,14 +376,6 @@ export const PRO_PREPAID_FEATURE_FLAG_KEY = "pro_prepaid";
 // App and older desktop builds still evaluate it by key to decide whether to
 // render the card, so its row in Feature Flag Admin stays on; do not delete
 // the row while they do.
-
-/**
- * Mobile Activity inbox in place (#triage:#245): the mobile client updates
- * Activity rows in place and reconciles with an inbox read sent as
- * `X-Raft-Fetch-Reason: inplace_reconcile`. User-scoped (evaluated per user),
- * default off, no rules (migration 0679); the server reads it nowhere.
- */
-export const MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY = "mobile_inbox_inplace_v0";
 
 /**
  * Raft Desktop: one page per server in the main window (#proj-desktop:#56,
@@ -497,18 +489,6 @@ export const CONTINUATIONS_PILOT_FEATURE_FLAG_KEY = "continuations_pilot_v0";
  */
 export const CONTINUATIONS_PILOT_RUNTIMES: ReadonlySet<string> = new Set(["claude"]);
 /**
- * RFC 081 inbox items (#wg-ax:#17): `GET /inbox/conversations?items=true`
- * lists app items, app fallback items and reminder items beside
- * conversations, and `POST /inbox/read` / `POST /inbox/dismiss` answer.
- * Server-scoped, default off, staged per server; it is also the kill switch.
- * A missing flag or an evaluation failure reads as off. Off: `items=true` is
- * ignored (the conversation-only list, no `rows`), and read and dismiss
- * answer 404 `INBOX_ITEMS_DISABLED`. The launch time (which events are items,
- * what `preLaunch` counts) is the server's `RAFT_INBOX_ITEMS_LAUNCH_AT`, not
- * the flag's.
- */
-export const AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY = "agent_inbox_items_v0";
-/**
  * The wake-up notice with the Server's unread numbers (#wg-ax:#42): before it
  * prints a notice, the agent's Computer asks the Server for the `inbox check`
  * rows of the conversations it is about to list (`POST /inbox/rows`) and
@@ -606,6 +586,33 @@ export const PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY = "people_activity_rows_v0";
  */
 export const HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY = "held_cut_preview_unseen_v0";
 /**
+ * OAR host task-write unread checks (#proj-raft-computer:#206). On, the Server
+ * sends `AgentConfig.oarTaskWriteFreshness` and the daemon's OAR host attests
+ * task writes (`seenFor` / `seenUpToSeq` / `seenExactSeqs`, plus the 10-minute
+ * compaction-surviving held-write span of #18989) and books visible read/hold
+ * responses into its task-write freshness ledger, matching legacy APM.
+ * Server-scoped, default off, not seeded (code-only), so it is on in staging
+ * under default-on and off in production until a human turns it on (not before
+ * `passive_ax` settles); a missing flag or an evaluation failure reads as off.
+ * Owner: @Otter. Off: OAR host forwards task writes without attestation, as
+ * before.
+ */
+export const OAR_TASK_WRITE_FRESHNESS_FEATURE_FLAG_KEY = "oar_task_write_freshness_v0";
+/**
+ * Antigravity session-list timeout trial (#proj-raft-computer:#151). On, the
+ * Server sends `AgentConfig.oarAntigravityListTimeoutTrial` and the daemon's
+ * OAR host splits Antigravity agents 50/50 by agent id (sha256, first byte
+ * even = treatment): a treatment agent's resume gives each pre-resume
+ * `session/list` page 60 s (OAR `resumeCwdPageTimeoutMs`) instead of OAR's
+ * 30 s; the control passes nothing. Both carry `list_timeout_cohort` on
+ * `daemon.agent.oar.started` / `.fallback`. Read at each open, so a change
+ * never restarts a session. Server-scoped, default off, not seeded
+ * (code-only), so it is on in staging under default-on and off in production
+ * until a human turns it on; a missing flag or an evaluation failure reads as
+ * off. Owner: @Archer. Off: every resume keeps OAR's default page budget.
+ */
+export const OAR_ANTIGRAVITY_LIST_TIMEOUT_TRIAL_FEATURE_FLAG_KEY = "oar_antigravity_list_timeout_trial_v0";
+/**
  * Open tool cap (#proj-raft-computer:#183 step 2). On, the Server sends
  * `AgentConfig.openToolCap` and the Computer stops a turn whose open tool
  * call has been silent for 3 hours while messages wait for the agent (the
@@ -616,16 +623,6 @@ export const HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY = "held_cut_preview_unseen
  * tool call holds the turn however long it is silent, as before.
  */
 export const OPEN_TOOL_CAP_FEATURE_FLAG_KEY = "open_tool_cap_v1";
-/**
- * Channel mute hint (#wg-ax:#51): the delivery of a top-level message in a
- * regular channel tells an agent, at 10, 20, 40, 80, 160 and then every 160
- * top-level messages since its last post there, how many have arrived and the
- * command that mutes the channel (shared channelMuteHint.ts, carried as the
- * existing `attention_hint`). Raft never mutes by itself. Server-scoped,
- * default off, no rules; a missing flag or an evaluation failure reads as
- * off, and off keeps every delivery byte for byte and writes nothing.
- */
-export const CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY = "channel_mute_hint_v0";
 /**
  * Open-card hint: while an agent's question card is open, the delivery to
  * that agent of a message the asked person writes in the card's conversation
@@ -685,13 +682,20 @@ export const AGENT_RUNTIME_OAR_MUSE_FEATURE_FLAG_KEY = "agent_runtime_oar_muse";
  */
 export const AGENT_RUNTIME_OAR_DEVIN_FEATURE_FLAG_KEY = "agent_runtime_oar_devin";
 /**
+ * MiniMax Code on the OAR host (#oar-raft:#116): admits the `minimax-code`
+ * runtime for new agents and switches (server runtimeAdmissionService.ts).
+ * Server-scoped, default off (covered by the `agent_runtime_oar_*` default-on
+ * exception); internal servers first.
+ */
+export const AGENT_RUNTIME_OAR_MINIMAX_CODE_FEATURE_FLAG_KEY = "agent_runtime_oar_minimax_code";
+/**
  * Reaction notices for agents (#wg-ax:#26): an agent is told when someone else
  * reacts to a message it sent, as one inbox item per message
  * (`app:system.reaction-notices/msg/<message id>`, shared
  * reactionAgentNotice.ts). Server-scoped (the author agent's server), default
  * off, no rules; a missing flag or an evaluation failure reads as off. It
- * only does anything where inbox items are on for that server
- * (`agent_inbox_items_v0` and `RAFT_INBOX_ITEMS_LAUNCH_AT`). Off: a reaction
+ * only does anything where inbox items are on (the deployment's
+ * `RAFT_INBOX_ITEMS_LAUNCH_AT` is set). Off: a reaction
  * queues nothing, and notices already queued are no longer handed over or
  * listed (the app's delivery guard). The typed `reactions` of the agent API's
  * message envelope are not gated by it.
@@ -709,22 +713,6 @@ export const AGENT_REACTION_NOTICES_FEATURE_FLAG_KEY = "agent_reaction_notices_v
  * already queued are no longer listed (the app's delivery guard).
  */
 export const APP_ACCESS_NOTICES_FEATURE_FLAG_KEY = "app_access_notices_v0";
-/**
- * Channel announcements (#proj-chat:#29): a channel's announcement is the one
- * Artifact homed in that channel that the channel's owner (its channel admin)
- * or a Server owner or admin set as its announcement (`channels.
- * announcement_artifact_id`; the rule is editChannelMetadata, the one PATCH
- * `/channels/:id` and `raft channel update` use). Its versions are the edit
- * history and its comments the discussion; who sees it follows the channel.
- * Public, private and joint channels only (a joint's every side shows the
- * same one), never a DM, thread or task. Server-scoped, default off, no rules;
- * a missing flag or an evaluation failure reads as off. Off: no channel
- * payload carries `announcement`, `raft channel info` prints no line, setting
- * one is refused (`channel_announcement_disabled`) and no announcement notice
- * goes to the channel's agents. A stored announcement is kept and shows
- * again once it is on. Needs workspace_artifacts_v0 on as well.
- */
-export const CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY = "channel_announcement_v0";
 /**
  * Built pixel avatars for people (docs/contracts/human-pixel-avatar.md): the
  * "Build an avatar" entry in the person avatar edit menu (and so the builder,
@@ -763,20 +751,6 @@ export const HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY = "human_avatar_builder_v0";
  * "on" for it never brings the feature back; nothing reads it any more.
  */
 export const CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY = "claude_limit_reset_v2";
-/**
- * Upgrade a runtime's command-line tool on a Computer from the web
- * (docs/contracts/runtime-auth.md §6d): an Upgrade button on the runtime's
- * card on the Computer page for each runtime the Computer reports it can
- * upgrade, on the agent form's `runtime_outdated` model-source line, and on
- * the runtime picker's too-old notice. Server-scoped, default off, no rules;
- * missing = off, and an evaluation failure reads as off. Off: the
- * runtime-auth read carries no `runtimeUpgrade` (no button) and
- * POST …/runtimes/:runtime/upgrade answers 404 `runtime_upgrade_disabled`.
- * On, it still needs a person who may sign the Computer's runtimes in and a
- * Computer advertising DAEMON_CAPABILITY_RUNTIME_UPGRADE. Raft never upgrades
- * a runtime on its own.
- */
-export const RUNTIME_UPGRADE_FEATURE_FLAG_KEY = "runtime_upgrade_button";
 /**
  * "On this computer" checks (docs/contracts/computer-checks.md): which
  * developer tools a Computer has and who is signed in to them locally, read
@@ -869,6 +843,18 @@ export const TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY = "task_waiting_on_you_v0";
  */
 export const TO_ANSWER_LIST_FEATURE_FLAG_KEY = "to_answer_list";
 /**
+ * Inline generative UI in a message (#proj-chat:#74; shared messageUi.ts,
+ * docs/contracts/message-gen-ui.md): an agent attaches one generated view to
+ * a message (`raft message send --ui <file.tsx>`), which Sprout renders in the
+ * message on the web. Server-scoped (the sending agent's server at send, the
+ * reader's server at render), default off, not seeded, in
+ * FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS; a missing flag or an evaluation failure
+ * reads as off. Off: a send with `ui` is refused (nothing posted), a view
+ * already sent is shown as its text, the agent prompt has no entry for it and
+ * `raft ui guide` is refused. It is the kill switch.
+ */
+export const MESSAGE_GEN_UI_FEATURE_FLAG_KEY = "message_gen_ui_v0";
+/**
  * End-to-end Android FCM reachability probe (#proj-mobile:#379,
  * docs/contracts/notifications.md §3.1, §4.3): `POST /api/push/registrations/:installationId/probe`
  * sends a silent NORMAL-priority, ttl=0s FCM data probe (`{ type: "probe", probeId }`)
@@ -922,3 +908,15 @@ export const FAILED_TURN_NOTICE_FEATURE_FLAG_KEY = "failed_turn_notice";
  * resume copy without locally clearing the notice at `resetsAt`.
  */
 export const QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY = "quota_reset_auto_resume_v0";
+
+/**
+ * Pi Google AI Ultra plan web sign-in (#proj-runtime:#163, Gemini 4 pilot ending
+ * 2027-01-09). Server-scoped, default off (listed in
+ * FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS), fail-closed: gates only Raft's web entry
+ * (hiding `google-ai-ultra` in `GET /runtime-auth/pi/providers` and refusing
+ * `POST /runtime-auth/pi/login` for `providerId: "google-ai-ultra"`). Users who
+ * signed in via external `pi` CLI directly on their Computer are never blocked
+ * and their models remain listed. Enable on internal test servers first; open
+ * wider only after real Ultra subscription verification and @artin's decision.
+ */
+export const PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY = "pi_google_ai_ultra_v0";

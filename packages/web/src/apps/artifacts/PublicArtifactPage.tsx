@@ -31,6 +31,7 @@ import { useArtifactFindBodyShortcut, useArtifactFindKeyDown } from "./artifactF
 import { ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
 import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactLoadHelpers";
 import ArtifactLinkLoading, { ArtifactHostBack } from "./ArtifactLinkLoading";
+import { ArtifactHostRowExpand } from "./ArtifactHostRowExpand";
 import { artifactLinkWaitStarted } from "./artifactLinkWait";
 import { ArtifactLoadingArea, ArtifactSplashScope } from "./ArtifactLoadingSplash";
 import PublicArtifactAiActions from "./PublicArtifactAiActions";
@@ -444,7 +445,15 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
           {/* Copy for AI, Open in ChatGPT, Open in Claude: this page exists only for a public Artifact (#proj-workspace:#101),
               and only a signed-out visitor is offered them (a signed-in reader asks their agents in Raft). Copy link first and
               Report Abuse last, for all. */}
-          <PublicArtifactAiActions id={targetId} title={view.title} link={url} askAi={reader.kind === "visitor"} reportLabel={reportLabel} reportHref={reportHref} />
+          <PublicArtifactAiActions
+            id={targetId}
+            title={view.title}
+            link={url}
+            askAi={reader.kind === "visitor"}
+            reportLabel={reportLabel}
+            reportHref={reportHref}
+            afterMenu={hostShell ? <ArtifactHostRowExpand /> : null}
+          />
         </PanelHeader>
         <ArtifactFindBar />
         {onSignIn && phonePromptOpen ? (
@@ -475,7 +484,6 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
                     version={view.version.number}
                     kind={view.kind}
                     title={view.title}
-                    pageUrl={url}
                     locate={publicFrame}
                     links={publicLinks}
                     // No sign-in, no analytics identity: nothing is reported.

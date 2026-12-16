@@ -131,7 +131,7 @@ test("update channel command rejects empty updates and conflicting visibility", 
   );
 });
 
-// Channel announcements (channel_announcement_v0): --announcement <artifact> and --no-announcement.
+// Channel announcements: --announcement <artifact> and --no-announcement.
 const ID = "pt_0b3b0f4e-2f0c-4a53-9d8e-2a5b7c1d9e01";
 
 function announcementCtx(reply: (body: unknown) => ApiResponse<unknown>) {

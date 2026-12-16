@@ -113,11 +113,33 @@ exports[`each type, prepared and executed > agent:create executed 1`] = `
         },
         "type": "Field",
       },
+      "effort": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.suggestedEffort",
+          },
+          "mono": true,
+          "value": "high",
+        },
+        "type": "Field",
+      },
+      "model": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.suggestedModel",
+          },
+          "mono": true,
+          "value": "gpt-5.6-sol",
+        },
+        "type": "Field",
+      },
       "properties": {
         "children": [
           "description",
           "computer",
           "runtime",
+          "model",
+          "effort",
         ],
         "props": {
           "direction": "column",
@@ -241,11 +263,33 @@ exports[`each type, prepared and executed > agent:create prepared 1`] = `
         },
         "type": "Field",
       },
+      "effort": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.suggestedEffort",
+          },
+          "mono": true,
+          "value": "high",
+        },
+        "type": "Field",
+      },
+      "model": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.suggestedModel",
+          },
+          "mono": true,
+          "value": "gpt-5.6-sol",
+        },
+        "type": "Field",
+      },
       "properties": {
         "children": [
           "description",
           "computer",
           "runtime",
+          "model",
+          "effort",
         ],
         "props": {
           "direction": "column",
@@ -427,6 +471,7 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
       "actions": {
         "children": [
           "createExternalAgent",
+          "editExternalAgent",
         ],
         "props": {
           "direction": "row",
@@ -450,11 +495,21 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
         },
         "type": "Field",
       },
+      "consent": {
+        "children": [
+          "runBy",
+          "loginStoredOn",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
       "createExternalAgent": {
         "props": {
           "action": {
-            "intent": "create_external_agent",
-            "kind": "open",
+            "kind": "execute",
           },
           "emphasis": "primary",
           "label": {
@@ -471,6 +526,19 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
           "value": "Posts each staging deploy.",
         },
         "type": "Field",
+      },
+      "editExternalAgent": {
+        "props": {
+          "action": {
+            "intent": "create_external_agent",
+            "kind": "open",
+          },
+          "emphasis": "secondary",
+          "label": {
+            "$msg": "actionCard.createExternalAgent.editOrSignIn",
+          },
+        },
+        "type": "Button",
       },
       "loginStoredOn": {
         "props": {
@@ -490,7 +558,6 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
       "properties": {
         "children": [
           "description",
-          "runBy",
           "channels",
         ],
         "props": {
@@ -532,9 +599,8 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
       "root": {
         "children": [
           "properties",
-          "loginStoredOn",
-          "seat",
           "reason",
+          "consent",
           "actions",
         ],
         "props": {
@@ -558,16 +624,6 @@ exports[`each type, prepared and executed > agent:create_external executed 1`] =
           },
         },
         "type": "Field",
-      },
-      "seat": {
-        "props": {
-          "mono": false,
-          "text": {
-            "$msg": "actionCard.createExternalAgent.seat",
-          },
-          "tone": "muted",
-        },
-        "type": "Text",
       },
     },
     "root": "root",
@@ -588,6 +644,7 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
       "actions": {
         "children": [
           "createExternalAgent",
+          "editExternalAgent",
         ],
         "props": {
           "direction": "row",
@@ -611,11 +668,21 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
         },
         "type": "Field",
       },
+      "consent": {
+        "children": [
+          "runBy",
+          "loginStoredOn",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
       "createExternalAgent": {
         "props": {
           "action": {
-            "intent": "create_external_agent",
-            "kind": "open",
+            "kind": "execute",
           },
           "emphasis": "primary",
           "label": {
@@ -632,6 +699,19 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
           "value": "Posts each staging deploy.",
         },
         "type": "Field",
+      },
+      "editExternalAgent": {
+        "props": {
+          "action": {
+            "intent": "create_external_agent",
+            "kind": "open",
+          },
+          "emphasis": "secondary",
+          "label": {
+            "$msg": "actionCard.createExternalAgent.editOrSignIn",
+          },
+        },
+        "type": "Button",
       },
       "loginStoredOn": {
         "props": {
@@ -651,7 +731,6 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
       "properties": {
         "children": [
           "description",
-          "runBy",
           "channels",
         ],
         "props": {
@@ -693,9 +772,8 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
       "root": {
         "children": [
           "properties",
-          "loginStoredOn",
-          "seat",
           "reason",
+          "consent",
           "actions",
         ],
         "props": {
@@ -719,16 +797,6 @@ exports[`each type, prepared and executed > agent:create_external prepared 1`] =
           },
         },
         "type": "Field",
-      },
-      "seat": {
-        "props": {
-          "mono": false,
-          "text": {
-            "$msg": "actionCard.createExternalAgent.seat",
-          },
-          "tone": "muted",
-        },
-        "type": "Text",
       },
     },
     "root": "root",
@@ -4238,6 +4306,14 @@ exports[`the legacy presentation fields are what they were: buildActionCardPrese
       "key": "suggestedRuntime",
       "value": "codex",
     },
+    {
+      "key": "suggestedModel",
+      "value": "gpt-5.6-sol",
+    },
+    {
+      "key": "suggestedEffort",
+      "value": "high",
+    },
   ],
   "genericApprovalAllowed": false,
   "riskLevel": "normal",
@@ -4264,6 +4340,14 @@ exports[`the legacy presentation fields are what they were: buildActionCardPrese
     {
       "key": "suggestedRuntime",
       "value": "codex",
+    },
+    {
+      "key": "suggestedModel",
+      "value": "gpt-5.6-sol",
+    },
+    {
+      "key": "suggestedEffort",
+      "value": "high",
     },
   ],
   "genericApprovalAllowed": false,

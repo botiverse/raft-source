@@ -227,6 +227,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "uiGuide",
+    "method": "GET",
+    "path": "/ui/guide",
+    "fullPath": "/internal/agent-api/ui/guide",
+    "client": {
+      "resource": "ui",
+      "method": "guide"
+    },
+    "capability": "knowledge",
+    "description": "Read the guide for views in a message, where the Server offers them.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "contextSearch",
     "method": "POST",
     "path": "/context/search",
@@ -527,6 +552,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "messageUiSource",
+    "method": "GET",
+    "path": "/messages/:messageId/ui-source",
+    "fullPath": "/internal/agent-api/messages/:messageId/ui-source",
+    "client": {
+      "resource": "messages",
+      "method": "uiSource"
+    },
+    "capability": "read",
+    "description": "Read back the source of a view the bound agent sent with a message, where the Server offers views.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "messageEditRead",
     "method": "GET",
     "path": "/messages/:messageId/edit",
@@ -786,7 +836,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "update"
     },
     "capability": "channels",
-    "description": "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it; channel_announcement_v0), when the bound agent's role allows it.",
+    "description": "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it), when the bound agent's role allows it.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": true,
@@ -1293,6 +1343,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     "audience": "both",
     "request": {
       "params": true,
+      "query": true,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "serverCreateChoices",
+    "method": "GET",
+    "path": "/server/create-choices",
+    "fullPath": "/internal/agent-api/server/create-choices",
+    "client": {
+      "resource": "server",
+      "method": "createChoices"
+    },
+    "capability": "read",
+    "description": "What the Create Agent dialog would offer, read-only, by the bound agent's own server role (runtime switches evaluated server-wide). Every role that may see Computers: the runtimes this server offers for new agents, each with the model and effort list compiled into Raft when its catalog is static; no Computer at all. A role with editMachines: also each Computer (name, description, online) with its runtimes and the models and efforts the dialog lists there, read from the Server's last answer only; with `computer` and `runtime` both given, that Computer is asked now (rate-limited per agent and per Computer). With createAgents: the hosted models. Never ids, hostnames, versions, paths, owners, accounts or usage. 404 computer_not_found for a Computer the agent may not see, the same as for one that does not exist; 409 computer_name_ambiguous (editMachines only) when the name matches more than one Computer, with nothing asked or listed; 403 create_choices_forbidden for a role that may not see Computers.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
       "query": true,
       "body": false
     },
@@ -3779,4 +3854,4 @@ export const AGENT_API_ROUTE_MANIFEST = [
 ] as const;
 
 /** Content hash of AGENT_API_ROUTE_MANIFEST; see computeAgentApiManifestVersion. */
-export const AGENT_API_MANIFEST_VERSION = "c75381a0ac063a12";
+export const AGENT_API_MANIFEST_VERSION = "3059651bb47908de";

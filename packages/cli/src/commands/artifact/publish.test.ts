@@ -955,7 +955,7 @@ test("push: an upload over core's rate limit stops it with the Server's sentence
   }
 });
 
-// Channel announcements (channel_announcement_v0): `push --announcement` makes the new artifact the
+// Channel announcements: `push --announcement` makes the new artifact the
 // announcement of its --target channel, checked against the inventory before anything is pushed.
 const pushed = { status: 201, data: { artifact: { ...summary, id: "pt_new", title: "Rules", currentVersion: 1 }, version: { number: 1, filesFromYou: ["index.html"], deleted: [], base: null, previous: null, merged: [] }, unseen: { otherComments: 0 }, notified: [], replayed: false, unchanged: false } };
 const opsEntry = (extra: Record<string, unknown>) => ({ data: { runtimeContext: { agentId: "agent-1", serverId: "server-1" }, channels: [{ id: "c-ops", name: "ops", joined: true, type: "channel", ...extra }], agents: [], humans: [] } });

@@ -194,7 +194,7 @@ function tsProjection(existing: Message, incoming: IncomingMessage, merged: Mess
   };
 }
 
-function ktProjection(result: MessageLatticeMergeResult, ts: Projection): Projection {
+function ktProjection(result: MessageLatticeMergeResult, ts: Projection, existing: Message, incoming: IncomingMessage): Projection {
   // A preservation fact is compared only where the TS side says it applies.
   const preserved = (key: ShadowField, value: boolean): boolean | undefined => (ts[key] === undefined ? undefined : value);
   return {
@@ -216,7 +216,11 @@ function ktProjection(result: MessageLatticeMergeResult, ts: Projection): Projec
     attachments_preserved: preserved("attachments_preserved", result.preserveStoredAttachments),
     comment_ref_preserved: preserved("comment_ref_preserved", result.preserveStoredCommentRef),
     resolved_quotes_preserved: preserved("resolved_quotes_preserved", result.preserveStoredResolvedQuotes),
-    action_card_preserved: preserved("action_card_preserved", result.preserveStoredActionCard),
+    // The lattice's flag means "kept the stored card over the incoming one": taking an incoming card of the same value keeps it too.
+    action_card_preserved: preserved(
+      "action_card_preserved",
+      result.preserveStoredActionCard || cardValueOf(incoming.actionMetadata) === cardValueOf(existing.actionMetadata),
+    ),
   };
 }
 
@@ -236,7 +240,7 @@ export function compareMessageMerge(existing: Message, incoming: IncomingMessage
       toLatticeSnapshot(incoming, incomingShape === "full" ? "canonical_full" : "partial_realtime"),
     );
     const ts = tsProjection(existing, incoming, merged);
-    const kt = ktProjection(result, ts);
+    const kt = ktProjection(result, ts, existing, incoming);
     const diffFields = SHADOW_FIELDS.filter((key) => ts[key] !== kt[key]);
     const ktDecision = ERROR_NAME.test(result.decision.kind) ? result.decision.kind : "other";
     return diffFields.length === 0

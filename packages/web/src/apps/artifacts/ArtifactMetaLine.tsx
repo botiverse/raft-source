@@ -6,6 +6,7 @@ import { messageCard } from "@botiverse/raft-ui";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { artifactAuthorText, useArtifactReaderId } from "./artifactAuthorText";
+import { ArtifactActorInlineLink } from "./ArtifactActorLink";
 import { ArtifactHomeInline } from "./ArtifactHomeInline";
 import { formatArtifactVersionBehind } from "./artifactFacts";
 import { ArtifactCombinedCommentBadge, ArtifactNewsPills } from "./ArtifactCardBadges";
@@ -37,7 +38,7 @@ function MetaDot() {
  * `time`: when, if not the last change (the home page's list sorted by when the reader opened it); `false`: no time
  * (a home tile, whose date group says it).
  */
-export function ArtifactMetaLine({ card, readerId, location = false, time, comments = true, version = true, news, onOpenComments, className, testId = "artifact-card-meta" }: {
+export function ArtifactMetaLine({ card, readerId, location = false, time, comments = true, version = true, news, onOpenComments, interactive = true, className, testId = "artifact-card-meta" }: {
   card: ArtifactCard;
   /** What is new to the reader (the message card's unseenMarks); nothing when absent. */
   news?: { newerVersion: boolean; newComments: number };
@@ -48,6 +49,8 @@ export function ArtifactMetaLine({ card, readerId, location = false, time, comme
   comments?: boolean;
   version?: boolean;
   onOpenComments?: (event: MouseEvent<HTMLButtonElement>) => void;
+  /** False on non-interactive previews (Forward dialog) or inside an outer link/button row. */
+  interactive?: boolean;
   className?: string;
   testId?: string;
 }) {
@@ -63,7 +66,19 @@ export function ArtifactMetaLine({ card, readerId, location = false, time, comme
   const newComments = news?.newComments ?? 0;
   // One run of text, so a cut name ends at the ellipsis: a separate inline box for "for you" left the ellipsis after
   // "Ottie" and the rest of the room empty before the dot.
-  const authorText = author.behalf ? `${author.name} ${author.behalf}` : author.name;
+  const authorNode = (
+    <>
+      <ArtifactActorInlineLink
+        actor={card.author}
+        disabled={!interactive}
+        className="relative z-raised"
+        testId="artifact-meta-author-link"
+      >
+        {author.name}
+      </ArtifactActorInlineLink>
+      {author.behalf ? ` ${author.behalf}` : null}
+    </>
+  );
   return (
     <div className={messageCard().metaLine({ className })} data-testid={testId}>
       {place ? (
@@ -72,12 +87,12 @@ export function ArtifactMetaLine({ card, readerId, location = false, time, comme
         // leaves the place that room beside it with the dot: this pair's width less 3rem. The pair alone gives way
         // on the line: the time and the counts keep their words.
         <span className="flex min-w-0 items-center gap-1.5" data-testid="artifact-meta-author-place">
-          <span className="max-w-[calc(100%-3rem)] shrink-0 truncate" data-testid="artifact-meta-author">{authorText}</span>
+          <span className="max-w-[calc(100%-3rem)] shrink-0 truncate" data-testid="artifact-meta-author">{authorNode}</span>
           <MetaDot />
           <ArtifactHomeInline card={card} className="min-w-8" testId="artifact-meta-location" />
         </span>
       ) : (
-        <span className="min-w-0 truncate" data-testid="artifact-meta-author">{authorText}</span>
+        <span className="min-w-0 truncate" data-testid="artifact-meta-author">{authorNode}</span>
       )}
       {when ? <><MetaDot /><span className="shrink-0" data-testid="artifact-meta-time">{when}</span></> : null}
       {newerVersion ? (

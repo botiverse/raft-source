@@ -137,7 +137,16 @@ export async function forwardManagedTransportIfNeeded(
     const cleanup = () => {
       signals.forEach((signal, i) => process.removeListener(signal, handlers[i]!));
     };
-    child.once("error", () => {
+    // The wrapper shares this process's stdout and stderr, and it may be running a program whose output is its own
+    // (`raft integration exec`: childOutputPassthrough.ts). So, as in commands/integration/exec.ts,
+    // only a failure to start is an error of this CLI's. After the start an `error` (a signal that could not be sent)
+    // says nothing here: the wrapper is still running, and its exit status follows. The listener stays for the
+    // child's whole life (`on`, not `once`): a second signal that could not be sent emits `error` again, and an
+    // `error` nobody listens for is thrown, which would print a stack on stderr and end this process.
+    let started = false;
+    child.once("spawn", () => { started = true; });
+    child.on("error", () => {
+      if (started) return;
       cleanup();
       reject(new ManagedTransportError(
         "MANAGED_WRAPPER_FORWARD_FAILED",

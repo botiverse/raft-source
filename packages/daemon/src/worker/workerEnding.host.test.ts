@@ -505,7 +505,7 @@ test("raft worker end --done with commits not pushed: refused once, before anyth
     const note = { how: "done", text: "Fixed; the rest remains.\nWorth remembering: nothing" };
     const refused = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", note);
     assert.equal(refused.status, 409);
-    assert.equal(refused.json.error, "Not ended: main (workers/w1/scratch) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    assert.equal(refused.json.error, "Not ended: main (workers/w1/scratch) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.");
     assert.equal(f.workers.listWorkers("agent-1")[0]?.state, "running");
     assert.equal(f.ended.length, 0);
     // Once only: the same command again ends, with no line about it.

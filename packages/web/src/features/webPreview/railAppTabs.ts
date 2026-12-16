@@ -30,25 +30,29 @@ export function setRailAppPageOpener(open: ((url: string) => boolean) | null): (
   };
 }
 
-/** Per rail-owned browser with no page yet: the address its App's page opens on next (a deep link), not its homepage. */
-const startAt = new Map<string, string>();
+/**
+ * Per rail-owned browser with no page yet: the address its App's page opens on next (a deep link), not its homepage,
+ * and whether a page asked for it (`byPage`: openRailAppAt).
+ */
+const startAt = new Map<string, { url: string; byPage: boolean }>();
 
 /**
  * Sends the App's page (the rail-owned browser `owner`) to `url`, one of the App's own pages (a link to it): where it
  * has a page, its tab goes there (a navigation within the App's origin, which keeps the tab the App's); where this
  * page knows of none yet, its page opens there, when it next shows (railAppStart), as a link's open (`explicit`): the
- * shell may keep its browser still (a list not mirrored here yet), and it goes there too.
+ * shell may keep its browser still (a list not mirrored here yet), and it goes there too. Already on that address,
+ * it loads nothing from Raft's own UI (#proj-workspace:#513); `byPage` (another App's page asked for it: a link or
+ * window out of it) loads it again, as a browser's new tab would (#proj-workspace:#518).
  */
-export function openRailAppAt(owner: string, url: string): void {
+export function openRailAppAt(owner: string, url: string, { byPage = false }: { byPage?: boolean } = {}): void {
   const tab = railAppFrontTab(owner);
   if (tab) {
     startAt.delete(owner);
-    // Already on that address (or still on the load that asked for it): nothing, no reload (#proj-workspace:#513).
     const asked = webPreviewUrl(url)?.href ?? url;
-    if (tab.url === asked || tab.askedUrl === asked) return;
+    if (!byPage && (tab.url === asked || tab.askedUrl === asked)) return;
     useBrowserTabsStore.getState().navigate(owner, tab.id, url);
   } else {
-    startAt.set(owner, url);
+    startAt.set(owner, { url, byPage });
   }
 }
 
@@ -60,16 +64,16 @@ export function forgetRailAppStart(owner: string): void {
 /**
  * Where the App's page opens as it comes to the main area: the deep link it was sent to (openRailAppAt), once, where
  * that is on the App's own origin (`appOrigin`), an `explicit` open (the link's address, even where its browser is
- * still on another page); else its homepage, which an App's browser already there doesn't load (its rail icon: where
- * the person left it).
+ * still on another page), `byPage` where another App's page asked for it (loaded again where it is on it already);
+ * else its homepage, which an App's browser already there doesn't load (its rail icon: where the person left it).
  */
-export function railAppStart(owner: string, homepageUrl: string, appOrigin: string): { url: string; explicit: boolean } {
-  const url = startAt.get(owner);
+export function railAppStart(owner: string, homepageUrl: string, appOrigin: string): { url: string; explicit: boolean; byPage?: true } {
+  const start = startAt.get(owner);
   startAt.delete(owner);
   const home = { url: homepageUrl, explicit: false };
-  if (!url) return home;
+  if (!start) return home;
   try {
-    return new URL(url).origin === appOrigin ? { url, explicit: true } : home;
+    return new URL(start.url).origin === appOrigin ? { url: start.url, explicit: true, ...(start.byPage ? { byPage: true as const } : null) } : home;
   } catch {
     return home;
   }

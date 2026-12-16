@@ -98,10 +98,12 @@ test("every route the CLI can reach through the proxy is classified, and each ro
     "events", "historyRead", "knowledgeGet", "knowledgeSearch", "messageReactionAdd", "messageReactionRemove",
     "messageResolve", "messageSend", "messageSendV2", "resolveChannel", "runtimeVersion", "taskHistory", "taskRead", "taskReply", "taskUpdateStatus", "taskView",
     "workerEnd", "workerFollow", "workerReport",
+    // #proj-chat:#74: the guide for views is the Server's text and carries no conversation; a Worker's prompt names it where its parent's does.
+    "uiGuide",
   ].concat(["inboxDismiss", "inboxRead"]).sort());
   // Still denied in v1 (Part B grants or never): settle, follow, move, delete, import, save, list, operations, channel create, integrations.
   for (const key of ["artifactSettle", "artifactUnsettle", "artifactSubscribe", "artifactUnsubscribe", "artifactMove", "artifactDelete", "artifactImport",
-    "artifactSaveAttachment", "artifactList", "actionOperations", "channelCreate", "integrationList", "integrationToken", "integrationLogin"] as const) {
+    "artifactSaveAttachment", "artifactList", "actionOperations", "channelCreate", "integrationList", "integrationToken", "integrationLogin", "messageUiSource"] as const) {
     assert.ok("deny" in WORKER_ROUTE_SCOPE[key], key);
   }
 });

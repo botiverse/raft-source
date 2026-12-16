@@ -20,6 +20,7 @@
 // had when it built the card, else the id's first 8 characters (as the web's
 // own card showed an id it could not resolve).
 
+import { replaceLoneSurrogates } from "./loneSurrogates";
 import type { ExternalAgentLoginCardRefusal } from "./externalAgentLoginHandoff";
 import { isPlainEndableCardType, isQuestionAskConfirm, PLAIN_CARD_CLOSE_BUTTON_ENABLED, plainActionCardText, QUESTION_ASK_LIMITS, QUESTION_CARD_SIZE_THRESHOLD, type QuestionCardQuestionBytes } from "./actionCards";
 import type {
@@ -27,7 +28,7 @@ import type {
   SeatsAddAction, SeatsAddPurpose, StoredActionCardAction, StoredChannelInviteExternalAction,
 } from "./actionCards";
 import {
-  ACTION_CARD_RAW_TEXT_MAX_LENGTH, actionCardRawText, actionCardSpecIssues, parseActionCardSpec,
+  ACTION_CARD_RAW_TEXT_MAX_LENGTH, ACTION_CARD_SPEC_LIMITS, actionCardRawText, actionCardSpecIssues, parseActionCardSpec,
   type ActionCardSpecAction, type ActionCardSpecCard, type ActionCardSpecElement,
   type ActionCardFormPlacement, type ActionCardSpecEntityRef, type ActionCardSpecField, type ActionCardSpecForm, type ActionCardSpecFormStep, type ActionCardSpecIcon, type ActionCardSpecIssue,
   type ActionCardSpecMsg, type ActionCardSpecMsgParam, type ActionCardSpecTree,
@@ -233,11 +234,21 @@ export const ACTION_CARD_SPEC_CLOSE_ID = "closeCard";
  * actions row at the end when it has none: a person who may press the card
  * ends it instead, which is a no for that request (POST /actions/:id/close).
  * For a plain card (PLAIN_ENDABLE_CARD_TYPES). A reader without close.v1
- * draws it as Open in web. Clients draw no button on an ended card.
+ * draws it as Open in web. Clients draw no button on an ended card. A card
+ * whose spec already has the most buttons a spec may hold is returned as it is.
+ *
+ * The web and App clients rely on the pair `action.kind: "close"` and label key
+ * `actionCard.verb.closeCard` to draw this button as the card header's × (web:
+ * actionCardHeaderClose.ts; App: botiverse/mobile#6810; #triage:#838). Renaming
+ * the key moves it back to
+ * the actions row.
  */
 export function withPlainCardClose(card: ActionCardSpecCard): ActionCardSpecCard {
   const { root, elements } = card.spec;
   if (Object.hasOwn(elements, ACTION_CARD_SPEC_CLOSE_ID)) return card;
+  // A spec holds at most ACTION_CARD_SPEC_LIMITS.maxButtons, for every reader: a card that already has them
+  // (agent:create_external's Create agent and Edit, schemaVersion 15) keeps them and gets no Close.
+  if (Object.values(elements).filter((node) => node.type === "Button").length >= ACTION_CARD_SPEC_LIMITS.maxButtons) return card;
   const close: ActionCardSpecElement = { type: "Button", props: { label: actionCardMsg("actionCard.verb.closeCard"), emphasis: "secondary", action: { kind: "close" } } } as ActionCardSpecElement;
   const next: Record<string, ActionCardSpecElement> = { ...elements };
   const row = elements[ACTION_CARD_SPEC_ACTIONS_ID];
@@ -312,6 +323,13 @@ function agentCreate(action: Of<"agent:create">, names?: ActionCardSpecNames): B
         action.suggestedRuntime
           ? field("runtime", "actionCard.field.suggestedRuntime", getRuntimeDisplayName(action.suggestedRuntime))
           : null,
+        // Ids as written: the dialog applies them only where the chosen Computer and runtime offer them.
+        action.suggestedModel
+          ? field("model", "actionCard.field.suggestedModel", action.suggestedModel, { mono: true })
+          : null,
+        action.suggestedEffort
+          ? field("effort", "actionCard.field.suggestedEffort", action.suggestedEffort, { mono: true })
+          : null,
         action.hosting === "antiproton"
           ? field("hosting", "actionCard.field.hosting", action.model
             ? actionCardMsg("actionCard.hostedOnModel", { model: param(action.model) })
@@ -326,11 +344,16 @@ function agentCreate(action: Of<"agent:create">, names?: ActionCardSpecNames): B
 
 /**
  * An agent proposes a new external agent (#raft-architecture:#64): its name
- * and description, who will run it, the channels it joins and the seat it
- * takes. With `runBy: "proposer"` the card says, in so many words, that the
- * proposing agent (`requesterAgentId`, a reference) will run and control it
- * and get its login: that is what the person confirms (Tenny 228139be,
- * ruling 1). Its button opens the external agent dialog.
+ * and description, who will run it and the channels it joins. With `runBy:
+ * "proposer"` the card says, in so many words, that the proposing agent
+ * (`requesterAgentId`, a reference) will run and control it and get its
+ * login, and where that login is stored: that is what the person confirms
+ * (Tenny 228139be, ruling 1), so those lines sit right above the button.
+ * Create agent (`execute`, schemaVersion 15; Tenny #raft-architecture 50792a74)
+ * creates it exactly as the card proposes, through the dialog's own confirm
+ * (routes/actions.ts confirmExternalAgentCardRoute); the secondary button
+ * opens the external agent dialog to rename it, drop channels or sign it in
+ * yourself.
  */
 function agentCreateExternal(action: Of<"agent:create_external">, ctx: ActionCardSpecBuildContext): Built {
   const { names, requesterAgentId } = ctx;
@@ -344,18 +367,27 @@ function agentCreateExternal(action: Of<"agent:create_external">, ctx: ActionCar
         action.description
           ? field("description", "actionCard.field.description", action.description)
           : field("description", "actionCard.field.description", actionCardMsg("actionCard.noDescription"), { muted: true }),
+        ...entityFields("channels", "actionCard.field.joinsChannels", "channel", action.channels, names),
+      ]),
+      ...reasonParts(action.draftHint),
+      // What the press hands over, directly above it: who runs it and gets its login, and (proposer) where the login
+      // is kept (Warden, #64 ebd9838e item 1).
+      group("consent", [
         field("runBy", "actionCard.field.runBy", byProposer
           ? actionCardMsg("actionCard.createExternalAgent.runByProposer", { agent: proposer })
           : actionCardMsg("actionCard.createExternalAgent.runByHuman")),
-        ...entityFields("channels", "actionCard.field.joinsChannels", "channel", action.channels, names),
+        byProposer
+          ? text("loginStoredOn", actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: proposer }), "muted")
+          : null,
       ]),
-      // Where the handed-over login is kept (Warden, #64 ebd9838e item 1): only when the proposer runs it.
-      byProposer
-        ? text("loginStoredOn", actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: proposer }), "muted")
-        : null,
-      text("seat", actionCardMsg("actionCard.createExternalAgent.seat"), "muted"),
-      ...reasonParts(action.draftHint),
-      button("createExternalAgent", "actionCard.verb.createAgent", { kind: "open", intent: "create_external_agent" }),
+      actions([
+        { id: "createExternalAgent", node: { type: "Button", props: { label: actionCardMsg("actionCard.verb.createAgent"), emphasis: "primary", action: { kind: "execute" } } } },
+        { id: "editExternalAgent", node: { type: "Button", props: {
+          label: actionCardMsg(byProposer ? "actionCard.createExternalAgent.editOrSignIn" : "actionCard.createExternalAgent.edit"),
+          emphasis: "secondary",
+          action: { kind: "open", intent: "create_external_agent" },
+        } } },
+      ]),
     ],
   };
 }
@@ -949,7 +981,6 @@ function agentCallApprovalResult(result: Extract<ActionCardResult, { kind: "agen
 // answered). The size bounds are QUESTION_ASK_LIMITS'.
 
 /** Unpaired surrogates, which JSON writes as 6-byte escapes: dropped from the answers a card shows. */
-const LONE_SURROGATES = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 
 /** The question card's one form, `answers`. */
 export const QUESTION_ASK_FORM_ID = "answers";
@@ -1120,7 +1151,7 @@ export const QUESTION_ANSWER_SUMMARY_ID = "summary";
  * whole answer is in metadata.result and the reply to the agent.
  */
 function questionAnswerLines(question: QuestionAskQuestion | undefined, answer: ActionCardQuestionAnswer | undefined, user: ActionCardSpecMsgParam): { choices?: string; lines: ActionCardSpecMsg[] } {
-  const shown = (text: string) => plainActionCardText(text.replace(LONE_SURROGATES, ""), QUESTION_ASK_LIMITS.shownAnswer) || "…";
+  const shown = (text: string) => plainActionCardText(replaceLoneSurrogates(text, ""), QUESTION_ASK_LIMITS.shownAnswer) || "…";
   const skipped = { lines: [actionCardMsg("actionCard.question.skippedLine", { user })] };
   if (!answer || answer.kind === "skipped") return skipped;
   const wrote = (text: string) => actionCardMsg("actionCard.question.wroteLine", { user, text: shown(text) });

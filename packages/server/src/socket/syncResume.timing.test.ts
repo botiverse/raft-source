@@ -17,6 +17,8 @@ vi.mock("../services/messageService", () => ({
   syncMessagesWithHorizon: (...args: unknown[]) => sync(...args),
   withStorageConversationContexts: async (messages: unknown[]) => messages,
 }));
+// This file sends no refreshIds; the real module imports routes/messages, which needs the full messageService.
+vi.mock("../services/syncResumeRefresh", () => ({ readSyncResumeRefresh: async () => null }));
 vi.mock("../services/personalMessageVisibility", () => ({ personalTimelineWireRows: async (rows: unknown[]) => rows }));
 vi.mock("../services/quoteReplyService", () => ({ attachResolvedInlineQuotesForViewer: async (messages: unknown[]) => messages }));
 vi.mock("../services/planService", () => ({ getServerPlan: async () => "free", getHistoryCutoff: () => null }));
@@ -115,6 +117,25 @@ test("an answered resume carries who resumed, the joint-id count, the statement 
   assert.equal(attrs.seq_gap, 34_500);
 });
 
+// #proj-o11y:#73: where the time went, and what the late arm's cost follows.
+test("an answered resume carries its phase times, late candidates, horizon age and cursor age", async () => {
+  sync.mockImplementationOnce(async (...args: unknown[]) => {
+    const options = args[7] as { trace?: Record<string, number> };
+    Object.assign(options.trace!, { preStatementMs: 4, statementMs: 9, lateCandidates: 190_000, horizonAgeXids: 14_000_000, cursorAgeS: 3_600 });
+    return { messages: [], lateCount: 0, horizonReset: false, snapshotXidSpan: null, horizon: null };
+  });
+  await resumeOnce();
+  const attrs = lastEvent();
+  assert.equal(attrs.outcome, "ok");
+  assert.equal(attrs.pre_statement_ms, 4);
+  assert.equal(attrs.late_candidates, 190_000);
+  assert.equal(attrs.horizon_age_xids, 14_000_000);
+  assert.equal(attrs.cursor_age_s, 3_600);
+  for (const phase of ["plan_ms", "gate_ms", "context_ms"]) assert.equal(typeof attrs[phase], "number", phase);
+  // The mocked plan has no history window.
+  assert.equal("history_cutoff_days" in attrs, false);
+});
+
 test("a statement timeout still carries what the read measured before it failed", async () => {
   sync.mockImplementationOnce(async (...args: unknown[]) => {
     const options = args[7] as { trace?: { jointIdsCount?: number; statementMs?: number; maxSeqAtStart?: number } };
@@ -143,6 +164,9 @@ test("a read that failed before its statement leaves the counts out", async () =
   assert.equal("statement_ms" in attrs, false);
   assert.equal("max_seq_at_start" in attrs, false);
   assert.equal("seq_gap" in attrs, false);
+  assert.equal("late_candidates" in attrs, false);
+  assert.equal("cursor_age_s" in attrs, false);
+  assert.equal("context_ms" in attrs, false);
   assert.equal(attrs.user_id, "u1");
 });
 

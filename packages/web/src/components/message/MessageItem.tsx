@@ -2,7 +2,12 @@ import { ArtifactMessageRefs, ArtifactSavedAttachments, useArtifactAttachmentMen
 import { ProfileDescription } from "./ProfileDescription";
 import { channelAnnouncementNoticeLine } from "../channel/channelAnnouncementNotice";
 import { taskAmendNoticeLine } from "../task/taskAmendNotice";
+import { taskStatusNoticeLine } from "../task/taskStatusNotice";
+import { taskAssignmentNoticeLine } from "../task/taskAssignmentNotice";
 import { deliveryHoldNoticeLine } from "../channel/deliveryHoldNotice";
+import { SystemNoticeText } from "./SystemNoticeText";
+import { systemNoticeText } from "./systemNoticeCopy";
+import { legacyMigrationNoticeText, readLegacyMigrationNotice } from "./legacyMigrationNotice";
 import { trackMessageAction, messageMenuSurface } from "../../analytics/entries";
 import { MessageLinkCardsProvider, useMessageLinkCards } from "./useMessageLinkCards";
 import { serverReadsMessageLinks } from "./linkCardRead";
@@ -87,6 +92,7 @@ import {
   ContextMenuItem,
   ContextMenuItemLabel,
 } from "@botiverse/raft-ui";
+import { FailedSendStatus } from "./FailedSendStatus";
 import {
   ThreadIcon,
   FollowThreadIcon,
@@ -128,12 +134,14 @@ import {
   buildWholeMessageQuoteExcerpt,
   extractQuoteReplyPreviewText,
   isAttachmentsOnlyPlaceholder,
+  isMessageUiKind,
   isSubConversationType,
   messageReactionActorsDiscussion,
   messageRef as canonicalMessageRef,
   MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY,
   WORKER_V1_FEATURE_FLAG_KEY,
   currentTimeMs,
+  readSystemNotice,
 } from "@botiverse/raft-shared";
 import type {
   ActionCardMetadata,
@@ -301,6 +309,7 @@ import {
   retainImageInlineFallbackUrls,
   setImageInlineFallbackUrl,
   shouldRenderImageAsAttachmentChip,
+  splitImageInlineFallbackKey,
 } from "./urlImageFallback";
 import { ThreadRepliesBadge } from "./ThreadRepliesBadge";
 import { WaitingOnYouTag } from "../thread/WaitingOnYouTag";
@@ -308,6 +317,7 @@ import { useToAnswerWaitingInThreadOf } from "../../store/toAnswerWaiting";
 import CollapsibleMessageContent from "./CollapsibleMessageContent";
 import { MessageContentClampLinesContext } from "./messageContentClamp";
 import { readMessageCard } from "./messageCardRead";
+import { MessageUiSlot } from "./messageUi/MessageUiSlot";
 import { formatReminderReceiptContentTitle, formatReminderReceiptTooltip, splitReminderReceiptFireAtTokens } from "../../utils/reminderReceiptTime";
 import { ReminderReceiptFireAtTime } from "./ReminderReceiptFireAtTime";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
@@ -365,7 +375,7 @@ import type { MentionEntry } from "./messageMarkdownRefs";
 import { externalMentionSpansOf } from "./externalMentionSpans";
 import { LinkCardBoundary } from "./LinkCardBoundary";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
-import { InlineVideoAttachmentCard } from "./video/InlineVideoAttachmentCard";
+import { InlineVideoAttachmentCard } from "./video/DeferredInlineVideoAttachmentCard";
 
 export type { MentionEntry };
 
@@ -596,9 +606,13 @@ interface DocumentAttachmentPreviewState {
 
 const EMPTY_IMAGE_INLINE_FALLBACK_URLS: Record<string, string> = {};
 
+const EMPTY_IMAGE_INLINE_FALLBACK_PENDING: ReadonlySet<string> = new Set();
+
 type ImageInlineFallbackChildren = (
   fallbackUrls: Record<string, string>,
   refetchFallbackUrl?: RefetchAttachmentImageSrc,
+  /** Images whose attachment URL is still being fetched: a blank tile, not a file card (#triage:#855). */
+  pendingIds?: ReadonlySet<string>,
 ) => ReactNode;
 
 function ImageInlineFallbackLoader({
@@ -612,6 +626,8 @@ function ImageInlineFallbackLoader({
   // Stryker disable next-line all: this invariant is the oracle for mutations of that parent seam.
   if (!fallbackKey) throw new Error("ImageInlineFallbackLoader requires a non-empty fallback key");
   const [fallbackUrls, setFallbackUrls] = useState<Record<string, string>>({});
+  // The key whose batch fetch has answered; until then its images are pending.
+  const [settledKey, setSettledKey] = useState<string | null>(null);
 
   // Stryker disable all: this fetch lifecycle moved unchanged from MessageItem;
   // its URL/error semantics remain covered by the existing fallback contracts.
@@ -651,6 +667,10 @@ function ImageInlineFallbackLoader({
             ? setImageInlineFallbackUrl(current, spec.id, url)
             : removeImageInlineFallbackUrl(current, spec.id));
         }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setSettledKey(fallbackKey);
       });
 
     return () => {
@@ -672,7 +692,12 @@ function ImageInlineFallbackLoader({
     return true;
   }, [fallbackKey]);
 
-  return children(fallbackUrls, refetchFallbackUrl);
+  const pendingIds = useMemo<ReadonlySet<string>>(
+    () => settledKey === fallbackKey ? EMPTY_IMAGE_INLINE_FALLBACK_PENDING : new Set(splitImageInlineFallbackKey(fallbackKey)),
+    [settledKey, fallbackKey],
+  );
+
+  return children(fallbackUrls, refetchFallbackUrl, pendingIds);
 }
 
 function renderWithImageInlineFallback(
@@ -1982,7 +2007,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
     [rawMessage, retracted],
   );
   const canReact = canReactProp && !retracted;
-  const actionable = !readOnlyProjection && !retracted;
+  // A failed send is not on the server: no reply, reaction or menu on it, only its own Retry / Delete.
+  const actionable = !readOnlyProjection && !retracted && !storedMessage.sendFailure;
   // What became of the messages it quotes (slock#18101): quoteBlockStatus.ts.
   const quoteStatuses = useMemo(() => quoteStatusesOf(storedMessage), [storedMessage]);
   // Task v2: every task linked to the message (linkedTasks) renders as the
@@ -4439,9 +4465,12 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
     }
     // A Worker's ended record: one event line that opens to its whole text.
     if (workerV1 && (message as { systemSubtype?: unknown }).systemSubtype === WORKER_ENDED_RECORD_SUBTYPE) return <WorkerEndedRecordRow id={`message-${message.id}`} time={time} content={message.content} />;
-    // A channel or DM announcement's set, replace or remove line, a task's rename, or a delivery hold's owner notice, in the reader's language (its text is the English record).
-    const systemText = channelAnnouncementNoticeLine(message.actionMetadata, formatMessage, { isDm: isDmSurface }) ?? taskAmendNoticeLine(message.actionMetadata, formatMessage) ?? deliveryHoldNoticeLine(message.actionMetadata, intl, timeFormatOptions) ?? message.content;
-    const systemContentParts = splitReminderReceiptFireAtTokens(systemText);
+    // A channel or DM announcement's set, replace or remove line, a task's rename, status, claim or unassign line, or a delivery hold's owner notice, in the reader's language (its text is the English record).
+    // A generic system notice (shared systemNotice.ts) carries its lines in every language; unreadable metadata shows the content. An older bilingual migration notice shows the reader's line.
+    const systemNotice = readSystemNotice(message.actionMetadata);
+    const legacyMigrationNotice = systemNotice ? null : readLegacyMigrationNotice(message as { content: unknown; actionMetadata?: unknown; systemSubtype?: unknown });
+    const systemText = channelAnnouncementNoticeLine(message.actionMetadata, formatMessage, { isDm: isDmSurface }) ?? taskAmendNoticeLine(message.actionMetadata, formatMessage) ?? taskStatusNoticeLine(message.actionMetadata, formatMessage) ?? taskAssignmentNoticeLine(message.actionMetadata, formatMessage, (number) => taskByChannelNumber.get(taskRefKey(taskContextChannelId, number))?.title) ?? deliveryHoldNoticeLine(message.actionMetadata, intl, timeFormatOptions) ?? (systemNotice ? systemNoticeText(systemNotice, intl.locale, timeFormatOptions) : null) ?? (legacyMigrationNotice ? legacyMigrationNoticeText(legacyMigrationNotice, intl.locale) : null) ?? message.content;
+    const systemContentParts = systemNotice ? [] : splitReminderReceiptFireAtTokens(systemText);
     const systemContentTitle = formatReminderReceiptContentTitle(systemText, timeFormatOptions);
     return (
       <SystemMessage
@@ -4457,6 +4486,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
         <SystemMessageContent title={systemContentTitle}>
           <RowTooltip active={hoverPortalsMounted} content={systemContentTitle}>
           <span className="block truncate">
+          {systemNotice ? <SystemNoticeText notice={systemNotice} timeOptions={timeFormatOptions} /> : null}
           {systemContentParts.map((part, index) => (
             part.type === "reminderFireAt" ? (
               <RowTooltip active={hoverPortalsMounted} key={`${part.value}-${index}`} content={formatReminderReceiptTooltip(part.value, timeFormatOptions)}>
@@ -4891,6 +4921,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
         ) : null}
         </CollapsibleMessageContent>
         </MessageLinkCardsProvider>
+        {/* A generated view (message_gen_ui_v0), under the text, which is drawn as any message's. */}
+        {!retracted && !readOnlyProjection && isMessageUiKind(message.actionMetadata) ? (
+          <MessageUiSlot messageId={message.id} actionMetadata={message.actionMetadata} agentName={senderDisplayName} />
+        ) : null}
         {/* Attached files */}
         {message.attachments && message.attachments.length > 0 ? (
           <ScreenshotAttachmentSummary attachments={message.attachments} />
@@ -4903,18 +4937,18 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
           </div>
         ) : null}
         {!readOnlyProjection && !forwardedBundleMetadata && message.attachments && message.attachments.length > 0 && (() => {
-          return renderWithImageInlineFallback(imageFallbackKey, (imageFallbackUrls, refetchFallbackUrl) => {
+          return renderWithImageInlineFallback(imageFallbackKey, (imageFallbackUrls, refetchFallbackUrl, imageFallbackPendingIds = EMPTY_IMAGE_INLINE_FALLBACK_PENDING) => {
             // Stryker disable all: pre-existing attachment classification moved under the fallback seam.
             if (!message.attachments) return null;
             const renderedImages = imagePreviewAttachments.filter((att) => (
-              !!getImageGalleryPreviewSrc(att, imageFallbackUrls)
+              !shouldRenderImageAsAttachmentChip(att, imageFallbackUrls, imageFallbackPendingIds)
             ));
             const imageRows = buildMessageImageGalleryRows(renderedImages);
             const videoAttachments = message.attachments.filter((att) => isPreviewableVideoAttachment(att));
             const audioAttachments = message.attachments.filter((att) => isPreviewableAudioAttachment(att));
             const otherAttachments = message.attachments.filter((att) => {
               if (!isPreviewableImageAttachment(att)) return true;
-              return shouldRenderImageAsAttachmentChip(att, imageFallbackUrls);
+              return shouldRenderImageAsAttachmentChip(att, imageFallbackUrls, imageFallbackPendingIds);
             }).filter((att) => !isPreviewableVideoAttachment(att) && !isPreviewableAudioAttachment(att));
             // Stryker restore all
 
@@ -4932,7 +4966,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
                       {row.items.map((item) => {
                         const att = renderedImages[item.index];
                         const previewSrc = getImageGalleryPreviewSrc(att, imageFallbackUrls);
-                        if (!previewSrc) return null;
                         return (
                           <GalleryImageItem
                             key={att.id}
@@ -4944,7 +4977,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
                             layout={item}
                             onDownload={handleDownloadAttachment}
                             hostMessage={message}
-                            refetchPreviewSrc={previewSrc === imageFallbackUrls[att.id] ? refetchFallbackUrl : undefined}
+                            refetchPreviewSrc={previewSrc && previewSrc === imageFallbackUrls[att.id] ? refetchFallbackUrl : undefined}
                           />
                         );
                       })}
@@ -5029,6 +5062,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: store
 	            />
 	          </div>
 	        ) : null}
+        {/* A send that failed stays here, "Not sent", with Retry / Delete (#customer-support:#276). */}
+        {message.sendFailure ? <FailedSendStatus message={message} /> : null}
         {/* Many tasks per message (task v2): the list replaces the single footer chip,
             and sits above the replies, which stay the message's own discussion. */}
         {linkedTaskList ? <TaskChipList tasks={linkedTaskList} onOpenTask={openTaskFromList} foldDone /> : null}

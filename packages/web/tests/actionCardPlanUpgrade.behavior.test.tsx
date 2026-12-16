@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter } from "react-router-dom";
 import { createIntl } from "react-intl";
 import { buildActionCardPresentation, buildActionCardSpec } from "@botiverse/raft-shared";
-import type { ActionCardMetadata, UpgradeGate } from "@botiverse/raft-shared";
+import type { ActionCardMetadata, StoredActionCardAction, UpgradeGate } from "@botiverse/raft-shared";
 import { resetActionCardShownForTest } from "../src/analytics/actionCards";
 import * as analytics from "../src/analytics/track";
 import api from "../src/api/client";
@@ -13,6 +13,7 @@ import { ActionCard } from "../src/components/actions/ActionCard";
 import UpgradeDialogHost from "../src/components/billing/UpgradeDialog";
 import { upgradeGateCopy } from "../src/components/billing/upgradeGateCopy";
 import { en } from "../src/i18n/messages/en";
+import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
 import { useMessageStore } from "../src/store/messageStore";
 import { resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
@@ -435,4 +436,127 @@ test("a card with no spec that reads shows its neutral envelope, view-only, with
   assert.ok(screen.getByText("Reload the page to see this request."));
   const buttons = screen.getAllByRole("button").map((button) => button.getAttribute("aria-label") ?? button.textContent);
   assert.deepEqual(buttons, ["Show or hide details"]);
+});
+
+// #triage:#831: a press under an older card version (moved here to stay under the DOM test file ceiling).
+describe("a press under an older card version", () => {
+  // A press this client made under an older version of the card (#triage:#831):
+  // the card was reopened, or confirmed again, since it was drawn, so the server
+  // refuses it 409 CONFIRMATION_VERSION_MISMATCH with the card as it is now
+  // (ActionCardConfirmationVersionMismatchBody). Any card type: the web redraws
+  // the card from the refusal and asks the person to check it and press again;
+  // it never presses again for them, and the next press goes under the new version.
+
+  const STALE_SERVER_ID = "server-1";
+  const STALE_CHANNEL = "6f1389e2-5b60-4337-8e0d-e801dd9918f9";
+  const ADA = "22222222-2222-4222-8222-222222222222";
+  const staleMessageId = "message-1";
+
+  // Not an approval card: a plain card any conversation can hold.
+  const REGISTER_APP: StoredActionCardAction = {
+    type: "integration:register_app",
+    name: "Reminder",
+    clientKey: "reminder",
+    returnUrl: "https://reminder.example/callback",
+    homepageUrl: "https://reminder.example",
+    scopes: ["identity:read"],
+    draftHint: "To send reminders.",
+  } as StoredActionCardAction;
+
+  function cardAt(confirmationVersion: number): ActionCardMetadata {
+    return {
+      kind: "action-card",
+      sourceServerId: STALE_SERVER_ID as ActionCardMetadata["sourceServerId"],
+      targetServerName: "Acme",
+      state: "prepared",
+      confirmationVersion,
+      requesterAgentId: "33333333-3333-4333-8333-333333333333",
+      action: REGISTER_APP,
+      presentation: { ...buildActionCardPresentation(REGISTER_APP), card: buildActionCardSpec(REGISTER_APP) as never },
+    };
+  }
+
+  const refusal = (status: number, data: unknown) => Object.assign(new Error(`Request failed with status code ${status}`), { isAxiosError: true, response: { status, data } });
+  const STALE = "This action card confirmation is stale; reconfirm the card and retry.";
+  const stale = (metadata?: ActionCardMetadata) => refusal(409, {
+    error: STALE, code: "CONFIRMATION_VERSION_MISMATCH", errorCode: "CONFIRMATION_VERSION_MISMATCH", ...(metadata ? { metadata } : {}),
+  });
+
+  function seedStale() {
+    useAuthStore.setState({ user: { id: ADA, email: "ada@acme.com" } } as never);
+    useChannelStore.setState({ channels: [{ id: STALE_CHANNEL, serverId: STALE_SERVER_ID, name: "general", type: "channel", joined: true, archivedAt: null }], dmChannels: [], channelActivity: {} } as never);
+    const current = { id: STALE_SERVER_ID, slug: "acme", name: "Acme", plan: "pro", role: "owner", ownerId: ADA } as Server;
+    useServerStore.setState({
+      current,
+      servers: [current],
+      members: [{ userId: ADA, name: "Ada", displayName: "Ada", role: "owner", email: null, description: null, avatarUrl: null, joinedAt: "2026-01-01T00:00:00Z" }],
+      loadMembers: async () => {},
+    });
+    resolveServerFeatureFlagsForTests(STALE_SERVER_ID);
+  }
+
+  const card = (metadata: ActionCardMetadata) => (
+    <TestIntlProvider>
+      <LocalizedToastProvider>
+        <MemoryRouter initialEntries={["/s/acme/c/general"]}>
+          <ActionCard messageId={staleMessageId} metadata={metadata} channelId={STALE_CHANNEL} />
+        </MemoryRouter>
+      </LocalizedToastProvider>
+    </TestIntlProvider>
+  );
+
+  const press = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('[data-action-card-button="execute"]');
+
+  /** Every card the message store is handed, as the card redraws from them. */
+  function recordApplied(): unknown[] {
+    const applied: unknown[] = [];
+    useMessageStore.setState({ updateMessage: ((patch: { actionMetadata?: unknown }) => { applied.push(patch.actionMetadata); }) as never });
+    return applied;
+  }
+
+  const initialMessageState = useMessageStore.getState();
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    resetActionCardShownForTest();
+    useMessageStore.setState(initialMessageState, true);
+    useChannelStore.setState({ channels: [], dmChannels: [] } as never);
+    useServerStore.setState(useServerStore.getInitialState(), true);
+    useAuthStore.setState({ user: null } as never);
+    resetServerFeatureFlagsForTests();
+  });
+
+  test("a press under an older version redraws the card as it is now, asks to check it and press again, and the next press goes under the new version", async () => {
+    seedStale();
+    const applied = recordApplied();
+    const posted: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(api, "post").mockImplementation((async (url: string, body: unknown) => {
+      posted.push({ url, body });
+      throw stale(cardAt(2));
+    }) as never);
+    const { container, rerender } = render(card(cardAt(1)));
+    await act(async () => { fireEvent.click(press(container)!); });
+
+    assert.deepEqual(posted, [{ url: `/actions/${staleMessageId}/execute`, body: { expectedState: "prepared", expectedConfirmationVersion: 1 } }]);
+    assert.deepEqual(applied, [cardAt(2)], "the card the refusal carries is drawn");
+    assert.ok(within(container).queryByText(en["actionCard.cardChanged"]) !== null, "says the card changed: check it, press again");
+    assert.ok(within(container).queryByText(STALE) === null, "not the server's sentence");
+
+    // The store hands the card back at its new version: the next press is the person's, under it.
+    rerender(card(cardAt(2)));
+    await act(async () => { fireEvent.click(press(container)!); });
+    assert.equal(posted.length, 2, "one press each time, never one by itself");
+    assert.deepEqual(posted[1]?.body, { expectedState: "prepared", expectedConfirmationVersion: 2 });
+  });
+
+  test("a mismatch without the card shows the refusal and redraws nothing", async () => {
+    seedStale();
+    const applied = recordApplied();
+    vi.spyOn(api, "post").mockImplementation((async () => { throw stale(); }) as never);
+    const { container } = render(card(cardAt(1)));
+    await act(async () => { fireEvent.click(press(container)!); });
+    assert.deepEqual(applied, []);
+    assert.ok(within(container).queryByText(STALE) !== null, "the server's sentence, as before");
+  });
 });

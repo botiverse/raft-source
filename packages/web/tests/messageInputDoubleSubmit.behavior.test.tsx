@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { act, startTransition, Suspense, useEffect, useLayoutEffect, useState } from "react";
+import { act, useState } from "react";
 import type { ComponentProps } from "react";
-import { createRoot } from "react-dom/client";
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import { TestIntlProvider } from "./helpers/intl";
 const render: typeof rtlRender = (ui, options) => rtlRender(ui, { wrapper: TestIntlProvider, ...options });
@@ -13,6 +12,9 @@ import { MemoryRouter } from "react-router-dom";
 import api from "../src/api/client";
 import { resetUploadCapability, withUploadCapability } from "./helpers/uploadCapability";
 import { MessageInput } from "../src/features/composer/MessageInput";
+import { ABOVE_AGENT_TYPING_LINE_CLASS } from "../src/components/message/AgentTypingLine";
+import { attachFloatingComposerCard, COMPOSER_FLOAT_CARD_ATTR, COMPOSER_FLOAT_HEIGHT_VAR } from "../src/components/message/composerFloatingCard";
+import { __resetFailedSendsForTest, retryFailedSend } from "../src/features/composer/failedSendRetry";
 import {
   clearDraftPendingFilesForTests,
   clearFailedSendMentionsForTests,
@@ -44,71 +46,6 @@ const originalScrollIntoView = window.HTMLElement.prototype.scrollIntoView;
 const originalConsoleError = console.error;
 
 type ComposerOverrides = Partial<ComponentProps<typeof MessageInput>>;
-
-const neverResolvingSuspense = new Promise<never>(() => {});
-
-function SuspendAfterComposer({ onSuspend }: { onSuspend: () => void }): never {
-  onSuspend();
-  throw neverResolvingSuspense;
-}
-
-const SUSPENDED_THREAD_ID = "thread-b-abandoned-transition";
-
-function AbandonedTransitionComposer({ onSuspend }: { onSuspend: () => void }) {
-  const [channelId, setChannelId] = useState(CHANNEL_ID);
-  return (
-    <>
-      <button type="button" onClick={() => startTransition(() => setChannelId(SUSPENDED_THREAD_ID))}>
-        Switch in suspended transition
-      </button>
-      <Suspense fallback={null}>
-        <MessageInput
-          channelId={channelId}
-          channelName={channelId === CHANNEL_ID ? "#general" : "#thread-b"}
-        />
-        {channelId === SUSPENDED_THREAD_ID ? <SuspendAfterComposer onSuspend={onSuspend} /> : null}
-      </Suspense>
-    </>
-  );
-}
-
-function CommitPhaseProbe({
-  channelId,
-  onLayout,
-  onPassive,
-}: {
-  channelId: string;
-  onLayout: (channelId: string) => void;
-  onPassive: (channelId: string) => void;
-}) {
-  useLayoutEffect(() => {
-    onLayout(channelId);
-  }, [channelId, onLayout]);
-  useEffect(() => {
-    onPassive(channelId);
-  }, [channelId, onPassive]);
-  return null;
-}
-
-function CommitWindowComposer({
-  channelId,
-  onLayout,
-  onPassive,
-}: {
-  channelId: string;
-  onLayout: (channelId: string) => void;
-  onPassive: (channelId: string) => void;
-}) {
-  return (
-    <>
-      <MessageInput
-        channelId={channelId}
-        channelName={channelId === CHANNEL_ID ? "#general" : "#thread-b"}
-      />
-      <CommitPhaseProbe channelId={channelId} onLayout={onLayout} onPassive={onPassive} />
-    </>
-  );
-}
 
 function ChannelSwitcherComposer() {
   const [channelId, setChannelId] = useState(CHANNEL_ID);
@@ -340,6 +277,7 @@ afterEach(() => {
   cleanup();
   clearDraftPendingFilesForTests();
   clearFailedSendMentionsForTests();
+  __resetFailedSendsForTest();
   api.get = originalApiGet;
   api.post = originalApiPost;
   console.error = originalConsoleError;
@@ -626,6 +564,129 @@ test("thread composer names the parent channel in the pending mention strip, not
   const strip = await screen.findByTestId("pending-mention-action-strip");
   assert.match(strip.textContent ?? "", /@Noel was not notified because they are not in #general/);
   assert.doesNotMatch(strip.textContent ?? "", /#thread/);
+});
+
+test("the pending mention card floats above the composer: out of the column's flow, on its top edge, with the float elevation", async () => {
+  // Hints above the composer never take layout (raft-design; #proj-mobile:7ebe2479): the list and the composer stay put.
+  const sendMessage = makeSendSpy([{
+    resolutionId: "resolution-float",
+    messageId: "message-float",
+    targetType: "agent",
+    targetHandle: "Noel",
+    targetAvatarUrl: null,
+    reason: "not in channel",
+    availableActions: ["add", "notify"],
+    expiresAt: null,
+  }]);
+  const { textarea, form } = setupComposer(sendMessage);
+
+  fireEvent.change(textarea, { target: { value: "hello @Noel" } });
+  await submitForm(form);
+  const strip = await screen.findByTestId("pending-mention-action-strip");
+  const classes = strip.className.split(/\s+/);
+  // Directly on the composer: 8px above the column, the composer's own pt-2, so its bottom is the
+  // composer's top, where the status row would be (it covers the row, composerFloatingCard.ts).
+  for (const name of ["absolute", "inset-x-0", "bottom-full", "mb-2", "z-float", "shadow-float"]) {
+    assert.ok(classes.includes(name), `the card carries ${name}`);
+  }
+  assert.ok(!classes.some((name) => name.includes("status-row-clearance")), "it never stacks above the row");
+  // Anchored to the composer column (`relative`), whose top edge is the composer's.
+  const column = strip.parentElement!;
+  assert.ok(column.className.split(/\s+/).includes("relative"));
+  assert.ok(column.contains(form.querySelector("textarea")));
+  // The expanded composer has no list under it: there the card stays in the column's flow, with its 8px under it as before.
+  assert.ok(classes.includes("[[data-composer-expanded]_&]:static"));
+  assert.ok(classes.includes("[[data-composer-expanded]_&]:mb-2"));
+});
+
+test("a failed mention action says why inside the floating card, not above the composer in its flow", async () => {
+  const resolutionId = "resolution-notice-in-card";
+  const sendMessage = makeSendSpy([{
+    resolutionId,
+    messageId: "message-notice-in-card",
+    targetType: "agent",
+    targetHandle: "Noel",
+    targetAvatarUrl: null,
+    reason: "not in channel",
+    availableActions: ["notify"],
+    expiresAt: null,
+  }]);
+  const { textarea, form } = setupComposer(sendMessage);
+  api.post = (async () => ({
+    data: { ok: true, action: "notify", results: [{ resolutionId, action: "notify", status: "expired" }] },
+  })) as typeof api.post;
+
+  fireEvent.change(textarea, { target: { value: "hello @Noel" } });
+  await submitForm(form);
+  const strip = await screen.findByTestId("pending-mention-action-strip");
+  fireEvent.click(within(strip).getByRole("button", { name: "Notify" }));
+  const notice = await screen.findByTestId("pending-mention-action-notice");
+  assert.equal(notice.textContent, formatMentionActionStatusNotice({ resolutionId, action: "notify", status: "expired" }, mentionFmt));
+  assert.ok(strip.contains(notice), "the notice is part of the card");
+  assert.ok(strip.firstElementChild === notice, "at the top of the card");
+});
+
+/**
+ * A conversation's bottom as the panels lay it out, with boxes jsdom does not compute: the list's
+ * container (bottom at 600) holding the status line's peer, then the composer's host, its column at
+ * 608 (the composer's 8px) and the card in it, 100px tall, directly on the composer (bottom at 600).
+ */
+function mountFloatingCardHost() {
+  const panel = document.createElement("div");
+  panel.innerHTML = `
+    <div data-composer-list-strip="">
+      <div data-testid="peer" data-agent-typing="shown"></div>
+    </div>
+    <div><form><div data-testid="column"><div data-testid="card" style="position: absolute"></div></div></form></div>
+  `;
+  document.body.append(panel);
+  const strip = panel.querySelector<HTMLElement>("[data-composer-list-strip]")!;
+  const column = panel.querySelector<HTMLElement>("[data-testid=column]")!;
+  const card = panel.querySelector<HTMLElement>("[data-testid=card]")!;
+  const box = (top: number, bottom: number) => ({ top, bottom, height: bottom - top, left: 0, right: 300, width: 300, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+  strip.getBoundingClientRect = () => box(0, 600);
+  column.getBoundingClientRect = () => box(608, 700);
+  card.getBoundingClientRect = () => box(500, 600);
+  return { panel, strip, card, box };
+}
+
+test("the floating card marks the list's container while it floats (the status row yields) and Back to bottom's inset clears the card", () => {
+  const { panel, strip, card, box } = mountFloatingCardHost();
+  try {
+    let detach = attachFloatingComposerCard(card);
+    // Floating: the mark (the row hides, its list-end room goes) and the card's reach above the list's edge.
+    assert.ok(strip.hasAttribute(COMPOSER_FLOAT_CARD_ATTR));
+    assert.equal(strip.style.getPropertyValue(COMPOSER_FLOAT_HEIGHT_VAR), "100px");
+    // The card never moves for the row: it writes nothing on itself.
+    assert.equal(card.style.length, 1, "only its own position");
+    // Gone with the card: the row comes back.
+    detach();
+    assert.ok(!strip.hasAttribute(COMPOSER_FLOAT_CARD_ATTR));
+    assert.equal(strip.style.getPropertyValue(COMPOSER_FLOAT_HEIGHT_VAR), "");
+
+    // Inside a hidden composer (editing a message) the card's box is empty: it covers nothing.
+    const measured = card.getBoundingClientRect;
+    card.getBoundingClientRect = () => box(0, 0);
+    detach = attachFloatingComposerCard(card);
+    assert.ok(!strip.hasAttribute(COMPOSER_FLOAT_CARD_ATTR));
+    assert.equal(strip.style.getPropertyValue(COMPOSER_FLOAT_HEIGHT_VAR), "");
+    detach();
+    card.getBoundingClientRect = measured;
+
+    // In the composer's flow (expanded), nothing floats: nothing written.
+    card.style.position = "static";
+    detach = attachFloatingComposerCard(card);
+    assert.ok(!strip.hasAttribute(COMPOSER_FLOAT_CARD_ATTR));
+    detach();
+  } finally {
+    panel.remove();
+  }
+});
+
+test("Back to bottom's inset clears the floating card, and the row's height only while no card covers it", () => {
+  assert.ok(ABOVE_AGENT_TYPING_LINE_CLASS.includes("[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--composer-float-height,0px))]"));
+  assert.ok(ABOVE_AGENT_TYPING_LINE_CLASS.includes("peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--agent-typing-line-height,--spacing(6)))]"));
+  assert.ok(ABOVE_AGENT_TYPING_LINE_CLASS.includes("[[data-composer-float-card]_&]:peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--composer-float-height,0px))]"));
 });
 
 test("the pending mention strip names a target as the sent message shows the mention, @ and their display name; the handle written when the composer knows nobody by it", async () => {
@@ -1541,29 +1602,7 @@ for (const shortcut of [
   });
 }
 
-test("MessageInput restores the draft and focus when an accepted send fails after closing the keyboard", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const { textarea, form } = setupComposer(sendMessage);
-
-  fireEvent.change(textarea, { target: { value: "retry text" } });
-  textarea.focus();
-  assert.ok(document.activeElement === textarea);
-
-  await submitForm(form);
-
-  assert.equal(sendMessage.calls.length, 1);
-  assert.ok(document.activeElement !== textarea);
-
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
-  });
-
-  await waitFor(() => assert.equal(textarea.value, "retry text"));
-  assert.ok(document.activeElement === textarea);
-});
-
-test("MessageInput explains a departed DM peer and preserves the unsent draft", async () => {
+test("MessageInput leaves a departed DM peer's refusal on the Not-sent row and the composer empty", async () => {
   const sendMessage = makeDeferredSendSpy();
   console.error = () => {};
   const { textarea, form } = setupComposer(sendMessage, {}, { channelType: "dm" });
@@ -1575,185 +1614,16 @@ test("MessageInput explains a departed DM peer and preserves the unsent draft", 
     // The server's sentence (peer_not_member only picked wording, refusal P3 B4).
     sendMessage.rejectSend({ response: { status: 403, data: { code: "peer_not_member", error: "The other person is no longer a member of this server. You can send messages after they rejoin." } } });
   });
+  // #customer-support:#276: the message stays in the list, "Not sent", with the server's reason.
   await waitFor(() => {
-    assert.ok(screen.getByText("The other person is no longer a member of this server. You can send messages after they rejoin."));
-    assert.equal(textarea.value, "keep this message");
-    assert.equal(useMessageStore.getState().messages.length, 0);
+    const [row] = useMessageStore.getState().messages;
+    assert.equal(row?.content, "keep this message");
+    assert.deepEqual(row?.sendFailure, { reason: "The other person is no longer a member of this server. You can send messages after they rejoin." });
   });
-  assert.ok(document.activeElement === textarea);
-});
-
-async function failWhileTyping() {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const { textarea, form } = setupComposer(sendMessage);
-
-  fireEvent.change(textarea, { target: { value: "failed message" } });
-  await submitForm(form);
-
-  assert.equal(sendMessage.calls.length, 1);
   assert.equal(textarea.value, "");
-
-  fireEvent.change(textarea, { target: { value: "new draft in progress" } });
-
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
-  });
-
-  // #triage:#791: never merged into the text typed since; kept aside instead.
-  const aside = await screen.findByTestId("composer-failed-send-aside");
-  assert.equal(within(aside).queryAllByText("Not sent: “failed message”").length, 1);
-  assert.equal(screen.queryAllByText("Failed to send message").length, 1);
-  assert.equal(textarea.value, "new draft in progress");
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
-  return { textarea, aside };
-}
-
-test("MessageInput keeps a failed send aside, never merged into text typed while it was pending; Put back prepends it", async () => {
-  const { textarea, aside } = await failWhileTyping();
-
-  fireEvent.click(within(aside).getByRole("button", { name: "Put back" }));
-
-  await waitFor(() => assert.equal(textarea.value, "failed message\nnew draft in progress"));
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message\nnew draft in progress");
-  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
-  assert.ok(document.activeElement === textarea);
 });
 
-test("MessageInput Discard drops a failed send kept aside and leaves the box unchanged", async () => {
-  const { textarea, aside } = await failWhileTyping();
-
-  fireEvent.click(within(aside).getByRole("button", { name: "Discard" }));
-
-  await waitFor(() => assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true));
-  assert.equal(textarea.value, "new draft in progress");
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
-});
-
-test("MessageInput keeps a failed send's attachments aside with its text, out of the box; Put back brings both back", async () => {
-  api.post = (async (url: string) => {
-    if (url === "/attachments/upload") return { data: { attachments: [{ id: "attachment-aside-1" }] } };
-    throw new Error(`unexpected POST ${url}`);
-  }) as typeof api.post;
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const { container, textarea, form } = setupComposer(sendMessage);
-  const fileInput = container.querySelector('input[type="file"]:not([accept])') as HTMLInputElement | null;
-  assert.equal(fileInput !== null, true, "file input should be present");
-
-  fireEvent.change(textarea, { target: { value: "see attached" } });
-  fireEvent.change(fileInput!, { target: { files: [new File(["a"], "aside.txt", { type: "text/plain" })] } });
-  await waitFor(() => assert.equal(screen.queryAllByText("aside.txt").length, 1));
-  await waitFor(() => {
-    const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    assert.notEqual(submit.getAttribute("aria-disabled"), "true");
-  });
-  await submitForm(form);
-  await waitFor(() => assert.equal(sendMessage.calls.length, 1));
-  assert.equal(screen.queryAllByText("aside.txt").length, 0);
-
-  fireEvent.change(textarea, { target: { value: "next message" } });
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
-  });
-
-  // The file stays with the failed text (#triage:#791): not in the box with the new one.
-  const aside = await screen.findByTestId("composer-failed-send-aside");
-  assert.equal(within(aside).queryAllByText(/1 attachment/).length, 1);
-  assert.equal(screen.queryAllByText("aside.txt").length, 0);
-  assert.equal(textarea.value, "next message");
-
-  fireEvent.click(within(aside).getByRole("button", { name: "Put back" }));
-  await waitFor(() => assert.equal(textarea.value, "see attached\nnext message"));
-  await waitFor(() => assert.equal(screen.queryAllByText("aside.txt").length, 1));
-});
-
-test("MessageInput folds a failed send kept aside, file included, into its draft when the composer switches away and back", async () => {
-  api.post = (async (url: string) => {
-    if (url === "/attachments/upload") return { data: { attachments: [{ id: "attachment-fold-1" }] } };
-    throw new Error(`unexpected POST ${url}`);
-  }) as typeof api.post;
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const { container, textarea, form, rerender } = setupComposer(sendMessage);
-  const fileInput = container.querySelector('input[type="file"]:not([accept])') as HTMLInputElement | null;
-  assert.equal(fileInput !== null, true, "file input should be present");
-
-  fireEvent.change(textarea, { target: { value: "folded text" } });
-  fireEvent.change(fileInput!, { target: { files: [new File(["f"], "fold.txt", { type: "text/plain" })] } });
-  await waitFor(() => assert.equal(screen.queryAllByText("fold.txt").length, 1));
-  await waitFor(() => {
-    const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    assert.notEqual(submit.getAttribute("aria-disabled"), "true");
-  });
-  await submitForm(form);
-  await waitFor(() => assert.equal(sendMessage.calls.length, 1));
-  fireEvent.change(textarea, { target: { value: "typed since" } });
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
-  });
-  await screen.findByTestId("composer-failed-send-aside");
-
-  const OTHER = "thread-fold-elsewhere";
-  rerender(
-    <MemoryRouter>
-      <MessageInput channelId={OTHER} channelName="#fold-elsewhere" />
-    </MemoryRouter>,
-  );
-  await screen.findByPlaceholderText("Message #fold-elsewhere");
-  // Folded into its own draft, never into the other conversation's box.
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "folded text\ntyped since");
-  assert.equal(screen.queryAllByText("fold.txt").length, 0);
-
-  rerender(
-    <MemoryRouter>
-      <MessageInput channelId={CHANNEL_ID} channelName="#general" />
-    </MemoryRouter>,
-  );
-  const back = await screen.findByPlaceholderText("Message #general") as HTMLTextAreaElement;
-  await waitFor(() => assert.equal(back.value, "folded text\ntyped since"));
-  // The file came back with its draft: not overwritten by the composer's own save on the switch.
-  await waitFor(() => assert.equal(screen.queryAllByText("fold.txt").length, 1));
-  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
-});
-
-test("MessageInput saves a failed send kept aside into the stored draft on pagehide, and takes it back on pageshow", async () => {
-  await failWhileTyping();
-
-  await act(async () => {
-    window.dispatchEvent(new window.Event("pagehide"));
-  });
-  // A reload or a closed tab runs no unmount: the text must already be in the stored draft.
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message\nnew draft in progress");
-
-  // Back from the back/forward cache: the aside is still on screen, so the stored draft is the box again.
-  await act(async () => {
-    window.dispatchEvent(new window.Event("pageshow"));
-  });
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
-  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, false);
-});
-
-test("MessageInput restores a failed send into an empty box as before, with no aside banner", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const { textarea, form } = setupComposer(sendMessage);
-
-  fireEvent.change(textarea, { target: { value: "failed message" } });
-  await submitForm(form);
-  assert.equal(textarea.value, "");
-
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
-  });
-
-  await waitFor(() => assert.equal(textarea.value, "failed message"));
-  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message");
-  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
-  assert.equal(screen.queryAllByText("Failed to send message").length, 1);
-});
-
-test("MessageInput restores a failed send into its originating thread after a switch", async () => {
+test("MessageInput marks a send that fails after a thread switch on its own row and leaves both drafts alone", async () => {
   const sendMessage = makeDeferredSendSpy();
   console.error = () => {};
   const { textarea, form, rerender } = setupComposer(sendMessage);
@@ -1775,242 +1645,14 @@ test("MessageInput restores a failed send into its originating thread after a sw
     sendMessage.rejectSend(new Error("network failed"));
   });
 
-  await waitFor(() => assert.equal(nextTextarea.value, "draft in thread B"));
-  assert.equal(
-    useMessageStore.getState().drafts[CHANNEL_ID],
-    "failed in thread A",
-    "failure recovery must write to the originating thread draft",
-  );
-  assert.equal(
-    useMessageStore.getState().drafts[THREAD_B],
-    "draft in thread B",
-    "the active thread draft must not receive the failed message",
-  );
-});
-
-test("MessageInput routes a failure after the next thread commits but before passive effects", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const seed = setupComposer(sendMessage);
-  seed.unmount();
-  const phases: string[] = [];
-  let rejected = false;
-  const onLayout = (channelId: string) => {
-    phases.push(`layout:${channelId}`);
-    if (channelId === SUSPENDED_THREAD_ID && !rejected) {
-      rejected = true;
-      sendMessage.rejectSend(new Error("network failed"));
-    }
-  };
-  const onPassive = (channelId: string) => {
-    phases.push(`passive:${channelId}`);
-  };
-  const container = document.createElement("div");
-  document.body.append(container);
-  const root = createRoot(container);
-  try {
-    await act(async () => {
-      root.render(
-        <TestIntlProvider>
-          <MemoryRouter>
-            <CommitWindowComposer channelId={CHANNEL_ID} onLayout={onLayout} onPassive={onPassive} />
-          </MemoryRouter>
-        </TestIntlProvider>,
-      );
-    });
-    const textarea = screen.getByPlaceholderText("Message #general") as HTMLTextAreaElement;
-    const form = textarea.closest("form");
-    assert.ok(form);
-
-    fireEvent.change(textarea, { target: { value: "failed before passive effects" } });
-    await submitForm(form);
-    assert.equal(sendMessage.calls.length, 1);
-
-    root.render(
-      <TestIntlProvider>
-        <MemoryRouter>
-          <CommitWindowComposer channelId={SUSPENDED_THREAD_ID} onLayout={onLayout} onPassive={onPassive} />
-        </MemoryRouter>
-      </TestIntlProvider>,
-    );
-
-    const nextTextarea = await waitFor(() => screen.getByPlaceholderText("Message #thread-b") as HTMLTextAreaElement);
-    await waitFor(() => assert.equal(
-      useMessageStore.getState().drafts[CHANNEL_ID],
-      "failed before passive effects",
-    ));
-    assert.equal(nextTextarea.value, "");
-    assert.ok(document.activeElement !== nextTextarea, "failed originating send must not focus the newly committed thread");
-    assert.equal(useMessageStore.getState().drafts[SUSPENDED_THREAD_ID] ?? "", "");
-    assert.ok(phases.includes(`layout:${SUSPENDED_THREAD_ID}`));
-    assert.ok(phases.includes(`passive:${SUSPENDED_THREAD_ID}`));
-    assert.ok(
-      phases.indexOf(`layout:${SUSPENDED_THREAD_ID}`) < phases.indexOf(`passive:${SUSPENDED_THREAD_ID}`),
-      "the failure is injected from the committed layout window before passive effects",
-    );
-  } finally {
-    root.unmount();
-    container.remove();
-  }
-});
-
-test("MessageInput keeps committed ownership when a concurrent transition is abandoned", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  const seed = setupComposer(sendMessage);
-  seed.unmount();
-  const view = render(
-    <MemoryRouter>
-      <AbandonedTransitionComposer onSuspend={() => {}} />
-    </MemoryRouter>,
-  );
-  const textarea = screen.getByPlaceholderText("Message #general") as HTMLTextAreaElement;
-  const form = textarea.closest("form");
-  assert.ok(form);
-
-  fireEvent.change(textarea, { target: { value: "failed before abandoned transition" } });
-  await submitForm(form);
-
-  let suspended = false;
-  view.rerender(<MemoryRouter><AbandonedTransitionComposer onSuspend={() => {
-    if (suspended) return;
-    suspended = true;
-    sendMessage.rejectSend(new Error("network failed"));
-  }} /></MemoryRouter>);
-  fireEvent.click(screen.getByRole("button", { name: "Switch in suspended transition" }));
-  await waitFor(() => assert.equal(
-    useMessageStore.getState().drafts[CHANNEL_ID],
-    "failed before abandoned transition",
-  ));
-  const visibleTextarea = screen.getByPlaceholderText("Message #general") as HTMLTextAreaElement;
-  assert.equal(visibleTextarea.value, "failed before abandoned transition");
-  assert.ok(document.activeElement === visibleTextarea);
-});
-
-test("MessageInput restores structured mentions when retrying a failed send after a thread switch", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  window.HTMLElement.prototype.scrollIntoView = () => {};
-  const member: ServerMember = {
-    userId: "user-teammate",
-    email: "team@example.com",
-    name: "teammate",
-    displayName: "Team Mate",
-    description: null,
-    avatarUrl: null,
-    role: "member",
-    joinedAt: "2026-07-04T00:00:00.000Z",
-  };
-  const { textarea, form, rerender } = setupComposer(sendMessage, {}, { members: [member] });
-
-  fireEvent.change(textarea, { target: { value: "hello @team" } });
-  await waitFor(() => assert.ok(screen.getByText("@teammate")));
-  fireEvent.click(screen.getByText("@teammate"));
-  await waitFor(() => assert.equal(textarea.value, "hello @teammate "));
-  await submitForm(form);
-  assert.deepEqual(sendMessage.details[0]?.mentions, [{
-    type: "user",
-    id: "user-teammate",
-    name: "teammate",
-  }]);
-
-  const THREAD_B = "thread-b-mention-switch";
-  rerender(
-    <MemoryRouter>
-      <MessageInput channelId={THREAD_B} channelName="#thread-b" />
-    </MemoryRouter>,
-  );
-  const nextTextarea = await screen.findByPlaceholderText("Message #thread-b") as HTMLTextAreaElement;
-  fireEvent.change(nextTextarea, { target: { value: "draft in thread B" } });
-
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed"));
+  await waitFor(() => {
+    const [row] = useMessageStore.getState().channelMessages[CHANNEL_ID] ?? [];
+    assert.equal(row?.content, "failed in thread A");
+    assert.deepEqual(row?.sendFailure, { reason: null });
   });
-  await waitFor(() => assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "hello @teammate "));
-
-  rerender(
-    <MemoryRouter>
-      <MessageInput channelId={CHANNEL_ID} channelName="#general" />
-    </MemoryRouter>,
-  );
-  const retryTextarea = await screen.findByPlaceholderText("Message #general") as HTMLTextAreaElement;
-  await waitFor(() => assert.equal(retryTextarea.value, "hello @teammate "));
-  await submitForm(retryTextarea.closest("form")!);
-
-  await waitFor(() => assert.equal(sendMessage.details.length, 2));
-  assert.deepEqual(sendMessage.details[1]?.mentions, [{
-    type: "user",
-    id: "user-teammate",
-    name: "teammate",
-  }]);
-});
-
-test("MessageInput preserves failed mentions across unmount, async failure, and remount", async () => {
-  const sendMessage = makeDeferredSendSpy();
-  console.error = () => {};
-  window.HTMLElement.prototype.scrollIntoView = () => {};
-  const member: ServerMember = {
-    userId: "user-teammate",
-    email: "team@example.com",
-    name: "teammate",
-    displayName: "Team Mate",
-    description: null,
-    avatarUrl: null,
-    role: "member",
-    joinedAt: "2026-07-04T00:00:00.000Z",
-  };
-  const view = setupComposer(sendMessage, {}, { members: [member] });
-  const sourceChannelId = CHANNEL_ID;
-
-  fireEvent.change(view.textarea, { target: { value: "retry after remount @team" } });
-  await waitFor(() => assert.ok(screen.getByText("@teammate")));
-  fireEvent.click(screen.getByText("@teammate"));
-  await waitFor(() => assert.equal(view.textarea.value, "retry after remount @teammate "));
-  await submitForm(view.form);
-  assert.deepEqual(sendMessage.details[0]?.mentions, [{
-    type: "user",
-    id: "user-teammate",
-    name: "teammate",
-  }]);
-
-  // Detach the committed callback ref before the request settles. The failure
-  // must persist text + structured mentions to the draft slot, without trying
-  // to set error/focus state on the unmounted composer.
-  await act(async () => {
-    view.rerender(<MemoryRouter />);
-  });
-  const oldTextarea = view.textarea;
-  await act(async () => {
-    sendMessage.rejectSend(new Error("network failed after unmount"));
-  });
-  await waitFor(() => assert.equal(
-    useMessageStore.getState().drafts[sourceChannelId],
-    "retry after remount @teammate ",
-  ));
-  assert.ok(screen.queryByText("Failed to send message") === null);
-  assert.ok(document.activeElement !== oldTextarea);
-
-  // Remount the originating composer and retry. The draft restore effect must
-  // recover the structured mention payload that was saved while unmounted.
-  await act(async () => {
-    view.rerender(
-      <MemoryRouter>
-        <MessageInput channelId={sourceChannelId} channelName="#general" mentionChannelId={CHANNEL_ID} />
-      </MemoryRouter>,
-    );
-  });
-  const retryTextarea = await screen.findByPlaceholderText("Message #general") as HTMLTextAreaElement;
-  await waitFor(() => assert.equal(retryTextarea.value, "retry after remount @teammate "));
-  await submitForm(retryTextarea.closest("form")!);
-  await waitFor(() => assert.equal(sendMessage.details.length, 2));
-  assert.deepEqual(sendMessage.details[1]?.mentions, [{
-    type: "user",
-    id: "user-teammate",
-    name: "teammate",
-  }]);
-  await act(async () => {
-    sendMessage.resolveSend({ messageId: "message-remount", pendingMentionActions: [], unresolvedMentionHandles: [] }, 0);
-  });
+  assert.equal(nextTextarea.value, "draft in thread B");
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID] ?? "", "", "the failed text stays on its row, not in a draft");
+  assert.equal(useMessageStore.getState().drafts[THREAD_B], "draft in thread B");
 });
 
 test("mergeFailedSendIntoDraft preserves either side's existing newline boundary", () => {
@@ -2021,7 +1663,7 @@ test("mergeFailedSendIntoDraft preserves either side's existing newline boundary
   assert.equal(mergeFailedSendIntoDraft("failed", "\ntyping"), "failed\ntyping");
 });
 
-test("MessageInput restores pending attachments when an accepted send fails after closing the keyboard", async () => {
+test("MessageInput keeps a failed send's attachments on its row, out of the composer, and Retry sends the same ids", async () => {
   api.post = (async (url: string) => {
     if (url === "/attachments/upload") {
       return { data: { attachments: [{ id: "attachment-retry-1" }] } };
@@ -2037,32 +1679,38 @@ test("MessageInput restores pending attachments when an accepted send fails afte
   fireEvent.change(textarea, { target: { value: "retry with file" } });
   fireEvent.change(fileInput, { target: { files: [new File(["retry"], "retry.txt", { type: "text/plain" })] } });
   await waitFor(() => assert.ok(screen.getByText("retry.txt")));
-  // The filename is visible during server-owned validation, while submit is
-  // intentionally blocked. Wait for the real send control to become ready.
   await waitFor(() => {
     const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     assert.notEqual(submit.getAttribute("aria-disabled"), "true");
   });
-  textarea.focus();
-  assert.ok(document.activeElement === textarea);
 
   await submitForm(form);
-
-  // The submit handler awaits the queued attachment upload before it reaches
-  // sendMessage. React's synthetic event dispatcher does not await that async
-  // continuation, so assert the observable call instead of scheduler timing.
   await waitFor(() => assert.equal(sendMessage.calls.length, 1));
   assert.deepEqual(sendMessage.calls[0], { content: "retry with file", attachmentIds: ["attachment-retry-1"] });
-  assert.ok(document.activeElement !== textarea);
-  assert.ok(screen.queryByText("retry.txt") === null);
 
   await act(async () => {
     sendMessage.rejectSend(new Error("network failed"));
   });
 
-  await waitFor(() => assert.equal(textarea.value, "retry with file"));
-  assert.ok(screen.getByText("retry.txt"));
-  assert.ok(document.activeElement === textarea);
+  const [row] = await waitFor(() => {
+    const rows = useMessageStore.getState().channelMessages[CHANNEL_ID] ?? [];
+    assert.deepEqual(rows[0]?.sendFailure, { reason: null });
+    return rows;
+  });
+  assert.deepEqual(row!.attachments?.map((attachment) => attachment.filename), ["retry.txt"]);
+  assert.equal(textarea.value, "");
+  assert.ok(screen.queryByText("retry.txt") === null, "the file is not put back into the composer");
+
+  await act(async () => {
+    void retryFailedSend(row!);
+  });
+  await waitFor(() => assert.equal(sendMessage.calls.length, 2));
+  assert.deepEqual(sendMessage.calls[1], { content: "retry with file", attachmentIds: ["attachment-retry-1"] });
+  assert.equal(sendMessage.details[1]?.randomId, sendMessage.details[0]?.randomId);
+  assert.equal(sendMessage.details[1]?.optimisticId, row!.id);
+  await act(async () => {
+    sendMessage.resolveSend({ messageId: "message-retried", pendingMentionActions: [], unresolvedMentionHandles: [] }, 0);
+  });
 });
 
 test("MessageInput forwards the exact send contract for attachments, task flag, optimistic ids, randomId, and mentions", async () => {
@@ -2417,7 +2065,9 @@ test("an older failed request cannot clear the newer draft's duplicate-submit in
   await act(async () => {
     sendMessage.rejectSend(new Error("older request failed"), 0);
   });
-  await waitFor(() => assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "request one"));
+  await waitFor(() => assert.ok(
+    (useMessageStore.getState().channelMessages[CHANNEL_ID] ?? []).some((row) => row.content === "request one" && row.sendFailure),
+  ));
 
   // Simulate the newer draft still present in the originating thread while
   // the user is away from it. Re-entering that thread restores the same
@@ -2644,7 +2294,7 @@ test("live lazy-thread adoption preserves mention payload and persists the desti
   }]);
 });
 
-test("failed lazy-thread send follows the provisional-to-durable composer identity", async () => {
+test("failed lazy-thread send stays on its row in the durable thread, and Retry sends its mentions there", async () => {
   const pendingChannelId = "pending-thread:parent-failed-adoption";
   const durableChannelId = "thread-channel-failed-adoption";
   const sendMessage = makeDeferredSendSpy();
@@ -2692,38 +2342,25 @@ test("failed lazy-thread send follows the provisional-to-durable composer identi
   await act(async () => {
     sendMessage.rejectSend(new Error("network failed"));
   });
-  await waitFor(() => assert.equal(
-    useMessageStore.getState().drafts[pendingChannelId],
-    "retry @teammate ",
-  ));
+  const row = await waitFor(() => {
+    const [failed] = useMessageStore.getState().channelMessages[durableChannelId] ?? [];
+    assert.deepEqual(failed?.sendFailure, { reason: null });
+    return failed!;
+  });
+  assert.equal(useMessageStore.getState().drafts[pendingChannelId] ?? "", "");
+  assert.equal(useMessageStore.getState().drafts[durableChannelId] ?? "", "");
 
   await act(async () => {
-    view.rerender(
-      <MemoryRouter>
-        <MessageInput
-          channelId={durableChannelId}
-          channelName="#thread"
-          mentionChannelId={CHANNEL_ID}
-          migrateDraftFromChannelId={pendingChannelId}
-        />
-      </MemoryRouter>,
-    );
+    void retryFailedSend(row);
   });
-
-  await waitFor(() => assert.equal(
-    useMessageStore.getState().drafts[durableChannelId],
-    "retry @teammate ",
-  ));
-  assert.equal(useMessageStore.getState().drafts[pendingChannelId], undefined);
-  await submitForm(view.textarea.closest("form")!);
   await waitFor(() => assert.equal(sendMessage.details.length, 2));
+  assert.equal(sendMessage.details[1]?.channelId, durableChannelId);
   assert.deepEqual(sendMessage.details[1]?.mentions, [{
     type: "user",
     id: "user-teammate",
     name: "teammate",
   }]);
 });
-
 test("lazy resolve failure remains visible after provisional-to-durable adoption", async () => {
   const pendingChannelId = "pending-thread:parent-resolve-failure";
   const durableChannelId = "thread-channel-resolve-failure";

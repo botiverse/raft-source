@@ -5,7 +5,7 @@ import { useIntl } from "react-intl";
 import { ArrowUp, TriangleAlert } from "lucide-react";
 import { isUnreadInboxFilter, objectUnreadCountForFilter, useInboxStore } from "../../store/inboxStore";
 import type { InboxItem, MarkDoneOptions } from "../../store/inboxStore";
-import { inboxItemChannelId } from "../../store/inboxItem";
+import { inboxItemChannelId, mentionNeedsReadOnOpen } from "../../store/inboxItem";
 import { isScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { activityFilterOf, inboxStateForActivityFilter, parseActivityFilterChoice, writeActivityFilterChoice } from "../../store/activityFilterPreference";
 import { ToAnswerList } from "./ToAnswerList";
@@ -140,7 +140,7 @@ export function ThreadsInbox() {
   // it was, until the list changes, the server changes or the visit ends.
   const sortDirection = useInboxStore((s) => s.sortDirection);
   const serverId = useServerStore((s) => s.current?.id ?? null);
-  // "To answer" (#triage:#654): a Filter choice with a list of its own, where to_answer_list is on.
+  // "To answer" (#triage:#654): a Filter choice with a list of its own.
   const { activeFilter, showing: showingToAnswer, count: shownToAnswerCount, choose: chooseToAnswer, ...toAnswer } = useToAnswerFilter(serverId, activityFilterOf(filter, scope));
   const snapshotList = isUnreadInboxFilter(filter)
     ? JSON.stringify([serverId, filter, scope, channelFilterId, sortDirection, inboxSearchQuery])
@@ -327,7 +327,7 @@ export function ThreadsInbox() {
         activateTimerRef.current = null;
       }
       trackActivityItemOpen(item.kind);
-      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void readActivityRowOnOpen(item, () => markRead(item));
+      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item)) || mentionNeedsReadOnOpen(item)) void readActivityRowOnOpen(item, () => markRead(item));
       else noteActivityRowOpened(item);
       navigateToChat(item);
       return;
@@ -508,7 +508,7 @@ export function ThreadsInbox() {
   const handleFilterChange = useCallback((value: unknown) => {
     chooseFilter(parseActivityFilterChoice(value));
   }, [chooseFilter]);
-  // With to_answer_list on (#raft-architecture:#65, artin): the line goes on
+  // #raft-architecture:#65 (artin): the line goes on
   // with "· 3 to answer" whatever the filter (none at 0), and "x unread" and
   // "x to answer" choose those filters. They read as the rest of the line, not
   // as links; the click stays theirs (not the phone bar's next unread).
@@ -528,12 +528,10 @@ export function ThreadsInbox() {
   );
   const headerSubtitle = showingToAnswer
     ? formatMessage({ id: "thread.toAnswer.subtitle" }, { count: shownToAnswerCount, mono })
-    : !toAnswer.on
-      ? formatMessage({ id: "thread.header.subtitle" }, { unreadCount: shownTotalUnreadCount, mono })
-      : formatMessage(
-        { id: shownToAnswerCount > 0 ? "thread.header.subtitleWithToAnswer" : "thread.header.subtitleLinked" },
-        { unreadCount: shownTotalUnreadCount, toAnswerCount: shownToAnswerCount, mono, unread: (chunks: ReactNode[]) => countButton("unread", chunks), toAnswer: (chunks: ReactNode[]) => countButton("toAnswer", chunks) },
-      );
+    : formatMessage(
+      { id: shownToAnswerCount > 0 ? "thread.header.subtitleWithToAnswer" : "thread.header.subtitleLinked" },
+      { unreadCount: shownTotalUnreadCount, toAnswerCount: shownToAnswerCount, mono, unread: (chunks: ReactNode[]) => countButton("unread", chunks), toAnswer: (chunks: ReactNode[]) => countButton("toAnswer", chunks) },
+    );
   const clearFilter = useCallback(() => {
     chooseFilter("all");
     // The chip and its × go away: focus stays in the row, on the Filter button.
@@ -545,7 +543,6 @@ export function ThreadsInbox() {
       activeFilter={activeFilter}
       onFilterChange={handleFilterChange}
       onClearFilter={clearFilter}
-      toAnswerOn={toAnswer.on}
       toAnswerCount={shownToAnswerCount}
       filterTriggerRef={filterTriggerRef}
       onMarkAllRead={showMarkAllRead && !showingToAnswer ? handleMarkAllRead : null}

@@ -102,7 +102,7 @@ const AGENT_OPTION = {
 const AGENT_PICK_OPTION = {
   flags: "--agent <agentId>",
   description:
-    "Agent id to log in as (optional: without it the user picks the agent on the approval page and the profile is named after that agent)",
+    "Agent id to log in as (optional: without it the user picks the agent on the approval page and the profile is saved under that agent's id)",
 } as const;
 const CLIENT_NAME_OPTION = {
   flags: "--client-name <label>",
@@ -321,7 +321,9 @@ export const agentLoginWaitCommand = defineCommand(
     // printed in commands: only an id is taken.
     if (!UUID_RE.test(credential.agentId)) {
       const newKey = await revokeNewKey(ctx, asked.server, credential);
-      throw cliError(undefined, `The server's answer did not name a valid agent id, so the key was not saved. ${newKey}`);
+      throw cliError(undefined, `The server's answer did not name a valid agent id, so the key was not saved. ${newKey}`, {
+        suggestedNextAction: `Run the login again: \`raft agent login start --server ${asked.server}${asked.agent ? ` --agent ${asked.agent}` : ""}\`.`,
+      });
     }
     // Without --agent the key is for the agent the user picked, and the
     // profile is named after it unless --profile-slug named one.
@@ -399,7 +401,7 @@ export const agentLoginStatusCommand = defineCommand(
   },
   async (ctx, rawOptions: BaseLoginOptions, command?: Command) => {
     const merged = mergeParentLoginOpts(rawOptions, command);
-    const options = { ...merged, agent: requireServerAgent(merged) };
+    const options = { ...merged, agent: requireServerAgent(merged, "status") };
     const paths = resolveProfilePaths(options);
 
     if (!(await profileFileExists(paths.credentialPath))) {
@@ -450,11 +452,18 @@ function validateServerOptionalAgent(options: { server: string; agent?: string }
   }
 }
 
-/** A token login and `status`: --server and --agent are both required. */
-function requireServerAgent(options: { server: string; agent?: string }): string {
+/**
+ * A token login and `status`: --server and --agent are both required. `status`
+ * checks a login that exists, so its next step names the id, not a new login.
+ */
+function requireServerAgent(options: { server: string; agent?: string }, command: "login" | "status" = "login"): string {
   validateServerOptionalAgent(options);
   if (options.agent === undefined) {
-    throw cliError(undefined, "--agent <agentId> is required here.", { suggestedNextAction: pickAgentHint(options.server) });
+    throw cliError(undefined, "--agent <agentId> is required here.", {
+      suggestedNextAction: command === "status"
+        ? `Pass the agent's id: \`raft agent login status --server ${options.server} --agent <id>\` (the id is on the agent's External setup card in Raft).`
+        : pickAgentHint(options.server),
+    });
   }
   return options.agent;
 }
@@ -521,7 +530,7 @@ async function revokeNewKey(ctx: CommandContext, server: string, credential: Age
   const name = foldAgentOneLineText(credential.agentName);
   return outcome === "revoked" || outcome === "already_inactive"
     ? `The new key for '${name}' was revoked.`
-    : `The new key for '${name}' is still active: ask the user to revoke it in the token list on the External setup card of '${name}'.`;
+    : `The new key for '${name}' is still active: ask the user to revoke it in the token list on the agent's External setup card.`;
 }
 
 export function resolveProfilePaths(options: BaseLoginOptions & { agent: string }): ProfilePaths {

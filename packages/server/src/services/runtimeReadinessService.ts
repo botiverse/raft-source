@@ -24,6 +24,7 @@
 
 import { openAgentRowSecretsIsolated } from "./agentSecretCrypto";
 import {
+  DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
   DAEMON_CAPABILITY_RUNTIME_PI_SDK,
   agentReadinessChain,
   composeReadiness,
@@ -53,7 +54,10 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agentConfigChangeEvents, agents, computerOutageOccurrences, computerReadinessReports, computers, computerUpgradeRequests, machines, serverMembers, users } from "../db/schema";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
-import { builtInCatalogModelNeedingNewerComputer } from "./builtinModelCatalogCompatibility";
+import {
+  builtInCatalogModelNeedingNewerComputer,
+  builtInPresetGapForConfig,
+} from "./builtinModelCatalogCompatibility";
 import { computerOutageIsOpen } from "./computerOutageNotificationService";
 import { agentFindableBy, type AgentFinder } from "./agentMemberListPolicy";
 import { machineRuntimeModelCatalogService } from "./machineRuntimeModelCatalogService";
@@ -103,6 +107,12 @@ export interface ComputerServerFactInput {
    * unknown, never unavailable.
    */
   modelCatalog?: MachineRuntimeModelCatalog | null;
+  /**
+   * True when this Computer advertises `builtin-optimistic-preset-models@1`
+   * (#proj-runtime:#165): Built-in readiness comes solely from `builtInPresetGap`
+   * (capability + computerVersion + static shared tables), never a Redis slice.
+   */
+  builtinOptimisticModelsCapable?: boolean;
 }
 
 /** A planned restart that has not come back this long after the last heartbeat is offline. */
@@ -228,7 +238,8 @@ export function agentModelUnavailableFact(
   const model = typeof agent.model === "string" ? agent.model.trim() : "";
   if (!model || model === "default" || model === "auto") return null;
   const slice = computer.modelCatalog?.runtimes?.[agent.runtime];
-  if (!slice || slice.models.length === 0) return null;
+  // #proj-runtime:#165: a truncated list is display-only, never authoritative for absence checks.
+  if (!slice || slice.models.length === 0 || slice.truncated === true) return null;
   const catalogUpdatedAtMs = parseTimestampMs(slice.updatedAt);
   const modelSetAtMs = parseTimestampMs(agent.modelSetAt);
   if (catalogUpdatedAtMs === null || modelSetAtMs === null || catalogUpdatedAtMs <= modelSetAtMs) {
@@ -258,7 +269,10 @@ export function agentModelUnavailableFact(
  */
 export function agentComputerFeatureTooOldFact(
   agent: ReadinessAgentInput,
-  computer: Pick<ComputerServerFactInput, "online" | "versionHeld" | "managedByDesktop" | "computerVersion" | "modelCatalog">,
+  computer: Pick<
+    ComputerServerFactInput,
+    "online" | "versionHeld" | "managedByDesktop" | "computerVersion" | "modelCatalog" | "builtinOptimisticModelsCapable"
+  >,
   nowMs: number,
   options?: { hasLiveSession?: boolean },
 ): ReadinessFact | null {
@@ -290,12 +304,38 @@ export function agentComputerFeatureTooOldFact(
   }
 
   if (agent.runtime === "builtin") {
+    const hydrated = hydrateRuntimeConfig(agent);
+    if (computer.builtinOptimisticModelsCapable === true) {
+      const gap = builtInPresetGapForConfig(hydrated, {
+        hasOptimisticCapability: true,
+        computerVersion: computer.computerVersion,
+      });
+      if (!gap) return null;
+      return {
+        resource: { kind: "model", key: agentLoginKey(agent), model: rawModel },
+        code: "computer_feature_too_old",
+        behaviour: options?.hasLiveSession ? "advisory" : "blocked",
+        since: nowMs,
+        params: {
+          featureKind: "builtin_catalog_model",
+          runtime: "builtin",
+          model: gap.modelId,
+          minVersion: gap.minVersion,
+          currentVersion: gap.currentVersion,
+          managedByDesktop: computer.managedByDesktop,
+        },
+      };
+    }
+    // Legacy (<= 1.67.0) Computer without `builtin-optimistic-preset-models@1`.
+    // Removal plan (2026-12-15, #proj-runtime:#165): remove once <= 1.67.0 drops
+    // below 1% of connected Computers in connection telemetry.
     const slice = computer.modelCatalog?.runtimes?.builtin;
-    if (!slice || slice.models.length === 0) return null;
+    if (!slice || slice.models.length === 0 || slice.truncated === true) return null;
     const supportedModelIds = new Set(slice.models.map((entry) => entry.id));
     const missingCatalogModel = builtInCatalogModelNeedingNewerComputer(
-      hydrateRuntimeConfig(agent),
+      hydrated,
       supportedModelIds,
+      { truncated: slice.truncated === true },
     );
     if (missingCatalogModel) {
       return {
@@ -581,7 +621,7 @@ export async function loadComputerReadinessInputs(
   const managed = new Set(managedRows.map((row) => row.machineId));
   const outages = new Map(outageRows.map((row) => [row.machineId, { state: row.state as "pending" | "notified", sinceMs: row.firstOfflineAt.getTime() }]));
   await mapWithConcurrency(rows, 16, async (row) => {
-    const [status, detection, held, modelCatalog, liveComputerVersion, piSdkCapable] = await Promise.all([
+    const [status, detection, held, modelCatalog, liveComputerVersion, piSdkCapable, builtinOptimisticCapable] = await Promise.all([
       orchestrator.getMachineStatus(row.id),
       orchestrator.getMachineRuntimeDetection(row.id).catch(() => null),
       versionHeld ? Promise.resolve(versionHeld.has(row.id)) : orchestrator.isMachineAgentWorkHeld(row.id).catch(() => false),
@@ -591,6 +631,9 @@ export async function loadComputerReadinessInputs(
         : Promise.resolve(null),
       Array.isArray(row.runtimes) && row.runtimes.includes("pi") && !row.runtimes.includes("pi-sdk") && orchestrator.machineCapabilityIfKnown
         ? orchestrator.machineCapabilityIfKnown(row.id, DAEMON_CAPABILITY_RUNTIME_PI_SDK).catch(() => null)
+        : Promise.resolve(null),
+      orchestrator.machineCapabilityIfKnown
+        ? orchestrator.machineCapabilityIfKnown(row.id, DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS).catch(() => null)
         : Promise.resolve(null),
     ]);
     const confirmedRuntimes = detection?.status === "complete"
@@ -608,6 +651,7 @@ export async function loadComputerReadinessInputs(
         computerVersion: liveComputerVersion?.trim() || row.computerVersion?.trim() || row.daemonVersion?.trim() || null,
         confirmedRuntimes,
         modelCatalog,
+        builtinOptimisticModelsCapable: builtinOptimisticCapable === true,
       },
       ownerUserIds: [row.ownerUserId, row.userId],
       ownerName: names.get(row.ownerUserId ?? row.userId) ?? null,

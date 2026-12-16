@@ -20,7 +20,6 @@ import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { createOAuthClient, listPendingThirdPartyAgentEventMessages, markThirdPartyAgentEventsDelivered, rebuildPendingThirdPartyAgentEventMessages, requestAgentAccess } from "../services/oauthService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItemGroups } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../services/inboxItemsLaunch";
 import { createSystemAppAgentEvent, deliverSystemAppAgentEvent } from "../services/systemAppAgentEvents";
@@ -102,12 +101,8 @@ async function stored(id: string) {
   return row!;
 }
 
-async function itemsOn() {
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-}
 
 test("a second event on an unread item joins it without a wake; another object, or the fallback item, is its own item", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "slip_BTC" }, summary: "slippage 9bp" });
   const second = await s.send({ object: { ref: "slip_BTC" }, summary: "slippage 12bp" });
@@ -136,7 +131,6 @@ test("a second event on an unread item joins it without a wake; another object, 
 });
 
 test("no re-delivery wakes for a merged event: the daemon's rebuild and the push sweep leave it out, the item's first event stays", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" } });
   const merged = await s.send({ object: { ref: "pr-1" } });
@@ -155,7 +149,6 @@ test("no re-delivery wakes for a merged event: the daemon's rebuild and the push
 });
 
 test("once the item is read, the next event on it wakes again", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" } });
   const merged = await s.send({ object: { ref: "pr-1" } });
@@ -167,7 +160,6 @@ test("once the item is read, the next event on it wakes again", async ({ app }) 
 });
 
 test("an unread item whose last wake is older than the window does not silence a new event (#wg-ax:#35)", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   // The agent dealt with the first notice in the app (replied in the doc) and never read the item.
   const first = await s.send({ object: { ref: "doc-1" }, summary: "comment at 08:23" });
@@ -183,7 +175,6 @@ test("an unread item whose last wake is older than the window does not silence a
 });
 
 test("events merged and left unread do not hold the item once its wake was handed over", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "doc-1" } });
   const merged = await s.send({ object: { ref: "doc-1" } });
@@ -196,7 +187,6 @@ test("events merged and left unread do not hold the item once its wake was hande
 });
 
 test("an expired unread event does not hold the item's wake", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" } });
   await getDb().update(thirdPartyAgentEvents).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(thirdPartyAgentEvents.id, first.body.id));
@@ -204,7 +194,8 @@ test("an expired unread event does not hold the item's wake", async ({ app }) =>
   assert.equal(next.body.wake, undefined);
 });
 
-test("inbox items off: every event wakes, as before", async ({ app }) => {
+test("inbox items off (no launch time): every event wakes, as before", async ({ app }) => {
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" } });
   const second = await s.send({ object: { ref: "pr-1" } });
@@ -214,7 +205,6 @@ test("inbox items off: every event wakes, as before", async ({ app }) => {
 });
 
 test("a first-party app's notices merge the same way", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const delivered: string[] = [];
   const deliverer = { deliverMessage: async (_agentId: string, message: { third_party_event?: { id: string } | null }) => { delivered.push(message.third_party_event!.id); } };
@@ -239,7 +229,6 @@ test("a first-party app's notices merge the same way", async ({ app }) => {
 });
 
 test("handed over after later events merged into its item: the newest merged one gets the item's one push, then the chain ends (Tenny, #13995)", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const pushes: string[] = [];
   const deliverer = { deliverMessage: async (_agentId: string, message: { third_party_event?: { id: string } | null }) => { pushes.push(message.third_party_event!.id); } };
@@ -266,7 +255,6 @@ test("handed over after later events merged into its item: the newest merged one
 });
 
 test("with no orchestrator to push through, a handover releases nothing", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" } });
   const merged = await s.send({ object: { ref: "pr-1" } });
@@ -277,7 +265,6 @@ test("with no orchestrator to push through, a handover releases nothing", async 
 });
 
 test("an agent whose CLI can't list app inbox items, or hasn't said yet, gets a wake for every event (#proj-apps:#88)", async ({ app }) => {
-  await itemsOn();
   for (const cli of ["lists", "unknown", "old_cli"] as const) {
     const s = await seed(app, { cli: cli === "lists" });
     if (cli === "old_cli") await recordAgentCliInboxItems(s.agent.id, null, false);
@@ -297,7 +284,6 @@ test("an agent whose CLI can't list app inbox items, or hasn't said yet, gets a 
 });
 
 test("a system app's notice wakes an agent whose CLI can't list app inbox items, or hasn't said yet (#proj-apps:#88)", async ({ app }) => {
-  await itemsOn();
   for (const cli of ["lists", "unknown", "old_cli"] as const) {
     const s = await seed(app, { cli: cli === "lists" });
     if (cli === "old_cli") await recordAgentCliInboxItems(s.agent.id, null, false);

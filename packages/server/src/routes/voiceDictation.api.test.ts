@@ -12,18 +12,13 @@ import {
   VOICE_DICTATION_BURST_LIMIT,
   VOICE_DICTATION_DAILY_PERMIT_LIMITS,
   VOICE_DICTATION_DAILY_SECONDS_LIMITS,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_FEATURE_FLAG_KEY,
   VOICE_DICTATION_FIXED_GLOSSARY,
-  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
-  VOICE_DICTATION_OPUS_FLAG_KEY,
   VOICE_DICTATION_PERMIT_METERED_SECONDS,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   VOICE_DICTATION_SESSION_MAX_SECONDS,
   VOICE_DICTATION_VIA_ACCEL_FLAG_KEY,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   voiceDictationDisabledErrorSchema,
-  voiceDictationHttpFallbackDisabledErrorSchema,
   voiceDictationInvalidRequestErrorSchema,
   voiceDictationNotFoundErrorSchema,
   voiceDictationPermitV1ResponseSchema,
@@ -678,8 +673,8 @@ test("POST /api/voice/dictation/permits (v: 2) delegates daily quota to holt-liv
       stopPostRollMs: 300,
       preReadyBufferMs: 10_000,
       quotaWarning: "none",
-      audioCodecs: ["pcm16"],
-      httpFallback: false,
+      audioCodecs: ["opus", "pcm16"],
+      httpFallback: true,
       reusablePermit: false,
     });
     assert.equal("context" in freeBody, false, "v2 response must not echo context to client");
@@ -839,8 +834,8 @@ test("POST /api/voice/dictation/permits routes eligible sessions via dictation_v
       stopPostRollMs: 300,
       preReadyBufferMs: 15_000,
       quotaWarning: "none",
-      audioCodecs: ["pcm16"],
-      httpFallback: false,
+      audioCodecs: ["opus", "pcm16"],
+      httpFallback: true,
       reusablePermit: false,
     });
     assert.equal(fake.v2Calls.at(-1)?.country, "CN");
@@ -1194,20 +1189,6 @@ test("POST /api/voice/dictation/permits (v: 2) includes visible thread root and 
   }
 });
 
-async function enableSampleFlag(serverId: string) {
-  await getDb().insert(featureFlags)
-    .values({ key: VOICE_FEEDBACK_SAMPLE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: [serverId],
-  });
-}
-
 async function postFeedback(baseUrl: string, serverId: string, email: string, body: unknown) {
   return fetch(`${baseUrl}/api/voice/dictation/feedback`, {
     method: "POST",
@@ -1220,7 +1201,7 @@ async function postFeedback(baseUrl: string, serverId: string, email: string, bo
   });
 }
 
-test("POST /api/voice/dictation/feedback enforces session ownership, injects authoritative trace/source, strips samples off-flag, and never logs text", async ({ app }) => {
+test("POST /api/voice/dictation/feedback enforces session ownership, injects authoritative trace/source, drops legacy samples, and never logs text", async ({ app }) => {
   const f = await seed();
   const fake = fakeDictationClient();
   setHoltLiveDictationClientForTests(fake.client);
@@ -1238,7 +1219,6 @@ test("POST /api/voice/dictation/feedback enforces session ownership, injects aut
       { sessionId },
       { sessionId, rating: "good", traceId: "a".repeat(32) },
       { sessionId, clientMetrics: { sentAsIs: true, streamUrlSource: "accel" } },
-      { sessionId, rating: "bad", sample: { consent: false, raw: "a", refined: "b" } },
     ]) {
       const res = await postFeedback(app.baseUrl, f.server.id, f.member.email, bad);
       assert.equal(res.status, 400);
@@ -1283,36 +1263,8 @@ test("POST /api/voice/dictation/feedback enforces session ownership, injects aut
     assert.equal(fake.feedbackCalls[0]!.client_metrics?.stream_url_source, "direct");
     assert.equal(fake.feedbackCalls[0]!.client_metrics?.sent_as_is, true);
 
-    // 5. With voice_feedback_sample_v0 OFF, sample payload is stripped before forwarding to holt-live.
-    const strippedRes = await postFeedback(app.baseUrl, f.server.id, f.member.email, {
-      sessionId,
-      rating: "bad",
-      tags: ["wrong_word"],
-      note: "PRIVATE_NOTE_MUST_NOT_TRACE",
-      sample: {
-        consent: true,
-        raw: "PRIVATE_RAW_SAMPLE",
-        refined: "PRIVATE_REFINED_SAMPLE",
-        sent: "PRIVATE_SENT_SAMPLE",
-      },
-    });
-    assert.equal(strippedRes.status, 204);
-    assert.equal(fake.feedbackCalls.length, 2);
-    assert.equal(fake.feedbackCalls[1]!.rating, "bad");
-    assert.deepEqual(fake.feedbackCalls[1]!.tags, ["wrong_words"]);
-    assert.equal(fake.feedbackCalls[1]!.note, "PRIVATE_NOTE_MUST_NOT_TRACE");
-    assert.equal(fake.feedbackCalls[1]!.sample, undefined, "sample must be stripped when voice_feedback_sample_v0 is off");
-
-    // 6. Enable voice_feedback_sample_v0: rating === "good" still strips sample; rating === "bad" + consent forwards sample.
-    await enableSampleFlag(f.server.id);
-    const goodWithSample = await postFeedback(app.baseUrl, f.server.id, f.member.email, {
-      sessionId,
-      rating: "good",
-      sample: { consent: true, raw: "a", refined: "b" },
-    });
-    assert.equal(goodWithSample.status, 204);
-    assert.equal(fake.feedbackCalls[2]!.sample, undefined, "sample must be stripped unless rating === bad");
-
+    // 5. A legacy `sample` from an older client (any shape, even without consent) is accepted
+    //    and dropped: never forwarded to holt-live.
     const traceEvents: Array<{ name: string; attrs?: TraceAttributes }> = [];
     const span = {
       context: { traceId: "11111111222222223333333344444444", spanId: "1234567890abcdef" },
@@ -1335,13 +1287,19 @@ test("POST /api/voice/dictation/feedback enforces session ownership, injects aut
       });
       assert.equal(badWithSample.status, 204);
     });
-    assert.deepEqual(fake.feedbackCalls[3]!.tags, ["refine_worse", "slow", "dropped", "interrupted_wrong"]);
-    assert.deepEqual(fake.feedbackCalls[3]!.sample, {
-      consent: true,
-      raw: "SUPER_SECRET_RAW",
-      refined: "SUPER_SECRET_REFINED",
-      sent: "SUPER_SECRET_SENT",
+    assert.equal(fake.feedbackCalls.length, 2);
+    assert.equal(fake.feedbackCalls[1]!.rating, "bad");
+    assert.deepEqual(fake.feedbackCalls[1]!.tags, ["refine_worse", "slow", "dropped", "interrupted_wrong"]);
+    assert.equal(fake.feedbackCalls[1]!.note, "SUPER_SECRET_USER_NOTE");
+    assert.ok(!("sample" in fake.feedbackCalls[1]!), "a legacy sample must never be forwarded");
+    const legacyNoConsent = await postFeedback(app.baseUrl, f.server.id, f.member.email, {
+      sessionId,
+      rating: "bad",
+      sample: { consent: false, raw: "a", refined: "b" },
     });
+    assert.equal(legacyNoConsent.status, 204);
+    assert.ok(!("sample" in fake.feedbackCalls[2]!), "a legacy sample must never be forwarded");
+    assert.ok(!JSON.stringify(fake.feedbackCalls).includes("SUPER_SECRET_RAW"));
     const serializedTraces = JSON.stringify(traceEvents);
     assert.ok(!serializedTraces.includes("SUPER_SECRET_"), "note and sample text must never appear in Raft traces");
 
@@ -1662,65 +1620,28 @@ test("POST /api/voice/dictation/permits tolerates unsupported language tags, log
   }
 });
 
-test("POST /api/voice/dictation/permits gates clientPolicy.audioCodecs on dictation_opus_v0 with fail-closed PCM16 default and kill-switch (#wg-live:#41)", async ({ app }) => {
+test("POST /api/voice/dictation/permits always advertises clientPolicy.audioCodecs [\"opus\", \"pcm16\"] on v2 and v1 (#wg-live:#41)", async ({ app }) => {
   const f = await seed();
   const fake = fakeDictationClient();
   setHoltLiveDictationClientForTests(fake.client);
   try {
-    // 1. Flag missing/off -> fails closed to ["pcm16"] on both v2 and v1.
-    const offV2 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
-    assert.equal(offV2.status, 201);
-    const offV2Body = await offV2.json() as VoiceDictationV2PermitIssued;
-    assert.equal(voiceDictationPermitV2ResponseSchema.safeParse(offV2Body).success, true);
-    assert.deepEqual(offV2Body.clientPolicy?.audioCodecs, ["pcm16"]);
+    const v2 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
+    assert.equal(v2.status, 201);
+    const v2Body = await v2.json() as VoiceDictationV2PermitIssued;
+    assert.equal(voiceDictationPermitV2ResponseSchema.safeParse(v2Body).success, true);
+    assert.deepEqual(v2Body.clientPolicy?.audioCodecs, ["opus", "pcm16"]);
 
-    const offV1 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 1 });
-    assert.equal(offV1.status, 201);
-    const offV1Body = await offV1.json() as { clientPolicy?: { audioCodecs?: string[] } };
-    assert.equal(voiceDictationPermitV1ResponseSchema.safeParse(offV1Body).success, true);
-    assert.deepEqual(offV1Body.clientPolicy?.audioCodecs, ["pcm16"]);
-
-    // 2. Enable dictation_opus_v0 for this server -> advertises ["opus", "pcm16"] on v2 and v1.
-    await getDb().insert(featureFlags)
-      .values({ key: VOICE_DICTATION_OPUS_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-      .onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: VOICE_DICTATION_OPUS_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [f.server.id],
-    });
-
-    const onV2 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
-    assert.equal(onV2.status, 201);
-    const onV2Body = await onV2.json() as VoiceDictationV2PermitIssued;
-    assert.equal(voiceDictationPermitV2ResponseSchema.safeParse(onV2Body).success, true);
-    assert.deepEqual(onV2Body.clientPolicy?.audioCodecs, ["opus", "pcm16"]);
-
-    const onV1 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 1 });
-    assert.equal(onV1.status, 201);
-    const onV1Body = await onV1.json() as { clientPolicy?: { audioCodecs?: string[] } };
-    assert.equal(voiceDictationPermitV1ResponseSchema.safeParse(onV1Body).success, true);
-    assert.deepEqual(onV1Body.clientPolicy?.audioCodecs, ["opus", "pcm16"]);
-
-    // 3. Kill-switch immediately reverts to ["pcm16"] without client redeploy.
-    await getDb()
-      .update(featureFlags)
-      .set({ killSwitch: true })
-      .where(eq(featureFlags.key, VOICE_DICTATION_OPUS_FLAG_KEY));
-
-    const killedV2 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
-    assert.equal(killedV2.status, 201);
-    const killedBody = await killedV2.json() as VoiceDictationV2PermitIssued;
-    assert.deepEqual(killedBody.clientPolicy?.audioCodecs, ["pcm16"]);
+    const v1 = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 1 });
+    assert.equal(v1.status, 201);
+    const v1Body = await v1.json() as { clientPolicy?: { audioCodecs?: string[] } };
+    assert.equal(voiceDictationPermitV1ResponseSchema.safeParse(v1Body).success, true);
+    assert.deepEqual(v1Body.clientPolicy?.audioCodecs, ["opus", "pcm16"]);
   } finally {
     setHoltLiveDictationClientForTests(undefined);
   }
 });
 
-test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.httpFallback on dictation_http_fallback_v0 with strict accel derivation and kill-switch (#wg-live:#42)", async ({ app }) => {
+test("POST /api/voice/dictation/permits accepts mode: 'http' on v2 and advertises clientPolicy.httpFallback with strict accel derivation (#wg-live:#42)", async ({ app }) => {
   const f = await seed();
   const disabledServer = await seed({ flag: false });
   const fake = fakeDictationClient();
@@ -1754,7 +1675,7 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
     assert.deepEqual(directOmittedVersion, { ok: false, code: "invalid_request" });
     assert.equal(fake.v2Calls.length, 0);
 
-    // 2. Guest and voice_dictation_v1-off servers STILL receive 404 voice_dictation_disabled on mode: "http" (cannot probe fallback flag).
+    // 2. Guest and voice_dictation_v1-off servers STILL receive 404 voice_dictation_disabled on mode: "http".
     const guestHttp = await postPermit(app.baseUrl, f.server.id, f.guest.email, { v: 2, mode: "http" });
     assert.equal(guestHttp.status, 404);
     const guestJson = await guestHttp.json() as { code: string };
@@ -1767,43 +1688,7 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
     assert.equal(voiceDictationDisabledErrorSchema.safeParse(disabledSrvJson).success, true);
     assert.equal(disabledSrvJson.code, "voice_dictation_disabled");
 
-    // 3. When dictation_http_fallback_v0 is missing/off:
-    //    - v2 WS permit emits clientPolicy.httpFallback: false and omits mode upstream.
-    //    - v2 mode: "http" refuses with 404 voice_dictation_http_fallback_disabled (NEVER voice_dictation_disabled).
-    const offWs = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2, mode: "ws" });
-    assert.equal(offWs.status, 201);
-    const offWsBody = await offWs.json() as VoiceDictationV2PermitIssued;
-    assert.equal(voiceDictationPermitV2ResponseSchema.safeParse(offWsBody).success, true);
-    assert.equal(offWsBody.clientPolicy?.httpFallback, false);
-    assert.equal(fake.v2Calls.at(-1)?.mode, undefined);
-
-    const offHttp = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2, mode: "http" });
-    assert.equal(offHttp.status, 404);
-    const offHttpJson = await offHttp.json() as { code: string };
-    assert.equal(voiceDictationHttpFallbackDisabledErrorSchema.safeParse(offHttpJson).success, true);
-    assert.equal(voiceDictationNotFoundErrorSchema.safeParse(offHttpJson).success, true);
-    assert.equal(offHttpJson.code, "voice_dictation_http_fallback_disabled");
-    assert.equal(fake.v2Calls.length, 1, "refused mode: http must not call holt-live");
-
-    // 4. Enable dictation_http_fallback_v0 for this server.
-    await getDb().insert(featureFlags)
-      .values({ key: VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-      .onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [f.server.id],
-    });
-
-    // Guest STILL receives 404 voice_dictation_disabled even after dictation_http_fallback_v0 is enabled on this server.
-    const guestAfterEnable = await postPermit(app.baseUrl, f.server.id, f.guest.email, { v: 2, mode: "http" });
-    assert.equal(guestAfterEnable.status, 404);
-    assert.equal((await guestAfterEnable.json() as { code: string }).code, "voice_dictation_disabled");
-
-    // v2 WS advertises clientPolicy.httpFallback: true; v1 still emits false.
+    // 3. v2 WS advertises clientPolicy.httpFallback: true (and omits mode upstream); v1 still emits false.
     const onWs = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
     assert.equal(onWs.status, 201);
     const onWsBody = await onWs.json() as VoiceDictationV2PermitIssued;
@@ -1816,7 +1701,7 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
     assert.equal(voiceDictationPermitV1ResponseSchema.safeParse(onV1Body).success, true);
     assert.equal(onV1Body.clientPolicy?.httpFallback, false);
 
-    // v2 mode: "http" succeeds, passes mode: "http" to holt-live, returns https://.../v1/dictate, and traces http_fallback_enabled + permit_mode.
+    // 4. v2 mode: "http" succeeds, passes mode: "http" to holt-live, returns https://.../v1/dictate, and traces permit_mode.
     const traceEvents: Array<{ name: string; attrs?: TraceAttributes }> = [];
     const span = {
       context: { traceId: "33333333444444445555555566666666", spanId: "abcdef0123456789" },
@@ -1841,7 +1726,6 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
     }
     assert.equal(fake.v2Calls.at(-1)?.mode, "http");
     const issuedTrace = traceEvents.find((e) => e.name === "voice.dictation.permit" && e.attrs?.outcome === "issued");
-    assert.equal(issuedTrace?.attrs?.http_fallback_enabled, true);
     assert.equal(issuedTrace?.attrs?.permit_mode, "http");
 
     // 5. Accel routing for mode: "http" derives https://.../v1/dictate with fallbackUrl, and fails closed when the variant URL does not end with /v1/stream.
@@ -1924,33 +1808,6 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
       assert.equal(badUpstreamJson.code, "voice_dictation_unavailable");
     }
     setHoltLiveDictationClientForTests(fake.client);
-
-    // 8. Flag disabled (`enabled: false`) and kill-switch (`killSwitch: true`) both immediately disable clientPolicy.httpFallback and refuse mode: "http" with 404 voice_dictation_http_fallback_disabled.
-    await getDb()
-      .update(featureFlags)
-      .set({ enabled: false })
-      .where(eq(featureFlags.key, VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY));
-
-    const disabledWs = await postPermit(app.baseUrl, f.server.id, f.owner.email, { v: 2 });
-    assert.equal(disabledWs.status, 201);
-    assert.equal((await disabledWs.json() as VoiceDictationV2PermitIssued).clientPolicy?.httpFallback, false);
-
-    const disabledHttp = await postPermit(app.baseUrl, f.server.id, f.owner.email, { v: 2, mode: "http" });
-    assert.equal(disabledHttp.status, 404);
-    assert.equal((await disabledHttp.json() as { code: string }).code, "voice_dictation_http_fallback_disabled");
-
-    await getDb()
-      .update(featureFlags)
-      .set({ enabled: true, killSwitch: true })
-      .where(eq(featureFlags.key, VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY));
-
-    const killedWs = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2 });
-    assert.equal(killedWs.status, 201);
-    assert.equal((await killedWs.json() as VoiceDictationV2PermitIssued).clientPolicy?.httpFallback, false);
-
-    const killedHttp = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2, mode: "http" });
-    assert.equal(killedHttp.status, 404);
-    assert.equal((await killedHttp.json() as { code: string }).code, "voice_dictation_http_fallback_disabled");
   } finally {
     if (previousOriginSecret === undefined) delete process.env.ORIGIN_VERIFY_HEADER_VALUES;
     else process.env.ORIGIN_VERIFY_HEADER_VALUES = previousOriginSecret;
@@ -1958,7 +1815,7 @@ test("POST /api/voice/dictation/permits gates mode: 'http' and clientPolicy.http
   }
 });
 
-test("personal dictionary injects into v1 and v2 permits when voice_dictation_dictionary_v0 is on, isolates users, respects enabled toggle/delete immediately, fails open on DB error, and never logs/traces terms", async ({ app }) => {
+test("personal dictionary injects into v1 and v2 permits, isolates users, respects enabled toggle/delete immediately, fails open on DB error, and never logs/traces terms", async ({ app }) => {
   const f = await seed();
   const fake = fakeDictationClient();
   setHoltLiveDictationClientForTests(fake.client);
@@ -1986,26 +1843,6 @@ test("personal dictionary injects into v1 and v2 permits when voice_dictation_di
       { userId: f.member.id, term: canaryLong, normalizedTerm: canaryLong.toLowerCase(), source: "learned" },
       { userId: f.owner.id, term: otherUserTerm, normalizedTerm: otherUserTerm.toLowerCase(), source: "manual" },
     ]).returning();
-
-    // 1. With voice_dictation_dictionary_v0 OFF (default): personal terms are NOT injected.
-    const offRes = await postPermit(app.baseUrl, f.server.id, f.member.email, { v: 2, channelId: pubChannel.id });
-    assert.equal(offRes.status, 201);
-    assert.equal(fake.v2Calls[0]!.hot?.[canaryShort], undefined);
-    assert.equal(fake.v2Calls[0]!.context?.terms?.includes(canaryShort), false);
-    assert.equal(fake.v2Calls[0]!.context?.terms?.includes(canaryLong), false);
-
-    // 2. Enable voice_dictation_dictionary_v0 for this server.
-    await getDb().insert(featureFlags)
-      .values({ key: VOICE_DICTATION_DICTIONARY_FLAG_KEY, randomizationUnit: "server", salt: "test-dict-permit", defaultEnabled: false })
-      .onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [f.server.id],
-    });
 
     // Capture server logs and trace events while issuing both v2 (cached conversation) and v1 permits.
     const logLines: string[] = [];
@@ -2055,7 +1892,7 @@ test("personal dictionary injects into v1 and v2 permits when voice_dictation_di
         });
         assert.equal(tracedPermit.ok, true);
 
-        // 3. Disabling settings.enabled immediately stops injection on the very next cached permit.
+        // Disabling settings.enabled immediately stops injection on the very next cached permit.
         await getDb().insert(userVoiceDictationSettings).values({
           userId: f.member.id,
           enabled: false,
@@ -2067,7 +1904,7 @@ test("personal dictionary injects into v1 and v2 permits when voice_dictation_di
         assert.equal(pausedCall.hot?.[canaryShort], undefined);
         assert.equal(pausedCall.context?.terms?.includes(canaryLong), false);
 
-        // 4. Re-enabling settings.enabled and deleting one entry reflects immediately.
+        // Re-enabling settings.enabled and deleting one entry reflects immediately.
         await getDb()
           .update(userVoiceDictationSettings)
           .set({ enabled: true })
@@ -2083,7 +1920,7 @@ test("personal dictionary injects into v1 and v2 permits when voice_dictation_di
         assert.equal(afterDeleteCall.context?.terms?.includes(canaryShort), false);
         assert.equal(afterDeleteCall.context?.terms?.includes(canaryLong), true);
 
-        // 5. Fail-open when dictionary loader throws: permit still mints without leaking error/term text.
+        // Fail-open when dictionary loader throws: permit still mints without leaking error/term text.
         const failOpenResult = await issueVoiceDictationPermit({
           serverId: asServerId(f.server.id),
           userId: f.member.id,
@@ -2175,24 +2012,13 @@ test("dictation_reusable_permit_v0 gates reusable 1-hour WS permits, enforces sh
     assert.equal(offReusableJson.code, "voice_dictation_reusable_disabled");
     assert.equal(fake.v2Calls.length, 1, "refused reusable request must not call holt-live");
 
-    // 4. Enable dictation_reusable_permit_v0 and personal dictionary for this server.
+    // 4. Enable dictation_reusable_permit_v0 for this server (the personal dictionary is always on).
     await getDb().insert(featureFlags)
       .values({ key: VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
       .onConflictDoNothing();
     await getDb().insert(featureFlagRules).values({
       id: randomUUID(),
       flagKey: VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [f.server.id],
-    });
-    await getDb().insert(featureFlags)
-      .values({ key: VOICE_DICTATION_DICTIONARY_FLAG_KEY, randomizationUnit: "server", salt: "test-dict-ru", defaultEnabled: false })
-      .onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
       stage: "server",
       priority: 0,
       decision: "allow",

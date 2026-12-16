@@ -3,7 +3,7 @@ import type { TurnEndCompactionDriverOutcome, TurnEndContextFacts } from "../tur
 import type { ChildProcess } from "node:child_process";
 import type { RuntimeCompactionInterruption } from "@botiverse/raft-shared";
 import type { ActiveSpan, AgentConfig, AgentMessage, RuntimeModelSet, RuntimeModelSourceOutcome, SubagentLineage, Tracer, AxSurfaceText } from "@botiverse/raft-shared";
-import type { AgentProxyInboxCoordinator } from "../agentCredentialProxy";
+import type { AgentProxyInboxCoordinator, AgentProxyTaskWriteFreshness } from "../agentCredentialProxy";
 import type { AgentAppInboxStore } from "../agentAppInbox";
 import type { RuntimeTurnOrigin, RuntimeTurnOriginReader } from "../runtimeTurnOrigin";
 import type { SpawnContextGeneration } from "../contextGeneration";
@@ -51,6 +51,18 @@ export type RuntimeSessionContract = {
    */
   compaction: RuntimeCompactionReporting;
   /**
+   * When the daemon rotates the RFC 072 context id on a reported compaction.
+   * Defaults to `"on_start"` (RFC 072 §7.2.3): conservative when the runtime
+   * may mutate or discard context before emitting a completion event.
+   *
+   * `"on_finish"` MAY ONLY be declared when the runtime mutates its live
+   * context atomically in the same synchronous step that emits the completion
+   * event (zero awaits between context swap and completion event) AND leaves
+   * live context untouched on cancelled/failed attempts. Re-verify this
+   * invariant whenever upgrading that runtime's SDK (#proj-chat:#75).
+   */
+  compactionContextRotation?: RuntimeCompactionContextRotation;
+  /**
    * What a terminal compaction failure does to the session. `sticks_to_session`:
    * the runtime summarizes the whole session in one request, so once that no
    * longer fits the model every resume fails compaction again (Pi). The daemon
@@ -63,6 +75,7 @@ export type RuntimeSessionContract = {
 };
 
 export type RuntimeCompactionReporting = "reported" | "unreported";
+export type RuntimeCompactionContextRotation = "on_start" | "on_finish";
 export type RuntimeCompactionFailure = "sticks_to_session" | "does_not_stick";
 
 export type RuntimeModelVerification = "launchable" | "suggestion_only";
@@ -450,6 +463,10 @@ export interface SpawnContext {
   agentCredentialProxyInboxRead?: () => void;
   /** Focus: a launch with no coordinator (the OAR host) says which seqs of a target its model was shown in full; they ride on its sends as `seenExactSeqs`. */
   agentCredentialProxyExactSeenSeqs?: AgentProxyInboxCoordinator["getExactSeenSeqs"];
+  /** A launch with no coordinator (the OAR host) reports its current model context id for `X-Agent-Context-Id` (#proj-raft-computer:#204). */
+  agentCredentialProxyContextId?: AgentProxyInboxCoordinator["getContextId"];
+  /** OAR host task-write unread checks and visible-read ledger (#proj-raft-computer:#206), gated live by `oar_task_write_freshness_v0`. */
+  agentCredentialProxyTaskWriteFreshness?: AgentProxyTaskWriteFreshness;
   /**
    * RFC 081: the agent's CURRENT `AgentConfig.inboxItems` (read at each call,
    * so a flag turned off later is honoured). The proxy's `inbox check`

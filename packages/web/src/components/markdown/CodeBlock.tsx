@@ -100,12 +100,13 @@ export default function CodeBlock({
     );
   }
 
-  // raft-ui's CodeBlock (Raft Design System › CodeBlock): the actions take a
-  // column of their own at the top right, so the copy button never covers
-  // the first line, and the code scrolls beside it. CodeBlockPre makes a
-  // scrolling block reachable from the keyboard. The copy icon stays a
-  // hover-revealed, chrome-less affordance (index.css .r-code-copy), like the
-  // bookmark button on a message row; `group` lets it show on hover.
+  // raft-ui's CodeBlock (Raft Design System › CodeBlock): the actions float
+  // over the code at the top right, on the code's surface, and the code uses
+  // the full width under them, wrapping or scrolling (CodeBlock "Rules").
+  // raft-ui shows them on hover or focus within the block with a mouse, and
+  // always on a touch screen. CodeBlockPre makes a scrolling block reachable
+  // from the keyboard. The icons stay chrome-less at 0.55 (index.css
+  // .r-code-copy), full on their own hover.
   return (
     <RuiCodeBlock
       data-code-block=""
@@ -116,12 +117,12 @@ export default function CodeBlock({
       <CodeBlockBody className={bodyClassName}>
         <CodeBlockActions>
           {/* Shows only while a line is wider than the block: CodeBlockPre
-              measures it, so a block that fits has Copy alone. Revealed on
-              hover at Copy's strength (index.css .r-code-copy); pressed, it
-              stays at full strength, since it then says the lines wrap. */}
+              measures it, so a block that fits has Copy alone. At Copy's
+              strength (index.css .r-code-copy); pressed, it stays at full
+              strength, since it then says the lines wrap. */}
           {wrapToggle ? (
             <CodeBlockWrapToggle
-              className="opacity-0 group-hover:opacity-55 focus-visible:opacity-55 [@media(hover:none)]:opacity-55 hover:opacity-100! data-pressed:opacity-100!"
+              className="opacity-55 hover:opacity-100! data-pressed:opacity-100!"
               // Every message's code block re-wraps; the pressed one stays
               // under the pointer while the ones above it change height.
               onClickCapture={keepToggleInPlace}

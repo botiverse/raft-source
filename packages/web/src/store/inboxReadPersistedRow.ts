@@ -10,7 +10,7 @@
  * row at all), or when every row of that facet is loaded. Otherwise the list
  * is re-read as before, now saying why (`X-Raft-Fetch-Refused`):
  * `not_settled`, `patch_incomplete` (a listed row the read could
- * not be applied to here: a joint one, or step 3a's eligible_sent), or
+ * not be applied to here: a joint one), or
  * `not_listed` with the detail `row_loaded` (its facet has rows past the
  * window) or `row_parent_unknown` (a thread whose channel is not known here).
  *
@@ -37,7 +37,6 @@ import { groupHasUnloadedRows } from "./inboxRowInsert";
 import { readPersistedSkipsListReread } from "./inboxRowPosition";
 import type { InboxState } from "./inboxStore";
 import { registerServerReset } from "./serverResetRegistry";
-import { useServerStore } from "./serverStore";
 import { useThreadStore } from "./threadStore";
 
 /** Why the list is re-read for a persisted read, or null: nothing is read. */
@@ -47,8 +46,8 @@ export type ReadPersistedReread = { refused: InboxRefreshRefusal; detail?: Inbox
  * `settled` / `plainSettled`: inboxListSettled(state) / inboxListSettled(state, true).
  * Applies the read to a listed row in place first (readPersistedSkipsListReread).
  */
-export function readPersistedReread(state: InboxState, scopeId: string, serverId: string | null, settled: boolean, plainSettled: boolean): ReadPersistedReread {
-  if (readPersistedSkipsListReread(state.items, scopeId, serverId, settled)) return null;
+export function readPersistedReread(state: InboxState, scopeId: string, settled: boolean, plainSettled: boolean): ReadPersistedReread {
+  if (readPersistedSkipsListReread(state.items, scopeId, settled)) return null;
   if (state.items.some((item) => inboxItemChannelId(item) === scopeId)) return { refused: "patch_incomplete" };
   if (!plainSettled) return settled ? { refused: "not_settled" } : { refused: "not_settled", wait: true }; // #645: not settled yet: wait for it
   if (state.hasMore) {
@@ -101,11 +100,11 @@ function clearWaits(): void {
 
 registerServerReset(clearWaits);
 
-/** A read persisted for `scopeId` on `serverId` while Activity is loaded or loading: re-read the list, wait, or nothing. */
-export function decideReadPersisted(scopeId: string, serverId: string | null): void {
+/** A read persisted for `scopeId` (on the current server) while Activity is loaded or loading: re-read the list, wait, or nothing. */
+export function decideReadPersisted(scopeId: string): void {
   if (!port) return;
   const state = port.state();
-  const reread = readPersistedReread(state, scopeId, serverId, port.settled(state), port.settled(state, true));
+  const reread = readPersistedReread(state, scopeId, port.settled(state), port.settled(state, true));
   if (!reread) return;
   // Not settled with nothing in flight (a failed first load, the saved page): no answer to wait for.
   if (!reread.wait || !port.busy()) return port.reread("read_persisted", reread.refused, reread.detail);
@@ -125,10 +124,9 @@ export function settleReadPersistedWaits(): void {
   clearWaits();
   // A reset that started just now (the trailing one) reads after every waiting read was persisted.
   if (port.busy()) return;
-  const serverId = useServerStore.getState().current?.id ?? null;
   const state = port.state();
   for (const scopeId of pending) {
-    const reread = readPersistedReread(state, scopeId, serverId, port.settled(state), port.settled(state, true));
+    const reread = readPersistedReread(state, scopeId, port.settled(state), port.settled(state, true));
     if (reread) port.reread("read_persisted", reread.refused, reread.detail);
   }
 }

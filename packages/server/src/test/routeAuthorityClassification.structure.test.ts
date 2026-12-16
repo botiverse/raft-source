@@ -247,6 +247,9 @@ const NEVER_DELEGABLE: Readonly<Record<string, readonly string[]>> = {
     "POST /api/integrations/clients/:clientId/install/bot",
     // Vouching lets every agent of the Server use the App with no one's approval.
     "PUT /api/integrations/clients/:clientId/server-vouch",
+    // Which private addresses agents on the Server's self-hosted Computers may reach for an App (#proj-apps:#169).
+    "PUT /api/integrations/clients/:clientId/private-network-access",
+    "DELETE /api/integrations/clients/:clientId/private-network-access",
     "POST /api/integration-invites/:token/install",
     "POST /api/integrations/clients/:clientId/link-preview-consent",
     "POST /api/actions/:messageId/execute",

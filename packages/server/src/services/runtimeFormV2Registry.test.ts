@@ -13,7 +13,7 @@ import {
 } from "./runtimeFormV2Registry";
 
 test("the v2 registry holds exactly the runtimes that have a v2 form today", () => {
-  assert.deepEqual(runtimeFormV2RuntimeIds().sort(), ["antigravity", "bottega", "builtin", "claude", "codex", "copilot", "cursor", "devin", "dsh", "gemini", "grok", "kimi", "kimi-sdk", "muse", "opencode", "pi", "pi-sdk", "qoder", "qwen"]);
+  assert.deepEqual(runtimeFormV2RuntimeIds().sort(), ["antigravity", "bottega", "builtin", "claude", "codex", "copilot", "cursor", "devin", "dsh", "gemini", "grok", "kimi", "kimi-sdk", "minimax-code", "muse", "opencode", "pi", "pi-sdk", "qoder", "qwen"]);
 });
 
 test("since batch 4 every runtime in the catalog has a v2 form", () => {
@@ -141,4 +141,32 @@ test("any registered runtime can declare a write-only runtimeConfig path", () =>
     unregister();
   }
   assert.equal(runtimeFormV2RuntimeIds().includes("not-a-runtime"), false, "the seam restores the registry");
+});
+
+test("MiniMax Code (#oar-raft:#116): model only, no effort and no access field (full access is its only mode, said in the hint)", () => {
+  const form = buildRuntimeFormV2("minimax-code");
+  assert.ok(form);
+  assert.deepEqual(Object.keys(form.dataSchema.properties).filter((key) => key !== "envVars").sort(), ["model"]);
+  assert.match(JSON.stringify(form.uiSchema), /MiniMax Code runs with full access: it runs commands and edits files without asking/);
+  // What a new MiniMax Code agent is saved with: the form's default model, nothing else (the launch sample for the staging trial).
+  const created = buildRuntimeConfigFromFormValues("minimax-code", { model: "default" });
+  assert.ok(created.ok);
+  assert.deepEqual(created.runtimeConfig, {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "minimax-code",
+    model: { kind: "preset", id: "default" },
+    reasoningEffort: null,
+    mode: { kind: "default" },
+    envVars: null,
+  });
+  const typed = buildRuntimeConfigFromFormValues("minimax-code", { model: "MiniMax-M3", reasoningEffort: "high" });
+  assert.ok(typed.ok);
+  assert.deepEqual(typed.runtimeConfig, {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "minimax-code",
+    model: { kind: "custom", name: "MiniMax-M3" },
+    reasoningEffort: null,
+    mode: { kind: "default" },
+    envVars: null,
+  }, "a stray effort is ignored: the form has none");
 });

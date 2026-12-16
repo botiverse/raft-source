@@ -61,7 +61,7 @@ test("source guard: the daemon loads OAR one runtime at a time, never its root e
 });
 
 test("each account-usage provider and opencode load their own OAR runtime, once", async () => {
-  for (const [id, name] of [["claude", "claude"], ["codex", "codex"], ["kimi", "kimi"], ["grok", "grok"], ["opencode", "opencode"], ["qwen", "qwen"], ["qoder", "qoder"], ["dsh", "dsh"], ["bottega", "bottega"], ["muse", "muse"], ["devin", "devin"]] as const) {
+  for (const [id, name] of [["claude", "claude"], ["codex", "codex"], ["kimi", "kimi"], ["grok", "grok"], ["opencode", "opencode"], ["qwen", "qwen"], ["qoder", "qoder"], ["dsh", "dsh"], ["bottega", "bottega"], ["muse", "muse"], ["devin", "devin"], ["minimax-code", "minimax-code"]] as const) {
     const [first, second] = await Promise.all([loadOarRuntime(id), loadOarRuntime(id)]);
     assert.equal(first, second);
     assert.equal(first.id, name);
@@ -107,11 +107,23 @@ test("each account-usage provider and opencode load their own OAR runtime, once"
   assert.equal(devin.logout, undefined);
   assert.equal(devin.upgrade, undefined);
   assert.equal(devin.accountUsage, undefined);
+  // MiniMax Code (OAR 0.151 community runtime, made by createMiniMaxCodeRuntime): installer,
+  // device-code login, model list, and (since OAR 0.154) account usage; no status, logout, update check or upgrade.
+  const minimax = await loadOarRuntime("minimax-code");
+  assert.equal(typeof minimax.install, "function");
+  assert.equal(typeof minimax.installPlan, "function");
+  assert.equal(typeof minimax.login, "function");
+  assert.equal(typeof minimax.listModels, "function");
+  assert.equal(typeof minimax.accountUsage, "function");
+  assert.equal(minimax.authStatus, undefined);
+  assert.equal(minimax.logout, undefined);
+  assert.equal(minimax.checkUpdate, undefined);
+  assert.equal(minimax.upgrade, undefined);
 });
 
 test("agent sessions open one process per session; usage and model reads keep OAR's own runtime", async () => {
   // The runtimes the OAR host opens agent sessions on (OarLaunch.runtimeId).
-  for (const id of ["antigravity", "grok", "kimi", "qwen", "qoder", "dsh", "bottega", "muse", "devin"] as const) {
+  for (const id of ["antigravity", "grok", "kimi", "qwen", "qoder", "dsh", "bottega", "muse", "devin", "minimax-code"] as const) {
     const [first, second] = await Promise.all([loadOarSessionRuntime(id), loadOarSessionRuntime(id)]);
     assert.equal(first, second);
     assert.equal(first.id, id);
@@ -187,6 +199,8 @@ test("OAR 0.123.0's per-installation answers decide turn-end compaction and summ
     ["muse", exe("/usr/bin/muse", "1.4.25"), false, false],
     // Devin CLI declares manualCompaction unsupported and stays off RFC 070 (#oar-raft:#105).
     ["devin", exe("/usr/bin/devin", "3000.14.30821"), false, false],
+    // MiniMax Code declares manualCompaction unsupported and stays off RFC 070 (#oar-raft:#116).
+    ["minimax-code", exe("/usr/bin/mcode", "0.8.5"), false, false],
   ];
   for (const [id, installation, compaction, facts] of rows) {
     const caps = oarInstalledSessionCapabilities(await loadOarRuntime(id), installation);
@@ -275,7 +289,7 @@ test("the bundle smoke opens a session for every runtime the OAR host wires, exc
   const { bundledOarSessionRuntimeIds } = await import("./oarLoader");
   assert.deepEqual(
     [...bundledOarSessionRuntimeIds()].sort(),
-    ["antigravity", "bottega", "claude", "codex", "devin", "dsh", "grok", "kimi", "muse", "opencode", "pi", "qoder", "qwen"],
+    ["antigravity", "bottega", "claude", "codex", "devin", "dsh", "grok", "kimi", "minimax-code", "muse", "opencode", "pi", "qoder", "qwen"],
   );
 });
 
@@ -299,6 +313,23 @@ test("OAR 0.100 OpenCode's provider sign-in on a missing opencode fails at the s
     (error: unknown) => (error as { name?: string; kind?: string }).name === "OpencodeProviderAuthError" && (error as { kind?: string }).kind === "startup_failed",
   );
   assert.ok(Date.now() - started < 5_000, "a missing executable fails at the spawn, not at the startup deadline");
+});
+
+test("OAR 0.151 Pi CLI provider auth loads lazily from @botiverse/oar/runtimes/pi and excludes bundled or < 1.9.0 installations (#proj-runtime:#163)", async () => {
+  const { loadOarPiCliProviderAuth } = await import("./oarLoader");
+  const bundled = await loadOarPiCliProviderAuth({ kind: "available", via: "bundled" });
+  assert.deepEqual(bundled.loginProviders(), [], "bundled/Built-in Pi never exposes CLI-only Google AI Ultra");
+  const oldCli = await loadOarPiCliProviderAuth({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.8.9" });
+  assert.deepEqual(oldCli.loginProviders(), [], "Pi < 1.9.0 never exposes Google AI Ultra");
+  const newCli = await loadOarPiCliProviderAuth({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" });
+  assert.equal(typeof newCli.login, "function");
+  assert.equal(typeof newCli.status, "function");
+  assert.equal(typeof newCli.logout, "function");
+  if (process.platform === "linux" || process.platform === "darwin") {
+    assert.deepEqual(newCli.loginProviders().map((p) => p.providerId), ["google-ai-ultra"]);
+  } else {
+    assert.deepEqual(newCli.loginProviders(), []);
+  }
 });
 
 test("the release smoke counts only a failure at the process as the session path reaching it", async () => {

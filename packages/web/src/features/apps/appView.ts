@@ -151,8 +151,6 @@ export interface AppViewContext {
    * connected service's step on its card (a member's card says the reason with no button).
    */
   canManage: boolean;
-  /** The agent-text consent flag (`app_prompt_text_consent`) is on. Off: text confirmations don't count. */
-  promptTextConsent: boolean;
 }
 
 type RaftAppRecord = OAuthClientRecord | MarketplaceOAuthClientRecord;
@@ -189,7 +187,7 @@ function reviewWaits(record: RaftAppRecord, context: AppViewContext): boolean {
   if (record.needsAdminReview === true) return true;
   if (!isMarketplaceRecord(record)) return false;
   return record.permissionApprovalRequired === true
-    || (context.promptTextConsent && record.promptTextConfirmationRequired === true);
+    || record.promptTextConfirmationRequired === true;
 }
 
 function stateOf(state: AppCardState, step: AppCardStep | null = null): Pick<AppView, "state" | "step" | "needsAttention"> {

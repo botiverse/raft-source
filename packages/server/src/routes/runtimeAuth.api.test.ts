@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 import {
+  PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY,
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
   RUNTIME_AUTH_LOGIN_START_LIMIT,
   RUNTIME_AUTH_RUNTIMES,
   RUNTIME_AUTH_V1_RUNTIMES,
@@ -91,6 +93,8 @@ type Command = { machineId: string; message: { type: string; loginId?: string; c
 
 function fakeOrchestrator(options: {
   availability?: "ok" | "computer_offline";
+  /** Connected Computer/daemon version reported in `runtimeAuthAvailability`. */
+  daemonVersion?: string | null;
   /** The runtimes the Computer signs in (its capabilities); every one by default. */
   runtimes?: readonly RuntimeAuthRuntime[];
   /** The ones it signs out; by default every one of `runtimes` that has a logout. */
@@ -106,15 +110,26 @@ function fakeOrchestrator(options: {
     commands,
     connects,
     orchestrator: {
-      runtimeAuthAvailability: async () => options.availability && options.availability !== "ok"
+      runtimeAuthAvailability: async (): Promise<
+        | { state: "computer_offline" }
+        | {
+          state: "ok";
+          connectionEpochId: string | null;
+          daemonVersion?: string | null;
+          runtimes: readonly RuntimeAuthRuntime[];
+          logoutRuntimes: readonly RuntimeAuthRuntime[];
+        }
+      > => options.availability && options.availability !== "ok"
         ? { state: options.availability }
         : {
           state: "ok",
           connectionEpochId: "epoch-1",
+          daemonVersion: options.daemonVersion === undefined ? "1.66.0" : options.daemonVersion,
           runtimes: options.runtimes ?? RUNTIME_AUTH_RUNTIMES,
           logoutRuntimes: options.logoutRuntimes ?? (options.runtimes ?? RUNTIME_AUTH_RUNTIMES).filter((runtime) => runtimeAuthSupports(runtime, "logout")),
         },
       runtimeInstallAvailability: async () => "computer_upgrade_required",
+      runtimeUpgradeAvailability: async () => "computer_upgrade_required",
       // Async like the real one: a send to an unreachable Computer rejects.
       sendRuntimeAuthCommand: async (machineId: string, message: Command["message"]) => {
         if (options.sendFails) throw new RouteFailureError("daemon_offline", "unreachable");
@@ -393,7 +408,7 @@ test("Antigravity's sign-in and sign-out are offered with agent_runtime_oar_anti
   assert.equal(older.commands.length, 0);
 });
 
-test("Kimi's sign-in starts only with the region the person chose, and relays it; no other runtime takes a region", async ({ app }) => {
+test("Kimi's and MiniMax Code's sign-ins start only with the region the person chose, and relay it; no other runtime takes a region", async ({ app }) => {
   __clearRuntimeAuthLocalStoreForTests();
   const { server, machine, tokens } = await seedComputer("rtauth-region");
   const { orchestrator, commands } = fakeOrchestrator();
@@ -418,9 +433,23 @@ test("Kimi's sign-in starts only with the region the person chose, and relays it
   const codex = await calls.login(tokens.attacher, "codex");
   assert.equal(codex.status, 200);
   await endLogin((await codex.json() as { loginId: string }).loginId);
+  // MiniMax Code (#oar-raft:#116): MiniMax Global or China, relayed as chosen (the web preselects Global).
+  await invalidRegion(await calls.login(tokens.attacher, "minimax-code", {}), "MiniMax Code's start names its region");
+  await invalidRegion(await calls.login(tokens.attacher, "minimax-code", { region: "cn" }), "Raft's region ids, not mcode's");
+  for (const region of ["global", "mainland-cn"]) {
+    const started = await calls.login(tokens.attacher, "minimax-code", { region });
+    assert.equal(started.status, 200, region);
+    await endLogin((await started.json() as { loginId: string }).loginId);
+  }
   assert.deepEqual(
     commands.map(({ message }) => ({ runtime: message.runtime, region: message.region })),
-    [{ runtime: "kimi", region: "mainland-cn" }, { runtime: "kimi", region: "global" }, { runtime: "codex", region: undefined }],
+    [
+      { runtime: "kimi", region: "mainland-cn" },
+      { runtime: "kimi", region: "global" },
+      { runtime: "codex", region: undefined },
+      { runtime: "minimax-code", region: "global" },
+      { runtime: "minimax-code", region: "mainland-cn" },
+    ],
   );
   assert.ok(!("region" in commands[2]!.message), "Codex's start is unchanged: no region key");
 });
@@ -869,4 +898,154 @@ test("GET /runtime-auth merges stored lastAccount onto logged_out runtimes only 
   });
   const stale = await (await calls.status(tokens.attacher)).json() as { status: { runtimes: Record<string, unknown> } };
   assert.deepEqual(stale.status.runtimes.claude, { kind: "logged_out" });
+});
+
+test("#proj-runtime:#163: pi_google_ai_ultra_v0 gates Pi Google AI Ultra providers/login (not logout) and accepts >1024-char callback URL without leaking secrets", async ({ app }) => {
+  __clearRuntimeAuthLocalStoreForTests();
+  const { server, machine, tokens } = await seedComputer("rtauth-pi-ultra");
+  const piProviders = [
+    { id: "anthropic", label: "Anthropic", configured: false, endpoint: { kind: "fixed" as const }, needsModelIds: false, signIn: { oauth: { label: "Anthropic", subscription: true, flow: "paste_code" as const } } },
+    { id: PI_GOOGLE_AI_ULTRA_PROVIDER_ID, label: "Google AI Ultra plan", configured: false, endpoint: { kind: "fixed" as const }, needsModelIds: false, signIn: { oauth: { label: "Google AI Ultra plan", subscription: true, flow: "paste_address" as const } } },
+  ];
+  const fake = fakeOrchestrator({ providers: async () => ({ kind: "listed", providers: piProviders }) });
+  app.app.set("agentOrchestrator", fake.orchestrator);
+  const calls = api(app.baseUrl, server.id, machine.id);
+
+  // Flag OFF (default): google-ai-ultra hidden in provider list, refused on login, logout still allowed.
+  const listOff = await calls.providers(tokens.attacher, "pi");
+  assert.equal(listOff.status, 200);
+  const listOffBody = await listOff.json() as { result: { kind: string; providers: Array<{ id: string }> } };
+  assert.deepEqual(listOffBody.result.providers.map((p) => p.id), ["anthropic"]);
+
+  const loginOff = await calls.login(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+  assert.equal(loginOff.status, 404);
+  assert.equal(((await loginOff.json()) as { code?: string }).code, "provider_login_unsupported");
+
+  const logoutOff = await calls.logout(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+  assert.equal(logoutOff.status, 200, "logout stays available even when sign-in flag is off");
+
+  // Enable pi_google_ai_ultra_v0 for this server.
+  const db = getDb();
+  await db.insert(featureFlags)
+    .values({ key: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
+    .onConflictDoNothing();
+  await db.insert(featureFlagRules).values({
+    id: randomUUID(),
+    flagKey: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY,
+    stage: "server",
+    priority: 0,
+    decision: "allow",
+    values: [server.id],
+  });
+
+  const listOn = await calls.providers(tokens.attacher, "pi");
+  assert.equal(listOn.status, 200);
+  const listOnBody = await listOn.json() as { result: { kind: string; providers: Array<{ id: string }> } };
+  assert.deepEqual(listOnBody.result.providers.map((p) => p.id), ["anthropic", PI_GOOGLE_AI_ULTRA_PROVIDER_ID]);
+
+  const loginOn = await calls.login(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+  assert.equal(loginOn.status, 200);
+  const { loginId } = await loginOn.json() as { loginId: string };
+
+  // >1024-char Google OAuth callback URL is accepted and never leaks to traces, error payloads, or store.
+  const secretCallback = `http://127.0.0.1:43210/oauth2callback?state=ULTRA_SECRET_STATE&code=ULTRA_SECRET_CODE_${"z".repeat(1500)}`;
+  const tracesBefore = tracedEvents.length;
+  const codeRes = await calls.code(tokens.attacher, loginId, secretCallback, "pi");
+  assert.equal(codeRes.status, 202);
+  const codeBody = await codeRes.text();
+  assert.equal(codeBody.includes("ULTRA_SECRET_STATE"), false);
+  assert.equal(codeBody.includes("ULTRA_SECRET_CODE"), false);
+  const traceSlice = JSON.stringify(tracedEvents.slice(tracesBefore));
+  assert.equal(traceSlice.includes("ULTRA_SECRET_STATE"), false, "callback state must not enter traces");
+  assert.equal(traceSlice.includes("ULTRA_SECRET_CODE"), false, "callback code must not enter traces");
+  const storeDump = JSON.stringify(__runtimeAuthLocalStoreEntriesForTests());
+  assert.equal(storeDump.includes("ULTRA_SECRET_STATE"), false, "callback state must not enter store");
+  assert.equal(storeDump.includes("ULTRA_SECRET_CODE"), false, "callback code must not enter store");
+  await endLogin(loginId);
+});
+
+test("#proj-runtime:#163: Pi Google AI Ultra requires Computer >= 1.66.0 (allowing 1.66.0-staging.*) and rejects non-lowercase spellings with 400", async ({ app }) => {
+  __clearRuntimeAuthLocalStoreForTests();
+  const { server, machine, tokens } = await seedComputer("rtauth-pi-ultra-ver");
+  const db = getDb();
+  await db.insert(featureFlags)
+    .values({ key: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
+    .onConflictDoNothing();
+  await db.insert(featureFlagRules).values({
+    id: randomUUID(),
+    flagKey: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY,
+    stage: "server",
+    priority: 0,
+    decision: "allow",
+    values: [server.id],
+  });
+
+  const piProviders = [
+    { id: "anthropic", label: "Anthropic", configured: false, endpoint: { kind: "fixed" as const }, needsModelIds: false, signIn: { oauth: { label: "Anthropic", subscription: true, flow: "paste_code" as const } } },
+    { id: PI_GOOGLE_AI_ULTRA_PROVIDER_ID, label: "Google AI Ultra plan", configured: false, endpoint: { kind: "fixed" as const }, needsModelIds: false, signIn: { oauth: { label: "Google AI Ultra plan", subscription: true, flow: "paste_address" as const } } },
+  ];
+  let currentDaemonVersion: string | null | undefined = "1.65.0";
+  const fake = fakeOrchestrator({ providers: async () => ({ kind: "listed", providers: piProviders }) });
+  fake.orchestrator.runtimeAuthAvailability = async () => ({
+    state: "ok",
+    connectionEpochId: "epoch-1",
+    ...(currentDaemonVersion === undefined ? {} : { daemonVersion: currentDaemonVersion }),
+    runtimes: RUNTIME_AUTH_RUNTIMES,
+    logoutRuntimes: RUNTIME_AUTH_RUNTIMES.filter((runtime) => runtimeAuthSupports(runtime, "logout")),
+  });
+  app.app.set("agentOrchestrator", fake.orchestrator);
+  const calls = api(app.baseUrl, server.id, machine.id);
+
+  // 1. Computer 1.65.0 (embedded Pi SDK exposed google-ai-ultra in OAR 0.150.0): hidden from providers, 409 on login.
+  const list165 = await calls.providers(tokens.attacher, "pi");
+  assert.equal(list165.status, 200);
+  assert.deepEqual(((await list165.json()) as { result: { providers: Array<{ id: string }> } }).result.providers.map((p) => p.id), ["anthropic"]);
+
+  const login165 = await calls.login(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+  assert.equal(login165.status, 409);
+  assert.equal(((await login165.json()) as { code?: string }).code, "computer_upgrade_required");
+  assert.equal(fake.commands.length, 0, "1.65.0 must never receive a google-ai-ultra login command");
+
+  // 2. Missing daemonVersion (null and omitted): fail closed — hidden from providers, 409 on login.
+  for (const missing of [null, undefined] as const) {
+    currentDaemonVersion = missing;
+    const listMissing = await calls.providers(tokens.attacher, "pi");
+    assert.equal(listMissing.status, 200);
+    assert.deepEqual(((await listMissing.json()) as { result: { providers: Array<{ id: string }> } }).result.providers.map((p) => p.id), ["anthropic"]);
+
+    const loginMissing = await calls.login(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+    assert.equal(loginMissing.status, 409);
+    assert.equal(((await loginMissing.json()) as { code?: string }).code, "computer_upgrade_required");
+  }
+  assert.equal(fake.commands.length, 0);
+
+  // 3. Staging build `1.66.0-staging.*` and release `1.66.0`: both allowed.
+  for (const allowedVersion of ["1.66.0-staging.20261213102730.sha.93c050300c0e", "1.66.0"]) {
+    currentDaemonVersion = allowedVersion;
+    const listAllowed = await calls.providers(tokens.attacher, "pi");
+    assert.equal(listAllowed.status, 200);
+    assert.deepEqual(
+      ((await listAllowed.json()) as { result: { providers: Array<{ id: string }> } }).result.providers.map((p) => p.id),
+      ["anthropic", PI_GOOGLE_AI_ULTRA_PROVIDER_ID],
+      `${allowedVersion} should expose google-ai-ultra`,
+    );
+
+    const loginAllowed = await calls.login(tokens.attacher, "pi", { providerId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID });
+    assert.equal(loginAllowed.status, 200, `${allowedVersion} should allow google-ai-ultra login`);
+    const { loginId } = await loginAllowed.json() as { loginId: string };
+    await endLogin(loginId);
+  }
+
+  // 4. Non-exact-lowercase spellings of google-ai-ultra are rejected with 400 on login and logout (never forwarded).
+  const commandsBeforeMixed = fake.commands.length;
+  for (const mixed of ["Google-AI-Ultra", "GOOGLE-AI-ULTRA", "google-Ai-ultra"]) {
+    const loginMixed = await calls.login(tokens.attacher, "pi", { providerId: mixed });
+    assert.equal(loginMixed.status, 400, `${mixed} login must be rejected with 400`);
+    assert.equal(((await loginMixed.json()) as { code?: string }).code, "invalid_provider");
+
+    const logoutMixed = await calls.logout(tokens.attacher, "pi", { providerId: mixed });
+    assert.equal(logoutMixed.status, 400, `${mixed} logout must be rejected with 400`);
+    assert.equal(((await logoutMixed.json()) as { code?: string }).code, "invalid_provider");
+  }
+  assert.equal(fake.commands.length, commandsBeforeMixed, "mixed-case spellings must never reach the Computer");
 });

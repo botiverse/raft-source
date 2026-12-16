@@ -23,7 +23,8 @@ const ID_HASH_HEX_CHARS = 16;
 // (routes/internal.ts), message forward's terminal event (messageForwardTrace.ts),
 // the external agent inbox pull event (messageService.ts) and the asked
 // `channelId` of a message context not found (message_context.not_found,
-// routes/messages.ts);
+// routes/messages.ts), and a message search's channel filter
+// (messageSearchTrace.ts: the request, its query and response events);
 // counted per conversation, never resolved.
 // message_id_hash: the message a link-preview read refused or failed on
 // (routes/messages.ts), and the message an agent send created (message.sent,

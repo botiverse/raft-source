@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import {
   DESKTOP_UPDATE_APPLIED_RECEIPT_MAX_AGE_MS,
+  DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS,
   DESKTOP_UPDATE_ERROR_CODES,
   DESKTOP_UPDATE_FALLBACK_REASONS,
   DESKTOP_UPDATE_INSTALL_ERROR_CLASSES,
@@ -265,6 +266,22 @@ describe("desktopUpdateTrace", () => {
     expect("reject_cause" in built).toBe(false);
     for (const bad of [0, -1, Number.NaN, "310000000"]) expect("patch_zip_bytes" in buildDesktopUpdateDownloadAttrs({ ...patch, patchZipBytes: bad })).toBe(false);
     expect(DESKTOP_UPDATE_REJECT_CAUSES).toContain("other");
+  });
+
+  it("download blockmap_fallback_reason and blockmap_estimate_bytes: closed, only when a differential was considered", () => {
+    const base = { updateChannel: "stable", fromVersion: "1.63.1", toVersion: "1.64.0", os: "win32", arch: "x64" } as const;
+    const full = { ...base, mode: "full", scenario: "routine", bytesDownloaded: 122_794_393, fullBytes: 122_794_393, downloadMs: 1, assembleMs: 0, verifyMs: 0, verifyOutcome: "ok", attempt: 1 } as const;
+    expect(buildDesktopUpdateDownloadAttrs({ ...full, blockmapFallbackReason: "skipped_large", blockmapEstimateBytes: 115_673_161.4 })).toMatchObject({
+      blockmap_fallback_reason: "skipped_large", blockmap_estimate_bytes: 115_673_161,
+    });
+    // Raw text from electron-updater never passes through.
+    expect(buildDesktopUpdateDownloadAttrs({ ...full, blockmapFallbackReason: "sha512 checksum mismatch, expected abc" }).blockmap_fallback_reason).toBe("other");
+    const none = buildDesktopUpdateDownloadAttrs({ ...full, blockmapEstimateBytes: 5 });
+    expect("blockmap_fallback_reason" in none || "blockmap_estimate_bytes" in none).toBe(false);
+    for (const bad of [-1, Number.NaN, "5"]) {
+      expect("blockmap_estimate_bytes" in buildDesktopUpdateDownloadAttrs({ ...full, blockmapFallbackReason: "none", blockmapEstimateBytes: bad })).toBe(false);
+    }
+    expect(DESKTOP_UPDATE_BLOCKMAP_FALLBACK_REASONS).toContain("checksum_mismatch");
   });
 
   it("download reject_detail: the system's message, redacted, only on a refused patch", () => {

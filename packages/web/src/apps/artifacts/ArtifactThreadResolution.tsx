@@ -8,6 +8,7 @@ import type { ArtifactComment } from "@botiverse/raft-shared";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { actorKey } from "./artifactComments";
 import { artifactActorName } from "./artifactFacts";
+import { ArtifactActorInlineLink } from "./ArtifactActorLink";
 import type { ThreadResolution } from "./useThreadResolution";
 
 /**
@@ -38,11 +39,23 @@ export function ResolveButton({ resolution }: { resolution: ThreadResolution }) 
 export function ResolvedBy({ root }: { root: ArtifactComment }) {
   const { formatMessage, locale } = useIntl();
   if (!root.resolvedBy || !root.resolvedAt) return null;
-  const time = <time dateTime={root.resolvedAt}>{formatRelativeTime(root.resolvedAt, locale) ?? ""}</time>;
+  const time = <time key="time" dateTime={root.resolvedAt}>{formatRelativeTime(root.resolvedAt, locale) ?? ""}</time>;
   return (
     <CommentCardMeta data-testid="artifact-comment-resolved-by" data-resolver={actorKey(root.resolvedBy)}>
       <SquareCheckBig aria-hidden />
-      <span className="min-w-0 truncate">{formatMessage({ id: "artifacts.comments.resolvedBy" }, { name: artifactActorName(root.resolvedBy, formatMessage), time })}</span>
+      <span className="min-w-0 truncate">
+        {formatMessage(
+          { id: "artifacts.comments.resolvedBy" },
+          {
+            name: (
+              <ArtifactActorInlineLink key="name" actor={root.resolvedBy}>
+                {artifactActorName(root.resolvedBy, formatMessage)}
+              </ArtifactActorInlineLink>
+            ),
+            time,
+          },
+        )}
+      </span>
     </CommentCardMeta>
   );
 }

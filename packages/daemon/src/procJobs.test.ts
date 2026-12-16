@@ -582,8 +582,8 @@ test.skipIf(!posix)("start refuses an agent whose runtime isn't known to run wit
 test.skipIf(!posix)("task #113: start refuses a Codex agent in Auto or this Computer's Codex config mode, naming the mode; All Access still starts", async () => {
   const m = await manager({ machineDir: tempDir() });
   const expected = {
-    auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
-    inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+    auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need Full access, which only a person who manages this agent can set.",
+    inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need Full access, which only a person who manages this agent can set.",
   } as const;
   for (const codexAccess of ["auto", "inherit"] as const) {
     const result = await m.start(AGENT, { name: "web", argv: ["sleep", "60"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "codex", codexAccess, launchId: null });

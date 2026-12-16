@@ -3,7 +3,7 @@
 // channels it joins. The person may edit the name and description, drop channels and switch "run by the agent that
 // proposed it" to "I'll sign it in myself", never the other way (externalAgentConfirmBody). What they confirm is
 // said in so many words (ruling 1): the proposer will run and control it and get its login; unless the proposer is
-// known to be external, that the login is saved on the Computer it runs on (ruling 3); that it takes a seat. A channel this
+// known to be external, that the login is saved on the Computer it runs on (ruling 3). A channel this
 // person can't add members to is unticked and says why (the server leaves such a channel out too).
 //
 // Create sends the card's own confirm (POST /actions/:messageId/create-external-agent, with "Verify it's you"
@@ -241,9 +241,6 @@ export function CreateExternalAgentFromCardDialog({ messageId, metadata, action,
             </ul>
           </FormField>
         ) : null}
-        <Text.Sans size="small" variant="muted" render={<p />} data-testid="external-agent-card-seat">
-          {helperText(formatMessage({ id: "agent.externalCard.seat" }), { why: "consequence", about: "seat" })}
-        </Text.Sans>
         <DialogCardFooter>
           <Button size="lg" variant="ghost" type="button" onClick={cancel} disabled={busy} data-testid="external-agent-card-cancel">{formatMessage({ id: "common.confirm.cancel" })}</Button>
           <DialogCommit>

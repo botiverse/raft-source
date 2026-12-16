@@ -70,6 +70,9 @@ const RAFT_RUNTIME_BY_AUTH_RUNTIME: Readonly<Record<RuntimeAuthRuntime, string>>
   bottega: "bottega",
   muse: "muse",
   devin: "devin",
+  // No credential file Raft knows of for MiniMax Code (OAR declares no store):
+  // CREDENTIAL_SOURCE_RESOLVERS has no `minimax-code`, so nothing is watched.
+  "minimax-code": "minimax-code",
 };
 
 export function raftRuntimeOfAuthRuntime(authRuntime: RuntimeAuthRuntime): string {

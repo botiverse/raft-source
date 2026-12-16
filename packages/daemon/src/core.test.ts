@@ -13,7 +13,7 @@ import {
   resetKimiNativeForTests,
   resolveKimiNative,
 } from "./runtimeNative/kimiNative";
-import { DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage, SERVER_CAPABILITY_DELIVERY_HOLD_V1 } from "@botiverse/raft-shared";
+import { DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, RUNTIME_MODEL_CATALOG_MAX_ENTRIES, RUNTIME_MODELS, type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage, SERVER_CAPABILITY_DELIVERY_HOLD_V1 } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,6 +22,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rm, st
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { asAxSurfaceText, type AxSurfaceText,
   AGENT_MIGRATION_CAPABILITY,
@@ -71,8 +72,10 @@ import { asAxSurfaceText, type AxSurfaceText,
   DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
   DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1,
   FORWARDED_RESOLVE_CAPABILITY,
+  OPEN_CARD_HINT_CAPABILITY,
   SERVER_CAPABILITY_RUNTIME_OUTCOME_ACK_V1,
   SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1,
+  SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1,
   SERVER_CAPABILITY_MIGRATION_PRECOPY_V1,
   SERVER_CAPABILITY_START_SPAWN_ERROR_V1,
   SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1,
@@ -117,6 +120,7 @@ import { OpenCodeDriver } from "./drivers/opencode";
 import { isRuntimeModelDetectionLookupReason, withComputerUpgradeAlreadyRunning, withComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
 import { OUTBOX_NORMAL_CAP, RuntimeOutcomeOutbox, nodeOutboxFs, type OutboxFrame } from "./runtimeOutcomeOutbox";
 import { installDaemonFetchMockForTests } from "./daemonFetch";
+import { fetchNetworkFailureOf } from "./fetchNetworkFailure";
 import { currentRunnerCredentialKey, renewExpiredRunnerCredential } from "./runnerCredentialRenewal";
 import type { AgentAppInboxStore } from "./agentAppInbox";
 import { AGENT_MIGRATION_WORKSPACE_BACKUP_DIRECTORY } from "./agentMigrationWorkspaceArchive";
@@ -132,6 +136,7 @@ import {
   detectRuntimesAsync,
   migrationTransferFailureCode,
   migrationTransferFailureDetailCode,
+  MigrationObjectStoreUnreachableError,
   unsafeAgentIdOf,
   withConfigRevision,
   pollMigrationResumableControl,
@@ -147,9 +152,12 @@ import {
 } from "./core";
 import {
   agentMigrationGenerationRootPath,
+  classifyAgentMigrationTargetResidue,
+  stageAndCommitAgentMigrationResumableBundle,
   streamAgentMigrationPathListBundle,
   streamAgentMigrationResumableBundle,
   validateAgentMigrationControlManifest,
+  verifyAndStoreAgentMigrationChunk,
   type AgentMigrationControlManifest,
 } from "./agentMigrationResumableBundle";
 import { AGENT_MIGRATION_PRECOPY_MANIFEST_FILE, AGENT_MIGRATION_PRECOPY_SOURCE_MARKER_FILE, AgentMigrationPrecopyManifestWriter } from "./agentMigrationPrecopySource";
@@ -1928,15 +1936,19 @@ describe("DaemonCore limit reset", () => {
     });
   });
 
-  test("#proj-runtime:#102: a redeemed Claude limit reset releases its model windows' holds (model:fable) as well as the sign-in's", async () => {
+  test("#proj-runtime:#102 / #161: a redeemed Claude limit reset releases per-model (model:fable) and unknown-model (self:*) holds while leaving gateway pools untouched", async () => {
     await withCore({ serverCapabilities: [SERVER_CAPABILITY_RUNTIME_ACCOUNT_USAGE_LIMIT_RESETS_V1], redeem: async () => ({ kind: "reset" }) }, async ({ core, socket }) => {
       await waitFor(() => socket.sent.some((message) => (message as { type?: string }).type === "ready"), "ready");
       const ledger = (core as unknown as { providerLimitLedgerService: import("./providerLimitLedgerService").ProviderLimitLedgerService }).providerLimitLedgerService.ledger;
       const now = Date.now();
       ledger.record("shared:claude", { attempts: 1, reason: "rate_limited", untilMs: now + 20 * 60 * 60_000, providerLimitKind: "quota_exhausted", modelWindow: "Fable", pool: "model:fable", recordedAtMs: now - 1000 }, { host: "oar", agentId: "kirby" });
+      ledger.record("shared:claude", { attempts: 1, reason: "rate_limited", untilMs: now + 20 * 60 * 60_000, providerLimitKind: "quota_exhausted", pool: "self:dora", recordedAtMs: now - 1000 }, { host: "oar", agentId: "dora" });
+      ledger.record("shared:claude", { attempts: 1, reason: "rate_limited", untilMs: now + 20 * 60 * 60_000, providerLimitKind: "quota_exhausted", pool: "provider:zcode", recordedAtMs: now - 1000 }, { host: "oar", agentId: "gw" });
       socket.emitServerMessage({ type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "redeem-fable", provider: "claude", idempotencyKey: KEY });
       await waitFor(() => results(socket).length === 1, "redeem result");
-      assert.equal(ledger.has("shared:claude"), false);
+      assert.equal(ledger.get("shared:claude", now, "model:fable"), undefined);
+      assert.equal(ledger.get("shared:claude", now, "self:dora"), undefined);
+      assert.equal(ledger.get("shared:claude", now, "provider:zcode")?.pool, "provider:zcode");
     });
   });
 
@@ -2949,6 +2961,19 @@ test("a catalog frame clears a runtime's list only after a sign-in change says i
   assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "no_models" }, false), null);
   assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "no_models" }, true), null);
   assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "unsupported" }, true), null);
+  // #proj-runtime:#165: Built-in's static table is never proactively pushed per Computer.
+  assert.equal(runtimeModelCatalogFrame("builtin", live, false), null);
+  assert.equal(runtimeModelCatalogFrame("builtin", live, true), null);
+  // #proj-runtime:#165: dynamic catalog frames mark `truncated: true` when valid entries exceed the cap.
+  const hugeModels = Array.from({ length: RUNTIME_MODEL_CATALOG_MAX_ENTRIES + 5 }, (_, i) => ({
+    id: `provider/model-${i}`,
+    label: `Model ${i}`,
+  }));
+  const truncatedFrame = runtimeModelCatalogFrame("pi", { kind: "live", value: { models: hugeModels } }, false);
+  assert.ok(truncatedFrame);
+  assert.equal(truncatedFrame.models.length, RUNTIME_MODEL_CATALOG_MAX_ENTRIES);
+  assert.equal(truncatedFrame.truncated, true);
+  assert.equal("truncated" in (runtimeModelCatalogFrame("pi", live, false) ?? {}), false);
 });
 
 test("#proj-runtime:#121: DaemonCore refreshes catalog on model_unsupported (coalescing siblings), refreshes closedModelCatalog periodically, and publishes nothing on error/empty", async () => {
@@ -3090,9 +3115,13 @@ test("#proj-runtime:#121: DaemonCore triggers a targeted catalog refresh on mode
   }
 });
 
-test("sanitizeCatalogModels caps entries, strips control characters and never rewrites ids", () => {
-  const many = Array.from({ length: 350 }, (_, index) => ({ id: `m-${index}`, label: `M ${index}` }));
-  assert.equal(sanitizeCatalogModels(many).length, 300);
+test("sanitizeCatalogModels caps entries at RUNTIME_MODEL_CATALOG_MAX_ENTRIES, preserves full Built-in catalog, strips control characters and never rewrites ids", () => {
+  const many = Array.from({ length: RUNTIME_MODEL_CATALOG_MAX_ENTRIES + 50 }, (_, index) => ({ id: `m-${index}`, label: `M ${index}` }));
+  assert.equal(sanitizeCatalogModels(many).length, RUNTIME_MODEL_CATALOG_MAX_ENTRIES);
+  const builtin = RUNTIME_MODELS.builtin ?? [];
+  const sanitizedBuiltin = sanitizeCatalogModels(builtin);
+  assert.equal(sanitizedBuiltin.length, builtin.length);
+  assert.ok(sanitizedBuiltin.some((entry) => entry.id === "openrouter/openrouter/free"));
   assert.deepEqual(sanitizeCatalogModels([
     { id: "gpt-5.6-sol", label: " GPT-5.6-Sol\u0007 " },
     { id: "no-label", label: "" },
@@ -4938,9 +4967,10 @@ test("DaemonCore fails a source upload that gets no response from object storage
   const byId = `/internal/computer/agent-migrations/by-id/${migrationId}`;
   // Object storage is a closed port: every PUT fails before any HTTP response.
   const closed = await withHttpServer((_req, res) => { res.end(); });
-  const unreachableUrl = `${closed.baseUrl}/object-store/chunk-0`;
+  // A presigned URL: its path and query must never reach a trace or the failure message.
+  const unreachableUrl = `${closed.baseUrl}/object-store/chunk-0?X-Amz-Credential=cred-secret-49&X-Amz-Signature=sig-secret-49`;
   await closed.close();
-  const transportLost: Array<{ detailCode?: string }> = [];
+  const transportLost: Array<{ code?: string; detailCode?: string; message?: string }> = [];
   const transferServer = await withHttpServer(async (req, res) => {
     const json = (status: number, body: unknown) => {
       res.statusCode = status;
@@ -5024,12 +5054,168 @@ test("DaemonCore fails a source upload that gets no response from object storage
     skewMs = 5 * 60 * 1000;
     await waitFor(() => transportLost.length > 0, "the upload gives up and reports the transport lost");
     assert.equal(transportLost[0]!.detailCode, "MIGRATION_OBJECT_STORE_UNREACHABLE");
+    // #wg-agent-migration:#49: each retry names the network code and the storage host,
+    // and the failure message carries the last of them with the attempt count.
+    assert.equal(uploadRetries()[0]!.attrs?.error_class, "TypeError");
+    assert.equal(uploadRetries()[0]!.attrs?.error_code, "ECONNREFUSED");
+    assert.equal(uploadRetries()[0]!.attrs?.network_host, "127.0.0.1");
+    assert.equal(uploadRetries()[0]!.attrs?.network_layer, "tcp");
+    assert.equal(transportLost[0]!.code, undefined, "the code sent is unchanged (the Server records MIGRATION_TRANSPORT_LOST as before)");
+    assert.match(
+      String(transportLost[0]!.message),
+      /^MIGRATION_OBJECT_STORE_UNREACHABLE:host=127\.0\.0\.1:layer=tcp:code=ECONNREFUSED:attempts=[1-9]\d*$/,
+    );
+    const failed = traceRows(sink).find((row) =>
+      row.name === "daemon.migration_transport.object_store" && row.attrs?.outcome === "failed");
+    assert.equal(failed?.attrs?.error_code, "MIGRATION_OBJECT_STORE_UNREACHABLE");
+    assert.equal(failed?.attrs?.error_class, "Error", "the failure's error_class is unchanged");
+    const published = JSON.stringify([traceRows(sink).map((row) => row.attrs), transportLost]);
+    for (const secret of ["sig-secret-49", "cred-secret-49", "X-Amz", "/object-store/"]) {
+      assert.equal(published.includes(secret), false, `${secret} never leaves the daemon`);
+    }
   } finally {
     Date.now = realNow;
     if (core) await core.stop();
     await transferServer.close();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+type ResumableRetryProbe = {
+  fetchResumableTransferWithRetry(
+    lease: unknown,
+    operation: "chunk_upload" | "chunk_download" | "chunk_plan" | "chunk_receipt",
+    retryNotFound: boolean,
+    signal: AbortSignal,
+    request: () => Promise<Response>,
+    objectUrl?: string | null,
+  ): Promise<Response>;
+};
+
+/**
+ * #wg-agent-migration:#49: drives the header-level retry with a fetch that
+ * fails before any response, `cause` as undici would set it. The first attempt
+ * fails and is retried; the second fails 5 minutes later and gives up.
+ */
+async function runUnreachableObjectStoreRetry(cause: unknown, chunkUrl: string) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-unreachable-unit-"));
+  const { sink, tracer } = makeDeterministicTracer();
+  const realNow = Date.now;
+  let skewMs = 0;
+  Date.now = () => realNow() + skewMs;
+  const core = new DaemonCore({
+    tracer,
+    serverUrl: "http://127.0.0.1:9",
+    apiKey: "sk_machine_test",
+    dataDir,
+    slockHome: dataDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => new FakeWebSocket() },
+  });
+  let attempts = 0;
+  try {
+    const failure = await (core as unknown as ResumableRetryProbe).fetchResumableTransferWithRetry(
+      {
+        migrationRef: "mig_UNREACHABLEUNITAAAAAA",
+        role: "source",
+        transferKind: "upload",
+        expiresAt: "2999-07-09T13:00:00.000Z",
+      },
+      "chunk_upload",
+      false,
+      new AbortController().signal,
+      async () => {
+        attempts += 1;
+        if (attempts === 2) skewMs = 5 * 60 * 1000;
+        throw new TypeError("fetch failed", { cause });
+      },
+      chunkUrl,
+    ).then(() => null, (error: unknown) => error);
+    const retries = traceRows(sink).filter((row) =>
+      row.name === "daemon.migration_transport.resumable" && row.attrs?.outcome === "retry");
+    return { failure, retries, attempts };
+  } finally {
+    Date.now = realNow;
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}
+
+const SIGNED_CHUNK_URL = "https://bucket.storage.example.com/agent-migrations/mig/chunks/0?X-Amz-Credential=cred-secret-49&X-Amz-Signature=sig-secret-49";
+
+function causeWithCode(code: unknown): Error {
+  return Object.assign(new Error("getaddrinfo failed"), { code });
+}
+
+test("an object-storage retry names the fetch failure's code and the storage host, and the give-up message carries them with the attempt count", async () => {
+  const { failure, retries, attempts } = await runUnreachableObjectStoreRetry(causeWithCode("ENOTFOUND"), SIGNED_CHUNK_URL);
+  assert.equal(attempts, 2);
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0]!.attrs?.operation, "chunk_upload");
+  assert.equal(retries[0]!.attrs?.attempt, 1);
+  assert.equal(retries[0]!.attrs?.http_status, null);
+  assert.equal(retries[0]!.attrs?.error_class, "TypeError", "error_class is unchanged");
+  assert.equal(retries[0]!.attrs?.error_code, "ENOTFOUND");
+  assert.equal(retries[0]!.attrs?.network_host, "bucket.storage.example.com");
+  assert.equal(retries[0]!.attrs?.network_code, "ENOTFOUND");
+  // Through an env proxy the daemon only resolves the proxy, so a lookup failure is the proxy's.
+  const layer = retries[0]!.attrs?.network_via_proxy === true ? "proxy" : "dns";
+  assert.equal(retries[0]!.attrs?.network_layer, layer);
+  assert.ok(failure instanceof MigrationObjectStoreUnreachableError);
+  assert.equal(
+    failure.message,
+    `MIGRATION_OBJECT_STORE_UNREACHABLE:host=bucket.storage.example.com:layer=${layer}:code=ENOTFOUND:attempts=2`,
+  );
+  assert.deepEqual([failure.networkFailure?.host, failure.lastErrorCode, failure.attempts], ["bucket.storage.example.com", "ENOTFOUND", 2]);
+  // What the daemon reports: the code the Server matches on is still exactly the bare code.
+  assert.equal(migrationTransferFailureDetailCode(failure), "MIGRATION_OBJECT_STORE_UNREACHABLE");
+  assert.equal(migrationTransferFailureCode(failure), undefined, "not sent as `code`, as before");
+  assert.equal(failure.name, "Error", "the failure trace's error_class stays Error");
+  const published = JSON.stringify([retries.map((row) => row.attrs), failure.message]);
+  for (const secret of ["sig-secret-49", "cred-secret-49", "X-Amz", "agent-migrations", "https:"]) {
+    assert.equal(published.includes(secret), false, `${secret} never leaves the daemon`);
+  }
+});
+
+test("an object-storage retry folds an unknown code to other and a missing one to none, keeping the bounded allowlist", async () => {
+  const unknown = await runUnreachableObjectStoreRetry(causeWithCode("ESOMETHINGNEW"), SIGNED_CHUNK_URL);
+  assert.equal(unknown.retries[0]!.attrs?.error_code, "other");
+  assert.match(String((unknown.failure as Error).message), /:code=other:attempts=2$/);
+
+  const nested = await runUnreachableObjectStoreRetry(new Error("connect", { cause: causeWithCode("UNABLE_TO_VERIFY_LEAF_SIGNATURE") }), SIGNED_CHUNK_URL);
+  assert.equal(nested.retries[0]!.attrs?.error_code, "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "a code deeper in the cause chain is found");
+
+  const none = await runUnreachableObjectStoreRetry(undefined, SIGNED_CHUNK_URL);
+  assert.equal(none.retries[0]!.attrs?.error_code ?? null, null, "no code: the attribute is left out");
+  assert.match(String((none.failure as Error).message), /:code=none:attempts=2$/);
+});
+
+test("the unreachable message keeps only the storage host name, encoded, and stays bounded", () => {
+  const refused = causeWithCode("ECONNREFUSED");
+  const at = (url: string) => fetchNetworkFailureOf(url, new TypeError("fetch failed", { cause: refused }), false);
+  assert.equal(
+    new MigrationObjectStoreUnreachableError(at("https://user:pass@Storage.Example.com:8443/p?X-Amz-Signature=s#f"), "ECONNREFUSED", 3).message,
+    "MIGRATION_OBJECT_STORE_UNREACHABLE:host=storage.example.com:layer=tcp:code=ECONNREFUSED:attempts=3",
+  );
+  // An IPv6 host is URI-encoded so the message's `:`-separated fields still parse.
+  assert.equal(
+    new MigrationObjectStoreUnreachableError(at("http://[::1]:9000/bucket/key"), "ECONNREFUSED", 3).message,
+    "MIGRATION_OBJECT_STORE_UNREACHABLE:host=%5B%3A%3A1%5D:layer=tcp:code=ECONNREFUSED:attempts=3",
+  );
+  assert.equal(
+    new MigrationObjectStoreUnreachableError(null, null, 1).message,
+    "MIGRATION_OBJECT_STORE_UNREACHABLE:host=unknown-host:layer=other:code=none:attempts=1",
+  );
+  // Bounded: a 253-character host (the DNS limit) keeps the message well under the 500 the report keeps.
+  const longHost = `${"a".repeat(62)}.`.repeat(5).slice(0, 253);
+  const longest = new MigrationObjectStoreUnreachableError(at(`https://${longHost}/k`), "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", 99999).message;
+  assert.ok(longest.includes(`host=${longHost}:`));
+  assert.ok(longest.length < 400, `${longest.length} characters`);
+  // A longer host (URL accepts one) is cut at 253, and never in the middle of a %XX escape.
+  const tooLong = new MigrationObjectStoreUnreachableError({ host: `${"b".repeat(300)}`, layer: "dns", viaProxy: false }, null, 1).message;
+  assert.ok(tooLong.includes(`host=${"b".repeat(253)}:layer=dns:`));
+  const escaped = new MigrationObjectStoreUnreachableError({ host: `${"c".repeat(251)}$$$`, layer: "dns", viaProxy: false }, null, 1).message;
+  assert.ok(escaped.includes(`host=${"c".repeat(251)}:layer=dns:`), escaped);
 });
 
 test("unsafeAgentIdOf accepts one path segment and refuses anything that leaves the workspace root", () => {
@@ -5431,6 +5617,155 @@ test("DaemonCore downloads target chunks three at a time, imports the bundle and
   }
 });
 
+// #wg-agent-migration:#47: a Windows target that may not create symlinks.
+test("DaemonCore reports the symlinks a Windows target left out on /arrived, only to a Server that reads them, also after a restart past the commit", async () => {
+  for (const serverReadsSkippedLinks of [true, false]) {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-skipped-links-test-"));
+    const sourceWorkspace = path.join(dataDir, "source-workspace");
+    const sockets: FakeWebSocket[] = [];
+    const agentId = "agent-skipped-links";
+    const migrationId = "migration-skipped-links";
+    const migrationRef = "mig_SKIPPEDLINKSAAAAAAAAAA";
+    const migrationGeneration = `agent_migration:${migrationId}:7`;
+    const transportGeneration = "transport-generation-skipped-links";
+    const leaseId = "lease-skipped-links";
+    const targetMachineId = "target-machine-skipped-links";
+    const base = `/internal/computer/agent-migrations/by-id/${migrationId}/resumable`;
+    const byId = `/internal/computer/agent-migrations/by-id/${migrationId}`;
+    await mkdir(path.join(sourceWorkspace, "venv", "bin"), { recursive: true });
+    await writeFile(path.join(sourceWorkspace, "MEMORY.md"), "arrived on windows\n");
+    await writeFile(path.join(sourceWorkspace, "venv", "bin", "python"), "#!python\n");
+    await symlink("python", path.join(sourceWorkspace, "venv", "bin", "python3"));
+    const chunks = new Map<number, Buffer>();
+    const bundle = await streamAgentMigrationResumableBundle({
+      agentId, migrationId, migrationGeneration: transportGeneration, leaseId,
+      sourceMachineId: "source-machine-skipped-links", targetMachineId,
+      workspacePath: sourceWorkspace, maxBytes: 104857600, chunkSizeBytes: 1024 * 1024,
+      async uploadChunk(chunk, bytes) {
+        chunks.set(chunk.index, Buffer.from(bytes));
+      },
+    });
+    // The placement ran on Windows before a restart: committed without the link, the link recorded.
+    const residue = await classifyAgentMigrationTargetResidue({
+      control: bundle.control, controlSha256: bundle.controlSha256, slockHome: dataDir, finalWorkspacePath: path.join(dataDir, agentId),
+    });
+    for (const chunk of bundle.control.bundle.chunks) {
+      await verifyAndStoreAgentMigrationChunk({
+        control: bundle.control, chunkIndex: chunk.index, chunk: Readable.from([chunks.get(chunk.index)!]), chunksDirectory: path.join(residue.generationRootPath, "chunks"),
+      });
+    }
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const placed = await stageAndCommitAgentMigrationResumableBundle({
+        control: bundle.control, controlSha256: bundle.controlSha256, slockHome: dataDir,
+        chunksDirectory: path.join(residue.generationRootPath, "chunks"), finalWorkspacePath: path.join(dataDir, agentId),
+      }, {
+        createSymlink: async () => {
+          throw Object.assign(new Error("EPERM: operation not permitted, symlink"), { code: "EPERM" });
+        },
+      });
+      assert.equal(placed.outcome, "committed");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+
+    const steps: Array<{ step: string; body: Record<string, unknown> }> = [];
+    const receipted = new Set<number>();
+    const view = (state: string) => ({
+      migrationId, migrationRef, migrationGeneration, state,
+      sourceMachineId: "source-machine-skipped-links", targetMachineId, agentId,
+      manifestPath: null, manifestSha256: null, canDriveTargetImport: true,
+    });
+    const stepStates: Record<string, string> = { "start-transfer": "in_transit", "flip-machine": "in_transit", arrived: "arrived" };
+    const transferServer = await withHttpServer(async (req, res) => {
+      const json = (status: number, body: unknown) => {
+        res.statusCode = status;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(body));
+      };
+      if (req.method === "GET" && req.url?.startsWith(`${base}/control?`)) {
+        json(200, { control: bundle.control, controlSha256: bundle.controlSha256, uploadComplete: true });
+        return;
+      }
+      if (req.method === "GET" && req.url?.startsWith(`${base}/chunks?`)) {
+        const missing = bundle.control.bundle.chunks.filter((chunk) => !receipted.has(chunk.index));
+        assert.deepEqual(missing, [], "every chunk is already on this target");
+        json(200, { complete: true, migrationGeneration: transportGeneration, leaseId, chunks: [] });
+        return;
+      }
+      const receipt = req.url?.match(new RegExp(`^${base}/chunks/(\\d+)/receipt$`));
+      if (req.method === "POST" && receipt) {
+        receipted.add(Number(receipt[1]));
+        json(200, { ok: true, outcome: "recorded" });
+        return;
+      }
+      if (req.method === "GET" && req.url === byId) {
+        json(200, { migration: view("ready") });
+        return;
+      }
+      const step = req.url?.startsWith(`${byId}/`) ? req.url.slice(byId.length + 1) : null;
+      if (req.method === "POST" && step && step in stepStates) {
+        steps.push({ step, body: JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown> });
+        json(200, { migration: view(stepStates[step]!) });
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+    let core: DaemonCore | null = null;
+    try {
+      core = new DaemonCore({
+        serverUrl: transferServer.baseUrl,
+        apiKey: "sk_machine_test",
+        dataDir,
+        slockHome: dataDir,
+        runtimeDetector: () => ({ ids: [], versions: {} }),
+        connectionOptions: {
+          wsFactory: () => {
+            const socket = new FakeWebSocket();
+            sockets.push(socket);
+            return socket;
+          },
+        },
+      });
+      core.start();
+      const socket = sockets[0];
+      assert.ok(socket);
+      socket.emitOpen({ machineContext: false });
+      socket.emitServerMessage({
+        type: "machine:context",
+        machineId: "machine-test",
+        serverId: "server-test",
+        capabilities: serverReadsSkippedLinks ? [SERVER_CAPABILITY_MIGRATION_SKIPPED_LINKS_V1] : [],
+      });
+      socket.emitServerMessage({
+        type: "machine:migration_transport:lease",
+        agentId, migrationId, migrationRef, migrationGeneration,
+        sessionId: "session-skipped-links", provider: "object_store", leaseSource: "server",
+        role: "target", transferKind: "download", bearerToken: "target-token",
+        expiresAt: "2999-07-09T13:00:00.000Z", maxBytes: 104857600, controlUrl: base,
+        leaseId, transportGeneration, sourceMachineId: "source-machine-skipped-links", targetMachineId,
+        expectedMigrationRevision: 7,
+      });
+      await waitFor(() => steps.some((entry) => entry.step === "arrived"), "target import reports arrival");
+      const arrived = steps.find((entry) => entry.step === "arrived")!.body;
+      if (serverReadsSkippedLinks) {
+        assert.deepEqual(arrived.skippedLinks, { count: 1, paths: ["venv/bin/python3"] });
+      } else {
+        assert.equal("skippedLinks" in arrived, false, "an older Server is sent nothing new");
+      }
+      const report = JSON.parse(await readFile(String(arrived.reportPath), "utf8")) as Record<string, unknown>;
+      assert.deepEqual(report.skippedLinks, { count: 1, paths: ["venv/bin/python3"] }, "the local arrival report has them either way");
+      assert.equal(await readFile(path.join(dataDir, agentId, "venv", "bin", "python"), "utf8"), "#!python\n");
+    } finally {
+      if (core) await core.stop();
+      await transferServer.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }
+});
+
 test("DaemonCore keeps one target control wait, without resetting its backoff, when the same lease is re-sent", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-control-wait-resend-test-"));
   const sockets: FakeWebSocket[] = [];
@@ -5591,12 +5926,12 @@ test("DaemonCore retries a target chunk whose connection drops mid-body instead 
           sizeBytes: chunk.sizeBytes,
           sha256: chunk.sha256,
           method: "GET",
-          url: `${transferServer.baseUrl}/object-store/chunk-${chunk.index}`,
+          url: `${transferServer.baseUrl}/object-store/chunk-${chunk.index}?X-Amz-Signature=sig-secret-49`,
         })),
       });
       return;
     }
-    const objectGet = req.url?.match(/^\/object-store\/chunk-(\d+)$/);
+    const objectGet = req.url?.match(/^\/object-store\/chunk-(\d+)\?X-Amz-Signature=sig-secret-49$/);
     if (req.method === "GET" && objectGet) {
       const index = Number(objectGet[1]);
       const gets = (getsByChunk.get(index) ?? 0) + 1;
@@ -5698,6 +6033,13 @@ test("DaemonCore retries a target chunk whose connection drops mid-body instead 
     assert.equal(retries.length, 1);
     assert.equal(retries[0]!.attrs?.operation, "chunk_download");
     assert.equal(retries[0]!.attrs?.attempt, 1);
+    // #wg-agent-migration:#49: the body failure names its socket code and the storage host, never the URL.
+    assert.ok(
+      ["UND_ERR_SOCKET", "ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE"].includes(String(retries[0]!.attrs?.error_code)),
+      `a dropped body reports a socket code, got ${String(retries[0]!.attrs?.error_code)}`,
+    );
+    assert.equal(retries[0]!.attrs?.network_host, "127.0.0.1");
+    assert.equal(JSON.stringify(traceRows(sink).map((row) => row.attrs)).includes("sig-secret-49"), false);
   } finally {
     if (core) await core.stop();
     await transferServer.close();
@@ -6074,7 +6416,7 @@ test("detectRuntimes treats driver probe unavailable as authoritative", async ()
     assert.equal(detection.ids.includes("opencode"), false);
     assert.match(detection.versions.opencode ?? "", /requires >= 1\.14\.30/);
     const span = traceRows(sink, traceId).find((candidate) => candidate.name === "daemon.runtime.detect");
-    assert.equal(span?.attrs?.known_runtime_count, 16);
+    assert.equal(span?.attrs?.known_runtime_count, 17);
     assert.equal(span?.attrs?.detected_runtime_count, detection.ids.length);
     const opencodeEvent = eventsForSpan(sink, traceId, "daemon.runtime.detect")
       .find((event) => event.attrs?.runtime === "opencode");
@@ -10592,6 +10934,106 @@ test("DaemonCore hard-fails start when runner credential mint is disabled by kil
   }
 });
 
+test("DaemonCore names where a runner credential mint with no response stopped (#proj-raft-computer:#210)", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
+  const driver = new FakeDriver();
+  const sockets: FakeWebSocket[] = [];
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  // A host of its own (the fetch mock is process-global), and no env proxy:
+  // through one, a failed lookup is the proxy's.
+  const serverUrl = "https://daemon-mint-network.example.com";
+  const proxyEnvKeys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const;
+  const savedProxyEnv = proxyEnvKeys.map((key) => [key, process.env[key]] as const);
+  for (const key of proxyEnvKeys) delete process.env[key];
+  let mints = 0;
+  const restoreFetch = installDaemonFetchMockForTests((async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== serverUrl) return new Response(null, { status: 404 });
+    mints += 1;
+    throw new TypeError("fetch failed", {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND daemon-mint-network.example.com"), { code: "ENOTFOUND", syscall: "getaddrinfo" }),
+    });
+  }) as typeof fetch);
+
+  const core = new DaemonCore({
+    serverUrl,
+    apiKey: "sk_machine_test",
+    dataDir,
+    connectionOptions: {
+      wsFactory: (_url: string, _options?: Parameters<NonNullable<ConnectionOptions["wsFactory"]>>[1]) => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+    agentManagerFactory: (sendToServer, daemonApiKey, options) =>
+      new AgentProcessManager(sendToServer, daemonApiKey, {
+        dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
+        serverUrl: options?.serverUrl ?? serverUrl,
+        driverResolver: () => driver,
+        defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
+        tracer: options?.tracer,
+        daemonInstanceId: options?.daemonInstanceId,
+      }),
+    tracer,
+  });
+
+  try {
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket, "wsFactory should create a websocket");
+    socket.emitOpen();
+
+    socket.emitServerMessage({
+      type: "agent:start",
+      agentId: "agent-1",
+      config: makeConfig({ agentCredentialKey: null }),
+    });
+    await waitFor(
+      () => socket.sent.some((message) => (message as { type?: string }).type === "agent:activity"),
+      "hard-fail status/activity",
+    );
+
+    assert.equal(driver.spawnCalls.length, 0);
+    assert.equal(mints, 3, "a mint with no response is retried");
+    const activity = JSON.stringify(socket.sent.find((message) => (message as { type?: string }).type === "agent:activity"));
+    assert.match(activity, /This Computer couldn't reach Raft \(DNS error at daemon-mint-network\.example\.com, ENOTFOUND\)\. Check its network or proxy, then restart the agent\./);
+    assert.doesNotMatch(activity, /Ensure the server is deployed/);
+
+    const rows = traceRows(sink, traceId);
+    const retrySpans = rows.filter((span) => span.name === "daemon.runner_credential_mint.retry");
+    assert.equal(retrySpans.length, 3);
+    for (const span of retrySpans) {
+      assert.equal(span.attrs?.network_layer, "dns");
+      assert.equal(span.attrs?.network_code, "ENOTFOUND");
+    }
+    const failureSpan = rows.find((span) => span.name === "daemon.runner_credential_mint.failed");
+    assert.ok(failureSpan, "the exhausted mint is traced");
+    assert.equal(failureSpan.attrs?.code, "runner_credential_mint_network_error");
+    assert.equal(failureSpan.attrs?.network_layer, "dns");
+    assert.equal(failureSpan.attrs?.network_code, "ENOTFOUND");
+    assert.equal(failureSpan.attrs?.network_host, "daemon-mint-network.example.com");
+    assert.equal(failureSpan.attrs?.network_via_proxy, false);
+    assert.doesNotMatch(JSON.stringify(rows), /internal\/computer\/runners|sk_machine_test/);
+  } finally {
+    restoreFetch();
+    for (const [key, value] of savedProxyEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("DaemonCore retries transient runner credential mint failure before spawn", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
   const driver = new FakeDriver();
@@ -13480,7 +13922,7 @@ test("task #17: runtime auth status is reported only to a server that advertises
     await flush();
     assert.deepEqual(host.calls, [], "a server that does not read it gets no report and no status query runs");
     const ready = socket.sent.find((message): message is Extract<MachineToServerMessage, { type: "ready" }> => (message as { type?: string }).type === "ready");
-    assert.deepEqual(runtimeAuthRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "muse"], "the server may send Kimi, Qoder, Antigravity, Pi, Grok, OpenCode and Muse Code sign-ins and Qwen provider connects here");
+    assert.deepEqual(runtimeAuthRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "muse", "minimax-code"], "the server may send Kimi, Qoder, Antigravity, Pi, Grok, OpenCode, Muse Code and MiniMax Code sign-ins and Qwen provider connects here");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode", "muse"], "and Antigravity (OAR 0.98), Pi, Grok (OAR 0.99), OpenCode (OAR 0.100) and Muse Code (OAR 0.147) sign-outs");
 
     socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_RUNTIME_AUTH_V1] } as ServerToMachineMessage);
@@ -13857,6 +14299,9 @@ test("ready declares message-resolve-forwarded@1 for the CLI it ships", async ()
     const ready = sockets[0]!.sent.find((msg): msg is Extract<MachineToServerMessage, { type: "ready" }> =>
       (msg as { type?: string }).type === "ready")!;
     assert.equal(ready.capabilities?.includes(FORWARDED_RESOLVE_CAPABILITY), true);
+    // It prints a delivered message's `open_card_hint`, so the Server attaches one only here (openCardHint.ts).
+    assert.equal(OPEN_CARD_HINT_CAPABILITY, "open-card-hint@1", "the wire value the server matches");
+    assert.equal(ready.capabilities?.filter((capability) => capability === OPEN_CARD_HINT_CAPABILITY).length, 1);
   } finally {
     await core.stop();
     await rm(dataDir, { recursive: true, force: true });

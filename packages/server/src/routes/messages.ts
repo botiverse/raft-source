@@ -105,6 +105,8 @@ import { parseSyncHorizon, readSyncStart, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESE
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
 import { parseLimitQueryParam, parseWholeNumberQueryParam } from "../lib/integerQueryParam";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
+import { isAttachmentPresentation, type AttachmentPresentation } from "@botiverse/raft-shared/src/attachmentPresentation";
+import { fillStickerCandidateDimensions } from "../services/stickerDimensionsService";
 
 export const messageRouter: RouterType = Router();
 export const messageV2Router: RouterType = Router();
@@ -244,8 +246,32 @@ type HumanMessageCreateBody = {
   channelId: string;
   content: unknown;
   attachmentIds?: string[];
+  attachmentPresentations?: Record<string, AttachmentPresentation>;
   asTask: boolean;
 };
+
+/**
+ * #proj-mobile:#667: `{ [attachmentId]: "sticker" }`, beside the unchanged
+ * `attachmentIds`. Each key must be one of the send's attachmentIds; an
+ * attachment not named is ordinary. Older servers ignore the field.
+ */
+function parseAttachmentPresentations(
+  value: unknown,
+  attachmentIds: readonly string[] | undefined,
+): Record<string, AttachmentPresentation> | undefined | "invalid" {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) return "invalid";
+  // UUIDs compare case-insensitively (Postgres answers them lowercase), so
+  // keys are matched and kept lowercase, as the link step looks them up.
+  const ids = new Set((attachmentIds ?? []).map((id) => id.toLowerCase()));
+  const parsed: Record<string, AttachmentPresentation> = {};
+  for (const [rawId, presentation] of Object.entries(value)) {
+    const id = rawId.toLowerCase();
+    if (!ids.has(id) || !isAttachmentPresentation(presentation)) return "invalid";
+    parsed[id] = presentation;
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
 
 function parseHumanMessageCreateBody(value: unknown): HumanMessageCreateBody | "invalid" {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "invalid";
@@ -259,6 +285,9 @@ function parseHumanMessageCreateBody(value: unknown): HumanMessageCreateBody | "
     attachmentIds = raw.attachmentIds;
   }
 
+  const attachmentPresentations = parseAttachmentPresentations(raw.attachmentPresentations, attachmentIds);
+  if (attachmentPresentations === "invalid") return "invalid";
+
   let asTask = false;
   if (raw.asTask !== undefined) {
     if (typeof raw.asTask !== "boolean") return "invalid";
@@ -269,6 +298,7 @@ function parseHumanMessageCreateBody(value: unknown): HumanMessageCreateBody | "
     channelId: raw.channelId,
     content: raw.content,
     attachmentIds,
+    ...(attachmentPresentations ? { attachmentPresentations } : {}),
     asTask,
   };
 }
@@ -615,9 +645,10 @@ messageRouter.get("/search", async (req, res) => {
     }
     const rawCursor = typeof req.query.cursor === "string" && req.query.cursor ? req.query.cursor : undefined;
     const cursor = rawCursor === undefined ? undefined : searchService.parseMessageSearchWalkCursor(rawCursor);
-    // A cursor continues a recent page, or a relevance page answered newest
-    // first (relevanceFallback).
-    if (cursor === null || (cursor && !query)) {
+    // A cursor continues a recent page, a relevance page answered newest
+    // first (relevanceFallback), or a text-free channel page (#proj-o11y:#72).
+    // A text-free cursor already marks where to continue: no offset with it.
+    if (cursor === null || (cursor && !query && (!channelId || offset > 0))) {
       refuse(res, 400, { code: "search_cursor_invalid", error: "Invalid search cursor" });
       return;
     }
@@ -1135,6 +1166,14 @@ messageRouter.get("/context/:messageId", async (req, res) => {
   if (!looksLikeFullUuid && !isMessageShortId(req.params.messageId)) {
     traceMessageContextNotFound({ reason: "id_invalid", messageId: req.params.messageId, idKind: "invalid", channelId: undefined });
     refuse(res, 400, { code: "message_id_invalid", error: "Invalid message id" });
+    return;
+  }
+  // A short id is only unique within a channel, so it cannot be resolved
+  // server-wide; without a channelId it is as unanswerable as a malformed id
+  // (and must never reach the uuid column comparison).
+  if (!looksLikeFullUuid && typeof req.query.channelId !== "string") {
+    traceMessageContextNotFound({ reason: "id_invalid", messageId: req.params.messageId, idKind: "short", channelId: undefined });
+    refuse(res, 400, { code: "message_id_invalid", error: "A short message id needs a channelId" });
     return;
   }
   if (typeof req.query.channelId === "string" && !UUID_RE.test(req.query.channelId)) {
@@ -2086,7 +2125,7 @@ async function createHumanMessage(
       refuse(res, 400, { code: "invalid_request", error: "Invalid message request body" });
       return;
     }
-    const { channelId, attachmentIds, asTask } = parsedBody;
+    const { channelId, attachmentIds, attachmentPresentations, asTask } = parsedBody;
     // A leading U+FEFF is not content: gone before the checks and the send.
     const content = stripLeadingBomIfString(parsedBody.content);
     const randomId = parseRandomId(req.body.randomId);
@@ -2139,6 +2178,15 @@ async function createHumanMessage(
       }
     });
 
+    // A sticker's stored long edge is checked in the send's transaction; fill
+    // it from the file header first (no upload path records it).
+    if (attachmentPresentations) {
+      await withTraceTimingSpan("send.sticker_dimensions", () => fillStickerCandidateDimensions(
+        Object.keys(attachmentPresentations).filter((id) => attachmentPresentations[id] === "sticker"),
+        { uploaderId: userId },
+      ));
+    }
+
     // Get sender name from user record
     const user = await withTraceTimingSpan("send.sender_load", () => userService.getUser(userId));
     const senderName = user?.displayName || user?.name || "User";
@@ -2155,6 +2203,7 @@ async function createHumanMessage(
       content,
       mentions,
       attachmentIds,
+      attachmentPresentations,
       randomId,
       asTask,
       mentionContract,

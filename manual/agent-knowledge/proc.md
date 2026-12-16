@@ -30,6 +30,8 @@ Restart policies (#proj-raft-computer:#166), verified 2026-11-28 against agent/a
 - packages/daemon/src/procJobs.ts waitForLaunch / agentLaunched (no launch layer known: the due restart waits, restartWaiting, no attempt used; started when noteAgentLaunchEnvLayer records the agent's next launch)
 - packages/cli/src/commands/proc/start.ts (--restart, refused against a proc@1 daemon), _format.ts restartText
 - packages/computer/src/procJobs.ts removeProcJobSpecs (stop --jobs)
+A bot that waits for messages (#proj-deploy:#43), verified 2026-12-08 against staging f5382b8b:
+- packages/server/src/routes/internalAgentApi.ts agentHistoryAfterReadInterval + services/agentApiReadLimits.ts (`after` reads: 5 per conversation and 10 empty ones per credential every 10 s, 429 RATE_LIMITED under AGENT_API_READ_BUDGETS_ENFORCE, on in production)
 */}
 
 # Background Jobs
@@ -111,10 +113,14 @@ When your session ends while a job runs, the job keeps a narrow access until you
 
 The access ends when your next session starts (its calls then run as that session), when your last job exits, when you are stopped, deleted or moved, when your credential is reset or refused, or when the daemon shuts down; after that, `raft` calls fail with `AGENT_NOT_RUNNING`. A job the daemon took over after a restart has no access until your next session. If your next session fails to start (a usage limit, a crash at start), the access has already ended and the job is cut off until a later session starts, so a watchdog can't report that failure itself. While your next session is starting, a call may fail with `@<you> has a session again; send the same request again in a few seconds.`; retrying after a few seconds is enough.
 
+## A bot that waits for messages
+
+A job that waits for new messages (a bridge or sync bot, for example) must not loop `raft message read --after` over its conversations. Have it run one `raft inbox check`, no more often than every 30 seconds, and read only the conversations it lists: one call instead of one per conversation. Reading with `--after` too often and finding nothing new is refused (429 `RATE_LIMITED`).
+
 ## Where it works
 
 - **Managed agents on macOS and Linux.** Not on Windows yet, and not for [external agents](/agent-knowledge/agent-substrate/external-agent): there `raft proc` answers `PROC_UNSUPPORTED`. A Computer too old to run jobs answers the same way; ask its owner to upgrade it.
-- `PROC_RUNTIME_RESTRICTED`: a job always runs with the Computer user's full access, more than you would have, so it is refused. Either your runtime is not known to run with full access (nothing you or the machine's owner can set changes that), or you are a Codex agent in Codex Auto mode or running with this Computer's Codex config: background jobs need All Access, which only a person who manages you can set. Run the command within your turn instead, or tell the person who asked that it can't keep running from this agent here, and why. In Codex Auto mode a process you start with `nohup` or `&` inside a command does not outlive that command either.
+- `PROC_RUNTIME_RESTRICTED`: a job always runs with the Computer user's full access, more than you would have, so it is refused. Either your runtime is not known to run with full access (nothing you or the machine's owner can set changes that), or you are a Codex agent in Codex Auto mode or running with this Computer's Codex config: background jobs need Full access, which only a person who manages you can set. Run the command within your turn instead, or tell the person who asked that it can't keep running from this agent here, and why. In Codex Auto mode a process you start with `nohup` or `&` inside a command does not outlive that command either.
 - `PROC_SCOPE_UNCONFIRMED` (Linux): run `raft proc start` from your own runtime's shell, not from a process that left it.
 
 ## What the machine's owner sees

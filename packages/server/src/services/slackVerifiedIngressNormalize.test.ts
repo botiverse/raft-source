@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { parseVerifiedSlackMessage, parseVerifiedSlackReaction } from "./slackVerifiedIngressNormalize";
+import { isSlackMetadataOnlyChange, parseVerifiedSlackMessage, parseVerifiedSlackReaction,
+  readVerifiedSlackMessage } from "./slackVerifiedIngressNormalize";
 
 const event = (body: Record<string, unknown>) => ({ type: "event_callback", api_app_id: "A_RECEIVER",
   team_id: "T_TEST", event_id: "Ev_TEST", event: { type: "message", channel: "C_TEST", ...body } });
@@ -71,4 +72,70 @@ test("parses added and removed reactions with the original event clock", () => {
     { event_ts: "bad" }, { event_ts: "9999999999.999999" } ]) {
     assert.equal(parseVerifiedSlackReaction(reaction("reaction_added", extra)), null);
   }
+});
+
+// Shapes of Slack deliveries for one "Also send to channel" thread reply and
+// its neighbours: Slack's documented thread_broadcast example
+// (docs.slack.dev/reference/events/message/thread_broadcast) and the key sets
+// of live captures (jido_connect test/fixtures/slack/captured @7a61aa6:
+// message_thread_broadcast, message_changed_broadcast_root,
+// message_changed_thread_parent, message_changed_tombstone,
+// message_changed_unfurl). Ids and text are synthetic.
+const ROOT = { type: "message", user: "U_PARENT", text: "original", ts: "1673464730.703009", thread_ts: "1673464730.703009",
+  reply_count: 1, reply_users_count: 1, latest_reply: "1673464745.620769", reply_users: ["U_HUMAN"], is_locked: false };
+const BROADCAST = { type: "message", subtype: "thread_broadcast", text: "broadcasting this reply", user: "U_HUMAN",
+  ts: "1673464745.620769", thread_ts: "1673464730.703009", root: ROOT, blocks: [], client_msg_id: "c-1" };
+const slackThreadBroadcast = event({ ...BROADCAST, event_ts: "1673464745.620769", channel_type: "channel" });
+const slackBroadcastEcho = event({ subtype: "message_changed", hidden: true, ts: "1673464745.004500",
+  event_ts: "1673464745.004500", message: BROADCAST, previous_message: BROADCAST });
+const PARENT = { ...ROOT, blocks: [], client_msg_id: "c-0", reply_count: 2 };
+const parentReplyCount = event({ subtype: "message_changed", hidden: true, ts: "1673464900.005500", event_ts: "1673464900.005500",
+  message: PARENT, previous_message: { ...PARENT, last_read: "1673464800.000001", subscribed: true } });
+const slackTombstone = event({ subtype: "message_changed", hidden: true, ts: "1673465000.000200", event_ts: "1673465000.000200",
+  message: { type: "message", subtype: "tombstone", hidden: true, user: "USLACKBOT", text: "This message was deleted.",
+    ts: ROOT.ts, thread_ts: ROOT.ts, reply_count: 1 }, previous_message: ROOT });
+const unfurled = event({ subtype: "message_changed", hidden: true, ts: "1673465100.000100", event_ts: "1673465100.000100",
+  message: { type: "message", user: "U_HUMAN", text: "see <https://example.test>", ts: "1673465099.336459",
+    attachments: [{ id: 1, is_msg_unfurl: true }] },
+  previous_message: { type: "message", user: "U_HUMAN", text: "see <https://example.test>", ts: "1673465099.336459" } });
+
+test("an 'Also send to channel' reply is the person's thread reply", () => {
+  const reply = parseVerifiedSlackMessage(slackThreadBroadcast);
+  assert.ok(reply);
+  assert.equal(reply.providerMessageId, "1673464745.620769");
+  assert.equal(reply.providerThreadId, "1673464730.703009");
+  assert.equal(reply.providerEditedTs, null);
+  assert.equal(reply.content, "broadcasting this reply");
+  assert.equal(reply.author.user, "U_HUMAN");
+  const { thread_ts: _thread, ...rootless } = BROADCAST;
+  assert.deepEqual(readVerifiedSlackMessage(event(rootless)), { failure: "thread_ts_invalid" },
+    "a broadcast names the thread it replies in");
+});
+
+test("Slack's own message_changed callbacks are metadata-only; a person's edit is not", () => {
+  for (const body of [slackBroadcastEcho, parentReplyCount, unfurled]) assert.equal(isSlackMetadataOnlyChange(body), true);
+  // Before this classification the echo failed shape validation and was quarantined.
+  assert.deepEqual(readVerifiedSlackMessage({ ...slackBroadcastEcho, event: { ...slackBroadcastEcho.event,
+    message: { ...BROADCAST, subtype: "me_message" } } }), { failure: "message_subtype_unsupported" });
+  const edited = { ...BROADCAST, text: "fixed typo", edited: { user: "U_HUMAN", ts: "1673464999.000001" } };
+  const personEdit = event({ subtype: "message_changed", hidden: true, ts: "1673464999.000002", message: edited, previous_message: BROADCAST });
+  assert.equal(isSlackMetadataOnlyChange(personEdit), false);
+  const parsedEdit = parseVerifiedSlackMessage(personEdit);
+  assert.equal(parsedEdit?.providerEditedTs, "1673464999.000001", "an edit of a broadcast reply edits that reply");
+  assert.equal(parsedEdit?.content, "fixed typo");
+  for (const changed of [{ text: "changed" }, { files: [{ id: "F_NEW" }] }, { subtype: undefined }]) {
+    assert.equal(isSlackMetadataOnlyChange({ ...slackBroadcastEcho, event: { ...slackBroadcastEcho.event,
+      message: { ...BROADCAST, ...changed } } }), false, JSON.stringify(changed));
+  }
+  assert.equal(isSlackMetadataOnlyChange({ ...slackBroadcastEcho, event: { ...slackBroadcastEcho.event, previous_message: undefined } }), false,
+    "without the previous message nothing proves the change is metadata");
+  assert.equal(isSlackMetadataOnlyChange(slackThreadBroadcast), false);
+});
+
+test("shape failures name the check that refused the message", () => {
+  assert.deepEqual(readVerifiedSlackMessage(slackTombstone), { failure: "message_subtype_unsupported" });
+  assert.deepEqual(readVerifiedSlackMessage(event({ subtype: "message_changed", event_ts: "1785931205.000999", message: {
+    user: "U_HUMAN", ts: "1785931200.123456", text: "edited", edited: { ts: "1785931205.000999" }, files: [{ id: "F_NEW" }] } })),
+  { failure: "edit_with_files" });
+  assert.deepEqual(readVerifiedSlackMessage(event({ user: "U_HUMAN", ts: "1785931200.123456" })), { failure: "body_empty" });
 });

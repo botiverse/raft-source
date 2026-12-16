@@ -105,6 +105,32 @@ test("prepare refuses an unknown, deprecated or flag-off runtime, naming the off
   assert.match(hosted.message, /suggestedRuntime/);
 });
 
+// agent:create's suggestedModel / suggestedEffort (#triage:#822): shape only at
+// prepare, never against a Computer's model list (the agent may not be able
+// to list it); the dialog applies them only where they are offered.
+test("prepare keeps any suggestedModel id and a known suggestedEffort, shown on the card; not with a cloud agent", async ({ app }) => {
+  stubOrchestrator(app);
+  const { prepare, refusal } = await seedServer();
+  const card = await prepare({ suggestedRuntime: "codex", suggestedModel: "gpt-no-computer-lists-this", suggestedEffort: "xhigh" });
+  const action = card.metadata.action;
+  assert.deepEqual(action.type === "agent:create" && [action.suggestedModel, action.suggestedEffort], ["gpt-no-computer-lists-this", "xhigh"]);
+  const spec = JSON.stringify(card.metadata.presentation);
+  assert.match(spec, /actionCard\.field\.suggestedModel/);
+  assert.match(spec, /actionCard\.field\.suggestedEffort/);
+  // An effort alone is fine: it applies to whichever model the dialog lands on.
+  await prepare({ suggestedEffort: "low" });
+
+  const badEffort = await refusal({ suggestedEffort: "turbo" });
+  assert.deepEqual([badEffort.status, badEffort.code], [400, "INVALID_ACTION"]);
+  assert.match(badEffort.message, /suggestedEffort/);
+  const hostedModel = await refusal({ hosting: "antiproton", suggestedModel: "opus" });
+  assert.equal(hostedModel.code, "INVALID_ACTION");
+  assert.match(hostedModel.message, /suggestedModel: .*leave out suggestedModel, and set `model` only when the person named one/);
+  const hostedEffort = await refusal({ hosting: "antiproton", suggestedEffort: "high" });
+  assert.equal(hostedEffort.code, "INVALID_ACTION");
+  assert.match(hostedEffort.message, /suggestedEffort: .*no reasoning effort/);
+});
+
 // agent:create's suggestedEnvVars (shared actionCardSuggestedEnvVars.ts): the
 // card is visible to everyone in the conversation and only proposes; prepare
 // refuses each class naming the variable, why, and what to do instead.

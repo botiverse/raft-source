@@ -133,7 +133,7 @@ const CHROME = new Map<string, { anchors: number; why: string }>([
   ["components/settings/mcpApps/McpOAuthClientFields.tsx", { anchors: 2, why: "the setup steps' console pages (Google Cloud), from Raft's own copy" }],
   ["features/agent/AgentStatusBadge.tsx", { anchors: 1, why: "a status's help link, from Raft's own copy" }],
   ["features/computer/NewTabLink.tsx", { anchors: 1, why: "the wrapper itself (its address is its caller's): each use is checked where it is written" }],
-  ["features/computer/RuntimeSignInDialog.tsx", { anchors: 2, why: "a runtime's sign-in (its authorize and device-code pages), a round trip in the person's own browser" }],
+  ["features/computer/RuntimeSignInDialog.tsx", { anchors: 3, why: "a runtime's sign-in (its authorize, device-code, and terms/disclosure pages), opened in the person's own browser" }],
   ["components/AnnouncementSidebarCard.tsx", { anchors: 1, why: "an announcement's own links, written by Raft (chrome)" }],
   ["features/computer/RuntimeInstallDialog.tsx", { anchors: 1, why: "a runtime's install source, from Raft's own catalog" }],
   ["features/settings/about/MobileAppDownloads.tsx", { anchors: 2, why: "Raft's own app downloads (store listings)" }],

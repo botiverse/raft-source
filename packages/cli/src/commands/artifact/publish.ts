@@ -14,7 +14,7 @@
 // that can't be fetched is reported with how to refresh, never as a failed
 // push.
 //
-// `--announcement` (channel announcements, channel_announcement_v0): a new
+// `--announcement` (channel announcements): a new
 // artifact pushed into a channel also becomes that channel's announcement, by
 // `raft channel update`'s route right after the push. Before pushing, the
 // channel's entry in the server inventory says whether announcements are on

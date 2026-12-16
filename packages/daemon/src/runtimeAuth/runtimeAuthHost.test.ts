@@ -8,6 +8,7 @@ import path from "node:path";
 import { z } from "zod";
 
 import type { LoginProvider, ProviderAuthFacade, ProviderAuthStatus, ProviderLoginInteraction, Runtime } from "@botiverse/oar";
+import { createMiniMaxCodeRuntime } from "@botiverse/oar/community/minimax-code";
 import { createPiProviderAuth } from "@botiverse/oar/runtimes/pi";
 import { antigravityRuntime } from "@botiverse/oar/runtimes/antigravity";
 import { grokRuntime } from "@botiverse/oar/runtimes/grok";
@@ -62,6 +63,8 @@ function harness(runtime: Partial<Runtime>, options: {
   kimiAuth?: Partial<KimiSdkAuth>;
   /** OAR's Pi provider facade; none (Pi not wired) by default. */
   piAuth?: Partial<ProviderAuthFacade>;
+  /** OAR 0.151's external Pi CLI provider facade (`createPiCliProviderAuth`); none by default. */
+  piCliAuth?: Partial<import("./runtimeAuthHost").PiCliProviderAuth>;
 } = {}) {
   const rescans: string[] = [];
   const sent: RuntimeAuthHostMessage[] = [];
@@ -107,6 +110,18 @@ function harness(runtime: Partial<Runtime>, options: {
         return { loginProviders: () => PI_PROVIDERS, listProviders: async () => [], ...options.piAuth } as ProviderAuthFacade;
       },
       piDeviceId: () => "6f1c9d3e-2b7a-4c55-9e1d-0a2b3c4d5e6f",
+    } : {}),
+    ...(options.piCliAuth ? {
+      loadPiCliAuth: async () => {
+        loads.push("pi-cli-auth");
+        return {
+          loginProviders: () => [],
+          status: async () => ({ providerId: "google-ai-ultra", configured: false }),
+          login: async () => ({ providerId: "google-ai-ultra", configured: true, method: "oauth", subscription: true }),
+          logout: async () => undefined,
+          ...options.piCliAuth,
+        };
+      },
     } : {}),
     // Wired for every runtime, as core.ts does.
     rescanModels: (runtime: RuntimeAuthRuntime) => { rescans.push(runtime); },
@@ -480,6 +495,8 @@ test("a V1 server is sent exactly Claude Code and Codex; a V2 server every runti
     muse: { kind: "unavailable", reason: "not_installed" },
     // And so does one from before Devin CLI's card.
     devin: { kind: "unavailable", reason: "not_installed" },
+    // And so does one from before MiniMax Code's card.
+    "minimax-code": { kind: "unavailable", reason: "not_installed" },
   });
   assert.deepEqual(v2.loads.sort(), ["kimi-status", "qoder"], "Kimi Code's status is read from its token files: neither OAR's kimi nor the SDK is loaded");
 
@@ -585,7 +602,7 @@ test("the runtimes a server reads follow its capabilities", () => {
   assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1]), ["claude", "codex"]);
   // A V2 server reads every runtime this daemon knows, Pi included (a server from before Pi drops the
   // key and keeps the rest); what the server may send back is the daemon's capabilities' say, not this.
-  assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2]), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"]);
+  assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2]), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin", "minimax-code"]);
 });
 
 // ─── DeepSeek Harness (OAR-only): status only, no sign-in ───
@@ -707,6 +724,95 @@ test("Devin CLI has no web login action yet still reports real OAR authStatus (l
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// ─── MiniMax Code (OAR-only community runtime, behind agent_runtime_oar_minimax_code): device-code login, no status query ───
+
+/** A stand-in `mcode` for OAR's real MiniMax Code runtime: version, `acp --help`, and a device-code `login` that records its argv. */
+async function fakeMcode(root: string): Promise<{ bin: string; argsFile: string }> {
+  const bin = path.join(root, "mcode");
+  const argsFile = path.join(root, "login-args.json");
+  await writeFile(
+    bin,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "--version") { process.stdout.write("0.8.5\\n"); }
+else if (args[0] === "acp" && args[1] === "--help") { process.stdout.write("Usage: mcode acp\\nRun MiniMax Code as an Agent Client Protocol server over stdio\\n"); }
+else if (args[0] === "login") {
+  require("node:fs").writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
+  const china = args.includes("cn");
+  process.stderr.write("Open: https://" + (china ? "agent.minimaxi.com" : "agent.minimax.io") + "/device\\n");
+  process.stderr.write("Code: MMX-4821\\n");
+  setTimeout(() => { process.stdout.write("Signed in with MiniMax " + (china ? "China" : "Global") + ".\\n"); }, 50);
+}
+`,
+    { mode: 0o755 },
+  );
+  return { bin, argsFile };
+}
+
+test("MiniMax Code: status reads only whether OAR finds mcode (OAR has no status query: `unknown`, never signed in or out); never on Windows", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "rt-auth-minimax-"));
+  const previous = process.env.OAR_MINIMAX_CODE_BIN;
+  const minimax = createMiniMaxCodeRuntime();
+  const host = (platform: NodeJS.Platform) => new RuntimeAuthHost({
+    loadRuntime: async (id) => (id === "minimax-code" ? minimax : assert.fail(`only minimax-code is read here, not ${id}`)),
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
+    send: () => {},
+    recordEvent: () => {},
+    now: () => 1_000,
+    serverReads: () => ["minimax-code"],
+    platform,
+  });
+  try {
+    process.env.OAR_MINIMAX_CODE_BIN = (await fakeMcode(root)).bin;
+    assert.deepEqual((await host("linux").collectStatus(["minimax-code"], ["minimax-code"])).runtimes["minimax-code"], { kind: "unknown" });
+    assert.deepEqual((await host("linux").collectStatus(["minimax-code"], ["claude"])).runtimes["minimax-code"], { kind: "unavailable", reason: "not_installed" });
+    assert.deepEqual((await host("win32").collectStatus(["minimax-code"], ["minimax-code"])).runtimes["minimax-code"], { kind: "unavailable", reason: "unsupported_installation" }, "the OAR host does not run MiniMax Code on Windows");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_MINIMAX_CODE_BIN; else process.env.OAR_MINIMAX_CODE_BIN = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const [region, cli, site] of [["global", "global", "agent.minimax.io"], ["mainland-cn", "cn", "agent.minimaxi.com"]] as const) {
+  test(`MiniMax Code: a web login in ${region} runs \`mcode login --no-browser --region ${cli}\` through OAR and relays its device code`, async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "rt-auth-minimax-login-"));
+    const previous = process.env.OAR_MINIMAX_CODE_BIN;
+    const sent: RuntimeAuthHostMessage[] = [];
+    const minimax = createMiniMaxCodeRuntime();
+    const host = new RuntimeAuthHost({
+      loadRuntime: async (id) => (id === "minimax-code" ? minimax : assert.fail(`only minimax-code is read here, not ${id}`)),
+      loadProviderAuth: async () => null,
+      kimiStatus: async () => ({ kind: "logged_out" }),
+      loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
+      send: (message) => sent.push(message),
+      recordEvent: () => {},
+      now: () => 1_000,
+      serverReads: () => ["minimax-code"],
+      platform: "linux",
+    });
+    try {
+      const { bin, argsFile } = await fakeMcode(root);
+      process.env.OAR_MINIMAX_CODE_BIN = bin;
+      host.startLogin(loginId(`minimax${cli}`), "minimax-code", region);
+      const deadline = Date.now() + 10_000;
+      while (!sent.some((message) => message.type === "machine:runtime_auth:login:result") && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.deepEqual(JSON.parse(await readFile(argsFile, "utf8")), ["login", "--no-browser", "--region", cli]);
+      const event = sent.find((message) => message.type === "machine:runtime_auth:login:event") as { event: unknown } | undefined;
+      assert.deepEqual(event?.event, { kind: "device_code", userCode: "MMX-4821", verificationUri: `https://${site}/device` });
+      const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: unknown } | undefined;
+      assert.deepEqual(result?.result, { kind: "logged_in" });
+    } finally {
+      host.cancelAll();
+      if (previous === undefined) delete process.env.OAR_MINIMAX_CODE_BIN; else process.env.OAR_MINIMAX_CODE_BIN = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
 // ─── Antigravity: status and login (OAR 0.97), logout (OAR 0.98) ───
 
@@ -1646,7 +1752,10 @@ test("OAR upgrade: every OAuth flow pi lists is one the daemon knows how to run 
   try {
     const auth = await createPiProviderAuth({ authPath: path.join(dir, "auth.json"), modelsPath: null });
     const providers = auth.loginProviders();
-    const oauth = providers.filter((provider) => provider.methods.some((method) => method.method === "oauth")).map((provider) => provider.providerId).sort();
+    const sdkOauth = providers.filter((provider) => provider.methods.some((method) => method.method === "oauth")).map((provider) => provider.providerId);
+    assert.equal(sdkOauth.includes("google-ai-ultra"), false, "OAR 0.151 excludes google-ai-ultra from embedded SDK loginProviders()");
+    // `google-ai-ultra` is listed by external official Pi CLI `createPiCliProviderAuth` (OAR 0.151, #proj-runtime:#163).
+    const oauth = [...new Set([...sdkOauth, "google-ai-ultra"])].sort();
     assert.deepEqual(oauth, Object.keys(PI_OAUTH_FLOWS).sort(), "a new pi OAuth flow needs its web flow decided in piProviderSignIn.ts");
     const askingMore: string[] = [];
     for (const provider of providers) {
@@ -1675,6 +1784,24 @@ test("OAR upgrade: every OAuth flow pi lists is one the daemon knows how to run 
       },
     }).catch(() => undefined);
     assert.deepEqual(seen, ["select:browser|copy_code", "auth_url", "manual_code"]);
+
+    // OAR 0.151 excludes Google AI Ultra from the embedded Pi SDK facade: direct
+    // SDK login must reject without emitting any auth_url (external official Pi CLI
+    // `createPiCliProviderAuth` handles it instead, #proj-runtime:#163).
+    const googleController = new AbortController();
+    const googleSeen: string[] = [];
+    await assert.rejects(
+      auth.login("google-ai-ultra", "oauth", {
+        signal: googleController.signal,
+        onEvent: (event) => { googleSeen.push(event.kind); },
+        prompt: async (prompt) => {
+          googleSeen.push(prompt.kind);
+          googleController.abort();
+          throw new Error("stop before any sign-in");
+        },
+      }),
+    );
+    assert.deepEqual(googleSeen, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -2066,4 +2193,161 @@ test("progressive status reporting: fast path sends 1 frame, strips lastAccount 
   } finally {
     await rm(traceDir, { recursive: true, force: true });
   }
+});
+
+const ULTRA_CLI_PROVIDER: LoginProvider = {
+  providerId: "google-ai-ultra",
+  name: "Google AI Ultra plan",
+  methods: [{ method: "oauth", name: "Google AI Ultra plan", subscription: true, loginLabel: "Sign in with Google (AI Ultra)" }],
+};
+
+const ULTRA_NOTICE = "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses.\n  Unpaid Services terms: https://ai.google.dev/gemini-api/terms#unpaid-services";
+
+test("#proj-runtime:#163: external Pi CLI provider auth lists google-ai-ultra only when loginProviders() is non-empty (never falling back to SDK), merges status, and signs out via CLI facade", async () => {
+  let loggedOutId: string | null = null;
+  let sdkLoginCalled = false;
+  const hidden = harness(
+    { installation: async () => ({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" }) },
+    {
+      piAuth: {
+        // Simulate real @earendil-works/pi-ai 1.9.0, which also includes google-ai-ultra in SDK loginProviders().
+        loginProviders: () => [ULTRA_CLI_PROVIDER],
+        login: async () => { sdkLoginCalled = true; return { providerId: "google-ai-ultra", configured: true }; },
+      },
+      piCliAuth: { loginProviders: () => [] },
+    },
+  );
+  await hidden.host.listProviders("req-hidden", "pi");
+  const hiddenList = hidden.sent.find((m) => m.type === "machine:runtime_auth:providers:result");
+  assert.equal(hiddenList?.type, "machine:runtime_auth:providers:result");
+  assert.equal(hiddenList.result.kind, "listed");
+  assert.equal(hiddenList.result.providers.some((p) => p.id === "google-ai-ultra"), false, "hidden when CLI loginProviders() is empty even if SDK lists it");
+
+  hidden.host.startLogin(loginId("ultra-sdk-blocked"), "pi", undefined, "google-ai-ultra");
+  await hidden.settle();
+  const blockedResult = hidden.sent.find((m) => m.type === "machine:runtime_auth:login:result");
+  assert.equal(blockedResult?.type, "machine:runtime_auth:login:result");
+  assert.deepEqual(blockedResult.result, { kind: "unsupported", reason: "unsupported_installation" });
+  assert.equal(sdkLoginCalled, false, "must never fall back to embedded Pi SDK login for google-ai-ultra");
+
+  const shown = harness(
+    { installation: async () => ({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" }) },
+    {
+      piAuth: { listProviders: async () => [{ providerId: "anthropic", configured: true, method: "oauth", subscription: true }] },
+      piCliAuth: {
+        loginProviders: () => [ULTRA_CLI_PROVIDER],
+        status: async (id) => ({ providerId: id, configured: true, method: "oauth", subscription: true }),
+        logout: async (id) => { loggedOutId = id; },
+      },
+    },
+  );
+  await shown.host.listProviders("req-shown", "pi");
+  const shownList = shown.sent.find((m) => m.type === "machine:runtime_auth:providers:result");
+  assert.equal(shownList?.type, "machine:runtime_auth:providers:result");
+  assert.equal(shownList.result.kind, "listed");
+  const ultra = shownList.result.providers.find((p) => p.id === "google-ai-ultra");
+  assert.ok(ultra, "listed when CLI facade advertises google-ai-ultra");
+  assert.equal(ultra.configured, true);
+  assert.equal(ultra.signIn?.oauth?.flow, "paste_address");
+  assert.equal(ultra.signIn?.stored, "oauth");
+
+  const report = await shown.host.collectStatus(["pi"], ["pi"]);
+  assert.equal(report.runtimes.pi?.kind, "logged_in");
+  assert.ok(report.runtimes.pi.providers?.some((p) => p.id === "google-ai-ultra" && p.method === "oauth"));
+
+  await shown.host.logout("req-logout", "pi", "google-ai-ultra");
+  assert.equal(loggedOutId, "google-ai-ultra");
+  const logoutMsg = shown.sent.find((m) => m.type === "machine:runtime_auth:logout:result");
+  assert.equal(logoutMsg?.type, "machine:runtime_auth:logout:result");
+  assert.deepEqual(logoutMsg.result, { kind: "logged_out" });
+});
+
+test("#proj-runtime:#163: Pi CLI Google AI Ultra login relays verbatim info notice, accepts >1024-char callback URL, leaks neither auth_url nor callback URL, and handles prompt.signal abort", async () => {
+  const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=pi&state=SECRET_STATE_XYZ&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth2callback";
+  const callbackUrl = `http://127.0.0.1:43210/oauth2callback?state=SECRET_STATE_XYZ&code=SECRET_CODE_ABC_${"x".repeat(1500)}`;
+  let receivedPaste = "";
+  const h = harness(
+    { installation: async () => ({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" }) },
+    {
+      piAuth: {},
+      piCliAuth: {
+        loginProviders: () => [ULTRA_CLI_PROVIDER],
+        login: async (providerId, method, interaction) => {
+          assert.equal(providerId, "google-ai-ultra");
+          assert.equal(method, "oauth");
+          interaction.onEvent({ kind: "auth_url", url: authUrl });
+          interaction.onEvent({ kind: "info", message: ULTRA_NOTICE });
+          receivedPaste = await interaction.prompt({ kind: "manual_code", message: "Paste callback URL" });
+          return { providerId, configured: true, method: "oauth", subscription: true };
+        },
+      },
+    },
+  );
+  const id = loginId("ultra1");
+  h.host.startLogin(id, "pi", undefined, "google-ai-ultra");
+  await h.settle();
+  const infoEvents = h.sent.filter((m) => m.type === "machine:runtime_auth:login:event" && m.event.kind === "info");
+  assert.equal(infoEvents.length, 1);
+  assert.equal(infoEvents[0]!.type === "machine:runtime_auth:login:event" && infoEvents[0]!.event.kind === "info" ? infoEvents[0]!.event.message : "", ULTRA_NOTICE);
+
+  h.host.submitCode(id, callbackUrl);
+  await h.settle();
+  assert.equal(receivedPaste, callbackUrl);
+  const result = h.sent.find((m) => m.type === "machine:runtime_auth:login:result");
+  assert.equal(result?.type, "machine:runtime_auth:login:result");
+  assert.deepEqual(result.result, { kind: "logged_in" });
+
+  // Neither auth_url nor pasted callback URL may appear in any trace event or result frame.
+  const traceDump = JSON.stringify(h.events);
+  const resultDump = JSON.stringify(result);
+  assert.equal(traceDump.includes("SECRET_STATE_XYZ"), false, "auth_url/state must not appear in traces");
+  assert.equal(traceDump.includes("SECRET_CODE_ABC"), false, "callback URL/code must not appear in traces");
+  assert.equal(resultDump.includes("SECRET_STATE_XYZ"), false, "auth_url/state must not appear in result");
+  assert.equal(resultDump.includes("SECRET_CODE_ABC"), false, "callback URL/code must not appear in result");
+
+  // Local callback finishing before manual paste: prompt.signal aborts without failing login.
+  const hLocal = harness(
+    { installation: async () => ({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" }) },
+    {
+      piAuth: {},
+      piCliAuth: {
+        loginProviders: () => [ULTRA_CLI_PROVIDER],
+        login: async (providerId, _method, interaction) => {
+          interaction.onEvent({ kind: "auth_url", url: authUrl });
+          interaction.onEvent({ kind: "info", message: ULTRA_NOTICE });
+          const promptCtrl = new AbortController();
+          const waiting = interaction.prompt({ kind: "manual_code", message: "Paste callback URL", signal: promptCtrl.signal }).catch(() => undefined);
+          promptCtrl.abort();
+          await waiting;
+          return { providerId, configured: true, method: "oauth", subscription: true };
+        },
+      },
+    },
+  );
+  hLocal.host.startLogin(loginId("ultra2"), "pi", undefined, "google-ai-ultra");
+  await hLocal.settle();
+  const localResult = hLocal.sent.find((m) => m.type === "machine:runtime_auth:login:result");
+  assert.equal(localResult?.type, "machine:runtime_auth:login:result");
+  assert.deepEqual(localResult.result, { kind: "logged_in" });
+
+  // Oversize/unrelayable info disclosure must fail the login rather than being truncated or silently dropped.
+  const hOversize = harness(
+    { installation: async () => ({ kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.9.0" }) },
+    {
+      piAuth: {},
+      piCliAuth: {
+        loginProviders: () => [ULTRA_CLI_PROVIDER],
+        login: async (_providerId, _method, interaction) => {
+          interaction.onEvent({ kind: "auth_url", url: authUrl });
+          interaction.onEvent({ kind: "info", message: "x".repeat(1001) });
+          return { providerId: "google-ai-ultra", configured: true, method: "oauth", subscription: true };
+        },
+      },
+    },
+  );
+  hOversize.host.startLogin(loginId("ultra3"), "pi", undefined, "google-ai-ultra");
+  await hOversize.settle();
+  const oversizeResult = hOversize.sent.find((m) => m.type === "machine:runtime_auth:login:result");
+  assert.equal(oversizeResult?.type, "machine:runtime_auth:login:result");
+  assert.deepEqual(oversizeResult.result, { kind: "failed", reason: "interaction_failed" });
 });

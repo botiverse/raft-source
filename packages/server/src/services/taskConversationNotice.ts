@@ -9,7 +9,7 @@ import * as userService from "./userService";
 import { autoFocusOwnTask } from "./agentFocusAuto";
 import { ensureTaskConversationAndBroadcast } from "./taskMutationBroadcast";
 import { insertTaskConversationFollow, resolveFollowerLocalTaskConversation, type CreatedTaskConversation } from "./taskConversationService";
-import { formatRaftChannelTaskRef, joinSystemText, quoted, systemText, taskAmendFoldKey, TASK_AMEND_NOTICE_KIND, TASK_ASSIGNMENT_NOTICE_KIND, type SystemText, type TaskAmendNoticeMetadata, type TaskAssignmentNoticeMetadata, type TaskAssignmentNoticeParty } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, joinSystemText, quoted, systemText, taskAmendFoldKey, taskStatusNoticeMetadata, TASK_AMEND_NOTICE_KIND, TASK_ASSIGNMENT_NOTICE_KIND, type SystemText, type TaskAmendNoticeMetadata, type TaskAssignmentNoticeMetadata, type TaskAssignmentNoticeParty, type TaskStatusNoticeMetadata } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 
 /**
@@ -42,6 +42,9 @@ import { getDb } from "../db/index";
  */
 
 export type TaskNoticeActor = { type: "user" | "agent"; id: string };
+
+/** A task conversation line's structure (`actionMetadata`): who it names and what changed, for clients to word it in their reader's language. */
+export type TaskConversationNoticeMetadata = TaskAssignmentNoticeMetadata | TaskAmendNoticeMetadata | TaskStatusNoticeMetadata;
 
 /** Who holds a task (its claimedBy pair) as a notice party; null when nobody does. */
 export function taskPreviousAssignee(task: { claimedByType: string | null; claimedById: string | null }): TaskNoticeActor | null {
@@ -182,6 +185,12 @@ export async function buildTaskReleaseNoticeMetadata(input: { actor: TaskNoticeA
  * The status line ("🔄 Cody moved #7 "…" to In Progress"). One wording for
  * every path that changes a status (web, `raft task update`, claim): the actor
  * by display name, as every task lifecycle line names its actor.
+ *
+ * The result is the line (a `SystemText`; pass it whole as the notice's
+ * `content`) and its structure (shared taskStatusNotice.ts), which clients
+ * read to word the line in their reader's language; pass it as the notice's
+ * `actionMetadata`. No structure (undefined) where a reader would refuse it
+ * (a status the contract does not name): the row then shows its English.
  */
 export async function buildTaskStatusNotice(input: {
   actor: TaskNoticeActor;
@@ -190,9 +199,18 @@ export async function buildTaskStatusNotice(input: {
   status: string;
   /** A move into backlog: what would bring it back. */
   backlogReason?: string;
-}): Promise<SystemText> {
+}): Promise<SystemText & { actionMetadata?: TaskStatusNoticeMetadata }> {
   const actorName = await describeTaskNoticeActor(input.actor);
-  return messageService.buildTaskStatusChangeNotice(actorName, input.taskNumber, input.title, input.status, input.backlogReason);
+  const line = messageService.buildTaskStatusChangeNotice(actorName, input.taskNumber, input.title, input.status, input.backlogReason);
+  const actionMetadata = taskStatusNoticeMetadata({
+    taskNumber: input.taskNumber,
+    actor: { kind: input.actor.type, id: input.actor.id, fallback: actorName },
+    status: input.status,
+    // As the line shows it.
+    title: messageService.summarizeForSystemMessage(input.title),
+    backlogReason: input.backlogReason,
+  });
+  return actionMetadata ? { ...line, actionMetadata } : line;
 }
 
 /**
@@ -252,15 +270,15 @@ export async function buildTaskClaimNotices(input: {
   return (await buildTaskClaimNoticeLines(input)).map((line) => line.content);
 }
 
-/** buildTaskClaimNotices with each line's structure (the "took" line's `TaskAssignmentNoticeMetadata`). */
+/** buildTaskClaimNotices with each line's structure (the "took" line's `TaskAssignmentNoticeMetadata`, the status line's `TaskStatusNoticeMetadata`). */
 async function buildTaskClaimNoticeLines(input: {
   actor: TaskNoticeActor;
   taskNumber: number;
   title: string;
   before: { status: string; claimedByType: string | null; claimedById: string | null };
   afterStatus: string;
-}): Promise<{ content: SystemText; actionMetadata?: TaskAssignmentNoticeMetadata }[]> {
-  const lines: { content: SystemText; actionMetadata?: TaskAssignmentNoticeMetadata }[] = [];
+}): Promise<{ content: SystemText; actionMetadata?: TaskConversationNoticeMetadata }[]> {
+  const lines: { content: SystemText; actionMetadata?: TaskConversationNoticeMetadata }[] = [];
   const alreadyHeld = input.before.claimedByType === input.actor.type && input.before.claimedById === input.actor.id;
   if (!alreadyHeld) {
     const took = await buildTaskAssignmentNotice({
@@ -272,14 +290,13 @@ async function buildTaskClaimNoticeLines(input: {
     lines.push({ content: took, actionMetadata: took.actionMetadata });
   }
   if (input.before.status !== input.afterStatus) {
-    lines.push({
-      content: await buildTaskStatusNotice({
-        actor: input.actor,
-        taskNumber: input.taskNumber,
-        title: input.title,
-        status: input.afterStatus,
-      }),
+    const moved = await buildTaskStatusNotice({
+      actor: input.actor,
+      taskNumber: input.taskNumber,
+      title: input.title,
+      status: input.afterStatus,
     });
+    lines.push({ content: moved, actionMetadata: moved.actionMetadata });
   }
   return lines;
 }
@@ -397,8 +414,8 @@ export async function postTaskConversationNotice(
     follower?: TaskNoticeActor | null;
     /** Text for the host message's thread when there is no conversation; null = post nothing; undefined = `content`. */
     legacyContent?: SystemText | null;
-    /** The line's structure (an assignment or task-wording line's); conversation line only. */
-    actionMetadata?: TaskAssignmentNoticeMetadata | TaskAmendNoticeMetadata;
+    /** The line's structure (an assignment, task-wording or status line's); conversation line only. */
+    actionMetadata?: TaskConversationNoticeMetadata;
   },
 ) {
   const conversation = await ensureTaskConversationAndBroadcast(io, input.taskId, {

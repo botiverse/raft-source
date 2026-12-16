@@ -580,7 +580,7 @@ export function ChatPanel({
   // What the server says the viewer may do here; nothing while it loads (the entries stay hidden). A DM has none.
   const effectiveChannelCapabilities = knownCapabilities(useChannelAuthority(channel && channel.type !== "dm" ? channel.id : null));
   const canManageChannels = CHANNEL_MANAGE_ENTRY_CAPABILITIES.some((capability) => effectiveChannelCapabilities[capability] === true);
-  // Channel announcements (#proj-chat:#29, channel_announcement_v0): the strip
+  // Channel announcements (#proj-chat:#29): the strip
   // right above the timeline (not where the header is hidden: an embedded
   // conversation). Who may change it gets Announcement settings in its menu.
   const channelAnnouncement = useChannelAnnouncement(hideHeader || !channel ? null : channel.id, channel?.type);

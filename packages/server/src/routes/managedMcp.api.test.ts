@@ -5,6 +5,9 @@ import { seedBoundGuest } from "../test/guestFixture";
 import assert from "node:assert/strict";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { randomUUID } from "node:crypto";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import { eq } from "drizzle-orm";
 import { openTestApp } from "../test/integration/app";
@@ -16,6 +19,9 @@ import { createAgent } from "../services/agentService";
 import { addMember, createServer } from "../services/serverService";
 import { findMcpAppTemplate } from "../services/mcpAppTemplates";
 import { setPrivacyModeForTest } from "../config/privacyMode";
+import { setNativeImageDecodeSurfacesForTests } from "../services/attachmentImageDecode/nativeSurfaces";
+import { nativeImageDecodeConfigFromEnv, setNativeImageDecodeConfigForTests } from "../services/attachmentImageDecode/nativeThumbnail";
+import { fetchMcpServerIcon } from "../services/managedMcpServerIcon";
 import { admittedMcpConnectionId, MCP_CONNECTION_NOT_PINNABLE_MESSAGE } from "../services/managedMcpService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -993,6 +999,78 @@ test("⭐ POST /api/mcp/apps/:appId/logo/server-icon uses the icon the server su
     assert.equal(asMember.server.suggested, null, "⭐ a member's view has no suggestion");
     assert.deepEqual(asMember.server.serverInfo, { protocolVersion: "2025-11-25", name: "iconic" });
   } finally {
+    await app.close();
+  }
+});
+
+/**
+ * #raft-architecture:#75 step 2 (Tenny f79437f9): with the native decoder on and its one slot held, the
+ * routes answer 503 IMAGE_DECODE_BUSY + Retry-After, not a 4xx/409 from the ManagedMcpServiceError catch or a 500.
+ */
+test("⭐ #75: a busy native decoder is a 503 IMAGE_DECODE_BUSY with Retry-After on the server-icon and logo upload routes", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  const base = nativeImageDecodeConfigFromEnv({});
+  let toolDir: string | null = null;
+  let held: Promise<null> = Promise.resolve(null);
+  setNativeImageDecodeSurfacesForTests(["mcp_icon", "app_icon"]);
+  try {
+    const owner = await seedUser(`mcp-busy-owner-${randomUUID()}@slock.test`);
+    const server = await createServer("MCP busy", `mcp-busy-${randomUUID()}`, owner.id);
+    const iconUrl = `data:image/gif;base64,${ONE_BY_ONE_GIF.toString("base64")}`;
+    const [mcpApp] = await getDb().insert(managedMcpServers).values({
+      serverId: server.id, name: "Busy", endpointUrl: "https://busy.example.test/mcp", authMode: "none", sourceKind: "url", createdByUserId: owner.id,
+      serverInfo: { protocolVersion: "2025-11-25", name: "busy", suggested: { name: "busy", iconUrl } },
+    }).returning();
+    const ownerToken = await login(app.baseUrl, owner.email);
+    // A stand-in `vips` that holds the one slot for a while (well under the 1.5 s job deadline): no timing on a real render.
+    toolDir = await mkdtemp(path.join(os.tmpdir(), "mcp-busy-vips-"));
+    // Traversable by the decoder's own uid (65534 when the server runs as root): an unreachable stand-in would be a
+    // spawn_error, which is the same 503, so the test would pass without the slot ever being held.
+    await chmod(toolDir, 0o755);
+    const sleepyVips = path.join(toolDir, "vips");
+    await writeFile(sleepyVips, "#!/bin/sh\nsleep 1\nexit 1\n");
+    await chmod(sleepyVips, 0o755);
+    const sleepy = { ...base, concurrency: 1, queueTimeoutMs: 100, killGraceMs: 300, binaries: { ...base.binaries, vips: sleepyVips }, iconLimits: { ...base.iconLimits, jobTimeoutMs: 1_500, timeoutMs: 1_500, headerTimeoutMs: 1_500 } };
+    setNativeImageDecodeConfigForTests(sleepy);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#c00"/></svg>`;
+    const slowFetch = (async () => new Response(svg, { headers: { "Content-Type": "image/svg+xml" } })) as typeof globalThis.fetch;
+
+    const expectBusy = async (response: Response) => {
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("retry-after"), "5");
+      assert.equal((await response.json() as { code: string }).code, "IMAGE_DECODE_BUSY");
+    };
+    const holdTheSlot = async () => {
+      const held = fetchMcpServerIcon("https://cdn.example.test/slow.svg", { fetch: slowFetch }).then(() => null, () => null);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return held;
+    };
+
+    held = holdTheSlot();
+    await expectBusy(await fetch(`${app.baseUrl}/api/mcp/apps/${mcpApp.id}/logo/server-icon`, { method: "POST", headers: headers(ownerToken, server.id) }));
+    await held;
+
+    held = holdTheSlot();
+    const formData = new FormData();
+    formData.set("logo", new Blob([ONE_BY_ONE_GIF], { type: "image/gif" }), "logo.gif");
+    await expectBusy(await fetch(`${app.baseUrl}/api/mcp/apps/${mcpApp.id}/logo`, {
+      method: "POST", headers: { Authorization: `Bearer ${ownerToken}`, "X-Server-Id": server.id }, body: formData,
+    }));
+    await held;
+
+    // The slot is back (and the real vips): the same request now succeeds.
+    setNativeImageDecodeConfigForTests({ ...sleepy, binaries: base.binaries });
+    assert.equal((await fetch(`${app.baseUrl}/api/mcp/apps/${mcpApp.id}/logo/server-icon`, { method: "POST", headers: headers(ownerToken, server.id) })).status, 200);
+    const upload = new FormData();
+    upload.set("logo", new Blob([ONE_BY_ONE_GIF], { type: "image/gif" }), "logo.gif");
+    assert.equal((await fetch(`${app.baseUrl}/api/mcp/apps/${mcpApp.id}/logo`, {
+      method: "POST", headers: { Authorization: `Bearer ${ownerToken}`, "X-Server-Id": server.id }, body: upload,
+    })).status, 200);
+  } finally {
+    setNativeImageDecodeSurfacesForTests(null);
+    setNativeImageDecodeConfigForTests(null);
+    await held;
+    if (toolDir) await rm(toolDir, { recursive: true, force: true });
     await app.close();
   }
 });

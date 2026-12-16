@@ -7,6 +7,20 @@
   "pointer": "/model",
   "options": [
     {
+      "value": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "supportedReasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
+      ],
+      "defaultReasoningEffort": "low"
+    },
+    {
       "value": "gpt-6.2-sol",
       "label": "GPT-6.2 Sol",
       "supportedReasoningEfforts": [
@@ -22,6 +36,19 @@
     {
       "value": "gpt-6.2-astra",
       "label": "GPT-6.2 Astra",
+      "supportedReasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "defaultReasoningEffort": "low"
+    },
+    {
+      "value": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
       "supportedReasoningEfforts": [
         "low",
         "medium",

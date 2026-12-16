@@ -1,9 +1,13 @@
 // Context generation signal, daemon side (RFC 072 §7.2).
 //
-// Before each runtime spawn and at every `compaction_started`, the daemon
-// writes `$SLOCK_CLI_TRANSPORT_DIR/context-generation`. The CLI counts
-// guidance as "seen" only while the id it recorded still matches, so any
-// fresh spawn or compaction teaches it again.
+// Before each runtime spawn and on compaction (at `compaction_started` by
+// default per RFC 072 §7.2.3, or at `compaction_finished` / stale-watchdog
+// fallback for runtimes that declare `compactionContextRotation: "on_finish"`
+// because their compaction swaps context atomically at completion, e.g. Kimi
+// SDK; #proj-chat:#75), the daemon writes
+// `$SLOCK_CLI_TRANSPORT_DIR/context-generation`. The CLI counts guidance as
+// "seen" only while the id it recorded still matches, so any fresh spawn or
+// compaction teaches it again.
 //
 // A compaction or a fresh spawn always writes a NEW id, so a late event from
 // an old process (whose transport directory may be shared with the current

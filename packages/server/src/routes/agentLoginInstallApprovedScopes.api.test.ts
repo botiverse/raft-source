@@ -19,6 +19,7 @@ import { exchangeAccessRequest, installMarketplaceOAuthClient } from "../service
 import { getAppNotificationInstallationState } from "../services/appNotificationManagementService";
 import { updateAppInstallationGrant } from "../services/appOutboundPermissionService";
 import { jsonHeaders, seedAuthFixture, type AuthFixture } from "./internalAgentApi.auth.testkit";
+import { currentAppPermissions } from "../test/integration/appPermissions";
 
 const test = createApiTest();
 
@@ -45,7 +46,7 @@ async function seedInstalledThirdPartyApp(fixture: AuthFixture) {
     serverId: fixture.serverId,
     clientId: client.id,
     installedByUserId: fixture.ownerId,
-    expected: { scopes: APPROVED, groups: [] },
+    expected: { scopes: APPROVED, groups: [], textRevisionId: (await currentAppPermissions(client.id)).textRevisionId },
   }));
   const [install] = await getDb().select().from(oauthClientInstalls).where(eq(oauthClientInstalls.clientId, client.id));
   assert.ok(install);

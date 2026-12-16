@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { buildActionCardPresentation, buildActionCardSpec, buildPreparedRequestForms, withActionCardForms, withPlainCardClose } from "@botiverse/raft-shared";
+import { ACTION_CARD_SPEC_CLOSE_ID, actionCardMsg, buildActionCardPresentation, buildActionCardSpec, buildPreparedRequestForms, withActionCardForms, withPlainCardClose } from "@botiverse/raft-shared";
 import type { ActionCardMetadata, ActionCardResult, PreparedRequestAction, StoredActionCardAction } from "@botiverse/raft-shared";
 import { resetActionCardShownForTest } from "../src/analytics/actionCards";
 import api from "../src/api/client";
 import LocalizedToastProvider from "../src/components/LocalizedToastProvider";
 import { ActionCard } from "../src/components/actions/ActionCard";
+import { QUESTION_SUBMIT_UNDO_MS } from "../src/components/actions/questionSubmitUndo";
 import { en } from "../src/i18n/messages/en";
 import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
@@ -215,7 +216,8 @@ test("a refusal's sentence is text, never markup", () => {
 // withdraw and a person who may press it may close instead (a no). The card
 // is drawn by its state, whatever its type: withdrawn, "Withdrawn" and that
 // nothing ran; closed (served `expired` with who closed it), "Closed by
-// <name>". The Close button is the spec's own (`close`, close.v1), shown only
+// <name>". The Close button is the spec's own (`close`, close.v1), drawn as
+// the header × (plainCardHeaderClose.behavior.test.tsx), shown only
 // to someone who may press the card (the builder leaves it out for now:
 // PLAIN_CARD_CLOSE_BUTTON_ENABLED; these cards carry it as a server sends it
 // once that is on). A press the server refuses because the
@@ -280,17 +282,20 @@ afterEach(() => {
   useMessageStore.setState(plainInitialMessageState, true);
 });
 
-test("a prepared plain card carries the spec's Close next to its press for someone who may press it, and not where they may not", () => {
+const headerClose = (container: HTMLElement) => container.querySelector<HTMLButtonElement>("[data-action-card-close]");
+
+test("a prepared plain card carries the spec's Close as its header × for someone who may press it, and not where they may not", () => {
   plainSeed("owner");
   const asOwner = renderCard(plainCardMetadata());
   assert.equal(plainSpecButton(asOwner.container, "execute")?.textContent, "Create Raft app");
-  assert.equal(plainSpecButton(asOwner.container, "close")?.textContent, "Close", "the spec's close.v1 button");
+  assert.ok(headerClose(asOwner.container), "the spec's close.v1 button, drawn as the header × (#triage:#838)");
+  assert.ok(plainSpecButton(asOwner.container, "close") === null, "not also in the actions row");
   asOwner.unmount();
 
   // Another server's copy: read only, so no press and no close.
   const peer = renderCard(plainCardMetadata({ sourceServerId: "server-2" as ActionCardMetadata["sourceServerId"] }));
   assert.ok(plainSpecButton(peer.container, "execute") === null, "no press");
-  assert.ok(plainSpecButton(peer.container, "close") === null, "who may not press it may not close it");
+  assert.ok(headerClose(peer.container) === null && plainSpecButton(peer.container, "close") === null, "who may not press it may not close it");
 });
 
 test("withdrawn by its agent: Withdrawn, that nothing ran, and no button, whatever its type", () => {
@@ -312,6 +317,9 @@ test("closed by a person: Closed by <name>, no button, not Expired", () => {
     const { container, unmount } = renderCard(plainClosed());
     assert.ok(within(container).queryByText("Closed") !== null, role);
     assert.match(statusLine(container) ?? "", /^Closed by Ada/, role);
+    // A narrow window wraps before the name, "Ada · <time>" kept together: a word joiner before the time, the time unbroken.
+    assert.match(statusLine(container) ?? "", /Ada\u2060/, "no break between the name and its time");
+    assert.match(container.querySelector("[data-action-card-status-line] time")?.className ?? "", /\bwhitespace-nowrap\b/, "the time unbroken");
     assert.ok(within(container).queryByText("Expired") === null, "not Expired");
     assert.ok(plainSpecButton(container, "execute") === null);
     assert.ok(plainSpecButton(container, "close") === null);
@@ -342,3 +350,130 @@ for (const [code, ended, error] of [
     assert.ok(container.querySelector('[role="alert"]') === null, "no alert");
   });
 }
+
+// The plain card's Close drawn as the header ×, as a question card's
+// (#triage:#838, Tenny; raft-design #1669). The press waits for the same Undo:
+// "Closed · Undo" in the ×'s place, nothing sent meanwhile; leaving the page
+// sends it at once as a request that outlives the page. A close with any other
+// label stays in the row.
+describe("a plain card's header ×", () => {
+  type Card = ReturnType<typeof buildActionCardSpec>;
+  const undoRow = (container: HTMLElement) => container.querySelector<HTMLElement>("[data-question-submit-waiting]");
+  const liveRegions = (container: HTMLElement) => [...container.querySelectorAll("[data-question-submit-status]")];
+
+  /** Every POST the card makes, answered with the closed card. */
+  function recordPosts(): string[] {
+    const posted: string[] = [];
+    vi.spyOn(api, "post").mockImplementation(async (url: string) => {
+      posted.push(url);
+      return { data: { messageId, metadata: plainClosed() } };
+    });
+    return posted;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    useMessageStore.setState({ updateMessage: (() => {}) as never });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  test("the plain card's Close is the header's last control, not in the actions row; one live region says Closed", () => {
+    plainSeed("owner");
+    const { container } = renderCard(plainCardMetadata());
+    const button = headerClose(container);
+    assert.ok(button, "the header ×");
+    const header = container.querySelector('[data-slot="message-embed-header"]')!;
+    assert.ok([...header.querySelectorAll("button")].at(-1) === button, "the header's last control");
+    assert.equal(button.getAttribute("aria-label"), "Close");
+    assert.ok(plainSpecButton(container, "close") === null, "not in the actions row");
+    assert.equal(plainSpecButton(container, "execute")?.textContent, "Create Raft app", "the press stays in the row");
+    assert.equal(liveRegions(container).length, 1, "the \"Closed\" live region, mounted once");
+  });
+
+  test("pressed, the × waits for its Undo: nothing is sent before the wait ends, Undo sends nothing, and then one close goes", async () => {
+    plainSeed("owner");
+    const posted = recordPosts();
+    const { container } = renderCard(plainCardMetadata());
+
+    fireEvent.click(headerClose(container)!);
+    assert.match(undoRow(container)?.textContent ?? "", /^Closed.*Undo$/, "Closed · Undo in the ×'s place");
+    assert.ok(headerClose(container) === null);
+    assert.equal(liveRegions(container).length, 1, "said once");
+    assert.equal(liveRegions(container)[0]!.textContent, "Closed", "said aloud");
+    assert.equal(plainSpecButton(container, "execute")?.disabled, true, "the press is off while the close waits");
+    act(() => { vi.advanceTimersByTime(QUESTION_SUBMIT_UNDO_MS - 1); });
+    assert.deepEqual(posted, [], "nothing reaches the server while it waits");
+
+    fireEvent.click(within(container).getByRole("button", { name: "Undo" }), { detail: 1 });
+    assert.ok(headerClose(container), "the × is back");
+    act(() => { vi.advanceTimersByTime(QUESTION_SUBMIT_UNDO_MS * 3); });
+    assert.deepEqual(posted, [], "Undo sent nothing");
+
+    fireEvent.click(headerClose(container)!);
+    act(() => { vi.advanceTimersByTime(QUESTION_SUBMIT_UNDO_MS - 1); });
+    assert.deepEqual(posted, []);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    assert.deepEqual(posted, [`/actions/${messageId}/close`], "one close once the wait ends");
+  });
+
+  test("leaving the page while the × waits sends the close at once, as a request that outlives the page", async () => {
+    plainSeed("owner");
+    const posted = recordPosts();
+    const sent: Array<{ url: string; init: RequestInit }> = [];
+    vi.stubGlobal("fetch", async (url: unknown, init: RequestInit) => {
+      sent.push({ url: String(url), init });
+      return new Response(JSON.stringify({ messageId, metadata: plainClosed() }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    const { container } = renderCard(plainCardMetadata());
+    fireEvent.click(headerClose(container)!);
+    await act(async () => {
+      window.dispatchEvent(new window.Event("pagehide"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!.url, new RegExp(`/actions/${messageId}/close$`));
+    assert.equal(sent[0]!.init.keepalive, true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(QUESTION_SUBMIT_UNDO_MS * 3); });
+    assert.equal(sent.length, 1, "the wait's own timer sends nothing more");
+    assert.deepEqual(posted, []);
+  });
+
+  test("a close with any other label (an invite card's Decline) stays in the actions row: no header ×", () => {
+    plainSeed("owner");
+    const declineLabelled = (card: Card): Card => {
+      const close = card.spec.elements[ACTION_CARD_SPEC_CLOSE_ID]!;
+      if (close.type !== "Button") throw new Error("no close");
+      return { ...card, spec: { ...card.spec, elements: { ...card.spec.elements, [ACTION_CARD_SPEC_CLOSE_ID]: { ...close, props: { ...close.props, label: actionCardMsg("actionCard.assistantOwnerAction.form.decline") } } } } };
+    };
+    const { container } = renderCard(plainCardMetadata({ presentation: { ...buildActionCardPresentation(PLAIN_REGISTER_APP), card: declineLabelled(withPlainCardClose(buildActionCardSpec(PLAIN_REGISTER_APP))) as never } }));
+    assert.ok(headerClose(container) === null, "no header ×");
+    assert.equal(plainSpecButton(container, "close")?.textContent, "Decline", "drawn in the row, never dropped");
+    assert.equal(liveRegions(container).length, 1, "its live region, once");
+  });
+
+  test("while another press on the card is on its way, the × stays in place but can't be pressed", async () => {
+    plainSeed("owner");
+    let finish: (value: unknown) => void = () => {};
+    vi.spyOn(api, "post").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const { container } = renderCard(plainCardMetadata());
+    await act(async () => { fireEvent.click(plainSpecButton(container, "execute")!); await vi.advanceTimersByTimeAsync(0); });
+    assert.equal(headerClose(container)?.disabled, true, "shown, not pressable, as the row Close was");
+    await act(async () => { finish({ data: { messageId, metadata: plainCardMetadata() } }); await vi.advanceTimersByTimeAsync(0); });
+    assert.equal(headerClose(container)?.disabled, false, "pressable again once the press is back");
+  });
+
+  test("while the card's members change, the × stays in place, disabled, as the buttons do", () => {
+    plainSeed("owner");
+    const { container } = renderCard(plainCardMetadata({ state: "frozen" }));
+    assert.equal(headerClose(container)?.disabled, true, "in place, not pressable");
+    assert.ok(plainSpecButton(container, "close") === null, "not in the row");
+    cleanup();
+    // Another server's copy: read only, so no × while frozen either.
+    const peer = renderCard(plainCardMetadata({ state: "frozen", sourceServerId: "server-2" as ActionCardMetadata["sourceServerId"] }));
+    assert.ok(headerClose(peer.container) === null, "who may not press it sees no ×");
+  });
+});

@@ -503,6 +503,35 @@ test("message search command says an incomplete recent search is not all the mat
   assert.match(paths.at(-1) ?? "", new RegExp(`[?&]cursor=${cursor}(&|$)`));
 });
 
+test("message search command continues a text-free channel search by cursor, without --query", async () => {
+  const { io, stdout } = memoryIo();
+  const paths: string[] = [];
+  const cursor = "eyJ0IjoiMjAyNi0xMC0wMVQwMDowMDowMC4xMjM0NTZaIiwiaSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMCJ9";
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string): Promise<ApiResponse<unknown>> => {
+        paths.push(path);
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: { results: [], hasMore: false, incomplete: true, nextCursor: cursor, searchedThrough: "2026-10-01T00:00:00.123Z", searchedMessages: 5_000 },
+        };
+      },
+    }) as any,
+  });
+
+  await messageSearchCommand.handler(ctx, { target: "#general" });
+  const output = stdout.join("");
+  assert.match(output, new RegExp(`Next \\(search older messages\\): raft message search --target '#general' --sort recent --cursor '${cursor}'`));
+  assert.doesNotMatch(output, /--query/);
+
+  await messageSearchCommand.handler(ctx, { target: "#general", sort: "recent", cursor });
+  assert.match(paths.at(-1) ?? "", new RegExp(`[?&]cursor=${cursor}(&|$)`));
+});
+
 test("message search command rejects --cursor outside a recent text search and with --offset", async () => {
   const { io } = memoryIo();
   const ctx = createCommandContext({ io, loadAgentContext: () => agentContext, createApiClient: () => ({}) as any });

@@ -47,10 +47,10 @@ export const voiceDictationClientPolicySchema = lazySchema("voiceDictationClient
     description: "Server-computed low-quota hint: expected values are 'none' (including holt-live quota_degraded fail-open), 'low', or 'critical'. Open format-constrained string; clients treat unknown values as 'none'.",
   }),
   audioCodecs: z.array(z.string().regex(OPEN_TOKEN_PATTERN)).max(16).optional().meta({
-    description: "Server-permitted streaming audio codecs for this permit (e.g. ['pcm16'] or ['opus', 'pcm16']), controlled by the dictation_opus_v0 feature flag. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16.",
+    description: "Server-permitted streaming audio codecs for this permit; the server currently always sends ['opus', 'pcm16']. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16.",
   }),
   httpFallback: z.boolean().optional().meta({
-    description: "Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is enabled for this Server/caller, controlled by the dictation_http_fallback_v0 feature flag. Defaults to false when omitted or non-boolean.",
+    description: "Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is available: true on every v: 2 permit, false on v: 1. Defaults to false when omitted or non-boolean.",
   }),
   reusablePermit: z.boolean().optional().meta({
     description: "Whether dictation v3 reusable 1-hour WebSocket tokens (reusable: true on POST /api/voice/dictation/permits) are enabled for this Server/caller, controlled by the dictation_reusable_permit_v0 feature flag. Defaults to false when omitted or non-boolean (#wg-live:#62).",
@@ -404,7 +404,7 @@ export const voiceDictationContract = {
         schema: voiceDictationInvalidRequestErrorSchema,
       },
       404: {
-        description: "Voice dictation is disabled for this server / caller is a guest, HTTP fallback (mode: 'http') is disabled, or reusable permits (reusable: true) are disabled",
+        description: "Voice dictation is disabled for this server / caller is a guest, or reusable permits (reusable: true) are disabled (code voice_dictation_http_fallback_disabled is no longer sent; kept for older clients)",
         schema: voiceDictationNotFoundErrorSchema,
       },
       429: {
@@ -425,7 +425,7 @@ export const voiceDictationContract = {
     security: "bearerOnly",
     responses: {
       200: {
-        description: "Current personal dictionary settings, entries (newest-updated first), and stable limits (available even when voice_dictation_dictionary_v0 is off)",
+        description: "Current personal dictionary settings, entries (newest-updated first), and stable limits (available to every authenticated user)",
         schema: voiceDictationDictionaryResponseSchema,
       },
       429: {
@@ -455,7 +455,7 @@ export const voiceDictationContract = {
         schema: voiceDictationDictionaryBadRequestErrorSchema,
       },
       404: {
-        description: "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+        description: "Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients)",
         schema: voiceDictationDictionaryDisabledErrorSchema,
       },
       409: {
@@ -477,7 +477,7 @@ export const voiceDictationContract = {
     requestParams: voiceDictationDictionaryEntryPathParamsSchema,
     responses: {
       204: {
-        description: "Entry deleted (available even when voice_dictation_dictionary_v0 is off)",
+        description: "Entry deleted (available to every authenticated user)",
       },
       404: {
         description: "Entry does not exist or does not belong to the authenticated user",
@@ -497,7 +497,7 @@ export const voiceDictationContract = {
     security: "bearerOnly",
     responses: {
       200: {
-        description: "All entries deleted for the authenticated user (available even when voice_dictation_dictionary_v0 is off)",
+        description: "All entries deleted for the authenticated user (available to every authenticated user)",
         schema: voiceDictationDictionaryClearResponseSchema,
       },
       429: {
@@ -523,7 +523,7 @@ export const voiceDictationContract = {
         schema: voiceDictationInvalidRequestErrorSchema,
       },
       404: {
-        description: "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+        description: "Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients)",
         schema: voiceDictationDictionaryDisabledErrorSchema,
       },
       429: {

@@ -17,12 +17,12 @@
  * answer, up to the stale-list bound; past it the check is `result=expired`
  * (emitExpired).
  *
- * Step 3a (inbox_read_inplace_v1, default off): a persisted read of a listed
- * row that still shows the read sends no re-read (readPersistedSkipsReread).
- * Its row is still noted, so the next first-window answer of the plain All
- * list (another event's re-read, a visibility read) judges it. Such a read is
- * checked with `inbox.inplace.reread` = `skipped` (flag on) or `eligible_sent`
- * (flag off: the same rows, judged by their own re-read), so the two compare.
+ * Step 3a: a persisted read of a listed row that still shows the read sends
+ * no re-read (readPersistedSkipsReread). Its row is still noted, so the next
+ * first-window answer of the plain All list (another event's re-read, a
+ * visibility read) judges it, checked with `inbox.inplace.reread` = `skipped`.
+ * Its flag inbox_read_inplace_v1 is retired (#raft-feature-flag:#68), always
+ * on: older webs with it off sent `eligible_sent` for the same rows.
  *
  * Step 3b (inbox_message_inplace_v1, the same for a live message) is retired:
  * the per-row position rule below takes every listed live message it could have.
@@ -43,26 +43,32 @@
  * conflict carries `inbox.inplace.field` (position / unread / both).
  */
 import { currentTimeMs, messageCountsAsUnreadActivity } from "@botiverse/raft-shared";
-import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
+import type { InboxRefreshTrigger } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { hasActivityReadHold } from "./activityReadState";
 import { compareActivitySeq, safeSeqToDecimalString } from "./activitySeq";
 import { isLateUncounted, noteInboxCounted } from "./inboxCountedIds";
+import { isJointActivityRow } from "./inboxJointLiveKeep";
 import { getInboxItemKey, inboxItemChannelId } from "./inboxItem";
 import type { InboxItem } from "./inboxStore";
 import { getPendingReadSeq, loadedProjectionCountsMessage, useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
-import { INBOX_READ_INPLACE_FLAG_KEY, readServerFeatureFlag } from "./serverFeatureFlags";
 import { registerServerReset } from "./serverResetRegistry";
-import { getAcceptedReadState } from "./readStateSync";
+import { liveMessageReadBefore } from "./inboxLiveReadBefore";
+import { closesPartialCheck, notePartialCheck, resetUpToAnswerForTests } from "./inboxUpToAnswer";
 import { useServerStore } from "./serverStore";
 import { isOpenThreadReadSaved } from "./openThreadReadSaved";
 import { isOwnMessage, liveReplyUnread, threadConversationsOnScreen } from "./visibleConversations";
 import { isTaskConversationItem } from "../utils/taskConversation";
 import { expireServedAheadFollowups, hasServedAheadFollowups, inPlaceDriftField, recordServedAhead, resetServedAheadForTests, servedAheadScopes, settleServedAhead } from "./inboxServedAhead";
 import type { InPlaceDriftField } from "./inboxServedAhead";
+import type { AuditFollowup, AuditFollowupOrigin, AuditNotJudgedCause } from "./inboxAuditFollowup";
 export { inPlaceDriftField, SERVED_AHEAD_FOLLOWUP_TTL_MS } from "./inboxServedAhead";
+export { liveMessageReadBefore } from "./inboxLiveReadBefore";
 export type { InPlaceDriftField } from "./inboxServedAhead";
+export type { AuditNotJudgedCause } from "./inboxAuditFollowup";
+export { LIVE_ROW_SKIPPED, liveMessageReceipt, liveRowRefused } from "./inboxLiveRowReceipt";
+export type { LiveRowReceipt } from "./inboxLiveRowReceipt";
 
 export type InPlaceTrigger = Extract<InboxRefreshTrigger, "message_new" | "thread_reply" | "read_persisted">;
 
@@ -159,10 +165,14 @@ function threadSystemMessageCounts(row: ConversationRow, message: Message): bool
  * server counts none for it), and a thread row or reply without a seq is left
  * to the re-read: its recency guard is by message id only, so a late older
  * reply would count twice. A message the loaded messages' read-state
- * projection already counted (`live.loaded`) is not counted again.
+ * projection already counted (`live.loaded`) is not counted again, and one
+ * the scope's accepted read already covers (liveMessageReadBefore) counts
+ * nothing and lights no @.
  */
 export function liveUnreadFields(row: ConversationRow, message: Message, live: InboxLiveUnread | undefined): Partial<UnreadFields> {
   if (!live || (!live.counts && !live.mention) || live.loaded) return {};
+  // Already read here (the shared rule's live message at or below the row's read seq, #raft-architecture:#67).
+  if (liveMessageReadBefore(row, message)) return {};
   if (row.kind === "thread" && (row.isFollowing === false || row.latestActivitySeq == null || typeof message.seq !== "number")) return {};
   // A quiet line counts on no row for a person (the server's people count: counts_unread AND NOT quiet_for_people).
   const quiet = (message as Message & SystemMessageProvenance).quietForPeople === true;
@@ -186,10 +196,9 @@ export function liveUnreadFields(row: ConversationRow, message: Message, live: I
 export function lateLiveUnreadFields(row: ConversationRow, message: Message, live: InboxLiveUnread | undefined): Partial<UnreadFields> | null {
   const scopeId = inboxItemChannelId(row);
   const seq = safeSeqToDecimalString(message.seq);
-  if (!live || live.loaded || !scopeId || seq == null || !isLateUncounted(scopeId, message.id, seq)) return null;
-  // Read already (another device's read, accepted here): the row's count does not include it.
-  const read = getAcceptedReadState(useServerStore.getState().current?.id, scopeId);
-  if (read && typeof message.seq === "number" && message.seq <= read.maxReadSeq) return null;
+  // #67: never a joint row: its served seq is in another space than the message's (placeJointLiveMessage re-reads it).
+  if (!live || live.loaded || !scopeId || seq == null || isJointActivityRow(row) || !isLateUncounted(scopeId, message.id, seq)) return null;
+  // Read already (another device's read, accepted here): liveUnreadFields gives nothing.
   const fields = liveUnreadFields(row, message, live);
   return Object.keys(fields).length > 0 ? fields : null;
 }
@@ -203,7 +212,7 @@ export function noteLiveApplied(row: ConversationRow, message: Message, live: In
 }
 
 /**
- * `skipped` / `eligible_sent`: step 3a (flag on / off). `position`: the
+ * `skipped`: step 3a (its flag retired, always on). `position`: the
  * per-row position rule took it (inbox_row_position_v1, inboxRowPosition.ts):
  * no list re-read, at most a re-read of its row. `inserted`: a thread the list
  * did not show, inserted from its `thread:updated` (inboxThreadInsert.ts), no
@@ -212,7 +221,7 @@ export function noteLiveApplied(row: ConversationRow, message: Message, live: In
  * a thread not followed and not listed, whose re-read was skipped
  * (inboxUnfollowedThreadReply.ts): a later answer that shows it is a conflict.
  */
-export type RereadOutcome = "skipped" | "eligible_sent" | "position" | "inserted" | "unfollowed";
+export type RereadOutcome = "skipped" | "position" | "inserted" | "unfollowed";
 
 /**
  * Rows inserted, by scope: the inserted reply's seq, so a row check of one
@@ -234,7 +243,7 @@ type InPlaceExpectation = {
   existed: boolean;
   /** The row's seq once patched; the answer is judged only at this seq. */
   seq: string | null;
-  /** A persisted read a listed row settled (read_persisted, step 3a): `skipped` its re-read (flag on), or `eligible_sent` (flag off). */
+  /** A persisted read a listed row settled (read_persisted, step 3a): `skipped` its re-read. */
   reread: RereadOutcome | null;
   until: number;
   /** When the event came (`age_ms` at the check). */
@@ -251,8 +260,12 @@ type InPlaceExpectation = {
    * projected); null for a read.
    */
   loaded: boolean | null;
-  /** A live message's counts / late / via / open / event (`;counts=`, `;late=`, `;via=`, `;open=`, `;event=`); null for a read. */
-  live: { counts: boolean; late: boolean; via: "live" | "sync"; open: boolean; event: LiveSocketEvent } | null;
+  /**
+   * A live message's counts / late / via / open / event (`;counts=`, `;late=`, `;via=`, `;open=`, `;event=`);
+   * `readBefore`: at the patch its seq was at or below the scope's accepted read (`;read_before=1`, only
+   * when so: liveMessageReadBefore, the read landed before the message). Null for a read.
+   */
+  live: { counts: boolean; late: boolean; via: "live" | "sync"; open: boolean; event: LiveSocketEvent; readBefore: boolean } | null;
 };
 
 // The stale-list bound (inboxStore INBOX_LOCAL_MUTATION_HOLD_MS): an answer
@@ -302,7 +315,7 @@ export function noteInPlaceRow(
   if (!scopeId) return;
   const live = event === "read_persisted" ? undefined : event;
   const trigger = live ? live.trigger : "read_persisted";
-  remember(scopeId, { trigger, existed: true, seq: row.latestActivitySeq ?? null, reread, cause: causeDetail(message, row), loaded: live ? live.loaded : null, live: liveDetail(live, late) });
+  remember(scopeId, { trigger, existed: true, seq: row.latestActivitySeq ?? null, reread, cause: causeDetail(message, row), loaded: live ? live.loaded : null, live: liveDetail(live, late, scopeId, message) });
 }
 
 /** An unlisted row's re-read skipped (unfollowed thread): its absent note says so. */
@@ -313,11 +326,12 @@ export function noteAbsentRereadSkipped(scopeId: string): void {
 
 function noteAbsent(scopeId: string, trigger: InPlaceTrigger, seq: string | null, message?: Message, live?: InboxLiveUnread): void {
   if (expectations.get(scopeId)?.existed) return;
-  remember(scopeId, { trigger, existed: false, seq, reread: null, cause: causeDetail(message, undefined), loaded: live ? live.loaded : null, live: liveDetail(live, false) });
+  remember(scopeId, { trigger, existed: false, seq, reread: null, cause: causeDetail(message, undefined), loaded: live ? live.loaded : null, live: liveDetail(live, false, scopeId, message) });
 }
 
-function liveDetail(live: InboxLiveUnread | undefined, late: boolean): InPlaceExpectation["live"] {
-  return live ? { counts: live.counts, late, via: live.via ?? "live", open: live.open, event: live.event } : null;
+function liveDetail(live: InboxLiveUnread | undefined, late: boolean, scopeId: string, message: Message | undefined): InPlaceExpectation["live"] {
+  if (!live) return null;
+  return { counts: live.counts, late, via: live.via ?? "live", open: live.open, event: live.event, readBefore: !!message && liveMessageReadBefore(scopeId, message) };
 }
 
 /** A read state for the scope arrived (read_state:updated): the next check says so. */
@@ -344,9 +358,8 @@ export function noteInPlaceRowAbsent(message: Message, live: InboxLiveUnread, ro
  * clearReadForChannel); a reply past the read's boundary may count again, so
  * the row stays as it is and is only noted for the check.
  *
- * Step 3a (#244): returns whether the re-read can be skipped, which needs
- * inbox_read_inplace_v1 on for the read's server, a settled list
- * (`listSettled`: a first window accepted and not the saved page from the
+ * Step 3a (#244): returns whether the re-read can be skipped, which needs a
+ * settled list (`listSettled`: a first window accepted and not the saved page from the
  * last session, and no Activity read in flight: a read-state change drops an
  * answer in flight, and one sent before the read may carry the old count) and
  * the row listed and showing the read (no unread, no @). A row not listed
@@ -357,7 +370,6 @@ export function noteInPlaceRowAbsent(message: Message, live: InboxLiveUnread, ro
 export function readPersistedSkipsReread(
   items: readonly InboxItem[],
   scopeId: string,
-  serverId: string | null,
   listSettled: boolean,
 ): boolean {
   const row = items.find((item): item is ConversationRow => isConversationRow(item) && inboxItemChannelId(item) === scopeId);
@@ -367,47 +379,9 @@ export function readPersistedSkipsReread(
   }
   // Showing the read: nothing unread and no @ (a mention-only row keeps its
   // @ through a read: the server's answer is what shows it).
-  const eligible = listSettled && row.unreadCount === 0 && !row.hasMention;
-  const skip = eligible && readServerFeatureFlag(serverId, INBOX_READ_INPLACE_FLAG_KEY);
-  noteInPlaceRow(row, "read_persisted", undefined, skip ? "skipped" : eligible ? "eligible_sent" : null);
+  const skip = listSettled && row.unreadCount === 0 && !row.hasMention;
+  noteInPlaceRow(row, "read_persisted", undefined, skip ? "skipped" : null);
   return skip;
-}
-
-/**
- * What a live message did to its listed row (inboxStore receiveThreadReply /
- * receiveChannelMessage): `skipped` its re-read, or not, and why not
- * (`refused`, sent as `X-Raft-Fetch-Refused` with the re-read it asks for).
- */
-export type LiveRowReceipt =
-  | { skipped: true }
-  /** `detail`: why a `not_listed` thread reply was not inserted (inboxThreadInsert.ts, `X-Raft-Fetch-Refused-Detail`). */
-  | { skipped: false; refused: InboxRefreshRefusal; detail?: InboxInsertRefusal };
-
-export const LIVE_ROW_SKIPPED: LiveRowReceipt = { skipped: true };
-
-export function liveRowRefused(refused: InboxRefreshRefusal): LiveRowReceipt {
-  return { skipped: false, refused };
-}
-
-/** A live message's re-read is skipped only if its patch skipped it and the row kept counting; else the first reason it was not. */
-export function liveRowReceipt(skipsReread: boolean, kept: boolean, refused: InboxRefreshRefusal | undefined): LiveRowReceipt {
-  if (skipsReread && kept) return LIVE_ROW_SKIPPED;
-  return liveRowRefused(skipsReread ? "counted_cap" : (refused ?? "patch_incomplete"));
-}
-
-/** `message:new` tries the message's thread row and its channel or DM row; at most one is listed, the other says not_listed. */
-export function liveMessageReceipt(thread: LiveRowReceipt, channel: LiveRowReceipt): LiveRowReceipt {
-  if (thread.skipped || channel.skipped) return LIVE_ROW_SKIPPED;
-  return channel.refused === "not_listed" ? thread : channel;
-}
-
-/**
- * Why a live message the per-row position rule did not take (a joint row, an
- * unlisted or revived one) re-reads: `not_settled` when the list (or the row's
- * facet) is not settled, else `patch_incomplete`.
- */
-export function liveRereadRefusal(live: InboxLiveUnread | undefined, listSettled: boolean): InboxRefreshRefusal {
-  return live && !listSettled ? "not_settled" : "patch_incomplete";
 }
 
 /** The unread fields of a row, for a served row still behind one patched in place. */
@@ -430,17 +404,18 @@ function sharedIndex(rows: readonly InboxItem[], others: ReadonlySet<string>, ke
 }
 
 /**
- * Keys of the rows listed here at a newer message than the answer has (a live
- * message the view has not caught up with). The answer still sorts them at
- * their old place, so they are left out of the order comparison: a lagging
- * neighbour does not move the judged row.
+ * Keys of the rows `rows` has at a newer message than `others` has. Called
+ * both ways: rows newer here (a live message the view has not caught up with)
+ * and rows newer in the answer (a message this page has not received or
+ * applied). Either way the two sides sort that neighbour at different places,
+ * so it is left out of the order comparison and does not move the judged row.
  */
-function aheadOfServed(local: readonly InboxItem[], served: readonly InboxItem[]): Set<string> {
-  const servedSeq = new Map(served.filter(isConversationRow).map((row) => [getInboxItemKey(row), row.latestActivitySeq]));
-  return new Set(local.filter(isConversationRow)
+function newerThan(rows: readonly InboxItem[], others: readonly InboxItem[]): Set<string> {
+  const otherSeq = new Map(others.filter(isConversationRow).map((row) => [getInboxItemKey(row), row.latestActivitySeq]));
+  return new Set(rows.filter(isConversationRow)
     .filter((row) => {
       const key = getInboxItemKey(row);
-      return servedSeq.has(key) && compareActivitySeq(row.latestActivitySeq, servedSeq.get(key)) > 0;
+      return otherSeq.has(key) && compareActivitySeq(row.latestActivitySeq, otherSeq.get(key)) > 0;
     })
     .map(getInboxItemKey));
 }
@@ -451,6 +426,10 @@ function aheadOfServed(local: readonly InboxItem[], served: readonly InboxItem[]
  * the store's local holds) and the list shown now (`local`). A row of a
  * `readBehind` scope (the answer's read cursor is behind the accepted read,
  * inboxServedReadBehind) is not judged on it: its count is from the older cursor.
+ * `order` is the row's place among the rows both lists have, leaving out the
+ * neighbours at a different message on the two sides (newerThan): newer here
+ * (`ahead=N`) or newer in the answer (`behind=N`; the judged
+ * row itself is never left out this way: its own case is `served_ahead`).
  * A row the answer leaves out that the per-row rule keeps (`liveMoved`: a live
  * message moved it forward, the answer has not delivered that position,
  * #raft-architecture:#66) is `result=absent` with `;keep=live_moved`: the
@@ -465,9 +444,19 @@ export function checkInPlaceDrift(
 ): void {
   if (expectations.size === 0 && !hasServedAheadFollowups()) return;
   const now = currentTimeMs();
-  const ahead = aheadOfServed(local, served);
-  const localKeys = new Set(local.map(getInboxItemKey).filter((key) => !ahead.has(key)));
-  const servedKeys = new Set(served.map(getInboxItemKey).filter((key) => !ahead.has(key)));
+  const ahead = newerThan(local, served);
+  const behind = newerThan(served, local);
+  /** The judged row's place in each list, and how many neighbours newer in the answer were left out for it. */
+  const orderOf = (key: string) => {
+    const compared = (other: string) => !ahead.has(other) && (other === key || !behind.has(other));
+    const localKeys = new Set(local.map(getInboxItemKey).filter(compared));
+    const servedKeys = new Set(served.map(getInboxItemKey).filter(compared));
+    return {
+      localIndex: sharedIndex(local, servedKeys, key),
+      servedIndex: sharedIndex(served, localKeys, key),
+      behindCount: behind.size - (behind.has(key) ? 1 : 0),
+    };
+  };
   const rowsOf = (scopeId: string) => {
     const ofScope = (item: InboxItem): item is ConversationRow => isConversationRow(item) && inboxItemChannelId(item) === scopeId;
     return { servedRow: served.find(ofScope), localRow: local.find(ofScope) };
@@ -489,18 +478,16 @@ export function checkInPlaceDrift(
       drift = ["absent"];
       detail = ";absent=1";
     } else {
-      const key = getInboxItemKey(localRow);
-      const localIndex = sharedIndex(local, servedKeys, key);
-      const servedIndex = sharedIndex(served, localKeys, key);
+      const { localIndex, servedIndex, behindCount } = orderOf(getInboxItemKey(localRow));
       drift = [
         ...(servedRow.unreadCount !== localRow.unreadCount ? ["unread"] : []),
         ...(servedRow.hasMention !== localRow.hasMention ? ["mention"] : []),
         ...(localIndex !== servedIndex ? ["order"] : []),
         ...(localRow.latestActivitySeq !== servedRow.latestActivitySeq ? ["position"] : []),
       ];
-      detail = `;unread=${localRow.unreadCount}/${servedRow.unreadCount};mention=${localRow.hasMention ? 1 : 0}/${servedRow.hasMention ? 1 : 0};order=${localIndex}/${servedIndex};position=${localRow.latestActivitySeq ?? "-"}/${servedRow.latestActivitySeq ?? "-"};ahead=${ahead.size}`;
+      detail = `;unread=${localRow.unreadCount}/${servedRow.unreadCount};mention=${localRow.hasMention ? 1 : 0}/${servedRow.hasMention ? 1 : 0};order=${localIndex}/${servedIndex};position=${localRow.latestActivitySeq ?? "-"}/${servedRow.latestActivitySeq ?? "-"};ahead=${ahead.size};behind=${behindCount}`;
     }
-    settleServedAhead(emitCheck, scopeId, drift, servedRow?.latestActivitySeq, entityId, { detail, backend, scope: "list" });
+    settleServedAhead(emitCheck, scopeId, drift, servedRow?.latestActivitySeq, localRow?.latestActivitySeq, entityId, { detail, backend, scope: "list" });
   }
   for (const [scopeId, expected] of expectations) {
     const { servedRow, localRow } = rowsOf(scopeId);
@@ -516,6 +503,7 @@ export function checkInPlaceDrift(
     // What differs, for `inbox.inplace.field`.
     let drift: string[];
     let servedAhead = false;
+    let judgedInFull = false;
     if (!expected.existed) {
       // Still absent: maybe the lag; wait. Arrived: the re-read was what showed it.
       if (!servedRow) continue;
@@ -537,9 +525,7 @@ export function checkInPlaceDrift(
         expected.readBehind += 1;
         continue;
       }
-      const key = getInboxItemKey(localRow);
-      const localIndex = sharedIndex(local, servedKeys, key);
-      const servedIndex = sharedIndex(served, localKeys, key);
+      const { localIndex, servedIndex, behindCount } = orderOf(getInboxItemKey(localRow));
       drift = [
         ...(servedRow.unreadCount !== localRow.unreadCount ? ["unread"] : []),
         ...(servedRow.hasMention !== localRow.hasMention ? ["mention"] : []),
@@ -548,11 +534,14 @@ export function checkInPlaceDrift(
       // An answer at a newer message than the patched row, that agrees on
       // the unread, the @ and the order (no row ahead of it here), shows
       // nothing the patch got wrong: a match (`;served_ahead=1`), not drift.
+      // Neighbours the answer has newer (`behind`) do not stand in the way:
+      // they are the same lag of this page, not a row here past the answer.
       const servedAheadOnly = seqOrder > 0 && drift.length === 0 && ahead.size === 0;
       // One that differs is the view ahead of the row, not a conflict: `served_ahead`, followed up (#raft-architecture:#67).
       servedAhead = seqOrder > 0 && !servedAheadOnly;
       result = servedAhead ? "served_ahead" : drift.length > 0 ? drift.join("+") : "match";
-      detail = `;unread=${localRow.unreadCount}/${servedRow.unreadCount};mention=${localRow.hasMention ? 1 : 0}/${servedRow.hasMention ? 1 : 0};order=${localIndex}/${servedIndex};ahead=${ahead.size}${servedAheadOnly ? ";served_ahead=1" : ""}`;
+      judgedInFull = !servedAhead;
+      detail = `;unread=${localRow.unreadCount}/${servedRow.unreadCount};mention=${localRow.hasMention ? 1 : 0}/${servedRow.hasMention ? 1 : 0};order=${localIndex}/${servedIndex};ahead=${ahead.size};behind=${behindCount}${servedAheadOnly ? ";served_ahead=1" : ""}`;
     }
     expectations.delete(scopeId);
     const entityId = localRow ? getInboxItemKey(localRow) : servedRow ? getInboxItemKey(servedRow) : scopeId;
@@ -563,10 +552,13 @@ export function checkInPlaceDrift(
     }
     // A row whose re-read was skipped as unfollowed must not appear: that skip was wrong.
     const agrees = result === "match" || (result === "appeared" && expected.reread !== "unfollowed");
+    // The first full judgment after a check verified only up to an older answer: always sent (#raft-architecture:#82).
+    const afterPartial = judgedInFull && closesPartialCheck(entityId);
+    if (afterPartial) detail += ";after_up_to_answer=1";
     // Every conflict; one agreement in IN_PLACE_NOOP_SAMPLE (counted, so it is exact over a session).
-    if (agrees && noopChecks++ % IN_PLACE_NOOP_SAMPLE !== 0) continue;
+    if (agrees && !afterPartial && noopChecks++ % IN_PLACE_NOOP_SAMPLE !== 0) continue;
     emitCheck(expected, now, entityId, {
-      outcome: agrees ? "noop" : "conflict", result, detail, sampleRate: agrees ? IN_PLACE_NOOP_SAMPLE : 1, backend,
+      outcome: agrees ? "noop" : "conflict", result, detail, sampleRate: agrees && !afterPartial ? IN_PLACE_NOOP_SAMPLE : 1, backend,
       field: agrees ? undefined : inPlaceDriftField(drift) ?? undefined,
     });
   }
@@ -622,7 +614,7 @@ function emitCheck(
     // event's cause, its age, whether a read state arrived meanwhile, and for a live message
     // whether the loaded messages' projection had already counted it, whether it counted, came
     // late (below the row's seq) and was first stored by a catch-up (#244 diagnostics).
-    outcomeDetail: `trigger=${expected.trigger};existed=${existed ? 1 : 0};result=${check.result}${check.detail}${served}${expected.reread ? `;reread=${expected.reread}` : ""}${expected.cause};age_ms=${now - expected.at};read_state=${expected.readState ? 1 : 0}${readBehind}${expected.loaded === null ? "" : `;loaded=${expected.loaded ? 1 : 0}`}${expected.live ? `;counts=${expected.live.counts ? 1 : 0};late=${expected.live.late ? 1 : 0};via=${expected.live.via};open=${expected.live.open ? 1 : 0};event=${expected.live.event}` : ""}`,
+    outcomeDetail: `trigger=${expected.trigger};existed=${existed ? 1 : 0};result=${check.result}${check.detail}${served}${expected.reread ? `;reread=${expected.reread}` : ""}${expected.cause};age_ms=${now - expected.at};read_state=${expected.readState ? 1 : 0}${readBehind}${expected.loaded === null ? "" : `;loaded=${expected.loaded ? 1 : 0}`}${expected.live ? `;counts=${expected.live.counts ? 1 : 0};late=${expected.live.late ? 1 : 0};via=${expected.live.via};open=${expected.live.open ? 1 : 0};event=${expected.live.event}${expected.live.readBefore ? ";read_before=1" : ""}` : ""}`,
     touched: 1,
     timestamp: now,
   }, {
@@ -656,9 +648,15 @@ function emitCheck(
  * the answer's `inbox.inplace.backend`.
  *
  * An audit (`audit` set, trigger `position_audit`) is always sent, agreement
- * or not, so every audit scheduled is one check; one whose row moved again
- * before its answer (`audit.moved`) is `result=not_judged` with cause `moved`
- * (recordAuditNotJudged).
+ * or not, so every audit scheduled is one check. One whose row moved again
+ * before its answer (`audit.moved`: a newer live message, an answer) sends
+ * nothing yet and returns `moved`: the caller reads the row once more a few
+ * seconds later (`audit.followup` = `moved`) and that answer judges it
+ * (#raft-architecture:#67: `moved` was 17.8% of audits). A follow-up whose
+ * row moved again too is `result=not_judged` with cause `moved` and
+ * `;followup=moved` (recordAuditNotJudged). The caller that cannot schedule
+ * that follow-up records the audit `not_judged` `moved` itself, with the
+ * returned detail (AuditFollowup).
  *
  * An audit answer behind the row (its position below the one the patch left:
  * the view a moment behind the live message) cannot judge the messages above
@@ -666,23 +664,30 @@ function emitCheck(
  * the live messages above its position), against the patched row: verified
  * only up to the answer's position, so its result says so
  * (`match_up_to_answer`, or the drift with `_up_to_answer`), with
- * `answer_behind=1` (Tenny, #triage:#244). It then returns true: the caller
- * reads the row once more a few seconds later (`audit.followup`), judged in
- * full; a follow-up whose answer is still behind is `not_judged` with cause
- * `answer_behind`.
+ * `answer_behind=1` (Tenny, #triage:#244). It then returns `behind`: the
+ * caller reads the row once more a few seconds later (`audit.followup` =
+ * `behind`), judged in full; a follow-up whose answer is still behind is
+ * `not_judged` with cause `answer_behind`.
+ *
+ * #raft-architecture:#82: so is any row read's answer behind the row; only
+ * an audit reads again. Always sent, outcome `noop` (inboxUpToAnswer.ts).
+ *
+ * A follow-up's checks carry `;followup=<origin>` (`behind` / `moved`), so
+ * the two kinds are counted apart.
  */
+
 export function checkRowAnswerDrift(
   local: ConversationRow,
   served: ConversationRow,
   trigger: InboxRefreshTrigger,
   backend: string | null,
-  audit: { moved: boolean; followup?: boolean } | null = null,
+  audit: { moved: boolean; followup?: AuditFollowupOrigin } | null = null,
   merged: ConversationRow | null = null,
   mergeNote = "",
-): boolean {
+): AuditFollowup | null {
   const localSeq = local.latestActivitySeq ?? null;
   const servedSeq = served.latestActivitySeq ?? null;
-  const followup = audit?.followup ? ";followup=1" : "";
+  const followup = audit?.followup ? `;followup=${audit.followup}` : "";
   const detail = `;unread=${local.unreadCount}/${served.unreadCount};mention=${local.hasMention ? 1 : 0}/${served.hasMention ? 1 : 0};position=${localSeq ?? "-"}/${servedSeq ?? "-"}${followup}`;
   const scopeId = inboxItemChannelId(local) ?? getInboxItemKey(local);
   // A served_ahead waiting on this row: this answer covers it (unless behind what it saw).
@@ -690,18 +695,22 @@ export function checkRowAnswerDrift(
     ...(served.unreadCount !== local.unreadCount ? ["unread"] : []),
     ...(served.hasMention !== local.hasMention ? ["mention"] : []),
     ...(localSeq !== servedSeq ? ["position"] : []),
-  ], servedSeq, getInboxItemKey(local), { detail, backend, scope: "row" });
-  // An audited row that moved again before the answer (a newer live message, an answer) is not judged.
+  ], servedSeq, localSeq, getInboxItemKey(local), { detail, backend, scope: "row" });
+  // An audited row that moved again before the answer (a newer live message, an answer): read once more;
+  // a follow-up that moved again too is not judged.
   if (audit?.moved) {
+    if (!audit.followup) return { origin: "moved", detail };
     recordAuditNotJudged(local, "moved", backend, detail);
-    return false;
+    return null;
   }
-  const behind = audit !== null && localSeq !== null && servedSeq !== null && compareActivitySeq(servedSeq, localSeq) < 0;
-  if (behind && audit.followup) {
+  const answerBehind = localSeq !== null && servedSeq !== null && compareActivitySeq(servedSeq, localSeq) < 0;
+  if (answerBehind && audit?.followup) {
     recordAuditNotJudged(local, "answer_behind", backend, detail);
-    return false;
+    return null;
   }
-  const judged = behind && merged ? merged : served;
+  // Any row read's answer older than the row shown (#raft-architecture:#82, not only an audit's) is judged up to it.
+  const upToAnswer = answerBehind && merged !== null;
+  const judged = upToAnswer ? merged : served;
   const judgedSeq = judged.latestActivitySeq ?? null;
   const now = currentTimeMs();
   const drift = [
@@ -714,49 +723,26 @@ export function checkRowAnswerDrift(
   if (!agrees && localSeq !== null && servedSeq !== null && compareActivitySeq(servedSeq, localSeq) > 0) {
     // As the conflict it was: always sent (sample_rate 1); its follow-up and expiry carry the same.
     recordServedAhead(emitCheck, scopeId, rowCheckExpectation(trigger, local, now), now, getInboxItemKey(local), drift, servedSeq, { detail, sampleRate: 1, backend, scope: "row" }, IN_PLACE_EXPECTATIONS_CAP);
-    return false;
+    return null;
   }
-  const sampled = agrees && !audit;
-  if (sampled && noopChecks++ % IN_PLACE_NOOP_SAMPLE !== 0) return false;
-  const upToAnswer = behind && merged !== null;
-  emitCheck(rowCheckExpectation(trigger, local, now), now, getInboxItemKey(local), {
-    outcome: agrees ? "noop" : "conflict",
+  const entityId = getInboxItemKey(local);
+  if (upToAnswer) notePartialCheck(entityId);
+  const afterPartial = !upToAnswer && closesPartialCheck(entityId);
+  // Audits, partial checks and the full judgment after one are always sent; other agreements one in IN_PLACE_NOOP_SAMPLE.
+  const sampled = agrees && !audit && !upToAnswer && !afterPartial;
+  if (sampled && noopChecks++ % IN_PLACE_NOOP_SAMPLE !== 0) return null;
+  emitCheck(rowCheckExpectation(trigger, local, now), now, entityId, {
+    // A check up to an older answer is never a conflict, its drift included: read it by its result (#raft-architecture:#82).
+    outcome: agrees || upToAnswer ? "noop" : "conflict",
     result: `${agrees ? "match" : drift.join("+")}${upToAnswer ? "_up_to_answer" : ""}`,
-    detail: `${detail}${upToAnswer ? `;answer_behind=1;merged=${judged.unreadCount}/${judgedSeq ?? "-"}${mergeNote}` : ""}`,
+    detail: `${detail}${upToAnswer ? `;answer_behind=1;merged=${judged.unreadCount}/${judgedSeq ?? "-"}${mergeNote}` : ""}${afterPartial ? ";after_up_to_answer=1" : ""}`,
     sampleRate: sampled ? IN_PLACE_NOOP_SAMPLE : 1,
     backend,
     scope: "row",
     field: inPlaceDriftField(drift) ?? undefined,
   });
-  return upToAnswer;
+  return upToAnswer && audit ? { origin: "behind", detail } : null;
 }
-
-/**
- * Why a scheduled audit (`position_audit`) was not judged. Each is the one
- * check its audit ends in, so audits scheduled = checks with trigger
- * `position_audit`:
- * - `moved`: the row moved again before the answer (a newer live message, an answer).
- * - `superseded_by_reread`: a re-read of the row was asked for while the audit waited; it takes the audit's place.
- * - `page_hidden`: the page was hidden when the audit's read was due (a hidden page reads nothing).
- * - `read_changed`: a read changed while the audit's read was in flight (the answer may predate it).
- * - `request_failed`: the audit's read failed.
- * - `row_missing`: the answer left the row out (no longer the viewer's Activity row).
- * - `row_unlisted`: the answer had the row, but it is no longer listed here (taken off meanwhile, or a local Done holds it out).
- * - `server_switched`: the server changed before the audit's read or its answer.
- * - `answer_behind`: a follow-up read (after an audit's answer was behind the row) whose answer is still behind it.
- * - `followup_missing`: not an audit's: a `served_ahead` no answer covered within 5 minutes, or the page hid first (`served_ahead_expired`).
- */
-export type AuditNotJudgedCause =
-  | "moved"
-  | "superseded_by_reread"
-  | "page_hidden"
-  | "read_changed"
-  | "request_failed"
-  | "row_missing"
-  | "row_unlisted"
-  | "server_switched"
-  | "answer_behind"
-  | "followup_missing";
 
 /**
  * An audit that ends without a judgment: `activity:inplace_check`, outcome
@@ -788,6 +774,7 @@ export function resetInPlaceDriftForTests(): void {
   resetServedAheadForTests();
   expectations.clear();
   insertedRowSeqs.clear();
+  resetUpToAnswerForTests();
   noopChecks = 0;
   expiredAbsentChecks = 0;
 }

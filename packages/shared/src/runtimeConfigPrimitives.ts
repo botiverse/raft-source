@@ -80,7 +80,7 @@ export function bottegaContextLabel(size: number): string {
 
 // ── Reasoning Effort ──
 
-export type KnownReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type KnownReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 /**
  * Persisted agent-row reasoning values remain the closed, database-backed
  * vocabulary. Runtime-owned vocabularies live inside RuntimeConfig instead.
@@ -97,6 +97,12 @@ export const REASONING_EFFORTS: { id: KnownReasoningEffort; label: string }[] = 
   { id: "xhigh", label: "Extra high" },
   { id: "max", label: "Max" },
   { id: "ultra", label: "Ultra" },
+  // Codex's long-running mode (GPT-6.3 Astra, Codex CLI 0.177.3+): a level of
+  // the same effort picker there, passed through as the model declares it
+  // (xxchan, #oar-raft:#114). Outside REASONING_EFFORT_ORDER on purpose: it is
+  // not "more reasoning" than ultra, so no lower-than-requested check ranks it.
+  // Only in runtimeConfig: the agent row's column keeps low..ultra (null here).
+  { id: "persistent", label: "Persistent" },
 ];
 
 /**
@@ -154,10 +160,10 @@ export function runtimeOffersUndeclaredReasoningEfforts(runtime: string): boolea
 
 /**
  * Efforts the agents.reasoning_effort column and the agent API carry. `off` and
- * `minimal` (Pi only) live in runtimeConfig alone, so agent-facing responses
+ * `minimal` (Pi only) and Codex's `persistent` live in runtimeConfig alone, so agent-facing responses
  * never show older CLIs a value their schema rejects.
  */
-export type LegacyColumnReasoningEffort = Exclude<KnownReasoningEffort, "off" | "minimal">;
+export type LegacyColumnReasoningEffort = Exclude<KnownReasoningEffort, "off" | "minimal" | "persistent">;
 export const LEGACY_COLUMN_REASONING_EFFORTS: readonly LegacyColumnReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
 /**
@@ -209,6 +215,53 @@ const REASONING_EFFORT_ORDER: readonly string[] = ["off", "minimal", "low", "med
  */
 export function parseActivityReasoningEffort(value: unknown): string | undefined {
   return typeof value === "string" && ACTIVITY_REASONING_EFFORT_PATTERN.test(value) ? value : undefined;
+}
+
+/**
+ * Runtimes whose reasoning levels pass through as the Computer's live model
+ * list declares them (#oar-raft:#117): a level Raft has no copy for is offered
+ * under its own id, so a new runtime level needs no Raft release. Only from a
+ * live list: the bundled catalog lists known levels only.
+ */
+export const PASSTHROUGH_REASONING_EFFORT_RUNTIMES: ReadonlySet<string> = new Set(["codex"]);
+
+const KNOWN_REASONING_EFFORT_ID_SET: ReadonlySet<string> = new Set(REASONING_EFFORTS.map((effort) => effort.id));
+
+/**
+ * A level outside the shared vocabulary that `runtime` may still take as the
+ * runtime names it: bounded like a live applied effort (lowercase id, at most
+ * 32 characters), since it comes from the Computer.
+ */
+export function isPassthroughReasoningEffort(runtime: string, value: unknown): value is string {
+  return PASSTHROUGH_REASONING_EFFORT_RUNTIMES.has(runtime)
+    && typeof value === "string"
+    && !KNOWN_REASONING_EFFORT_ID_SET.has(value)
+    && ACTIVITY_REASONING_EFFORT_PATTERN.test(value);
+}
+
+/** The declared levels Raft has no copy for, in declared order, once each; none on other runtimes. */
+export function passthroughReasoningEfforts(runtime: string, declared: readonly unknown[]): string[] {
+  const out: string[] = [];
+  for (const value of declared) {
+    if (isPassthroughReasoningEffort(runtime, value) && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+/**
+ * A live model's levels on a pass-through runtime in the order its list
+ * declares them (#oar-raft:#117): the known levels the runtime takes and the
+ * pass-through ids alike, once each. For a live list only: a bundled entry
+ * keeps Raft's catalog order.
+ */
+export function declaredOrderReasoningEfforts(runtime: string, declared: readonly unknown[]): string[] {
+  const out: string[] = [];
+  for (const value of declared) {
+    if (typeof value !== "string" || out.includes(value)) continue;
+    const known = KNOWN_REASONING_EFFORT_ID_SET.has(value) && isReasoningEffortOfferedOnRuntime(runtime, value);
+    if (known || isPassthroughReasoningEffort(runtime, value)) out.push(value);
+  }
+  return out;
 }
 
 /**

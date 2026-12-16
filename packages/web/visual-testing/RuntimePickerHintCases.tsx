@@ -49,7 +49,7 @@ export function RuntimePickerHintsCase({ caseId }: { caseId: string }) {
   return (
     <main className="min-h-screen bg-layer-canvas font-display text-foreground">
       <div data-visual-case={caseId} data-testid="runtime-picker-hints" style={listOpen ? FRAME_LIST_OPEN : FRAME}>
-        <RuntimeConfigFields runtime={selected} onRuntimeChange={noop} runtimeOptions={options} reserveRuntimeMessage={false} />
+        <RuntimeConfigFields runtime={selected} onRuntimeChange={noop} runtimeOptions={options} reserveRuntimeMessage={false} machineId={null} />
       </div>
     </main>
   );

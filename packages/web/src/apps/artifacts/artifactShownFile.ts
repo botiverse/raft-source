@@ -4,7 +4,7 @@ import type { ArtifactFile, ArtifactId, ArtifactViewerData } from "@botiverse/ra
 
 import { cutsAtClipEdge, opensInFrame } from "./artifactDrawnKind";
 
-import { artifactPagePath, artifactUrl } from "./artifactLinks";
+import { artifactPagePath } from "./artifactLinks";
 
 /**
  * The file of the version the viewer shows (#proj-workspace:#272): the entry, unless the reader
@@ -105,9 +105,4 @@ export function useShowFile(): ArtifactShownFile["show"] {
 export function artifactFilePagePath(id: ArtifactId, version: number | null, path: string | null): string {
   const page = artifactPagePath(id, version);
   return path === null ? page : `${page}?${ARTIFACT_PAGE_FILE_PARAM}=${encodeURIComponent(path)}`;
-}
-
-/** That address in full, on this deployment's own origin (`artifactUrl`): what "Open in new tab" opens for a file that isn't the entry. */
-export function artifactFileUrl(id: ArtifactId, version: number | null, path: string): string {
-  return `${artifactUrl(id, version)}?${ARTIFACT_PAGE_FILE_PARAM}=${encodeURIComponent(path)}`;
 }

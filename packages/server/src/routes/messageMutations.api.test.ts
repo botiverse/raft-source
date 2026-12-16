@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { afterEach, vi } from "vitest";
 import { recordAgentCliInboxItems } from "../services/agentCliInboxItems";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/inboxItemsLaunch";
 import { eq, sql } from "drizzle-orm";
 import { insertLinkedAttachmentsWithObjects } from "../test/attachmentObjectFixture";
@@ -22,8 +21,6 @@ afterEach(() => vi.unstubAllEnvs());
 
 async function enableQuietInbox(agentId: string, machineId: string | null = null) {
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2025-01-01T00:00:00Z");
-  await getDb().insert(featureFlags).values({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server",
-    salt: "test", defaultEnabled: true }).onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
   await recordAgentCliInboxItems(agentId, machineId, true);
 }
 

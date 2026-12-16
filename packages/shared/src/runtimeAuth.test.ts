@@ -6,6 +6,7 @@ import {
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY,
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT,
   DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
+  DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_PI,
@@ -17,18 +18,24 @@ import {
   sharedCredentialsAuthRuntime,
 } from "./index";
 import {
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
   RUNTIME_AUTH_LOGIN_FAILURE_REASONS,
+  RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH,
   RUNTIME_AUTH_LOGIN_REGIONS,
   RUNTIME_AUTH_LOGIN_REGION_CHOICES,
+  RUNTIME_AUTH_LOGIN_REGION_DEFAULT,
+  RUNTIME_AUTH_PASTED_CODE_MAX_LENGTH,
   RUNTIME_AUTH_PROVIDER_API_KEY_MAX_LENGTH,
   RUNTIME_AUTH_RUNTIMES,
   isOpencodeLiteralApiKey,
   isPiLiteralApiKey,
+  isRuntimeAuthPastedCode,
   mergeRuntimeAuthLastAccounts,
   parseRuntimeAuthProviderConnectInput,
   runtimeAuthChoosesOAuthMethod,
   runtimeAuthLastAccountsRecordSchema,
   runtimeAuthLoginRegionFits,
+  runtimeAuthLoginEventSchema,
   runtimeAuthLoginResultSchema,
   runtimeAuthLogoutResultSchema,
   runtimeAuthOAuthMethodLabelSchema,
@@ -66,7 +73,7 @@ describe("runtime auth runtimes", () => {
 
   it("offers Qoder a sign-in but no sign-out, Qwen Code a provider key only; every other runtime both (Antigravity's sign-out since OAR 0.98)", () => {
     const withAction = (action: Parameters<typeof runtimeAuthSupports>[1]) => RUNTIME_AUTH_RUNTIMES.filter((runtime) => runtimeAuthSupports(runtime, action));
-    assert.deepEqual(withAction("login"), ["claude", "codex", "kimi", "qoder", "antigravity", "pi", "grok", "opencode", "muse"]);
+    assert.deepEqual(withAction("login"), ["claude", "codex", "kimi", "qoder", "antigravity", "pi", "grok", "opencode", "muse", "minimax-code"]);
     assert.deepEqual(withAction("logout"), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode", "muse"]);
     assert.deepEqual(withAction("connect_provider"), ["qwen", "pi", "opencode"]);
   });
@@ -95,6 +102,23 @@ describe("runtime auth runtimes", () => {
     });
     assert.deepEqual(parsed.runtimes.devin, { kind: "logged_in", account: { methodLabel: "Devin", planLabel: "Pro" } });
     assert.deepEqual(parsed.installable, ["devin"]);
+  });
+
+  it("gives MiniMax Code a web sign-in (device code, Global or China) but no sign-out, on its own Raft runtime", () => {
+    assert.equal(runtimeAuthRuntimeFor("minimax-code"), "minimax-code");
+    assert.equal(runtimeAuthStatusOnly("minimax-code"), false);
+    assert.equal(runtimeAuthSupports("minimax-code", "login"), true);
+    assert.equal(runtimeAuthSupports("minimax-code", "logout"), false);
+    assert.equal(runtimeAuthSupports("minimax-code", "connect_provider"), false);
+    assert.equal(runtimeAuthSignsInPerProvider("minimax-code"), false);
+    // OAR has no status query for it: a Computer reports `unknown` once it is installed.
+    const parsed = runtimeAuthStatusReportSchema.parse({
+      collectedAt: "2026-12-12T08:00:00.000Z",
+      runtimes: { "minimax-code": { kind: "unknown" } },
+      installable: ["minimax-code"],
+    });
+    assert.deepEqual(parsed.runtimes["minimax-code"], { kind: "unknown" });
+    assert.deepEqual(parsed.installable, ["minimax-code"]);
   });
 
   it("gives Bottega no action either: status and Install only, on its own Raft runtime", () => {
@@ -151,8 +175,10 @@ describe("runtime auth runtimes", () => {
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), ["claude", "codex"], "OpenCode needs V2 too");
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex", "kimi", "qoder", "muse"]);
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex"], "Muse needs V2 too");
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE]), ["claude", "codex", "kimi", "qoder", "minimax-code"]);
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]).includes("minimax-code"), false, "a Computer from before MiniMax Code's sign-in drops its requests");
     // DeepSeek Harness and Bottega have nothing for the server to send (no sign-in), so no capability names them.
-    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, qwen, agy, pi, grok, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), RUNTIME_AUTH_RUNTIMES.filter((runtime) => !runtimeAuthStatusOnly(runtime)));
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, qwen, agy, pi, grok, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE, DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE]), RUNTIME_AUTH_RUNTIMES.filter((runtime) => !runtimeAuthStatusOnly(runtime)));
     assert.equal(runtimeAuthRuntimesOfComputer([auth, v2, qwen]), runtimeAuthRuntimesOfComputer([qwen, v2, auth]), "the same capabilities give the same array");
     assert.equal(runtimeAuthRuntimesOfComputer([auth, v2, pi, qwen]), runtimeAuthRuntimesOfComputer([qwen, pi, v2, auth]));
   });
@@ -173,15 +199,27 @@ describe("runtime auth runtimes", () => {
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_GROK]), ["claude", "codex", "kimi", "grok"], "Grok's sign-out comes with its sign-in");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), ["claude", "codex", "kimi", "opencode"], "OpenCode's sign-out comes with its sign-in");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex", "kimi", "muse"], "Muse's sign-out comes with its sign-in");
+    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE]), ["claude", "codex", "kimi"], "MiniMax Code has no sign-out");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, qwen, agy, agyLogout]).includes("grok"), false, "an OAR 0.98 Computer is never sent a Grok sign-out");
     assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter(runtimeAuthLogoutNeedsCapability), ["antigravity"]);
   });
 });
 
 describe("runtime auth login regions", () => {
-  it("asks for a region before Kimi's login only", () => {
-    assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter((runtime) => RUNTIME_AUTH_LOGIN_REGION_CHOICES[runtime].length > 0), ["kimi"]);
+  it("asks for a region before Kimi's and MiniMax Code's logins only; MiniMax Code preselects Global, Kimi nothing", () => {
+    assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter((runtime) => RUNTIME_AUTH_LOGIN_REGION_CHOICES[runtime].length > 0), ["kimi", "minimax-code"]);
     assert.deepEqual(RUNTIME_AUTH_LOGIN_REGION_CHOICES.kimi, ["mainland-cn", "global"]);
+    assert.deepEqual(RUNTIME_AUTH_LOGIN_REGION_CHOICES["minimax-code"], ["global", "mainland-cn"]);
+    assert.deepEqual(RUNTIME_AUTH_LOGIN_REGION_DEFAULT, { "minimax-code": "global" });
+    for (const [runtime, region] of Object.entries(RUNTIME_AUTH_LOGIN_REGION_DEFAULT)) {
+      assert.ok(runtimeAuthLoginRegionFits(runtime as keyof typeof RUNTIME_AUTH_LOGIN_REGION_CHOICES, region), runtime);
+    }
+  });
+
+  it("takes MiniMax Code's start with Global or China only", () => {
+    assert.ok(runtimeAuthLoginRegionFits("minimax-code", "global"));
+    assert.ok(runtimeAuthLoginRegionFits("minimax-code", "mainland-cn"));
+    for (const region of [undefined, "cn", "auto"]) assert.equal(runtimeAuthLoginRegionFits("minimax-code", region), false, String(region));
   });
 
   it("takes Kimi's start with a chosen region only: no region, or one Kimi does not know, does not fit", () => {
@@ -192,7 +230,7 @@ describe("runtime auth login regions", () => {
   });
 
   it("refuses a region on every other runtime, and takes their starts as before", () => {
-    for (const runtime of RUNTIME_AUTH_RUNTIMES.filter((runtime) => runtime !== "kimi")) {
+    for (const runtime of RUNTIME_AUTH_RUNTIMES.filter((runtime) => runtime !== "kimi" && runtime !== "minimax-code")) {
       assert.ok(runtimeAuthLoginRegionFits(runtime, undefined), runtime);
       assert.equal(runtimeAuthLoginRegionFits(runtime, "global"), false, runtime);
     }
@@ -575,5 +613,18 @@ describe("OpenCode provider sign-in", () => {
   it("ends a login as loopback_required when only a browser on the Computer could finish it", () => {
     assert.ok(RUNTIME_AUTH_LOGIN_FAILURE_REASONS.includes("loopback_required"));
     assert.ok(runtimeAuthLoginResultSchema.safeParse({ kind: "failed", reason: "loopback_required" }).success);
+  });
+
+  it("#proj-runtime:#163: accepts Google AI Ultra callback URLs up to 8192 chars and multiline info notices up to 1000 chars", () => {
+    assert.equal(PI_GOOGLE_AI_ULTRA_PROVIDER_ID, "google-ai-ultra");
+    assert.equal(RUNTIME_AUTH_PASTED_CODE_MAX_LENGTH, 8192);
+    assert.equal(isRuntimeAuthPastedCode("http://127.0.0.1:43210/oauth2callback?state=s&code=" + "a".repeat(2000)), true);
+    assert.equal(isRuntimeAuthPastedCode("a".repeat(8192)), true);
+    assert.equal(isRuntimeAuthPastedCode("a".repeat(8193)), false);
+    assert.equal(isRuntimeAuthPastedCode("http://127.0.0.1:43210/oauth2callback\nbad"), false);
+    const notice = "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses.\n  Unpaid Services terms: https://ai.google.dev/gemini-api/terms#unpaid-services";
+    assert.deepEqual(runtimeAuthLoginEventSchema.parse({ kind: "info", message: notice }), { kind: "info", message: notice });
+    assert.equal(runtimeAuthLoginEventSchema.safeParse({ kind: "info", message: "x".repeat(RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH) }).success, true);
+    assert.equal(runtimeAuthLoginEventSchema.safeParse({ kind: "info", message: "x".repeat(RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH + 1) }).success, false);
   });
 });

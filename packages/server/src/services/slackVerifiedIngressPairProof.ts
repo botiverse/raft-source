@@ -3,6 +3,7 @@ import type { DatabaseTransaction } from "../db/index";
 import { externalAppInstalls, externalAppRegistrations, externalChannelBindings,
   slackVerifiedIngressEvents, slackVerifiedIngressPartitions } from "../db/schema";
 import { loadSlackChannelDeletionEvidence } from "./slackChannelDeletionEvidence";
+import type { SlackPairDiscardReason } from "./slackVerifiedIngressWorker";
 
 /**
  * The discard transaction must already hold the stable conversation lock.
@@ -64,7 +65,7 @@ export async function hasConfirmedSlackChannelDeletion(
 export async function proveSlackVerifiedIngressDiscard(
   tx: DatabaseTransaction,
   partition: typeof slackVerifiedIngressPartitions.$inferSelect,
-  reason: "no_recoverable_pair" | "destination_deleted",
+  reason: SlackPairDiscardReason,
   _at: Date,
   event: typeof slackVerifiedIngressEvents.$inferSelect,
 ): Promise<boolean> {

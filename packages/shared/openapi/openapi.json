@@ -419,6 +419,103 @@
         }
       }
     },
+    "/api/attachments/{attachmentId}/reuse": {
+      "post": {
+        "operationId": "reuseAttachment",
+        "summary": "Create a new pending attachment on an already-stored sticker",
+        "tags": [
+          "Attachment uploads"
+        ],
+        "security": [
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attachmentId",
+            "schema": {
+              "$ref": "#/components/schemas/AttachmentId"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReuseAttachmentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Pending attachment created (or the earlier one, for the same clientRequestId)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReuseAttachmentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidUploadRequestError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The member cannot post files in the target channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentUploadForbiddenError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The source attachment is not readable by the member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentReuseSourceNotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "clientRequestId was used for a different source or channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentUploadIdempotencyConflictError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The stored file is not a sticker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentStickerRefusedError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/channels/{channelId}/unread": {
       "post": {
         "operationId": "markConversationUnread",
@@ -484,6 +581,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too many of the caller's read writes in flight; nothing was written, send it again after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadMutationBusyResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -533,7 +640,7 @@
             }
           },
           "404": {
-            "description": "Voice dictation is disabled for this server / caller is a guest, HTTP fallback (mode: 'http') is disabled, or reusable permits (reusable: true) are disabled",
+            "description": "Voice dictation is disabled for this server / caller is a guest, or reusable permits (reusable: true) are disabled (code voice_dictation_http_fallback_disabled is no longer sent; kept for older clients)",
             "content": {
               "application/json": {
                 "schema": {
@@ -583,7 +690,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Current personal dictionary settings, entries (newest-updated first), and stable limits (available even when voice_dictation_dictionary_v0 is off)",
+            "description": "Current personal dictionary settings, entries (newest-updated first), and stable limits (available to every authenticated user)",
             "content": {
               "application/json": {
                 "schema": {
@@ -661,7 +768,7 @@
             }
           },
           "404": {
-            "description": "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+            "description": "Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients)",
             "content": {
               "application/json": {
                 "schema": {
@@ -709,7 +816,7 @@
         ],
         "responses": {
           "200": {
-            "description": "All entries deleted for the authenticated user (available even when voice_dictation_dictionary_v0 is off)",
+            "description": "All entries deleted for the authenticated user (available to every authenticated user)",
             "content": {
               "application/json": {
                 "schema": {
@@ -761,7 +868,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Entry deleted (available even when voice_dictation_dictionary_v0 is off)"
+            "description": "Entry deleted (available to every authenticated user)"
           },
           "404": {
             "description": "Entry does not exist or does not belong to the authenticated user",
@@ -834,7 +941,7 @@
             }
           },
           "404": {
-            "description": "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+            "description": "Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1116,6 +1223,31 @@
         "format": "uuid",
         "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
       },
+      "AttachmentId": {
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "ReuseAttachmentRequest": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "clientRequestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          }
+        },
+        "required": [
+          "channelId",
+          "clientRequestId"
+        ],
+        "additionalProperties": false
+      },
       "VoiceDictationPermitRequest": {
         "type": "object",
         "properties": {
@@ -1269,6 +1401,9 @@
                 "type": "null"
               }
             ]
+          },
+          "stickers": {
+            "$ref": "#/components/schemas/AttachmentStickerCapability"
           }
         },
         "required": [
@@ -1306,6 +1441,35 @@
           "month",
           "limitBytes",
           "remainingBytes"
+        ],
+        "additionalProperties": false
+      },
+      "AttachmentStickerCapability": {
+        "type": "object",
+        "properties": {
+          "maxBytes": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "maxEdgePx": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "mimeTypes": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "maxBytes",
+          "maxEdgePx",
+          "mimeTypes"
         ],
         "additionalProperties": false
       },
@@ -1482,11 +1646,6 @@
           "upload"
         ],
         "additionalProperties": false
-      },
-      "AttachmentId": {
-        "type": "string",
-        "format": "uuid",
-        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
       },
       "AttachmentUploadQuotaExceededError": {
         "type": "object",
@@ -1885,6 +2044,69 @@
         ],
         "additionalProperties": false
       },
+      "ReuseAttachmentResponse": {
+        "type": "object",
+        "properties": {
+          "attachment": {
+            "$ref": "#/components/schemas/AttachmentUploadResponse"
+          }
+        },
+        "required": [
+          "attachment"
+        ],
+        "additionalProperties": false
+      },
+      "AttachmentReuseSourceNotFoundError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "const": "ATTACHMENT_NOT_FOUND"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retryable": {
+            "type": "boolean",
+            "const": false
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "additionalProperties": false
+      },
+      "AttachmentStickerRefusedError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "sticker_unsupported_type",
+              "sticker_too_many_bytes",
+              "sticker_dimensions_unknown",
+              "sticker_dimensions_too_large"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retryable": {
+            "type": "boolean",
+            "const": false
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "additionalProperties": false
+      },
       "MarkConversationUnreadResponse": {
         "type": "object",
         "properties": {
@@ -1983,6 +2205,34 @@
         },
         "required": [
           "error"
+        ],
+        "additionalProperties": false
+      },
+      "ReadMutationBusyResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "read_mutation_busy"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "read_mutation_busy"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "errorCode",
+          "retryAfterSeconds"
         ],
         "additionalProperties": false
       },
@@ -2137,7 +2387,7 @@
             "pattern": "^[a-z0-9_]{1,32}$"
           },
           "audioCodecs": {
-            "description": "Server-permitted streaming audio codecs for this permit (e.g. ['pcm16'] or ['opus', 'pcm16']), controlled by the dictation_opus_v0 feature flag. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16.",
+            "description": "Server-permitted streaming audio codecs for this permit; the server currently always sends ['opus', 'pcm16']. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16.",
             "maxItems": 16,
             "type": "array",
             "items": {
@@ -2146,7 +2396,7 @@
             }
           },
           "httpFallback": {
-            "description": "Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is enabled for this Server/caller, controlled by the dictation_http_fallback_v0 feature flag. Defaults to false when omitted or non-boolean.",
+            "description": "Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is available: true on every v: 2 permit, false on v: 1. Defaults to false when omitted or non-boolean.",
             "type": "boolean"
           },
           "reusablePermit": {

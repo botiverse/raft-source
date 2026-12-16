@@ -5,7 +5,7 @@ import { waitForSeedState } from "../fixtures/seedState";
 import type { ScenarioSeedState } from "../fixtures/seedState";
 import { seedChannelHistory, test as scenarioTest } from "../fixtures/scenario";
 import { dismissOwnerOnboarding } from "../fixtures/session";
-import { expectTimelineRendered, loadedMessageCount } from "../fixtures/timeline";
+import { expectRealtimeJoined, expectTimelineRendered, loadedMessageCount } from "../fixtures/timeline";
 import { clickSelectModeMoreAction, clickShareMessagesMenu } from "../fixtures/contextMenu";
 
 // The channel and thread timelines render on raft-ui's VirtualList
@@ -321,6 +321,9 @@ test.describe("virtual message timeline", () => {
     await expect(rowOf(reactedId).locator("[data-select-screenshot-reaction]")).toHaveCount(0);
     const replies = rowOf(threadParentId).getByRole("button", { name: /^1 reply/ });
     await expect(replies).toHaveCount(0);
+    // The rows came from the history read; a reaction made before the socket
+    // is in the channel's room is pushed to nobody here.
+    await expectRealtimeJoined(page);
 
     const reaction = await request.post(`${seedState.urls.api}/api/messages/${reactedId}/reactions`, {
       headers,

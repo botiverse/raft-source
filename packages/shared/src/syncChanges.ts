@@ -45,9 +45,6 @@
 // position (`c1.<seq>.<h>.m<mseq>.<mh>`). A server from before it answers such
 // a cursor 400 `invalid_cursor`, so a client drops it and takes every snapshot
 // (above): a rollback costs one full resync per client, never lost changes.
-// Order: turn the server flag sync_inbox_rows_v0 off first (no new cursor
-// carries a position; a server with the flag off still accepts one and
-// answers without it), then roll the server back.
 
 /** Opaque position in the change log. Echo it back unchanged; never parse or compare it. */
 export type SyncChangesCursor = string & { readonly __brand: "SyncChangesCursor" };
@@ -110,8 +107,9 @@ export const SYNC_CHANNEL_SCOPE_SNAPSHOTS = ["channels", "channel_members", "inb
  * - message (RFC 082 §4.4): id = message id; the message as the viewer's
  *   message list of its conversation (GET /api/messages/channel/:channelId)
  *   holds it, its `channelId` the viewer's own conversation. Sent when a
- *   message the client may already hold changed in place (a card message's
- *   update, a Slack-bridged edit): replace that message in the store by id;
+ *   message the client may already hold changed in place (an edit or
+ *   delete, a card update, a reaction, a new attachment preview, a
+ *   Slack-bridged edit or reaction): replace that message in the store by id;
  *   a message the store does not hold needs nothing. Upserts only, and only
  *   to viewers who can read the message; it has no snapshot (a known op this
  *   client doesn't handle: refresh the open conversation's messages).
@@ -231,9 +229,8 @@ export type SyncScopeChange = {
 /**
  * The capability a client names in GET /api/sync/changes?capabilities=<list>
  * (comma-separated; unknown names are ignored) to receive `inbox_row` changes
- * and `inboxReset`. Served only where the server's `sync_inbox_rows_v0` flag is
- * on; without the capability (or with the flag off) the response is exactly as
- * before. Guests get nothing new (their inbox is not read from RisingWave).
+ * and `inboxReset`. Without the capability the response is exactly as before.
+ * Guests get nothing new (their inbox is not read from RisingWave).
  */
 export const SYNC_CAPABILITY_INBOX_ROW = "inbox_row";
 
@@ -257,14 +254,23 @@ export type SyncInboxRowsExcluded = "joint" | "object";
  *   `cursor` is `since` unchanged, `changes` is empty, `retryAfterMs` is set.
  *   Keep the cursor, pull again after `retryAfterMs`, read no list. Past the
  *   30 s hold bound the server sends inboxReset `rows_unavailable` instead.
- * - off: the inbox rows flag is off for this viewer (stated on every answer,
- *   it can turn on later). Keep the rows in list mode; ask the capability
+ * - off: the rows are not served for this viewer (a guest, or a deployment
+ *   without RisingWave; stated on every answer, it can turn on later). Keep the rows in list mode; ask the capability
  *   again only on a bootstrap (cold start, manual refresh, reconnect) and
  *   otherwise no more often than every 10 minutes. An `ok` answer in list
  *   mode switches back to sync and takes a snapshot (the rows came from list
  *   reads).
+ *
+ * `streamOnly` (#raft-architecture:#67 §6.0, additive): the server's
+ * `activity_stream_only_v0` flag for this viewer's server, stated on every v2
+ * answer (off and held included). Absent (an older server) = false. A client
+ * follows the stream-only rule (the list read is a bootstrap only; contract
+ * cases rule `sync_inbox_stream_only`) only while the latest answer says true
+ * and its state is `ok` or `held`. true → false (or the state going `off`):
+ * back to today's list triggers with one first-window read at once; false →
+ * true: take a snapshot, then follow the stream.
  */
-export type SyncInboxRowsServed = { version: 2; state: "ok" | "held" | "off"; excludes?: SyncInboxRowsExcluded[] };
+export type SyncInboxRowsServed = { version: 2; state: "ok" | "held" | "off"; excludes?: SyncInboxRowsExcluded[]; streamOnly?: boolean };
 
 /**
  * inbox_row.v2: fields GET /api/channels/inbox adds to a first-window answer

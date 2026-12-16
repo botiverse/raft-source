@@ -87,8 +87,9 @@ export function resolveOptionRaftCapabilities(
  * Computer reports. A runtime that runs only on the Computer's OAR host
  * (shared OAR_ONLY_RUNTIME_IDS) is gated only if it has a server flag
  * (`agent_runtime_oar_<id>`, default off): Bottega (`agent_runtime_oar_bottega`,
- * #oar-raft:#79), Muse Code (`agent_runtime_oar_muse`, #oar-raft:#102), and
- * Devin CLI (`agent_runtime_oar_devin`, #oar-raft:#105); for
+ * #oar-raft:#79), Muse Code (`agent_runtime_oar_muse`, #oar-raft:#102),
+ * Devin CLI (`agent_runtime_oar_devin`, #oar-raft:#105) and MiniMax Code
+ * (`agent_runtime_oar_minimax_code`, #oar-raft:#116); for
  * the others the Computer's report decides. An agent already on a gated runtime
  * keeps it.
  */

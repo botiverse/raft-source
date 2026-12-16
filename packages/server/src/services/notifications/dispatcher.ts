@@ -64,6 +64,7 @@ import { getJointThreadProjectionByLocalThread, getMessageStorageChannelIdWithEx
 import { onlineMoveOtherChannelSql } from "../channelConversionReadScope";
 import { resolveJointHumanEntrySql } from "../jointHumanMembershipAccess";
 import { systemMessageNotificationEvent } from "../systemMessageBornReadRegistry";
+import { AGENT_MIGRATION_STARTER_NOTICE_SUBTYPES } from "../agentMigrationStarterNotice";
 import { emitBadgeSnapshot, requestBadgeSnapshot } from "./badgeEvents";
 import {
   alertBadge,
@@ -611,15 +612,30 @@ export function notificationOutboxDrainCandidatesQuery(executor: DatabaseExecuto
     .limit(batchSize);
 }
 
-async function claimRows(ids: readonly string[] | null, batchSize: number): Promise<NotificationOutboxRow[]> {
+/**
+ * Claim up to `batchSize` claimable rows (these ids, or the oldest): mark them
+ * processing and return them.
+ *
+ * The candidate read (FOR UPDATE SKIP LOCKED, LIMIT) runs once, as an InitPlan
+ * (`id = ANY(ARRAY(...))`), so the LIMIT is a hard cap. It used to be
+ * `id IN (subquery)`: the planner may put that subquery on the inner side of a
+ * nested-loop semi join and re-run it for every outer row, and each re-run
+ * skips the rows this same statement has already updated and locks the next
+ * `batchSize`. One claim with LIMIT 100 then took the whole backlog (2,300
+ * rows on 2026-12-11 08:52Z, #o11y-alerts:#8), and with another worker holding
+ * part of the backlog every re-run walked past its locked rows, so concurrent
+ * claims ran quadratic and hit statement_timeout.
+ */
+export async function claimNotificationOutboxRows(ids: readonly string[] | null, batchSize: number): Promise<NotificationOutboxRow[]> {
   const db = getDb();
   const staleLockedAt = new Date(runtime.now() - OUTBOX_LOCK_TIMEOUT_MS);
   const candidates = (ids
     ? db.select({ id: notificationOutbox.id }).from(notificationOutbox)
       .where(and(inArray(notificationOutbox.id, [...ids]), claimablePredicate(staleLockedAt)))
+      .limit(batchSize)
     : notificationOutboxDrainCandidatesQuery(db, staleLockedAt, batchSize)
   ).for("update", { skipLocked: true });
-  return db
+  const rows = await db
     .update(notificationOutbox)
     .set({
       status: "processing",
@@ -627,8 +643,14 @@ async function claimRows(ids: readonly string[] | null, batchSize: number): Prom
       attemptCount: sql`${notificationOutbox.attemptCount} + 1`,
       updatedAt: sql`now()`,
     })
-    .where(and(inArray(notificationOutbox.id, candidates), claimablePredicate(staleLockedAt)))
+    .where(and(sql`${notificationOutbox.id} = ANY(ARRAY(${candidates}))`, claimablePredicate(staleLockedAt)))
     .returning();
+  if (rows.length > batchSize) {
+    // Cannot happen with the single-run candidate read. If it ever does, the
+    // rows are claimed and must still be processed: record it, don't throw.
+    addTraceEvent("notification.claim_over_limit", { requested: batchSize, claimed_count: rows.length });
+  }
+  return rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +778,14 @@ async function loadMessageNotice(
   if (event === "agent_action_required") {
     if (message.causalActorType !== "agent" || !message.causalActorId || !UUID_RE.test(message.causalActorId)) return undefined;
     const [agent] = await executor.select({ id: agents.id, name: agents.name, displayName: agents.displayName }).from(agents).where(eq(agents.id, message.causalActorId)).limit(1);
-    return agent ? { type: "agent_attention", event, agent: { id: agent.id, name: agent.displayName?.trim() || agent.name } } : undefined;
+    if (!agent) return undefined;
+    return {
+      type: "agent_attention",
+      event,
+      agent: { id: agent.id, name: agent.displayName?.trim() || agent.name },
+      // `<agent> finished moving`, not "needs your attention" (#triage:#830); failed / canceled keep it.
+      ...(message.systemSubtype === AGENT_MIGRATION_STARTER_NOTICE_SUBTYPES.completed ? { title: "agent_migration_completed" as const } : {}),
+    };
   }
   const taskColumns = { id: tasks.id, number: tasks.taskNumber, title: tasks.title, status: tasks.status };
   let task: { id: string; number: number; title: string; status: string } | null = null;
@@ -1738,7 +1767,7 @@ async function timedClaim(claim: () => Promise<NotificationOutboxRow[]>): Promis
 /**
  * Claim and dispatch these rows (those still pending), at most
  * NOTIFICATION_CLAIM_BATCH per claim. Rows another task's worker claimed in
- * the meantime are skipped (claimRows: SKIP LOCKED plus the claimable
+ * the meantime are skipped (claimNotificationOutboxRows: SKIP LOCKED plus the claimable
  * predicate), so a large fan-out is shared instead of held by this task.
  */
 export async function drainNotificationRows(ids: readonly string[]): Promise<{ claimed: number; processed: number }> {
@@ -1746,7 +1775,7 @@ export async function drainNotificationRows(ids: readonly string[]): Promise<{ c
   let processed = 0;
   for (let start = 0; start < ids.length; start += NOTIFICATION_CLAIM_BATCH) {
     const chunk = ids.slice(start, start + NOTIFICATION_CLAIM_BATCH);
-    const rows = await timedClaim(() => claimRows(chunk, chunk.length));
+    const rows = await timedClaim(() => claimNotificationOutboxRows(chunk, chunk.length));
     claimed += rows.length;
     processed += await processClaimed(rows);
   }
@@ -1763,7 +1792,7 @@ export async function drainNotificationOutbox(batchSize = OUTBOX_BATCH_SIZE): Pr
   let claimed = 0;
   let processed = 0;
   for (let round = 0; round < OUTBOX_MAX_ROUNDS_PER_RUN; round += 1) {
-    const rows = await timedClaim(() => claimRows(null, limit));
+    const rows = await timedClaim(() => claimNotificationOutboxRows(null, limit));
     const done = await processClaimed(rows);
     claimed += rows.length;
     processed += done;

@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 
 import { AGENT_GRANTABLE_SCOPES, userInfo } from "@botiverse/raft-shared";
 
+import { and, eq } from "drizzle-orm";
+import { getDb } from "../db/index";
+import { agents, appBotBindings, oauthClientInstalls } from "../db/schema";
 import { updateAgentScopes } from "../services/agentScopesService";
+import { createOAuthClient } from "../services/oauthService";
 import {
   agentApiClientFor,
   assertNoChannelsCapabilityParity,
@@ -227,7 +231,7 @@ test("users/:name/channels: an admin caller's rows describe the subject, not the
 
   const outcome = await userInfo(agentApiClientFor(app.baseUrl, admin.apiKey).client, { name: "Mem" });
   assert.ok(outcome.ok);
-  assert.match(outcome.text, /^#priv-both \[private, joined, channel role=member, no posts yet\]$/m);
+  assert.match(outcome.text, /^#priv-both \[private, joined, channel role=member, no posts in the channel yet\]$/m);
   assert.doesNotMatch(outcome.text, /admin/);
 
   // Scout is a channel admin of pub-one, where the admin caller is a plain member.
@@ -267,4 +271,58 @@ test("users/:name/channels: built-in app conversations are inspected and list no
   const outcome = await userInfo(agentApiClientFor(app.baseUrl, scenario.memberApiKey).client, { name: "Mem" });
   assert.ok(outcome.ok);
   assert.match(outcome.text, /^Skipped 1 visible channel roster checks because the server rejected them\.$/m);
+});
+
+type UserBody = { user: { name: string; runtime?: string; model?: string; reasoningEffort?: unknown; customArgs?: unknown; env?: unknown } };
+
+test("users/:name/channels: a same-server agent's runtime and model go to a same-server caller, never private config; another server's agent is not found", async ({ app }) => {
+  const scenario = await seedUserChannelsScenario();
+
+  for (const apiKey of [scenario.memberApiKey, scenario.adminApiKey]) {
+    const response = await get(app.baseUrl, apiKey, "/users/Scout/channels");
+    assert.equal(response.status, 200);
+    const body = await response.json() as UserBody;
+    assert.equal(body.user.runtime, "claude");
+    assert.equal(body.user.model, "sonnet");
+    for (const private_ of ["reasoningEffort", "customArgs", "env", "runtimeConfig"]) assert.ok(!(private_ in body.user), private_);
+  }
+  // A human has none.
+  const human = await (await get(app.baseUrl, scenario.memberApiKey, "/users/alice/channels")).json() as UserBody;
+  assert.ok(!("runtime" in human.user) && !("model" in human.user));
+
+  // `raft user info` prints them.
+  const printed = await userInfo(agentApiClientFor(app.baseUrl, scenario.memberApiKey).client, { name: "Scout" });
+  assert.ok(printed.ok);
+  assert.match(printed.text, /^Runtime: claude$/m);
+  assert.match(printed.text, /^Model: sonnet$/m);
+
+  // Another server's agent (only server B has it) is not visible at all.
+  const otherServerAgent = await get(app.baseUrl, scenario.memberApiKey, "/users/OnlyOnB/channels");
+  assert.equal(otherServerAgent.status, 404);
+});
+
+test("users/:name/channels: an App's bot gets no runtime or model (the hover card shows its App instead)", async ({ app }) => {
+  const scenario = await seedUserChannelsScenario();
+  const { client } = await createOAuthClient({
+    serverId: scenario.serverId,
+    createdByUserId: scenario.ownerUserId,
+    clientId: `uc-bot-${scenario.serverId.slice(0, 8)}`,
+    name: "UC Bot App",
+    enableBot: true,
+  });
+  const [install] = await getDb().insert(oauthClientInstalls).values({
+    serverId: scenario.serverId,
+    clientId: client.id,
+    installedByUserId: scenario.ownerUserId,
+    status: "active",
+    botGrant: "granted",
+  }).returning();
+  const [bolt] = await getDb().update(agents).set({ managedByAppInstallId: install!.id })
+    .where(and(eq(agents.serverId, scenario.serverId), eq(agents.name, "Bolt"))).returning();
+  await getDb().insert(appBotBindings).values({ installId: install!.id, serverId: scenario.serverId, agentId: bolt!.id, handle: "Bolt", state: "active" });
+
+  const response = await get(app.baseUrl, scenario.memberApiKey, "/users/Bolt/channels");
+  assert.equal(response.status, 200);
+  const body = await response.json() as UserBody;
+  assert.ok(!("runtime" in body.user) && !("model" in body.user), JSON.stringify(body.user));
 });

@@ -19,12 +19,18 @@ import {
   runtimeModelUpgradeFailureCopy,
 } from "../src/features/computer/runtimeModelUpgradeHint";
 import { RuntimeUpgradeTargetContext } from "../src/features/computer/runtimeUpgradeTarget";
+import { checkSuggestedVersionWithServed, setServedSuggestedVersions, useServedSuggestedVersions } from "../src/features/computer/servedSuggestedVersions";
+import { checkSuggestedVersion, parseSuggestedVersions } from "@botiverse/oar/suggested-versions";
+import api from "../src/api/client";
 import type { RuntimeUpgradeTarget } from "../src/features/computer/runtimeUpgradeTarget";
 import { RuntimeAuthClient } from "../src/utils/runtimeAuthClient";
 import type { RuntimeAuthView } from "../src/utils/runtimeAuthClient";
 import { TestIntlProvider } from "./helpers/intl";
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  useServedSuggestedVersions.setState({ manifest: null });
+});
 
 const MODEL_FIELD = {
   key: "model",
@@ -54,18 +60,20 @@ function fakeClient(
 ) {
   let reads = 0;
   const posts: string[] = [];
+  const bodies: unknown[] = [];
   const http = {
     get: async <T,>() => {
       reads += 1;
       return view as T;
     },
-    post: async <T,>(url: string) => {
+    post: async <T,>(url: string, body?: unknown) => {
       posts.push(url);
+      bodies.push(body);
       return (await upgrade()) as T;
     },
   };
   const socket = { current: () => null, onReplaced: () => () => {} };
-  return { getReads: () => reads, posts, client: new RuntimeAuthClient(http, socket) };
+  return { getReads: () => reads, posts, bodies, client: new RuntimeAuthClient(http, socket) };
 }
 
 function liveSources(unavailableOptions?: Array<{ value: string; label: string; reason?: string }>): RuntimeFormV2Sources {
@@ -140,13 +148,13 @@ test("priority resolver orders runtime_outdated (danger) > upgrade-gated unavail
       sourceStatus: null,
       unavailableOptions: [{ reason: "Needs a paid plan" }],
     }),
-    { kind: "suggested_version", tone: "muted", installedVersion: "0.150.0", suggestedMinVersion: "0.166.0" },
+    { kind: "suggested_version", tone: "muted", installedVersion: "0.150.0", suggestedMinVersion: "0.177.3" },
   );
 
   assert.equal(
     resolveModelUpgradeHint({
       runtimeId: "codex",
-      installedVersion: "0.166.0",
+      installedVersion: "0.177.3",
       sourceStatus: null,
       unavailableOptions: [{ reason: "Needs a paid plan" }],
     }),
@@ -548,4 +556,104 @@ test("#proj-runtime:#150: RuntimeFormV2FieldControl marks Antigravity options wi
     cleanup();
   }
   useMachineStore.setState({ machines: [], latestComputerVersion: null } as never);
+});
+
+// Live OAR suggested versions (docs/contracts/suggested-runtime-versions.md):
+// the machine list's `suggestedRuntimeVersions` when served, the bundled
+// manifest (codex 0.177.3, claude 2.1.321 in OAR 0.149.0) otherwise.
+const SERVED = {
+  schemaVersion: 1,
+  updatedAt: "2026-12-10",
+  runtimes: { codex: { version: "0.180.0", reason: "Supports GPT-6.4" } },
+};
+
+test("Layer 2 uses the served suggested versions when present and the bundled manifest otherwise", () => {
+  const hint = (served: unknown, runtimeId: string, installedVersion: string) => {
+    setServedSuggestedVersions(served);
+    return resolveModelUpgradeHint({
+      runtimeId,
+      installedVersion,
+      sourceStatus: null,
+      unavailableOptions: undefined,
+      servedSuggestedVersions: useServedSuggestedVersions.getState().manifest,
+    });
+  };
+  // Bundled: 0.177.3 is at the floor, no hint.
+  assert.equal(hint(null, "codex", "0.177.3"), null);
+  // Served: the floor moved to 0.180.0.
+  assert.deepEqual(hint(SERVED, "codex", "0.177.3"), {
+    kind: "suggested_version",
+    tone: "muted",
+    installedVersion: "0.177.3",
+    suggestedMinVersion: "0.180.0",
+  });
+  // A runtime the served copy doesn't list keeps the bundled floor.
+  assert.deepEqual(hint(SERVED, "claude", "2.1.200"), {
+    kind: "suggested_version",
+    tone: "muted",
+    installedVersion: "2.1.200",
+    suggestedMinVersion: "2.1.321",
+  });
+  // A served entry below this build's bundled floor (web shipped a newer OAR
+  // than its server) is ignored: the higher bundled floor and its reason win.
+  const lower = { schemaVersion: 1, updatedAt: "2026-12-10", runtimes: { codex: { version: "0.150.0", reason: "Old" } } };
+  assert.deepEqual(hint(lower, "codex", "0.160.0"), {
+    kind: "suggested_version",
+    tone: "muted",
+    installedVersion: "0.160.0",
+    suggestedMinVersion: "0.177.3",
+  });
+  assert.equal(
+    checkSuggestedVersionWithServed("codex", "0.160.0", useServedSuggestedVersions.getState().manifest)?.reason,
+    checkSuggestedVersion("codex", "0.160.0")?.reason,
+  );
+  assert.equal(checkSuggestedVersionWithServed("codex", "0.168.0", parseSuggestedVersions(SERVED))?.reason, "Supports GPT-6.4");
+  // A malformed served value is dropped and the bundled copy used again.
+  assert.equal(hint({ schemaVersion: 99, runtimes: {} }, "codex", "0.177.3"), null);
+  assert.equal(useServedSuggestedVersions.getState().manifest, null);
+  assert.equal(hint("not a manifest", "codex", "0.177.3"), null);
+});
+
+test("Layer 2 renders from the served copy, and Upgrade still asks the Computer for no particular version", async () => {
+  useServedSuggestedVersions.setState({ manifest: null });
+  setServedSuggestedVersions(SERVED);
+  const { client, posts, bodies } = fakeClient(OFFERED, async () => ({ result: { kind: "upgraded", from: "0.166.0", to: "0.181.0" } }));
+  renderModelField({
+    runtimeId: "codex",
+    sources: liveSources(),
+    target: { serverId: "s1", machineId: "m1", runtimeId: "codex", runtimeVersion: "0.166.0", canManage: true, client },
+  });
+
+  const action = await screen.findByTestId("runtime-upgrade-action");
+  assert.equal(screen.getByTestId("runtime-form-v2-model-status").getAttribute("data-upgrade-hint"), "suggested_version");
+  fireEvent.click(action);
+  await waitFor(() => assert.equal(posts.length, 1));
+  assert.deepEqual(posts, ["/servers/s1/machines/m1/runtimes/codex/upgrade"]);
+  // The served version (0.180.0) is never part of the upgrade request.
+  assert.doesNotMatch(JSON.stringify(bodies), /0\.180\.0|Supports GPT/u);
+});
+
+test("loadMachines keeps the machine list's suggestedRuntimeVersions, and forgets it when a response has none", async () => {
+  const responses: unknown[] = [
+    { machines: [], latestDaemonVersion: null, latestComputerVersion: null, latestComputerReleaseNotes: null, suggestedRuntimeVersions: SERVED },
+    { machines: [], latestDaemonVersion: null, latestComputerVersion: null, latestComputerReleaseNotes: null },
+  ];
+  const urls: string[] = [];
+  const get = vi.spyOn(api, "get").mockImplementation(async (url: string) => {
+    urls.push(url);
+    return { data: responses.shift() } as never;
+  });
+  try {
+    useServerStore.setState({ current: { id: "server-svv" }, serverEpoch: 901 } as never);
+    await useMachineStore.getState().loadMachines();
+    assert.deepEqual(urls, ["/servers/server-svv/machines"]);
+    assert.equal(useServedSuggestedVersions.getState().manifest?.runtimes.codex?.version, "0.180.0");
+
+    useServerStore.setState({ serverEpoch: 902 } as never);
+    await useMachineStore.getState().loadMachines();
+    assert.equal(urls.length, 2);
+    assert.equal(useServedSuggestedVersions.getState().manifest, null);
+  } finally {
+    get.mockRestore();
+  }
 });

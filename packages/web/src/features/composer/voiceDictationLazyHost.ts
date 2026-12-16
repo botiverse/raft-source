@@ -179,7 +179,6 @@ export interface LazyVoiceDictationHost {
   endActiveSession: () => boolean;
   flushBeforeSubmit: () => VoiceDictationSubmitResult | Promise<VoiceDictationSubmitResult>;
   reportSubmitted: (sentText: string) => void;
-  dismissFeedbackTarget: () => void;
   resetSession: () => void;
   dispose: () => void;
 }
@@ -730,9 +729,6 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     },
     reportSubmitted(sentText) {
       runtime?.reportSubmitted(sentText);
-    },
-    dismissFeedbackTarget() {
-      runtime?.dismissFeedbackTarget();
     },
     resetSession() {
       if (pendingPress || chunkLoadError) {

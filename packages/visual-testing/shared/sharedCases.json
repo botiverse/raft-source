@@ -1038,6 +1038,397 @@
       }
     },
     {
+      "id": "components.thread.composer.pending-mention-float.phone",
+      "title": "Composer: out-of-channel mention card floats over the list (390px phone)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: out-of-channel mention card floats over the list (390px phone)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.phone']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Hints above the composer float and never take layout (#proj-mobile:7ebe2479): after Send, the out-of-channel mention card lies over a stand-in list's end, 6px above the composer, with the float elevation; the list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.phone.dark",
+      "title": "Composer: out-of-channel mention card floats over the list (390px phone) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: out-of-channel mention card floats over the list (390px phone) (dark)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.phone.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Hints above the composer float and never take layout (#proj-mobile:7ebe2479): after Send, the out-of-channel mention card lies over a stand-in list's end, 6px above the composer, with the float elevation; the list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.desktop",
+      "title": "Composer: out-of-channel mention card floats over the list (desktop)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 1024,
+        "height": 900,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: out-of-channel mention card floats over the list (desktop)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.desktop']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Hints above the composer float and never take layout (#proj-mobile:7ebe2479): after Send, the out-of-channel mention card lies over a stand-in list's end, 6px above the composer, with the float elevation; the list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.desktop.dark",
+      "title": "Composer: out-of-channel mention card floats over the list (desktop) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 1024,
+        "height": 900,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: out-of-channel mention card floats over the list (desktop) (dark)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.desktop.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Hints above the composer float and never take layout (#proj-mobile:7ebe2479): after Send, the out-of-channel mention card lies over a stand-in list's end, 6px above the composer, with the float elevation; the list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.with-status.phone",
+      "title": "Composer: mention card stacked above the typing line, Back to bottom above both (390px phone)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: mention card stacked above the typing line, Back to bottom above both (390px phone)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.with-status.phone']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip",
+            "components/message/AgentTypingLine",
+            "components/message/BottomJumpControls"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Two hints above the composer at once (raft-design working-agents.md): someone is typing (the real AgentTypingLine on the composer's edge); after Send the out-of-channel mention card stacks above that line, never over it, and Back to bottom (shown) rises above the card. The list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.with-status.phone.dark",
+      "title": "Composer: mention card stacked above the typing line, Back to bottom above both (390px phone) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: mention card stacked above the typing line, Back to bottom above both (390px phone) (dark)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.with-status.phone.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip",
+            "components/message/AgentTypingLine",
+            "components/message/BottomJumpControls"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Two hints above the composer at once (raft-design working-agents.md): someone is typing (the real AgentTypingLine on the composer's edge); after Send the out-of-channel mention card stacks above that line, never over it, and Back to bottom (shown) rises above the card. The list's last messages and the composer stay where they were."
+    },
+    {
+      "id": "components.thread.composer.pending-mention-float.with-status.desktop",
+      "title": "Composer: mention card stacked above the typing line, Back to bottom above both (desktop)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/composer",
+      "viewport": {
+        "width": 1024,
+        "height": 768,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Composer: mention card stacked above the typing line, Back to bottom above both (desktop)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.composer.pending-mention-float.with-status.desktop']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "click",
+            "target": "button[aria-label='Send']"
+          },
+          {
+            "type": "wait",
+            "ms": 300
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/PendingMentionActionStrip.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/composer/MessageInput",
+            "components/message/PendingMentionActionStrip",
+            "components/message/AgentTypingLine",
+            "components/message/BottomJumpControls"
+          ],
+          "path": "packages/web/visual-testing/PendingMentionFloatCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. Two hints above the composer at once (raft-design working-agents.md): someone is typing (the real AgentTypingLine on the composer's edge); after Send the out-of-channel mention card stacks above that line, never over it, and Back to bottom (shown) rises above the card. The list's last messages and the composer stay where they were."
+    },
+    {
       "id": "components.thread.composer.as-task-selected",
       "title": "Thread Composer As Task Selected",
       "surface": "thread",
@@ -1402,6 +1793,40 @@
         "ignoreAntialiasing": true
       },
       "notes": "Covers deleted human authors in message rows: muted real avatar treatment and gray-border Deleted badge."
+    },
+    {
+      "id": "components.thread.message-row.send-failed",
+      "title": "Thread Message Row Send Failed",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "fixture": "fixtures/components.thread.message-row.send-failed.json",
+      "viewport": {
+        "width": 390,
+        "height": 844,
+        "density": 3
+      },
+      "theme": "light",
+      "locale": "zh-CN",
+      "variants": [
+        {
+          "id": "send-failed",
+          "name": "Not Sent / Retry / Delete",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.thread.message-row.send-failed']",
+        "crop": "element",
+        "contract": "component-bounds"
+      },
+      "reactPathHint": "packages/web/src/components/message/FailedSendStatus.tsx",
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "A send that failed stays in the list (#customer-support:#276): Not sent in danger-strong mono meta with the server's reason, compact Retry (outline) and Delete (ghost) under the message."
     },
     {
       "id": "components.thread.message-menu.default",
@@ -3861,6 +4286,118 @@
         "ignoreAntialiasing": true
       },
       "notes": "Retired runtimes. A member-list row for an agent on the old Kimi CLI (agent list blockedReason runtime_retired): the error light on its avatar and its way out, 'Change runtime', as its secondary line (the design system's action-as-label for a state a person must act on). React only."
+    },
+    {
+      "id": "components.agent.pi-sdk-deprecated-info",
+      "title": "Agent Profile: Pi (Legacy SDK) deprecated ⓘ, tooltip open",
+      "captureType": "component-fixture",
+      "surface": "members",
+      "category": "members",
+      "fixture": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx#DeprecatedRuntimeInfoCase",
+      "viewport": {
+        "width": 390,
+        "height": 320,
+        "density": 3
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Tooltip open",
+          "props": {
+            "lang": "en"
+          },
+          "interactions": [
+            {
+              "type": "click",
+              "target": "[data-testid='agent-profile-runtime-deprecated-info']"
+            },
+            {
+              "type": "wait",
+              "ms": 900
+            }
+          ]
+        }
+      ],
+      "capture": {
+        "selector": "body",
+        "crop": "element",
+        "contract": "viewport-with-portal"
+      },
+      "reactPathHint": "packages/web/src/features/agent/DeprecatedRuntimeInfo.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/agent/DeprecatedRuntimeInfo"
+          ],
+          "fixture": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx#DeprecatedRuntimeInfoCase",
+          "path": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. The profile header's runtime chip for an agent on Pi (Legacy SDK), 'Pi (Legacy SDK) (deprecated)', and the ⓘ beside it, clicked so its tooltip is open: one sentence, 'Legacy runtime. It still works. To move off it, switch to Built-in Pi or Pi.' (cindyz, cs87)."
+    },
+    {
+      "id": "components.agent.pi-sdk-deprecated-info.zh",
+      "title": "Agent Profile: Pi (Legacy SDK) deprecated ⓘ, tooltip open (zh-CN)",
+      "captureType": "component-fixture",
+      "surface": "members",
+      "category": "members",
+      "fixture": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx#DeprecatedRuntimeInfoCase",
+      "viewport": {
+        "width": 390,
+        "height": 320,
+        "density": 3
+      },
+      "theme": "light",
+      "locale": "zh-CN",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Tooltip open",
+          "props": {
+            "lang": "zh-cn"
+          },
+          "interactions": [
+            {
+              "type": "click",
+              "target": "[data-testid='agent-profile-runtime-deprecated-info']"
+            },
+            {
+              "type": "wait",
+              "ms": 900
+            }
+          ]
+        }
+      ],
+      "capture": {
+        "selector": "body",
+        "crop": "element",
+        "contract": "viewport-with-portal"
+      },
+      "reactPathHint": "packages/web/src/features/agent/DeprecatedRuntimeInfo.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "features/agent/DeprecatedRuntimeInfo"
+          ],
+          "fixture": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx#DeprecatedRuntimeInfoCase",
+          "path": "packages/web/visual-testing/DeprecatedRuntimeInfoCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. components.agent.pi-sdk-deprecated-info in zh-CN: the tooltip reads '旧版运行时，仍可正常使用。想换的话，可以切换为 Built-in Pi 或 Pi。' (cindyz, cs87)."
     },
     {
       "id": "components.members.agent-runtime-retired.profile-status",
@@ -8138,6 +8675,94 @@
         "ignoreAntialiasing": true
       },
       "notes": "RFC 082 v2.0: a Markdown element drawn by the message renderer restricted to the card subset: bold, inline code, a nested list, a quote, a link; @name stays text (no chip); then a Divider and a button."
+    },
+    {
+      "id": "components.message-ui.view",
+      "title": "Message with a generated view",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 700,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.message-ui.view']",
+        "crop": "element",
+        "contract": "component-bounds"
+      },
+      "reactPathHint": "packages/web/src/components/message/messageUi/MessageUiBody.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/messageUi/MessageUiBody",
+            "components/message/messageUi/MessageUiFrame",
+            "components/message/messageUi/MessageUiChart"
+          ],
+          "path": "packages/web/visual-testing/MessageUiCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "A message with a generated view (docs/contracts/message-gen-ui.md, message_gen_ui_v0): the text, then Raft's frame, whose head (Generated view, the agent's name, View source) is a host line outside the view's box, around the view's first paint from the stored snapshot: a three-series line chart drawn by Raft's Chart with its legend, the view's own button and a link. React-only: the mobile App shows such a message as its text."
+    },
+    {
+      "id": "components.message-ui.view.dark",
+      "title": "Message with a generated view, dark",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 700,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.message-ui.view.dark']",
+        "crop": "element",
+        "contract": "component-bounds"
+      },
+      "reactPathHint": "packages/web/src/components/message/messageUi/MessageUiBody.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/messageUi/MessageUiBody",
+            "components/message/messageUi/MessageUiFrame",
+            "components/message/messageUi/MessageUiChart"
+          ],
+          "path": "packages/web/visual-testing/MessageUiCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "The generated view case in the dark theme: the frame, the view's ink and the chart's series follow the app's tokens."
     },
     {
       "id": "components.message.app-link.no-conversation.desktop",
@@ -14015,6 +14640,206 @@
       "notes": "The same card with its × pressed and the 1.5 s Undo wait held by the case (the timer never starts; the close request never answers): Closed · Undo where the × was, the options disabled. React-only, no baseline or parity gate; ?theme=dark draws it dark."
     },
     {
+      "id": "components.action-card.plain-close-open",
+      "title": "Plain card (agent:create) with the server's Close: drawn as the header ×, not in the actions row",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 600,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.plain-close-open']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 400
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardSpecCard.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard",
+            "components/actions/QuestionCardCloseControl"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "withPlainCardClose applied in the case, as with PLAIN_CARD_CLOSE_BUTTON_ENABLED on (#triage:#838). React-only, no baseline or parity gate; ?theme=dark draws it dark."
+    },
+    {
+      "id": "components.action-card.plain-close-undo",
+      "title": "Plain card, header × pressed: Closed · Undo while the close waits",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 600,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.plain-close-undo']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 400
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardSpecCard.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard",
+            "components/actions/QuestionCardCloseControl"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "The same card with its × pressed and the 1.5 s Undo wait held by the case (the timer never starts; the close request never answers). React-only, no baseline or parity gate; ?theme=dark draws it dark."
+    },
+    {
+      "id": "components.action-card.plain-closed",
+      "title": "Plain card a person closed: Closed, \"Closed by Martin · <time>\"",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 600,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.plain-closed']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 400
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardClosedByLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard",
+            "components/actions/ActionCardClosedByLine"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "Served expired with closedBy/closedAt. React-only, no baseline or parity gate; ?theme=dark draws it dark."
+    },
+    {
+      "id": "components.action-card.plain-closed-phone",
+      "title": "Plain card a person closed, in a 390px window: the name and time wrap together",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 390,
+        "height": 600,
+        "density": 3
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.plain-closed-phone']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 400
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardClosedByLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard",
+            "components/actions/ActionCardClosedByLine"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "The record line wraps before the name, \"Martin · <time>\" kept together (word joiner, unbroken time), as a question card's record line. React-only, no baseline or parity gate; ?theme=dark draws it dark."
+    },
+    {
       "id": "components.action-card.question-close-undo-zh",
       "title": "Question card, × pressed: Closed · Undo while the close waits (zh-CN)",
       "captureType": "component-fixture",
@@ -18928,6 +19753,104 @@
         "ignoreAntialiasing": true
       },
       "notes": "#proj-apps:#41 (Kirby 1265e067): an agent:create card waiting for a person. The title names the agent to be without an @: it has no record yet, and the name is what it will be called. React-only: the mobile App draws the same spec."
+    },
+    {
+      "id": "components.action-card.create-external-agent",
+      "title": "Action card, create external agent (prepared): Create agent and Edit or sign in myself",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 640,
+        "height": 520,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.create-external-agent']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 160
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardSpecCard.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "#raft-architecture:#64 (Tenny 50792a74, schemaVersion 15): an agent's agent:create_external card waiting for a person. Who runs it and gets its login, and where the login is stored, sit right above Create agent (one tap: execute, the card as proposed) and Edit or sign in myself (the dialog); no seat line. React-only: the mobile App draws the same spec."
+    },
+    {
+      "id": "components.action-card.create-external-agent-phone",
+      "title": "Action card, create external agent (prepared), in a 390px window",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/thread",
+      "viewport": {
+        "width": 390,
+        "height": 640,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Default",
+          "props": {}
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.action-card.create-external-agent-phone']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 160
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/actions/ActionCardSpecCard.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/actions/ActionCard",
+            "components/actions/ActionCardSpecCard"
+          ],
+          "path": "packages/web/visual-testing/ActionCardCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "#raft-architecture:#64 (Tenny 50792a74, schemaVersion 15): an agent's agent:create_external card waiting for a person. Who runs it and gets its login, and where the login is stored, sit right above Create agent (one tap: execute, the card as proposed) and Edit or sign in myself (the dialog); no seat line. React-only: the mobile App draws the same spec."
     },
     {
       "id": "components.action-card.plan-upgrade-general",
@@ -23901,7 +24824,7 @@
         "layoutDp": 1,
         "ignoreAntialiasing": true
       },
-      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (to_answer_list, #triage:#654): the real ThreadsInbox with the flag on and To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read."
+      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (#triage:#654): the real ThreadsInbox with To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read."
     },
     {
       "id": "components.activity.to-answer.list.dark",
@@ -23952,7 +24875,7 @@
         "layoutDp": 1,
         "ignoreAntialiasing": true
       },
-      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (to_answer_list, #triage:#654): the real ThreadsInbox with the flag on and To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read. In the dark theme."
+      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (#triage:#654): the real ThreadsInbox with To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read. In the dark theme."
     },
     {
       "id": "components.activity.to-answer.list.phone",
@@ -24003,7 +24926,7 @@
         "layoutDp": 1,
         "ignoreAntialiasing": true
       },
-      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (to_answer_list, #triage:#654): the real ThreadsInbox with the flag on and To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read. A 390px phone."
+      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (#triage:#654): the real ThreadsInbox with To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). Today: Lagoon's question asked of the reader in #proj-mobile (Question, Asks you); Reef's confirm asked of anyone in a #wg-mobile-sync thread, just answered (\"Answered by AndyLok\", faded); Warden's request card in a DM with its note and \"Expires in 29 days\"; Coral's question to anyone with +2 more. Yesterday: Tenny's question. The head says 4 cards waiting; the chip says To answer 4; no Mark all read. A 390px phone."
     },
     {
       "id": "components.activity.to-answer.empty",
@@ -24054,7 +24977,7 @@
         "layoutDp": 1,
         "ignoreAntialiasing": true
       },
-      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (to_answer_list, #triage:#654): the real ThreadsInbox with the flag on and To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). No card waits: the empty state says nothing is waiting and why."
+      "notes": "React only, no baseline or parity gate. Activity's \"To answer\" filter (#triage:#654): the real ThreadsInbox with To answer chosen, its list primed as GET /api/actions/to-answer serves it (ToAnswerCases.tsx). No card waits: the empty state says nothing is waiting and why."
     },
     {
       "id": "components.activity.task-waiting.list.dark",
@@ -39398,6 +40321,312 @@
         "ignoreAntialiasing": true
       },
       "notes": "React only, no baseline or parity gate. Failed Turn Notice (#proj-runtime:#139): retry rate-limit toast on Retry 429."
+    },
+    {
+      "id": "components.agent-status-chips.desktop",
+      "title": "Agent status chips: desktop (6 states)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 1024,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: desktop (6 states)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.desktop']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
+    },
+    {
+      "id": "components.agent-status-chips.desktop.dark",
+      "title": "Agent status chips: desktop (6 states) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 1024,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: desktop (6 states) (dark)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.desktop.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
+    },
+    {
+      "id": "components.agent-status-chips.phone",
+      "title": "Agent status chips: 390px phone (6 states)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 390,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: 390px phone (6 states)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.phone']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
+    },
+    {
+      "id": "components.agent-status-chips.phone.dark",
+      "title": "Agent status chips: 390px phone (6 states) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 390,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "en",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: 390px phone (6 states) (dark)",
+          "props": {
+            "lang": "en"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.phone.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
+    },
+    {
+      "id": "components.agent-status-chips.phone-ru",
+      "title": "Agent status chips: 390px phone, Russian (6 states)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 390,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "light",
+      "locale": "ru",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: 390px phone, Russian (6 states)",
+          "props": {
+            "lang": "ru"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.phone-ru']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
+    },
+    {
+      "id": "components.agent-status-chips.phone-ru.dark",
+      "title": "Agent status chips: 390px phone, Russian (6 states) (dark)",
+      "captureType": "component-fixture",
+      "surface": "thread",
+      "category": "app/agents",
+      "viewport": {
+        "width": 390,
+        "height": 1800,
+        "density": 2
+      },
+      "theme": "dark",
+      "locale": "ru",
+      "variants": [
+        {
+          "id": "default",
+          "name": "Agent status chips: 390px phone, Russian (6 states) (dark)",
+          "props": {
+            "lang": "ru"
+          }
+        }
+      ],
+      "capture": {
+        "selector": "[data-visual-case='components.agent-status-chips.phone-ru.dark']",
+        "crop": "element",
+        "contract": "component-bounds",
+        "interactions": [
+          {
+            "type": "wait",
+            "ms": 600
+          }
+        ]
+      },
+      "reactPathHint": "packages/web/src/components/message/AgentTypingLine.tsx",
+      "providerMatrix": {
+        "react": {
+          "status": "active",
+          "components": [
+            "components/message/AgentTypingLine",
+            "components/message/AgentFailedTurnLine"
+          ],
+          "path": "packages/web/visual-testing/AgentStatusChipsCases.tsx"
+        }
+      },
+      "tolerance": {
+        "pixelRatio": 0.02,
+        "layoutDp": 1,
+        "ignoreAntialiasing": true
+      },
+      "notes": "React only, no baseline or parity gate. #proj-mobile:#640 option C (flag agent_status_chips_v0 on): 3 failed + 3 working, 1 + 2, working only, failed only (2), failed only (1, Retry), above a composer frame."
     },
     {
       "id": "components.message.delete.menu.desktop",

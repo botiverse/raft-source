@@ -29,7 +29,6 @@ import {
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { createAgent, deleteAgent } from "../services/agentService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
 import { __testRisingWaveInbox, addAgent, addHuman, createChannel, type AgentInboxChainRow } from "../services/channelService";
 import { createMessage } from "../services/messageService";
@@ -415,7 +414,6 @@ test("agent inbox items: `raft inbox check` rows (items=true) and POST /inbox/ro
   __resetInboxItemsLaunchWarningsForTests();
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
   const f = await fixture("agent-rows");
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const held = await discussedTask(f, "agent holds this");
   const unheld = await discussedTask(f, "nobody holds this");
   await assign(f, f.tokens.owner, held.task.id, { type: "agent", id: f.agent.id }, "please triage");

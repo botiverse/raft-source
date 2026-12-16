@@ -2,7 +2,7 @@
 // (deployment.ts): that, and nothing in Feature Flag Admin, answers
 // `workspace_artifacts_v0` for every server.
 import assert from "node:assert/strict";
-import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { __answerFlagForTests, deploymentAnswerOf } from "../../services/deploymentAnsweredFlags";
 import { __setArtifactR2StoreForTests, type ArtifactR2Store } from "./blobStore";
 import { artifactsConfigured } from "./deployment";
@@ -38,4 +38,15 @@ test("the deployment answers workspace_artifacts_v0, for any server, by what it 
   assert.equal(deploymentAnswerOf(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY), true);
   vi.stubEnv("ARTIFACTS_CONTENT_DOMAIN", "");
   assert.equal(deploymentAnswerOf(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY), false);
+});
+
+test("the retired channel_announcement_v0, which old App builds still ask, answers the same as Artifacts", () => {
+  __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, undefined);
+  __setArtifactR2StoreForTests(null);
+  assert.equal(deploymentAnswerOf(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY), false);
+  __setArtifactR2StoreForTests(STORE);
+  vi.stubEnv("ARTIFACTS_CONTENT_WORKER_TOKEN", CONTENT.ARTIFACTS_CONTENT_WORKER_TOKEN);
+  vi.stubEnv("ARTIFACTS_CONTENT_DOMAIN", CONTENT.ARTIFACTS_CONTENT_DOMAIN);
+  vi.stubEnv("ARTIFACTS_CONTENT_RAFT_TOKENS", "");
+  assert.equal(deploymentAnswerOf(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY), true);
 });

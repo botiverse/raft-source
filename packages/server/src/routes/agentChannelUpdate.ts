@@ -337,7 +337,7 @@ export async function updateChannelForAgent(input: {
     actorHasChannelCapability(serverId, channel.id, "agent", actor.id, "editChannelMetadata"),
     actorHasServerCapabilityInServer(serverId, "agent", actor.id, "changeChannelVisibility"),
   ]);
-  // Channel announcements (channel_announcement_v0): the flag, then editChannelMetadata (the channel's owner, a
+  // Channel announcements: on (Artifacts are), then editChannelMetadata (the channel's owner, a
   // channel admin, or a server owner or admin), then an Artifact homed here. Checked before the generic
   // authority refusal so a refused agent is told who may set it.
   let announcementArtifactId: string | null | undefined;

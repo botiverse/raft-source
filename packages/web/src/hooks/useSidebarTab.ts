@@ -1,11 +1,15 @@
 import { useCallback, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useServerStore } from "../store/serverStore";
+import { useRailPlacesStore } from "../store/railPlacesStore";
 import { railModeForPath } from "../navigation/surfaces";
 import type { RailMode } from "../navigation/surfaces";
 import { placeFor } from "./placeMemory";
 import { useLiveLocation } from "./useLiveLocation";
 import { resolveSearchOverlayBackground, searchEntryState } from "../features/search/searchOverlayLocation";
+import { isHostShell } from "../embed";
+import { DESKTOP_SHELL_QUERY } from "../components/layout/desktopShell";
+import { expandCollapsedColumnForRailClick } from "../components/layout/sidebarToggle";
 
 // The left navigation rail surfaces a fixed set of modes; the entire left
 // column (rail button highlight + sidebar content + sidebar header text)
@@ -31,6 +35,7 @@ export function useRailMode() {
   const location = useLocation();
   const navigate = useNavigate();
   const serverSlug = useServerStore((s) => s.current?.slug ?? null);
+  const serverId = useServerStore((s) => s.current?.id ?? null);
   const guest = useServerStore((s) => s.current?.role === "guest");
   const pathBase = serverSlug ? `/s/${serverSlug}` : "";
   const liveLocation = useLiveLocation();
@@ -62,6 +67,9 @@ export function useRailMode() {
   // clean even when it is the page you are on; re-selecting Chat on the
   // conversation you are on keeps its address (dropping a `msg` there would
   // reload the channel, and its panes are the conversation's own).
+  // A tab whose column is collapsed brings it back first, and on the page you
+  // are on that is all the click does: what is open beside the list stays
+  // (#proj-mobile:#630, sidebarToggle.ts expandCollapsedColumnForRailClick).
   const selectRailMode = useCallback((mode: RailMode) => {
     if (!serverSlug) {
       navigate("/");
@@ -77,9 +85,17 @@ export function useRailMode() {
       });
       return;
     }
+    // The page you are on is the one on screen: not while an App place's empty
+    // state covers it (RailPlaceUnavailable), which the click must take away.
+    const covered = useRailPlacesStore.getState().unavailableApp?.serverId === serverId;
+    const onIt = !covered && railModeForPath(live.pathname, pathBase) === mode;
+    const shows = onIt ? live.pathname : place.split("?", 1)[0];
+    // Read at the click, not subscribed: the rail's commits are budgeted (leftRailActivityDotSubscription).
+    const isDesktop = typeof window.matchMedia === "function" && window.matchMedia(DESKTOP_SHELL_QUERY).matches && !isHostShell();
+    if (expandCollapsedColumnForRailClick(shows, pathBase, { isDesktop, guest }) && onIt) return;
     const sameConversation = mode === "chat" && place.split("?", 1)[0] === live.pathname;
     navigate(sameConversation ? `${live.pathname}${live.search}` : place);
-  }, [guest, liveLocation, serverSlug, navigate]);
+  }, [guest, liveLocation, pathBase, serverId, serverSlug, navigate]);
 
   return { railMode, currentMode, selectRailMode, savedPage };
 }

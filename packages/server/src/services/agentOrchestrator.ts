@@ -21,7 +21,7 @@ import { assertNoEncryptedAgentSecrets, openAgentRowSecrets, openAgentRowSecrets
 import { getReplicaAgentConfigSealModeSync } from "./agentSecretFlags";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { recordAgentSystemRestart } from "./agentOperatorEvents";
-import { inboxItemsLaunch, inboxItemsOnWith } from "./inboxItemsLaunch";
+import { inboxItemsLaunch } from "./inboxItemsLaunch";
 import { EventEmitter } from "node:events";
 import { AgentActivityStateFanout } from "./agentActivityStateFanout";
 import { AGENT_ACTIVITY_STATE_EVENT, agentActivityCapableServerRoom, agentActivityRoom } from "@botiverse/raft-shared";
@@ -79,7 +79,9 @@ import {
   DAEMON_CAPABILITY_AGENT_CONFIG_INTERRUPT,
   DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1,
   DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+  DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS,
   DAEMON_CAPABILITY_RUNTIME_PI_SDK,
+  builtInModelHintForSelection,
   runtimeConfigCodexAccess,
   DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1,
   DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
@@ -237,13 +239,15 @@ import {
   CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
   INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
   HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+  OAR_TASK_WRITE_FRESHNESS_FEATURE_FLAG_KEY,
+  OAR_ANTIGRAVITY_LIST_TIMEOUT_TRIAL_FEATURE_FLAG_KEY,
   OPEN_TOOL_CAP_FEATURE_FLAG_KEY,
   WORKER_V1_FEATURE_FLAG_KEY,
   AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY,
   agentScreenByteLength,
   safeParseAgentScreenMessage,
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
-  AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
+  MESSAGE_GEN_UI_FEATURE_FLAG_KEY,
   AGENT_CONTEXT_VIEW_AVAILABILITY_TYPE,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_V0,
   readAgentContextViewAvailability,
@@ -305,6 +309,8 @@ import {
   type SpawnFailureActivityDiagnostic,
   type ToolStuckActivityDiagnostic,
   type CredentialHoldActivityDiagnostic,
+  type RaftCredentialHoldActivityDiagnostic,
+  clientRaftCredentialHold,
   type DeliveryHoldActivityDiagnostic,
   type DeliveryHoldLogEvent,
   DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
@@ -474,7 +480,7 @@ import { previewAgentTaskReplyTarget } from "./agentTypingTaskTarget";
 import { agentProgressAtMs } from "./agentProgressMarks";
 import { RepeatedWakeGuard, type RepeatedWakeTrip } from "./agentRepeatedWakeGuard";
 import { claimAgentWaitNotice, claimRepeatedWakeNotice, releaseAgentWaitNotice, claimWakeLoopParkedAgentNotice, releaseWakeLoopParkedAgentNotice, clearRepeatedWakeExclusion, repeatedWakeExclusion, setRepeatedWakeExclusion } from "./agentRepeatedWakeStore";
-import { AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, GROK_WINDOWS_OAR_FEATURE_FLAG_KEY, OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY, READY_WAKE_LOST_DELIVERIES_FEATURE_FLAG_KEY, RUNNER_CREDENTIAL_RECONCILE_FEATURE_FLAG_KEY, agentRuntimeOarDisabled, agentRuntimeOarFeatureFlagKey, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, evaluateFeatureFlag, evaluateFeatureFlags, evaluateServerFlagCached, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, SILENT_TURN_END_FEATURE_FLAG_KEY, TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, type AgentRuntimeOarFeatureFlagKey } from "./featureFlagService";
+import { AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, GROK_WINDOWS_OAR_FEATURE_FLAG_KEY, OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY, READY_WAKE_LOST_DELIVERIES_FEATURE_FLAG_KEY, RUNNER_CREDENTIAL_RECONCILE_FEATURE_FLAG_KEY, agentRuntimeOarDisabled, agentRuntimeOarFeatureFlagKey, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, evaluateFeatureFlag, evaluateFeatureFlags, evaluateServerFlagCached, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, SILENT_TURN_END_FEATURE_FLAG_KEY, TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, type AgentRuntimeOarFeatureFlagKey } from "./featureFlagService";
 import { runtimeAccountUsageCacheService } from "./runtimeAccountUsageCacheService";
 import { procJobsCacheService } from "./procJobsCacheService";
 import { readWorkerHoldingsRecord, workersCacheService, writeWorkerHoldingsRecord, type StoredWorkersSnapshot, type WorkerHoldingsRecord } from "./workersCacheService";
@@ -487,7 +493,7 @@ import { RunningWorkersPresence } from "./runningWorkersPresence";
 import { MachineIndexedAgentCache } from "./machineIndexedAgentCache";
 import { computerChecksCacheService } from "./computerChecksCacheService";
 import { runtimeAuthService } from "./runtimeAuthService";
-import { openAfterReplicaHop, sealForReplicaHop, type ReplicaHopRefusal } from "./runtimeAuthReplicaSeal";
+import { isAgentConfigBearingMessage, openAfterReplicaHop, sealForReplicaHop, type ReplicaHopRefusal } from "./runtimeAuthReplicaSeal";
 import { usageLimitAttentionService } from "./usageLimitAttentionService";
 import { applyRuntimeModelCatalogReport, machineRuntimeModelCatalogService } from "./machineRuntimeModelCatalogService";
 import { getComputerLinkedMachineAttachers } from "./computerCredentialService";
@@ -722,6 +728,7 @@ import {
 import {
   BuiltInModelCatalogError,
   assertBuiltInPresetSupportedByCatalog,
+  assertBuiltInPresetSupportedForOptimisticMachine,
   builtInCatalogSelection,
   type BuiltInModelCatalogValidation,
 } from "./builtinModelCatalogCompatibility";
@@ -2115,6 +2122,12 @@ type ActivitySnapshot = {
    * daemon's typed reason, passed through unchanged; any other write drops it.
    */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /**
+   * #proj-o11y:#47: present only while detailKind === "idle" and the daemon's
+   * idle frame said the agent's Raft credential is refused and could not be
+   * renewed. Like `credentialHold`: any other write drops it.
+   */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
   /** Live service tier reported by the agent's session (`default`, `priority`, `fast`, etc.). */
   serviceTier?: string;
   /** Live applied reasoning effort reported by the agent's session (`medium`, `high`, etc.). */
@@ -2142,6 +2155,8 @@ type VisibleActivity = {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: the held notice's typed reason, when the served snapshot is an idle frame showing it. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** #proj-o11y:#47: the refused Raft credential, when the served snapshot is an idle frame stating it. */
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
   /**
    * The agent's delivery hold record (agentDeliveryHold.ts), whatever the
    * served detail kind: the only source of it (never the activity snapshot).
@@ -2184,8 +2199,11 @@ function kindTypedCarrier(snapshot: ActivitySnapshot): ActivityTypedCarriers | u
   if (snapshot.detailKind === "runtime_unavailable" && snapshot.spawnFailure) {
     return { spawnFailure: snapshot.spawnFailure };
   }
-  if (snapshot.detailKind === "idle" && snapshot.credentialHold) {
-    return { credentialHold: snapshot.credentialHold };
+  if (snapshot.detailKind === "idle" && (snapshot.credentialHold || snapshot.raftCredentialHold)) {
+    return {
+      ...(snapshot.credentialHold ? { credentialHold: snapshot.credentialHold } : {}),
+      ...(snapshot.raftCredentialHold ? { raftCredentialHold: snapshot.raftCredentialHold } : {}),
+    };
   }
   return undefined;
 }
@@ -2204,6 +2222,7 @@ function activitySnapshotFromPersisted(persisted: PersistedAgentActivity | null)
     ...(carriers?.spawnFailure ? { spawnFailure: carriers.spawnFailure } : {}),
     ...(carriers?.toolStuck ? { toolStuck: carriers.toolStuck } : {}),
     ...(carriers?.credentialHold ? { credentialHold: carriers.credentialHold } : {}),
+    ...(carriers?.raftCredentialHold ? { raftCredentialHold: carriers.raftCredentialHold } : {}),
     ...(carriers?.serviceTier ? { serviceTier: carriers.serviceTier } : {}),
     ...(carriers?.appliedReasoningEffort ? { appliedReasoningEffort: carriers.appliedReasoningEffort } : {}),
   };
@@ -4168,6 +4187,8 @@ export class AgentOrchestrator extends EventEmitter {
    * a fresh idle frame always decides and the latest frame is the state.
    */
   private pendingCredentialHold = new Map<string, CredentialHoldActivityDiagnostic | null>();
+  /** #proj-o11y:#47: likewise the frame's refused-Raft-credential carrier. */
+  private pendingRaftCredentialHold = new Map<string, RaftCredentialHoldActivityDiagnostic | null>();
   /** Live service tier stated by the daemon frame being ingested (null: omitted/cleared). */
   private pendingServiceTier = new Map<string, string | null>();
   private pendingAppliedReasoningEffort = new Map<string, string | null>();
@@ -6339,6 +6360,8 @@ export class AgentOrchestrator extends EventEmitter {
     const carriesSpawnFailure = snapshot.detailKind === "runtime_unavailable" && snapshot.spawnFailure !== undefined;
     // Reconciler step 4b: so does an idle status showing the held notice.
     const carriesCredentialHold = snapshot.detailKind === "idle" && snapshot.credentialHold !== undefined;
+    // #proj-o11y:#47: and one stating the refused Raft credential.
+    const carriesRaftCredentialHold = snapshot.detailKind === "idle" && snapshot.raftCredentialHold !== undefined;
     // #wg-rbac:#57: a runtime error / crash detail keeps its kind, so every
     // reader can project it per viewer even on a non-error activity.
     const carriesRuntimeErrorDetail = isRuntimeErrorDetailActivity({ activity: null, detailKind: snapshot.detailKind });
@@ -6349,6 +6372,7 @@ export class AgentOrchestrator extends EventEmitter {
       && snapshot.detailKind !== "terminal_failure_paused"
       && !carriesSpawnFailure
       && !carriesCredentialHold
+      && !carriesRaftCredentialHold
       && !snapshot.toolStuck
       && !snapshot.serviceTier
       && !snapshot.appliedReasoningEffort
@@ -6364,6 +6388,7 @@ export class AgentOrchestrator extends EventEmitter {
       ...(snapshot.spawnFailure ? { spawnFailure: snapshot.spawnFailure } : {}),
       ...(snapshot.toolStuck ? { toolStuck: snapshot.toolStuck } : {}),
       ...(carriesCredentialHold ? { credentialHold: snapshot.credentialHold } : {}),
+      ...(carriesRaftCredentialHold ? { raftCredentialHold: snapshot.raftCredentialHold } : {}),
       ...(snapshot.serviceTier ? { serviceTier: snapshot.serviceTier } : {}),
       ...(snapshot.appliedReasoningEffort ? { appliedReasoningEffort: snapshot.appliedReasoningEffort } : {}),
     };
@@ -7588,7 +7613,22 @@ export class AgentOrchestrator extends EventEmitter {
       observationClass: "synthetic",
       site: "starting_resolve",
     });
-    this.broadcastActivity(agentId, "online", "", "none", [{ kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "none" }]);
+    // #proj-runtime:#162: starting_resolve is the server's own lifecycle
+    // reconcile, not an observation of the runtime (same as ready_online,
+    // #triage:#749). Write it as a control write that keeps the observed clock,
+    // so a daemon frame observed just before it (clock skew or a commit burst)
+    // still wins the live state over it.
+    this.broadcastActivity(
+      agentId,
+      "online",
+      "",
+      "none",
+      [{ kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "none" }],
+      undefined,
+      {
+        arbitration: { observationClass: "control", signalSite: "starting_resolve", keepsObservedClock: true },
+      },
+    );
   }
 
   private isFreshnessHoldActivitySnapshot(snapshot: ActivitySnapshot & { detailKind?: string | null }): boolean {
@@ -14831,6 +14871,13 @@ export class AgentOrchestrator extends EventEmitter {
           void machineService.clearMachineVersionRefused(machineId, new Date(this.clock.now())).catch((error) => {
             console.warn(`[Machine ${machineId}] version refusal not cleared: ${error instanceof Error ? error.message : String(error)}`);
           });
+          if (conn.capabilities.has(DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS)) {
+            // #proj-runtime:#165: upgraded Computers no longer push the static
+            // 1,185-entry `builtin` catalog; drop any stale Redis slice from <= 1.67.0.
+            void machineRuntimeModelCatalogService.deleteRuntime(machineId, "builtin").catch((error) => {
+              console.warn(`[Machine ${machineId}] stale builtin model catalog not cleared: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
           this.emitMachineReadyAcceptedOnce(machineId, conn);
         }
         // A supported ready on a key refused for its version moments ago (a
@@ -16185,6 +16232,11 @@ export class AgentOrchestrator extends EventEmitter {
             this.pendingCredentialHold.set(msg.agentId, normalizeCredentialHoldActivityDiagnostic(
               (msg as { credentialHold?: CredentialHoldActivityDiagnostic | Record<string, unknown> | null }).credentialHold ?? null,
             ));
+            // #proj-o11y:#47: and its refused-Raft-credential carrier (an older daemon sends none),
+            // reason only: the refusal code stays in the daemon's trace, not in what viewers receive.
+            this.pendingRaftCredentialHold.set(msg.agentId, clientRaftCredentialHold(
+              (msg as { raftCredentialHold?: unknown }).raftCredentialHold,
+            ));
             this.pendingServiceTier.set(msg.agentId, frameServiceTier);
             this.pendingAppliedReasoningEffort.set(msg.agentId, frameAppliedReasoningEffort);
             const result = await applyAgentLifecycleProjectionPlan(
@@ -16215,6 +16267,7 @@ export class AgentOrchestrator extends EventEmitter {
             ).finally(() => {
               this.pendingToolStuck.delete(msg.agentId);
               this.pendingCredentialHold.delete(msg.agentId);
+              this.pendingRaftCredentialHold.delete(msg.agentId);
               this.pendingServiceTier.delete(msg.agentId);
               this.pendingAppliedReasoningEffort.delete(msg.agentId);
             });
@@ -16324,90 +16377,98 @@ export class AgentOrchestrator extends EventEmitter {
       }
 
       case "agent:session": {
-        const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, msg.agentId, msg.type);
-        if (!agent) {
-          break;
-        }
-        if (!this.shouldAcceptLifecycleEvent(machineId, agent, msg.type, msg.launchId)) {
-          break;
-        }
-        // Read before the projection below updates the cached agent in place.
-        const previousSessionId = agent.sessionId;
-        this.acknowledgePendingAgentStartFromLifecycle(
-          msg.agentId,
-          msg.launchId,
-          "agent_session",
-        );
-        const resetMode = this.getResetMode(msg.agentId);
-        const state = buildAgentLifecycleStateSnapshot({
-          dbStatus: agent.status,
-          launchId: msg.launchId,
-          machineId,
-          machineReachability: "reachable",
-          resetMode,
-          runtimeState: "running_idle",
-          sessionId: agent.sessionId,
-        });
-        const action = planSessionSignalAction({ state });
-        // TODO(lifecycle-v2/daemon-protocol): replace legacy `agent:session`
-        // ingestion with canonical runtime_ready/session_init or session_resync
-        // events. The daemon producer should include launchId and reconnect/
-        // connection-window identity so the server does not infer readiness
-        // solely from session presence.
-        const { event } = adaptDaemonSessionLifecycleEvent({
-          serverId: agent.serverId,
-          agentId: msg.agentId,
-          machineId,
-          launchId: msg.launchId,
-          currentStatus: agent.status,
-          resetMode,
-          now: () => new Date(this.clock.now()),
-        });
-        try {
-          const result = await applyAgentLifecycleProjectionPlan(
-            reduceDaemonSessionLifecycle({
-              action,
-              event,
-              sessionId: msg.sessionId,
-              state,
-            }),
-            this.lifecycleProjectionWriterDeps(),
+        let recoverMentionLaunchId: string | null = null;
+        await this.enqueueAgentLifecycleIngest(msg.agentId, async () => {
+          const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, msg.agentId, msg.type);
+          if (!agent) {
+            return;
+          }
+          if (!this.shouldAcceptLifecycleEvent(machineId, agent, msg.type, msg.launchId)) {
+            return;
+          }
+          // Read before the projection below updates the cached agent in place.
+          const previousSessionId = agent.sessionId;
+          this.acknowledgePendingAgentStartFromLifecycle(
+            msg.agentId,
+            msg.launchId,
+            "agent_session",
           );
-          // task #1357 item 1: which stored limits report applies follows the
-          // session; clients re-read (the status is derived from the database).
-          if (result.dbStatusMachineFenced) break;
-          if (previousSessionId !== msg.sessionId) void this.notifyModelLimitsChanged({ agentIds: [msg.agentId] });
-          if (action === "persist-active-session") {
-            if (result.dbStatusApplied === false) {
-              this.agentStateCache.delete(msg.agentId);
-            } else {
-              // A session report is not model output: a provider-limit or
-              // billing error stays until the provider serves a request
-              // (runtimeErrorClearsOnlyOnModelOutput).
-              const currentRuntimeError = this.agentStateCache.get(msg.agentId)?.lastRuntimeError ?? agent.lastRuntimeError ?? null;
-              if (runtimeErrorClearsOnlyOnModelOutput(currentRuntimeError)) {
-                this.recordEvent("runtime_error_state.preserved", {
-                  reason: currentRuntimeError?.errorClass === "BillingError"
-                    ? "billing_session_signal"
-                    : "provider_limit_session_signal",
-                  detail_kind: "session",
-                });
+          const resetMode = this.getResetMode(msg.agentId);
+          const state = buildAgentLifecycleStateSnapshot({
+            dbStatus: agent.status,
+            launchId: msg.launchId,
+            machineId,
+            machineReachability: "reachable",
+            resetMode,
+            runtimeState: "running_idle",
+            sessionId: agent.sessionId,
+          });
+          const action = planSessionSignalAction({ state });
+          // TODO(lifecycle-v2/daemon-protocol): replace legacy `agent:session`
+          // ingestion with canonical runtime_ready/session_init or session_resync
+          // events. The daemon producer should include launchId and reconnect/
+          // connection-window identity so the server does not infer readiness
+          // solely from session presence.
+          const { event } = adaptDaemonSessionLifecycleEvent({
+            serverId: agent.serverId,
+            agentId: msg.agentId,
+            machineId,
+            launchId: msg.launchId,
+            currentStatus: agent.status,
+            resetMode,
+            now: () => new Date(this.clock.now()),
+          });
+          try {
+            const result = await applyAgentLifecycleProjectionPlan(
+              reduceDaemonSessionLifecycle({
+                action,
+                event,
+                sessionId: msg.sessionId,
+                state,
+              }),
+              this.lifecycleProjectionWriterDeps(),
+            );
+            // task #1357 item 1: which stored limits report applies follows the
+            // session; clients re-read (the status is derived from the database).
+            if (result.dbStatusMachineFenced) return;
+            if (previousSessionId !== msg.sessionId) void this.notifyModelLimitsChanged({ agentIds: [msg.agentId] });
+            if (action === "persist-active-session") {
+              if (result.dbStatusApplied === false) {
+                this.agentStateCache.delete(msg.agentId);
               } else {
-                // Never a BillingError, even when this replica's cache is stale.
-                await this.clearLastRuntimeError(msg.agentId);
-              }
-              this.broadcastAgentSession(agent, msg.sessionId);
-              if (msg.launchId) {
-                await this.recoverDurableMentionDeliveriesForAgent(msg.agentId, {
-                  machineId,
-                  launchId: msg.launchId,
-                  sessionId: msg.sessionId,
-                });
+                // A session report is not model output: a provider-limit or
+                // billing error stays until the provider serves a request
+                // (runtimeErrorClearsOnlyOnModelOutput).
+                const currentRuntimeError = this.agentStateCache.get(msg.agentId)?.lastRuntimeError ?? agent.lastRuntimeError ?? null;
+                if (runtimeErrorClearsOnlyOnModelOutput(currentRuntimeError)) {
+                  this.recordEvent("runtime_error_state.preserved", {
+                    reason: currentRuntimeError?.errorClass === "BillingError"
+                      ? "billing_session_signal"
+                      : "provider_limit_session_signal",
+                    detail_kind: "session",
+                  });
+                } else {
+                  // Never a BillingError, even when this replica's cache is stale.
+                  await this.clearLastRuntimeError(msg.agentId);
+                }
+                this.broadcastAgentSession(agent, msg.sessionId);
+                if (msg.launchId) recoverMentionLaunchId = msg.launchId;
               }
             }
+          } catch (err) {
+            console.error(`[Machine ${machineId}] Failed to update agent ${msg.agentId} session:`, err);
           }
-        } catch (err) {
-          console.error(`[Machine ${machineId}] Failed to update agent ${msg.agentId} session:`, err);
+        });
+        if (recoverMentionLaunchId) {
+          try {
+            await this.recoverDurableMentionDeliveriesForAgent(msg.agentId, {
+              machineId,
+              launchId: recoverMentionLaunchId,
+              sessionId: msg.sessionId,
+            });
+          } catch (err) {
+            console.error(`[Machine ${machineId}] Failed to update agent ${msg.agentId} session:`, err);
+          }
         }
         break;
       }
@@ -20228,8 +20289,19 @@ export class AgentOrchestrator extends EventEmitter {
       () => {
         // Credential-bearing frames arrive sealed; only the socket's own replica opens them.
         // Sync mode read only: never await DB on the cross-replica receive path so frames stay in order.
-        const opened = openAfterReplicaHop(machineId, msg, undefined, getReplicaAgentConfigSealModeSync());
-        if (opened.ok) return this.handleLocalRoutedMachineCommand(machineId, opened.message);
+        const sealMode = getReplicaAgentConfigSealModeSync();
+        const opened = openAfterReplicaHop(machineId, msg, undefined, sealMode);
+        if (opened.ok) {
+          if (isAgentConfigBearingMessage(msg)) {
+            this.recordEvent("server.machine.command.replica_seal_opened", {
+              machine_id: machineId,
+              msg_type: msg.type,
+              mode: sealMode,
+              sealed: typeof (msg as unknown as { sealed?: unknown }).sealed === "string",
+            });
+          }
+          return this.handleLocalRoutedMachineCommand(machineId, opened.message);
+        }
         if (msg.type === "machine:runtime_auth:connect_provider") {
           this.refuseSealedConnect(machineId, opened.reason, opened.requestId);
           return true;
@@ -20237,6 +20309,7 @@ export class AgentOrchestrator extends EventEmitter {
         this.recordEvent("server.machine.command.replica_seal_refused", {
           machine_id: machineId,
           msg_type: msg.type,
+          mode: sealMode,
           reason: opened.reason,
         });
         return false;
@@ -22022,7 +22095,7 @@ export class AgentOrchestrator extends EventEmitter {
     });
     const enabled = await this.workerRuntimeFlags(serverId, [...new Set([...runtimeAdmissionFlagKeys(), ...oarKeys])]);
     const admitted = newAgentAdmittedRuntimeIds(runtimeAdmissionPolicyFrom((key) => enabled.get(key) === true));
-    // An OAR-only runtime (qwen, qoder, dsh, bottega, muse, devin) passes the OAR decision on `runtime-host:oar` alone: it counts only where the machine reported it.
+    // An OAR-only runtime (qwen, qoder, dsh, bottega, muse, devin, minimax-code) passes the OAR decision on `runtime-host:oar` alone: it counts only where the machine reported it.
     const reported = new Set(machineId ? this.machineConnections.get(machineId)?.runtimes ?? [] : []);
     const serverAllows = admitted.filter((runtime) => {
       if (isOarOnlyRuntime(runtime) && !reported.has(runtime)) return false;
@@ -22090,8 +22163,8 @@ export class AgentOrchestrator extends EventEmitter {
    *
    * `wakeRecycleWarm` likewise stays on only for a connection that advertised
    * DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 (#oar-raft:#58), so older Computers
-   * without `#16004` and the `antigravity` exclusion stay off whatever the
-   * `wake_recycle_warm` flag says.
+   * without `#16004` and the `antigravity` exclusion stay off (warm recycle is
+   * otherwise always on).
    *
    * `agentFocus` likewise stays on only for a connection that advertised
    * DAEMON_CAPABILITY_AGENT_FOCUS_V1, so `agent_focus_v0` changes nothing on
@@ -22169,16 +22242,14 @@ export class AgentOrchestrator extends EventEmitter {
       TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY,
       // Failed turn notice & Retry (#proj-runtime:#139); sent only to daemons with DAEMON_CAPABILITY_FAILED_TURN_NOTICE.
       FAILED_TURN_NOTICE_FEATURE_FLAG_KEY,
-      // Warm wake recycle: a large session is stopped at a clean turn end and starts fresh (#proj-runtime:#54, RFC 070 §6.5).
-      WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY,
       // An Activity Log entry at the start of the turn a wake-recycled session opens (#triage:#657).
       WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY,
       // DM reply placement: the prompt's Tasks section adds the DM rule (#triage:#540).
       DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY,
       // View Context: the daemon keeps its send index and answers view requests.
       AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
-      // RFC 081: the wake-up and the prompt teach `raft inbox read` only where the server answers it.
-      AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
+      // Inline views (#proj-chat:#74): the prompt names `raft message send --ui` only where the Server takes it.
+      MESSAGE_GEN_UI_FEATURE_FLAG_KEY,
       // The daemon's answer_continuation tool (#wg-ax:#5) is part of the continuation pilot: on wherever the pilot is
       // (tygg 11-21, one flag). The daemon also checks the runtime (CONTINUATIONS_PILOT_RUNTIMES).
       CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
@@ -22187,6 +22258,10 @@ export class AgentOrchestrator extends EventEmitter {
       // The wake-up notice asks the Server for its unread rows (#wg-ax:#42); the daemon also needs inbox items on.
       INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
       HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+      // OAR host task-write unread checks (#proj-raft-computer:#206): read by the daemon proxy per request.
+      OAR_TASK_WRITE_FRESHNESS_FEATURE_FLAG_KEY,
+      // The Antigravity session-list timeout trial (#proj-raft-computer:#151): read by the daemon OAR host at each open.
+      OAR_ANTIGRAVITY_LIST_TIMEOUT_TRIAL_FEATURE_FLAG_KEY,
       // The open tool cap (#proj-raft-computer:#183): read by the daemon at each health check.
       OPEN_TOOL_CAP_FEATURE_FLAG_KEY,
       // Worker v1: the daemon starts a parent agent's Workers only while it is on.
@@ -22248,24 +22323,34 @@ export class AgentOrchestrator extends EventEmitter {
     if (on.has(SILENT_TURN_END_FEATURE_FLAG_KEY)) features.silentTurnEnd = true;
     if (on.has(TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY)) features.transientFailureAutoRewake = true;
     if (on.has(FAILED_TURN_NOTICE_FEATURE_FLAG_KEY)) features.failedTurnNotice = true;
-    if (on.has(WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY)) features.wakeRecycleWarm = true;
+    // Warm wake recycle (a large session stopped at a clean turn end starts
+    // fresh, #proj-runtime:#54, RFC 070 §6.5) is always on (the
+    // `wake_recycle_warm` flag is retired); gateMachineServerFeatures still
+    // withholds it from a Computer without DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2.
+    features.wakeRecycleWarm = true;
     if (on.has(WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY)) features.wakeRecycleActivityEntry = true;
     // Task v2 is the only task implementation: always true, kept for older
     // Computers, which still pick their task prompt by it.
     features.taskConversations = true;
     if (on.has(DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY)) features.dmReplyPlacement = true;
     if (on.has(AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY)) features.agentContextView = true;
+    if (on.has(MESSAGE_GEN_UI_FEATURE_FLAG_KEY)) features.genUi = true;
     if (on.has(CONTINUATIONS_PILOT_FEATURE_FLAG_KEY)) features.continuationTool = true;
     if (on.has(AGENT_FOCUS_FEATURE_FLAG_KEY)) features.agentFocus = true;
     if (on.has(INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY)) features.inboxNoticeServerRows = true;
     // Read by the daemon at each held response (#wg-ax:#41); the Server's own read side is services/heldContextShown.ts.
     if (on.has(HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY)) features.heldCutPreviewUnseen = true;
+    // Read by the daemon OAR host proxy on each task write / visible response (#proj-raft-computer:#206).
+    if (on.has(OAR_TASK_WRITE_FRESHNESS_FEATURE_FLAG_KEY)) features.oarTaskWriteFreshness = true;
+    // Read by the daemon OAR host when an Antigravity session opens (#proj-raft-computer:#151).
+    if (on.has(OAR_ANTIGRAVITY_LIST_TIMEOUT_TRIAL_FEATURE_FLAG_KEY)) features.oarAntigravityListTimeoutTrial = true;
     if (on.has(OPEN_TOOL_CAP_FEATURE_FLAG_KEY)) features.openToolCap = true;
     if (on.has(WORKER_V1_FEATURE_FLAG_KEY)) features.workerV1 = true;
     if (on.has(AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY)) features.bottegaScreen = true;
-    // RFC 081: the flag and a launch time (RAFT_INBOX_ITEMS_LAUNCH_AT), the same switch the inbox routes answer by.
-    // The launch time rides beside it (only then), so the daemon can tell reminders fired after launch (D9, D16).
-    const inboxItemsLaunchAt = inboxItemsOnWith(on.has(AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY)) ? inboxItemsLaunch()?.at.toISOString() : undefined;
+    // RFC 081: on wherever a launch time is set (RAFT_INBOX_ITEMS_LAUNCH_AT), the same switch the inbox routes answer by;
+    // the wake-up and the prompt then teach `raft inbox read`. The launch time rides beside it (only then), so the
+    // daemon can tell reminders fired after launch (D9, D16).
+    const inboxItemsLaunchAt = inboxItemsLaunch()?.at.toISOString();
     if (inboxItemsLaunchAt !== undefined) {
       features.inboxItems = true;
       features.inboxItemsLaunchAt = inboxItemsLaunchAt;
@@ -22820,6 +22905,7 @@ export class AgentOrchestrator extends EventEmitter {
       : runtimeConfigWithoutServiceTier(runtimeConfigForLaunch(normalizedRuntimeConfig));
     const machine = agent.machineId ? await this.loadRuntimeContextMachine(asMachineId(agent.machineId)) : null;
     const daemonVersion = agent.machineId ? this.getMachineDaemonVersion(agent.machineId) : null;
+    const builtinModelHint = builtInModelHintForSelection(normalizedRuntimeConfig);
     const config: AgentConfig = {
       name: agent.name,
       displayName: agent.displayName,
@@ -22832,6 +22918,7 @@ export class AgentOrchestrator extends EventEmitter {
       // a daemon that reads it (an older one's strict parse would mark the spec
       // unreadable and stop drift detection, #wg-runtime-form:#27).
       runtimeConfig: this.rewriteWireRuntimeConfig(launchRuntimeConfig, wireRuntime),
+      ...(builtinModelHint ? { builtinModelHint } : {}),
       reasoningEffort: launchRuntimeFields.reasoningEffort,
       executionMode: agent.executionMode,
       envVars: launchRuntimeFields.envVars,
@@ -24835,7 +24922,13 @@ export class AgentOrchestrator extends EventEmitter {
    * DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT).
    */
   async runtimeAuthAvailability(machineId: string): Promise<
-    | { state: "ok"; connectionEpochId: string | null; runtimes: readonly RuntimeAuthRuntime[]; logoutRuntimes: readonly RuntimeAuthRuntime[] }
+    | {
+      state: "ok";
+      connectionEpochId: string | null;
+      daemonVersion?: string | null;
+      runtimes: readonly RuntimeAuthRuntime[];
+      logoutRuntimes: readonly RuntimeAuthRuntime[];
+    }
     | { state: "computer_offline" }
   > {
     const fact = await this.readProbeCarrierFact(machineId);
@@ -24843,6 +24936,7 @@ export class AgentOrchestrator extends EventEmitter {
     return {
       state: "ok",
       connectionEpochId: fact.connectionEpochId ?? null,
+      daemonVersion: fact.daemonVersion ?? null,
       runtimes: runtimeAuthRuntimesOfComputer(fact.capabilities),
       logoutRuntimes: runtimeAuthLogoutRuntimesOfComputer(fact.capabilities),
     };
@@ -25890,6 +25984,18 @@ export class AgentOrchestrator extends EventEmitter {
   > {
     const selection = builtInCatalogSelection(config);
     if (!selection) return null;
+    // #proj-runtime:#165: Computers advertising `builtin-optimistic-preset-models@1`
+    // evaluate compatibility from (capability, computerVersion, static shared tables)
+    // via `builtInPresetGap` — no WS round-trip and no per-Computer catalog read.
+    if (await this.machineCapabilityIfKnown(machineId, DAEMON_CAPABILITY_BUILTIN_OPTIMISTIC_PRESET_MODELS) === true) {
+      const computerVersion = await this.getMachineComputerVersion(machineId).catch(() => null);
+      assertBuiltInPresetSupportedForOptimisticMachine(config, {
+        machineId,
+        daemonVersion: this.getMachineDaemonVersion(machineId),
+        computerVersion,
+      });
+      return null;
+    }
     const requestedModel = selection.model.kind === "preset" ? selection.model.id : selection.model.name;
     let detection: MachineRuntimeModelDetection;
     try {
@@ -28916,6 +29022,13 @@ export class AgentOrchestrator extends EventEmitter {
         : current?.credentialHold)
       : undefined;
     this.pendingCredentialHold.delete(agentId);
+    // #proj-o11y:#47: the refused Raft credential, the same way.
+    const raftCredentialHold = nextDetailKind === "idle"
+      ? (this.pendingRaftCredentialHold.has(agentId)
+        ? this.pendingRaftCredentialHold.get(agentId) ?? undefined
+        : current?.raftCredentialHold)
+      : undefined;
+    this.pendingRaftCredentialHold.delete(agentId);
     const serviceTier = nextActivity === "offline"
       ? undefined
       : (this.pendingServiceTier.has(agentId)
@@ -28950,6 +29063,7 @@ export class AgentOrchestrator extends EventEmitter {
       ...(spawnFailure ? { spawnFailure } : {}),
       ...(toolStuck ? { toolStuck } : {}),
       ...(credentialHold ? { credentialHold } : {}),
+      ...(raftCredentialHold ? { raftCredentialHold } : {}),
       ...(serviceTier ? { serviceTier } : {}),
       ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}),
     };
@@ -29607,6 +29721,10 @@ export class AgentOrchestrator extends EventEmitter {
       const credentialHold = detailKind === "idle"
         ? (joinKeys?.carriers ? joinKeys.carriers.credentialHold : current?.credentialHold)
         : undefined;
+      // #proj-o11y:#47: so does the refused Raft credential.
+      const raftCredentialHold = detailKind === "idle"
+        ? (joinKeys?.carriers ? joinKeys.carriers.raftCredentialHold : current?.raftCredentialHold)
+        : undefined;
       // The session's reported live service tier, whatever the kind.
       const serviceTier = joinKeys?.carriers ? joinKeys.carriers.serviceTier : current?.serviceTier;
       // The session's reported live applied reasoning effort, whatever the kind.
@@ -29631,6 +29749,7 @@ export class AgentOrchestrator extends EventEmitter {
         ...(spawnFailure ? { spawnFailure } : {}),
         ...(toolStuck ? { toolStuck } : {}),
         ...(credentialHold ? { credentialHold } : {}),
+        ...(raftCredentialHold ? { raftCredentialHold } : {}),
         ...(deliveryHold ? { deliveryHold } : {}),
         ...(serviceTier ? { serviceTier } : {}),
         ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}),

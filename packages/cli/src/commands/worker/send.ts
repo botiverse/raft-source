@@ -28,7 +28,7 @@ import { formatWorkerBroadcastAnswer, formatWorkerSent } from "./_format";
 
 /** Not on the page: send with nothing to say, or naming nothing. */
 const SEND_EMPTY = "The message is empty. Write it on stdin.";
-const SEND_TO_MISSING = "Name the Worker's conversation or the Worker, e.g. raft worker send \"#eng:#7\".";
+const SEND_TO_MISSING = "Name who gets it: a conversation or Worker (raft worker send \"#eng:#7\"), --to w3,w5, or --all.";
 
 const collect = (value: string, previous: string[] = []): string[] => [...previous, value];
 

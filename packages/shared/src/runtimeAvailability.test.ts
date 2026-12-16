@@ -104,10 +104,10 @@ for (const runtimeId of ["copilot"]) {
   });
 }
 
-test("Antigravity CLI, Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code and Devin CLI are experimental; no other runtime is", () => {
-  assert.deepEqual(RUNTIMES.filter((runtime) => isRuntimeExperimental(runtime.id)).map((runtime) => runtime.id).sort(), ["antigravity", "bottega", "devin", "dsh", "muse", "qoder", "qwen"]);
+test("Antigravity CLI, Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code, Devin CLI and MiniMax Code are experimental; no other runtime is", () => {
+  assert.deepEqual(RUNTIMES.filter((runtime) => isRuntimeExperimental(runtime.id)).map((runtime) => runtime.id).sort(), ["antigravity", "bottega", "devin", "dsh", "minimax-code", "muse", "qoder", "qwen"]);
   // Flag-gated default-off runtimes stay out of the bundled Computer-page fallback while the server catalog loads.
-  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.flagGated).map((runtime) => runtime.id).sort(), ["bottega", "devin", "muse"]);
+  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.flagGated).map((runtime) => runtime.id).sort(), ["bottega", "devin", "minimax-code", "muse"]);
   assert.equal(getMachineRuntimeDisplayOptions().some((runtime) => runtime.flagGated), false);
 });
 

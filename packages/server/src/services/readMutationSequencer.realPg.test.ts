@@ -26,7 +26,7 @@ import {
   userChannelReadCursors,
   users,
 } from "../db/schema";
-import { getInboxItems, removeHuman } from "./channelService";
+import { addHuman, getInboxItems, removeHuman } from "./channelService";
 import { jointHumanReadFixture } from "../test/jointHumanReadFixture";
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { createSeed } from "../test/integration/seed";
@@ -37,6 +37,7 @@ import {
   compactTerminalReadMutations,
   drainReadMutationOutbox,
   executeReadMutationClaim,
+  getReadMutationFrontier,
   ReadMutationError,
   resetLockHolderSampleLimitForTests,
 } from "./readMutationSequencer";
@@ -583,19 +584,19 @@ test(
           "SELECT 1 FROM read_mutation_authorities WHERE server_id = $1 AND principal_id = $2 FOR UPDATE",
           [server.id, owner.id],
         );
-        const replay = admitReadMutation({
+        // An exact replay is answered from the stored row: it never waits on
+        // the authority row another transaction holds (#proj-deploy:#100).
+        const replayed = await admitReadMutation({
           serverId: server.id,
           principalId: owner.id,
           mutationId: compatibilityMutationId,
           mutation: { kind: "row_read", scopeId: scope.id, throughSeq: 2 },
         });
-        await waitForServiceRowLock(blocker, serviceApplication, 1);
         // Compaction never waits on a held authority row (SKIP LOCKED): it skips
         // the principal now and a later cycle compacts it.
         const skippedWhileLocked = await compactTerminalReadMutations({ before: new Date("2026-07-20T00:00:00.000Z") });
         assert.equal(skippedWhileLocked.compacted, 0, "compaction skips a locked principal instead of queueing behind it");
         await blocker.query("COMMIT");
-        const replayed = await replay;
         const compacted = await compactTerminalReadMutations({ before: new Date("2026-07-20T00:00:00.000Z") });
         assert.equal(compacted.compacted, 1);
         assert.equal(replayed.outcome, "ALREADY_TERMINAL");
@@ -1384,3 +1385,337 @@ test("real PostgreSQL joint reads serialize opposite-entry unread, fence member 
     await admin.end();
   }
 });
+
+test(
+  "real PostgreSQL authority row is held only for the short critical section: a stalled admission or an in-flight execution never blocks the person's other read writes (#proj-deploy:#100)",
+  {
+    skip: !(REAL_PG_URL || REAL_PG_REQUIRED),
+  },
+  async () => {
+    assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
+    const databaseName = `slock_read_mutation_short_${process.pid}_${randomBytes(4).toString("hex")}`;
+    const serviceApplication = `read-mutation-short-service-${process.pid}`;
+    const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "read-mutation-short-admin" });
+    let blocker: pg.Client | null = null;
+    let probe: pg.Client | null = null;
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+      const migrationPool = new pg.Pool({
+        connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-short-migrator"),
+        max: 2,
+      });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
+      await migrationPool.end();
+      await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, serviceApplication));
+
+      const [owner] = await getDb().insert(users).values({
+        email: `read-real-short-${randomUUID()}@test.invalid`,
+        name: `ReadRealShort${randomUUID().replaceAll("-", "").slice(0, 8)}`,
+        passwordHash: "x",
+        emailVerified: true,
+      }).returning();
+      const [server] = await getDb().insert(servers).values({
+        name: "Read Real PG Short",
+        slug: `read-real-pg-short-${randomUUID()}`,
+        ownerId: owner.id,
+      }).returning();
+      await getDb().insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+      const [stalled, other] = await getDb().insert(channels).values([0, 1].map((index) => ({
+        serverId: server.id,
+        name: `short-${index}-${randomUUID().slice(0, 8)}`,
+        type: "channel" as const,
+      }))).returning();
+      await getDb().insert(channelHumans).values([stalled!, other!].map((channel) => ({ channelId: channel.id, userId: owner.id })));
+      // Bound before any transaction: an admission launched in a hook otherwise
+      // joins the hook's ambient transaction as a savepoint and proves nothing.
+      const outside = AsyncResource.bind(<T>(run: () => Promise<T>): Promise<T> => run());
+      const rowRead = (scopeId: string, throughSeq: number) => admitReadMutation({
+        serverId: server.id,
+        principalId: owner.id,
+        mutationId: randomUUID(),
+        mutation: { kind: "row_read", scopeId, throughSeq },
+      });
+      // The person's authority row exists from an earlier read.
+      await rowRead(other!.id, 1);
+      const first = await claimNextReadMutation({ serverId: server.id, principalId: owner.id, leaseOwner: "short-first", leaseMs: 60_000 });
+      assert.ok(first);
+      await executeReadMutationClaim({ claim: first });
+
+      blocker = new pg.Client({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-short-blocker") });
+      probe = new pg.Client({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-short-probe") });
+      await blocker.connect();
+      await probe.connect();
+      const authorityRowIsFree = async (): Promise<boolean> => {
+        await probe!.query("BEGIN");
+        try {
+          await probe!.query(
+            "SELECT 1 FROM read_mutation_authorities WHERE server_id = $1 AND principal_type = 'human' AND principal_id = $2 FOR UPDATE NOWAIT",
+            [server.id, owner.id],
+          );
+          return true;
+        } catch (error) {
+          if ((error as { code?: string }).code === "55P03") return false;
+          throw error;
+        } finally {
+          await probe!.query("ROLLBACK");
+        }
+      };
+
+      // 1. Admission: a writer holds the stalled channel's row, so scope
+      //    resolution (KEY SHARE on it) waits. Meanwhile the authority row is
+      //    free and a read of another channel is admitted at once.
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT id FROM channels WHERE id = $1 FOR UPDATE", [stalled!.id]);
+      let stalledSettled = false;
+      const stalledAdmission = rowRead(stalled!.id, 2).finally(() => { stalledSettled = true; });
+      stalledAdmission.catch(() => undefined);
+      await waitForServiceRowLock(blocker, serviceApplication);
+      assert.equal(await authorityRowIsFree(), true, "a stalled admission must not hold the person's authority row while it waits");
+      const otherAdmission = await rowRead(other!.id, 3);
+      assert.equal(otherAdmission.outcome, "ADMITTED");
+      assert.equal(stalledSettled, false, "the stalled admission is still waiting on the channel row");
+      await blocker.query("COMMIT");
+      const stalledReceipt = await stalledAdmission;
+      assert.equal(stalledReceipt.outcome, "ADMITTED");
+      assert.equal(stalledReceipt.authoritySeq, otherAdmission.authoritySeq + 1, "seqs still come from the authority row, in commit order");
+
+      // 2. Execution: while a claim's effect runs, the authority row is free
+      //    and the person's next read is admitted.
+      const executing = await claimNextReadMutation({ serverId: server.id, principalId: owner.id, leaseOwner: "short-exec", leaseMs: 60_000 });
+      assert.ok(executing);
+      assert.equal(executing.authoritySeq, otherAdmission.authoritySeq);
+      let duringExecution: Awaited<ReturnType<typeof rowRead>> | null = null;
+      let freeDuringExecution: boolean | null = null;
+      await executeReadMutationClaim({
+        claim: executing,
+        afterBoundaryCaptured: async () => {
+          freeDuringExecution = await authorityRowIsFree();
+          duringExecution = await outside(() => rowRead(other!.id, 4));
+        },
+      });
+      assert.equal(freeDuringExecution, true, "execution must not hold the authority row during capture/apply");
+      assert.equal(duringExecution!.outcome, "ADMITTED");
+
+      // Everything still applies in authority order, with monotonic cursors.
+      while (true) {
+        const claim = await claimNextReadMutation({ serverId: server.id, principalId: owner.id, leaseOwner: "short-rest", leaseMs: 60_000 });
+        if (!claim) break;
+        await executeReadMutationClaim({ claim });
+      }
+      const rows = await getDb().select().from(readMutations).where(eq(readMutations.principalId, owner.id)).orderBy(readMutations.authoritySeq);
+      assert.deepEqual(rows.map((row) => row.authoritySeq), [1, 2, 3, 4]);
+      assert.equal(rows.every((row) => row.state === "applied" || row.state === "retired_no_effect"), true);
+      const cursors = await getDb().select().from(userChannelReadCursors).where(eq(userChannelReadCursors.userId, owner.id));
+      const byChannel = new Map(cursors.map((cursor) => [cursor.channelId, cursor.lastReadSeq]));
+      assert.equal(Number(byChannel.get(stalled!.id)), 2);
+      assert.equal(Number(byChannel.get(other!.id)), 4);
+      const [authority] = await getDb().select().from(readMutationAuthorities).where(eq(readMutationAuthorities.principalId, owner.id));
+      assert.equal(authority!.nextAuthoritySeq, 5);
+      assert.equal(authority!.lastTerminalAuthoritySeq, 4);
+    } finally {
+      if (blocker) await blocker.end().catch(() => {});
+      if (probe) await probe.end().catch(() => {});
+      await closeDatabase().catch(() => {});
+      await admin.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`).catch(() => {});
+      await admin.end().catch(() => {});
+    }
+  },
+);
+
+test(
+  "real PostgreSQL a Done executor waiting for the authority row and a frontier read of its scope do not deadlock (#proj-deploy:#100)",
+  {
+    skip: !(REAL_PG_URL || REAL_PG_REQUIRED),
+  },
+  async () => {
+    assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
+    const databaseName = `slock_read_mutation_frontier_${process.pid}_${randomBytes(4).toString("hex")}`;
+    const serviceApplication = `read-mutation-frontier-service-${process.pid}`;
+    const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "read-mutation-frontier-admin" });
+    let observer: pg.Client | null = null;
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+      const migrationPool = new pg.Pool({
+        connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-frontier-migrator"),
+        max: 2,
+      });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
+      await migrationPool.end();
+      await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, serviceApplication));
+      observer = new pg.Client({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-frontier-observer") });
+      await observer.connect();
+
+      // Bound before any transaction: a call launched in a hook otherwise joins
+      // the hook's ambient transaction as a savepoint and proves nothing.
+      const outside = AsyncResource.bind(<T>(run: () => Promise<T>): Promise<T> => run());
+      const fixture = await seedDoneRaceFixture("channel", "local", "frontier-deadlock");
+      await admitReadMutation({
+        serverId: fixture.server.id,
+        principalId: fixture.owner.id,
+        mutationId: randomUUID(),
+        mutation: { kind: "done", targetKind: "channel", scopeId: fixture.scopeId, throughSeq: String(fixture.baseline.seq) },
+      });
+      const claim = await claimNextReadMutation({
+        serverId: fixture.server.id,
+        principalId: fixture.owner.id,
+        leaseOwner: "frontier-deadlock-done",
+        leaseMs: 60_000,
+      });
+      assert.ok(claim);
+
+      // Done holds its content channel row FOR UPDATE from capture on and takes
+      // the authority row only at its end. A frontier read of that scope must
+      // take its channel lock before the authority row, or the two wait on each
+      // other (40P01).
+      let frontier: ReturnType<typeof getReadMutationFrontier> | null = null;
+      const ack = await bounded(executeReadMutationClaim({
+        claim,
+        afterBoundaryCaptured: async () => {
+          if (frontier) return;
+          frontier = outside(() => getReadMutationFrontier({
+            serverId: fixture.server.id,
+            principalId: fixture.owner.id,
+            scopeIds: [fixture.scopeId],
+          }));
+          frontier.catch(() => undefined);
+          await waitForServiceRowLock(observer!, serviceApplication);
+        },
+      }), "Done execution");
+      assert.equal(ack.terminalState, "applied");
+      const read = await bounded(frontier!, "frontier read");
+      assert.equal(read.lastTerminalAuthoritySeq, ack.authoritySeq, "the frontier read ran after the Done committed");
+    } finally {
+      if (observer) await observer.end().catch(() => {});
+      await closeDatabase().catch(() => {});
+      await admin.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`).catch(() => {});
+      await admin.end().catch(() => {});
+    }
+  },
+);
+
+test(
+  "real PostgreSQL parallel admissions of one person race a membership change of the channel without deadlock; execution re-checks the scope (#proj-deploy:#100)",
+  {
+    skip: !(REAL_PG_URL || REAL_PG_REQUIRED),
+  },
+  async () => {
+    assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
+    const databaseName = `slock_read_mutation_member_${process.pid}_${randomBytes(4).toString("hex")}`;
+    const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "read-mutation-member-admin" });
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+      const migrationPool = new pg.Pool({
+        connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-member-migrator"),
+        max: 2,
+      });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
+      await migrationPool.end();
+      await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, `read-mutation-member-service-${process.pid}`));
+
+      const [owner] = await getDb().insert(users).values({
+        email: `read-real-member-${randomUUID()}@test.invalid`,
+        name: `ReadRealMember${randomUUID().replaceAll("-", "").slice(0, 8)}`,
+        passwordHash: "x",
+        emailVerified: true,
+      }).returning();
+      const [server] = await getDb().insert(servers).values({
+        name: "Read Real PG Member",
+        slug: `read-real-pg-member-${randomUUID()}`,
+        ownerId: owner.id,
+      }).returning();
+      await getDb().insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+      const [racing, steady] = await getDb().insert(channels).values([0, 1].map((index) => ({
+        serverId: server.id,
+        name: `member-${index}-${randomUUID().slice(0, 8)}`,
+        // Private: membership is what authorizes the read (a public channel
+        // stays readable to any server member).
+        type: index === 0 ? "private" as const : "channel" as const,
+      }))).returning();
+      const [keeper] = await getDb().insert(users).values({
+        email: `read-real-keeper-${randomUUID()}@test.invalid`,
+        name: `ReadRealKeeper${randomUUID().replaceAll("-", "").slice(0, 8)}`,
+        passwordHash: "x",
+        emailVerified: true,
+      }).returning();
+      await getDb().insert(serverMembers).values({ serverId: server.id, userId: keeper.id, role: "member" });
+      await getDb().insert(channelHumans).values([
+        ...[racing!, steady!].map((channel) => ({ channelId: channel.id, userId: owner.id })),
+        // Keeps the private channel alive when the owner leaves it.
+        { channelId: racing!.id, userId: keeper.id, role: "admin" as const },
+      ]);
+      const rowRead = (scopeId: string, throughSeq: number) => admitReadMutation({
+        serverId: server.id,
+        principalId: owner.id,
+        mutationId: randomUUID(),
+        mutation: { kind: "row_read", scopeId, throughSeq },
+      });
+      const drainOne = async (leaseOwner: string) => {
+        const claim = await claimNextReadMutation({ serverId: server.id, principalId: owner.id, leaseOwner, leaseMs: 60_000 });
+        return claim ? executeReadMutationClaim({ claim }) : null;
+      };
+      const isScopeNotFound = (error: unknown) => error instanceof ReadMutationError && error.code === "SCOPE_NOT_FOUND";
+
+      let member = true;
+      let admitted = 0;
+      const rounds = 12;
+      for (let round = 0; round < rounds; round += 1) {
+        const change = member
+          ? removeHuman(racing!.id, owner.id, { self: true })
+          : addHuman(racing!.id, owner.id);
+        const results = await Promise.allSettled([
+          rowRead(racing!.id, round + 1),
+          rowRead(steady!.id, round + 1),
+          rowRead(racing!.id, round + 100),
+          change,
+          drainOne(`member-drain-${round}`),
+        ]);
+        member = !member;
+        for (const [index, result] of results.entries()) {
+          if (result.status === "fulfilled") {
+            if (index < 3) admitted += 1;
+            continue;
+          }
+          // Losing the race to a removal is the one allowed refusal: the scope is gone at admission.
+          assert.ok(index !== 1 && index < 3 && isScopeNotFound(result.reason), `round ${round} step ${index}: ${String((result.reason as Error)?.stack ?? result.reason)}`);
+        }
+      }
+      while (await drainOne("member-drain-rest")) { /* drain */ }
+
+      const rows = await getDb().select().from(readMutations).where(eq(readMutations.principalId, owner.id)).orderBy(readMutations.authoritySeq);
+      assert.equal(rows.length, admitted);
+      assert.deepEqual(rows.map((row) => row.authoritySeq), rows.map((_row, index) => index + 1), "authority seqs stay contiguous and unique");
+      assert.equal(rows.every((row) => row.state === "applied" || row.state === "retired_no_effect"), true);
+      assert.ok(rows.filter((row) => row.scopeId === steady!.id).length === rounds, "every read of the steady channel was admitted");
+      const [authority] = await getDb().select().from(readMutationAuthorities).where(eq(readMutationAuthorities.principalId, owner.id));
+      assert.equal(authority!.nextAuthoritySeq, admitted + 1);
+      assert.equal(authority!.lastTerminalAuthoritySeq, admitted);
+
+      // A scope resolved at admission can go stale before execution (it always
+      // could, between admission's commit and the claim). Execution resolves it
+      // again under its own locks and retires the mutation without an effect.
+      if (!member) await addHuman(racing!.id, owner.id);
+      const [cursorBefore] = await getDb().select().from(userChannelReadCursors).where(and(
+        eq(userChannelReadCursors.userId, owner.id),
+        eq(userChannelReadCursors.channelId, racing!.id),
+      ));
+      const stale = await rowRead(racing!.id, 10_000);
+      await removeHuman(racing!.id, owner.id, { self: true });
+      const staleAck = await drainOne("member-stale");
+      assert.ok(staleAck);
+      assert.equal(staleAck.mutationId, stale.mutationId);
+      assert.equal(staleAck.terminalReason, "authorization_revoked");
+      const [cursorAfter] = await getDb().select().from(userChannelReadCursors).where(and(
+        eq(userChannelReadCursors.userId, owner.id),
+        eq(userChannelReadCursors.channelId, racing!.id),
+      ));
+      assert.equal(cursorAfter?.lastReadSeq, cursorBefore?.lastReadSeq, "a revoked scope's cursor is not written");
+    } finally {
+      await closeDatabase().catch(() => {});
+      await admin.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`).catch(() => {});
+      await admin.end().catch(() => {});
+    }
+  },
+);

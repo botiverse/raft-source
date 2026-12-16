@@ -142,7 +142,13 @@ export type NotificationConversation =
 /** A task / agent system notice carried by the message. */
 export type NotificationMessageNotice =
   | { type: "task_status" | "task_assigned"; task: { id: string; number: number; title: string; status: string } | null }
-  | { type: "agent_attention"; event: "agent_action_required"; agent: { id: string; name: string } };
+  | {
+    type: "agent_attention";
+    event: "agent_action_required";
+    agent: { id: string; name: string };
+    /** The banner title, when not `<agent> needs your attention`: a completed migration's starter notice. */
+    title?: "agent_migration_completed";
+  };
 
 /** Event data stored on the outbox row for events without a message. */
 export interface NotificationNoticePayload {
@@ -570,7 +576,10 @@ export function buildNotification(
         ? surfaceLabel(conversation.parent)
         : location.surface;
       if (notice.type === "agent_attention") {
-        const title = titled(phrase("push.title.agent_action_required", notice.agent.name));
+        const title = titled(phrase(
+          notice.title === "agent_migration_completed" ? "push.title.agent_migration_completed" : "push.title.agent_action_required",
+          notice.agent.name,
+        ));
         const body = noticePlainBody(message.content, true);
         kind = "agent";
         event = notice.event;

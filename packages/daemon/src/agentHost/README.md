@@ -19,7 +19,7 @@ it shares with it through narrow callbacks that `core.ts` wires
 `drivers/index` (`prepareGrokLaunch`, `prepareCodexLaunch`).
 
 Runtimes on the OAR host: **grok**, and the OAR-only **qwen** (Qwen Code),
-**qoder** (Qoder), **dsh** (DeepSeek Harness), **bottega** (Bottega), **muse** (Muse Code) and **devin** (Devin CLI). The OAR-only runtimes have no legacy driver: their driver
+**qoder** (Qoder), **dsh** (DeepSeek Harness), **bottega** (Bottega), **muse** (Muse Code), **devin** (Devin CLI) and **minimax-code** (MiniMax Code). The OAR-only runtimes have no legacy driver: their driver
 shell (`drivers/oarOnly.ts`, `oarOnly: true`) gives detection, OAR model
 listing and the standing prompt, and never spawns. The router sends every
 start of them to the OAR host whatever `runtimeHost` says, and a start the OAR
@@ -27,8 +27,8 @@ host cannot run (Windows, a missing CLI, an RFC 071 refusal, an unresumable
 session) fails with `OarOnlyStartError` instead of reaching the legacy host.
 They have no server flag: whether one can be used for a new agent or a switch
 is what the Computer reports (server `runtimeAdmissionService.ts`), except
-bottega (`agent_runtime_oar_bottega`), muse (`agent_runtime_oar_muse`) and devin (`agent_runtime_oar_devin`),
-which the server admits only behind their default-off server flags.
+bottega (`agent_runtime_oar_bottega`), muse (`agent_runtime_oar_muse`), devin (`agent_runtime_oar_devin`) and minimax-code
+(`agent_runtime_oar_minimax_code`), which the server admits only behind their default-off server flags.
 **dsh** (DeepSeek Harness, OAR `dshRuntime`, 0.2.1-rc.5 or later; detection
 reports it only for a `dsh` on PATH whose `--version` is a semver, so Debian's
 distributed shell `/usr/bin/dsh` is not taken for it; a launch then runs what
@@ -125,6 +125,26 @@ shared credential changes). OAR refuses `mcpServerCredentials`, so managed MCP
 is not attached. No subagent events, compaction events, or per-turn token totals
 yet; context reclamation stays off. Not on Windows yet.
 
+**minimax-code** (MiniMax Code, OAR 0.150 community runtime `createMiniMaxCodeRuntime`
+from `@botiverse/oar/community/minimax-code`, #oar-raft:#116). Detection and launch
+both use OAR's own installation probe (`OAR_MINIMAX_CODE_BIN`, PATH, then
+`$MCODE_INSTALL_DIR/bin/mcode` or `~/.minimax-code/bin/mcode`; `mcode acp --help`
+must identify itself). OAR runs one `mcode acp` process per session over stdio.
+OAR refuses `systemPrompt`, so the standing prompt goes as `appendSystemPrompt`
+(`--append-system-prompt-file`), which a resume applies at once. OAR declares
+`steer: false`, so busy input waits for the turn end (`after_turn`). Permissions:
+OAR answers every ACP permission request with the broadest allow, and MiniMax Code
+does not restrict file access by itself, so an agent has full access (there is no
+other mode). Web sign-in is OAR's device-code `mcode login --no-browser --region
+global|cn` (`DAEMON_CAPABILITY_RUNTIME_AUTH_MINIMAX_CODE`; the person picks MiniMax
+Global, preselected, or China); there is no sign-out and no status query (the card
+reads `unknown` once installed), and no credential file is watched. OAR 0.150 has
+no `listModels` for it: the model form offers "default" or a typed model id. OAR
+refuses `mcpServerCredentials`, so managed MCP is not attached. No subagent events,
+compaction events, per-turn token totals, update checks or Upgrade; context
+reclamation stays off. Install is OAR's npm plan (`npm install -g @minimax-ai/code`).
+Not on Windows yet.
+
 **antigravity** has an OAR launch (`oarAntigravityLaunch.ts`) behind
 `agent_runtime_oar_antigravity` (#oar-raft:#2; the flag only routes it, new
 Antigravity agents can be created whether it is on or off): `agy acp` as one session across
@@ -136,7 +156,27 @@ agent whose session id came from the driver: `agy` doesn't list it, so OAR
 refuses the resume (`ResumeCwdError` `not_listed`, OAR 0.108+) and the start
 opens a new OAR session instead (`newSessionOnResumeNotListed`;
 `daemon.agent.oar.resume_elsewhere_new_session` with `resume_cwd_reason`, an
-Activity Log `system` row `ANTIGRAVITY_SESSION_NOT_LISTED_TEXT`). A model agy
+Activity Log `system` row `ANTIGRAVITY_SESSION_NOT_LISTED_TEXT`). So does a
+session `agy` lists under another folder (`other_cwd`: the workspace folder
+changed on this Computer; `newSessionOnResumeConfirmedElsewhere`,
+`ANTIGRAVITY_SESSION_ELSEWHERE_TEXT`, #proj-raft-computer:#151); an unconfirmed
+read (`listing_unavailable`, `cwd_unreported`) or no reason is handed back. Before
+the resume, OAR pages `session/list` with 30 s per page; behind the server flag
+`oar_antigravity_list_timeout_trial_v0` (`AgentConfig.oarAntigravityListTimeoutTrial`,
+default off, read at each open) half the Antigravity agents, by agent id
+(sha256's first byte even: `treatment`), resume with 60 s per page
+(`resumeCwdPageTimeoutMs: 60000`); the `control` passes nothing. A fresh open,
+a retry as a fresh session and every other runtime never get it (OAR refuses it
+elsewhere). While the flag is on, `daemon.agent.oar.started` / `.fallback` of a
+start that began as an Antigravity resume carry `list_timeout_cohort`
+(`treatment` | `control`; absent when off), so fallbacks per eligible resume
+and open time compare between the arms (`open_list_ms`,
+`open_list_timeout_ms`; after a retry as a fresh session the refused resume's
+are `first_open_list_ms` etc., and `launch_ms` counts the fresh start only). A
+start that fails before its open (prepare, the outcome gate) has no cohort;
+both arms lose those alike. The flag is read from the start's features (a live
+`server:features` answer included); an in-place restart keeps the features of
+the start it replaces until the Server's next start. A model agy
 no longer offers (OAR `ModelConfirmationError` with a non-empty catalog that does not name
 it: it left the account or was renamed) fails the start here as
 `model_unsupported`, naming the models agy's catalog offers
@@ -146,7 +186,9 @@ catalog, with an empty catalog (signed out, network issue, or older CLI with no
 ACP model option: #proj-runtime:#109), or with one that still names the model,
 falls back as before (#oar-raft:#25, where
 the model became required; a stored `default` still leaves it to agy). Any other cwd
-refusal, or another open failure, falls back to the driver (`daemon.agent.oar.fallback`; an OAR
+refusal, or another open failure, falls back to the driver (`daemon.agent.oar.fallback`; a
+`ModelConfirmationError` adds `model_catalog_state`: `absent`, `empty`, `names_model` or
+`excludes_model`; the field never carries the model ids; an OAR
 `UnsupportedOptionError` adds `refused_option` and, for a cwd refusal, `resume_cwd_reason`). That fallback passes the same model (verbatim) and effort
 as agy's own `--model` / `--effort`, as this launch does (except an effort the
 Computer's last model list shows the model doesn't offer, which agy would refuse:
@@ -600,6 +642,24 @@ start and says why; the Computer's runner for a server exits EX_CONFIG (78),
 so the Computer service marks it degraded and does not restart it until
 `raft-computer restart <server>`.
 
+`RAFT_DAEMON_ALLOWED_RUNTIMES` (`allowedRuntimes.ts`) limits the runtimes one
+Computer declares and launches, before either host: a comma-separated list of
+runtime ids (`claude,antigravity,dsh`; spaces trimmed, case ignored). Unset or
+empty: every runtime, as before. Detection skips an unlisted runtime (never
+probed, in the `__detect-runtimes` child too, so never in `ready.runtimes`,
+its capabilities, model catalogs or Worker `--runtime` choices; its sign-in
+status reads `not_installed`); a server model listing for it answers
+`unsupported` without running it; `getDriver` throws for it; and the router
+refuses its start (`stage: "runtime_not_allowed"`, `runtime_config_invalid`,
+the sentence naming the variable). Listed ids that are no runtime are kept
+(they match nothing). When set, the start records one
+`daemon.runtimes.allowlist` event (`allowed`, `unknown`) and a log line. Set it
+in the runner's environment: the Computer service passes its own environment
+to each runner (`buildRunnerChildEnv`), so on Linux add a systemd drop-in to
+the service (`systemctl --user edit raft-computer-<hash>.service`, `[Service]`
+`Environment=RAFT_DAEMON_ALLOWED_RUNTIMES=claude,antigravity,dsh`) and restart
+the service.
+
 ## Host switches keep the session
 
 The OAR launch for grok resumes the native grok session id the legacy driver
@@ -646,6 +706,43 @@ startup MEMORY.md block, the fresh-session standing prompt in the first input
 (`applyFreshSessionStandingPrompt`; a no-op for grok, whose standing prompt is
 native), held server context (task #26), and the launch's spawn config
 (`buildSpawnConfig`: runner credential, server URL, provider, env defaults).
+
+`daemon.agent.oar.started` times the whole start in `launch_ms` and splits it
+(#proj-raft-computer:#151): `pre_open_ms` (start to the first OAR open attempt),
+of it `wait_ms` (crash-restart backoff plus drain hold) and `prepare_ms`
+(`prepareLaunch`, e.g. Antigravity's `agy --help` / `--version` probe), then
+`open_ms` (first open attempt to the end of the open loop, retries included;
+for OpenCode also its wait in the one-open-at-a-time queue) and `open_attempts`. What follows open is the rest of `launch_ms`.
+`daemon.agent.oar.fallback` carries what was measured: before any open attempt
+only `pre_open_ms` (start to the failure). A step that did not run has no field.
+
+Inside the open, OAR (0.154+) reports each step of one `runtime.session()`
+call (`SessionOptions.telemetry.onOpenStep`, asked for on every runtime;
+`oarOpenSteps.ts`). `daemon.agent.oar.started` and `.fallback` carry the
+latest call (the one that opened, or the last that failed) under the plain
+names. When an earlier call failed first (a Grok effort retry, a Codex `in_use`
+backoff, a refused resume retried as a fresh session: the fresh start carries
+the failed call over), that first failed call is there too, `first_`
+prefixed; a fresh start that failed before its own open has only the
+`first_` names:
+- `open_steps`: `method[#page]:outcome:ms` in order, e.g.
+  `prepare:success:412,initialize:success:803,session/list#1:timed_out:30001`
+  (OAR's outcomes `success`, `refused`, `cancelled`, `error`, `timed_out`; the
+  first method, `prepare`, is OAR's setup, spawn and probes before
+  `initialize`), at most 24 steps and 600 characters, cut with `,+N`;
+  `open_step_count` counts all.
+- `open_prepare_ms`, `open_initialize_ms`, `open_list_ms` (every page),
+  `open_new_ms`, `open_resume_ms`, `open_config_ms`
+  (`session/set_config_option`): summed per method, only for one that ran.
+  `open_list_pages` (pages tried), `open_list_count` (sessions on the last
+  page that answered), `open_list_timeout_ms` (the last page's budget).
+- `open_slowest_step` (a method); `open_failed_step` (`method:outcome` of the
+  first step that did not succeed) and `open_failed_error_class` (OAR's closed
+  class, e.g. `process_exit`).
+A call that reported no step adds nothing. No ids, paths, cursors or error
+text. Steps can all succeed while the open is still refused (a resume OAR
+refuses as `not_listed` after a clean `session/list`): the outcome is the
+event's own (`oar.started` or the fallback `reason`).
 
 Whether the start resumes its session, starts a new one or is refused is one
 pure rule on both hosts (`chooseSession.ts`, reconciler step 8a), fed facts the
@@ -738,10 +835,11 @@ its size) and what the context was rebuilt from, never ids or token counts.
 The legacy host shows the same row the same way. Off or absent, only the
 `daemon.agent.wake_recycle` trace records the recycle.
 
-Warm recycle (#proj-runtime:#54, RFC 070 §6.5, `wakeRecycleWarm.ts`) runs only
-while the Server's `wake_recycle_warm` is on for the agent
-(`AgentConfig.wakeRecycleWarm`, also answered by `server:features` and gated
-on `DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2`; a change restarts nothing), for
+Warm recycle (#proj-runtime:#54, RFC 070 §6.5, `wakeRecycleWarm.ts`) runs while
+the Server sends `AgentConfig.wakeRecycleWarm` (also answered by
+`server:features`): always, to a Computer that advertises
+`DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2` (the `wake_recycle_warm` flag is
+retired; an agent env `RAFT_WAKE_RECYCLE=0` still turns it off), for
 the same runtimes as the cold-idle stop
 (the next start needs the summary's facts), except `WARM_RECYCLE_EXCLUDED_RUNTIMES`
 (`antigravity`, #oar-raft:#58). At a clean
@@ -1117,12 +1215,16 @@ closes its open record as never started (`processNotStarted`).
   is held (`held_while_compacting` / `held_while_reviewing`). A steer the
   runtime refuses (`runtime_refused`) is held too, never refused, and tried
   again at the next tool start, at most `STEER_REFUSALS_PER_TURN` times a turn
-  (`held_after_steer_refusals`). A turn silent for the stall threshold with no
-  tool open (the "No runtime output" condition) is not steered into either
-  (`held_while_silent`, task #triage:#496): held, the delivery lets reconciler
-  step 9 replace the stalled session and resume it with the delivery, where a
-  steer would be swallowed by a turn that may never speak again. A held delivery is tried at each tool start
-  and compaction end, and at the latest at the turn end, as a new turn.
+  (`held_after_steer_refusals`). A turn reconnecting to the provider (`retry`,
+  #proj-runtime:#162) or silent for the stall threshold with no tool open
+  (the "No runtime output" condition, measured from real turn progress rather
+  than reconnect retries or accepted steers) is not steered into either
+  (`held_while_reconnecting` / `held_while_silent`, task #triage:#496): held,
+  the delivery lets reconciler step 9 replace the stalled session and resume
+  it with the delivery, where a steer would be swallowed by a turn that may
+  never speak again. A held delivery is tried when real output resumes after a
+  reconnect, at each tool start and compaction end, and at the latest at the
+  turn end, as a new turn.
 - One outstanding inbox notice per session, Codex only (task #triage:#399,
   `outstandingNoticeHold.ts` `noticeHoldAppliesTo`, both hosts; Codex keeps
   every user input across compaction). Once a content-free notice landed
@@ -1484,6 +1586,7 @@ fallbacks above:
 - `oarGrokLaunch.ts`: grok's launch from the driver's `prepareGrokLaunch`.
 - `oarCursorLaunch.ts`: cursor's launch (the SDK in OAR's child per session, its clean environment; #oar-raft:#10).
 - `oarOpencodeLaunch.ts`: opencode's launch (`opencode acp` in the driver's environment, the version gate, the major-line rule, the open queue).
+- `oarOpenSteps.ts`: OAR's open steps as trace attributes, and the Antigravity list timeout trial's cohort and open options (#proj-raft-computer:#151).
 - `oarActivity.ts`: OAR event to Raft activity fact (pure).
 - `oarSessionSummary.ts`: OAR records to the agent's session summary on disk.
 
@@ -1528,6 +1631,11 @@ OAR-hosted agent loads neither.
   standing prompt as developer instructions, never base instructions), fast
   mode opens with codex's own `priority`, and an unknown thread is handed back.
 - `agentHostRouter.test.ts`, `oarActivity.test.ts`, `oarGrokLaunch.test.ts`, `oarCodexLaunch.test.ts`.
+- `oarOpenSteps.test.ts`, `oarAgentHost.openSteps.test.ts` (#proj-raft-computer:#151):
+  the open-step attributes (encoding, caps, sums, `first_`) on started and
+  fallback, retries in place and as a fresh session, and the Antigravity list
+  timeout trial (cohort, 60 s only on a treatment resume, never fresh or
+  another runtime).
 - `oarCursorLaunch.test.ts`, `oarAgentHost.cursor.test.ts`: Cursor's launch
   options, the child's environment (no daemon-only variables; the agent's env
   vars, identity and `raft` on PATH), the sign-in read's environment, the

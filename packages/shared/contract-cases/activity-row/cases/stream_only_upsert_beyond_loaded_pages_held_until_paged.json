@@ -1,0 +1,196 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_upsert_beyond_loaded_pages_held_until_paged",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: a stream upsert for a row sorting after the loaded pages is held but not shown until a page reaches its place; one that sorts inside them (new activity) is shown at once",
+  "why": "Contract §6.2b. The list sorts newest activity first and the client has loaded down to 10:20. z (10:05) and x (09:50) arrive from the stream below that: shown there, they would sit at the bottom of the loaded list as if nothing came between. They are kept, not shown. x then gets new activity (10:45) and is shown at once in its new place. A page reaching 10:05 shows z, and since z came from the stream the page's older copy of it does not overwrite it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:30:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:20:00.000Z",
+          "position": "90"
+        }
+      ],
+      "streamOnly": true,
+      "loadedThrough": "2026-12-01T10:20:00.000Z",
+      "received": [
+        "a",
+        "b"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "z",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "50"
+        },
+        {
+          "op": "upsert",
+          "id": "x",
+          "activityAt": "2026-12-01T09:50:00.000Z",
+          "position": "40"
+        }
+      ]
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ],
+        "streamOnly": true
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "x",
+          "activityAt": "2026-12-01T10:45:00.000Z",
+          "position": "60"
+        }
+      ]
+    },
+    {
+      "act": "page",
+      "rows": [
+        {
+          "id": "c",
+          "activityAt": "2026-12-01T10:15:00.000Z",
+          "position": "70"
+        },
+        {
+          "id": "z",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "48"
+        }
+      ],
+      "hasMore": true
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "loadedThrough": "2026-12-01T10:20:00.000Z",
+        "rows": [
+          {
+            "id": "a",
+            "shown": true
+          },
+          {
+            "id": "b",
+            "shown": true
+          },
+          {
+            "id": "z",
+            "shown": false
+          },
+          {
+            "id": "x",
+            "shown": false
+          }
+        ]
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "rows": [
+          {
+            "id": "a",
+            "shown": true
+          },
+          {
+            "id": "b",
+            "shown": true
+          },
+          {
+            "id": "z",
+            "shown": false
+          },
+          {
+            "id": "x",
+            "shown": true,
+            "position": "60"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "loadedThrough": "2026-12-01T10:05:00.000Z",
+      "rows": [
+        {
+          "id": "a",
+          "shown": true
+        },
+        {
+          "id": "b",
+          "shown": true
+        },
+        {
+          "id": "c",
+          "shown": true,
+          "position": "70"
+        },
+        {
+          "id": "x",
+          "shown": true
+        },
+        {
+          "id": "z",
+          "shown": true,
+          "position": "50"
+        }
+      ]
+    }
+  }
+}

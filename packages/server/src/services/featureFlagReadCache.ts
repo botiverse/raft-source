@@ -1,18 +1,17 @@
 import { afterAmbientCommit, isHistoryReplicaRequest } from "../db/ambientTransaction";
-import { CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { primaryAvailabilityEnforced, primaryAvailability, isPrimaryUnavailableError } from "../db/primaryAvailability";
 
 // Presentation-only, server-scoped answers. Security, routing and transactional
 // evaluations retain their own failure semantics.
 const staleSafeServerFlags = new Set<string>([
-  CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
+  OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
 ]);
 
 /**
  * A short per-process cache of server-scoped flag answers, for hot read paths
  * that ask the same flag for the same server on every request (Activity's
- * object rows: the inbox, mark all read, the badge; objectActivity.ts; the
- * agent inbox calls' inbox-items flag, inboxItemsLaunch.ts), so
+ * object rows: the inbox, mark all read, the badge; objectActivity.ts), so
  * they don't add flag queries to each request, flag off or on.
  *
  * An answer lives FLAG_READ_CACHE_TTL_MS. This replica's change notifier

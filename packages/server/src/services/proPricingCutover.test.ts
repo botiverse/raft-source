@@ -109,7 +109,8 @@ test("anything unusual is left for a person, and nothing is moved twice", () => 
   assert.equal(reason({ status: "past_due" }), "past_due");
   assert.equal(reason({ status: "trialing" }), "trialing");
   assert.equal(reason({ status: "incomplete" }), "not_active");
-  assert.equal(reason({ cancelAtPeriodEnd: true }), "cancel_at_period_end");
+  // Set to end at period end and nothing else is moved, still ending (the test below); with anything else on it, a person.
+  assert.equal(reason({ cancelAtPeriodEnd: true, hasSchedule: true }), "cancel_at_period_end");
   assert.equal(reason({ hasSchedule: true }), "schedule");
   assert.equal(reason({ cancelAt: true }), "cancel_at");
   assert.equal(reason({ pendingUpdate: true }), "pending_update");
@@ -156,7 +157,7 @@ test("with the notified list, a dearer subscription not on it is not_notified an
   assert.equal(decideProPricingCutover(sub({ seatQuantity: 6, people: 5 }), PRICES, OPTIONS).kind, "move");
 });
 
-test("set to end at period end and cheaper: moved and refunded like any cheaper one, marked ending; the same or dearer, or with anything else on it, left for a person", () => {
+test("set to end at period end: moved like any other and marked ending (a cheaper one refunded, a dearer one only with its letter and 30 days); with anything else on it, left for a person", () => {
   // As Stripe reports it: `cancel_at_period_end` comes with `cancel_at` set to the period end (cindyz 11-30, card c9b1c5c1).
   const ending = { cancelAtPeriodEnd: true, cancelAt: true };
   const annual = { interval: "annual" as const, priceId: "price_seat_annual", unitAmountCents: 10560, periodStart: new Date("2026-03-01T00:00:00Z"), periodEnd: new Date("2027-03-01T00:00:00Z") };
@@ -172,10 +173,24 @@ test("set to end at period end and cheaper: moved and refunded like any cheaper 
     const decision = decideProPricingCutover(sub(input), PRICES, OPTIONS);
     return decision.kind === "manual" ? decision.reasons : decision.kind;
   };
-  assert.deepEqual(reasons({ ...ending, seatQuantity: 2, people: 1 }), ["cancel_at_period_end", "cancel_at"], "the same");
-  assert.deepEqual(reasons({ ...ending, seatQuantity: 6, people: 5 }), ["cancel_at_period_end", "cancel_at"], "dearer");
-  const notified = decideProPricingCutover(sub({ ...ending, seatQuantity: 6, people: 5 }), PRICES, { ...OPTIONS, notified: new Set(["sub_1"]) });
-  assert.deepEqual(notified.kind === "manual" && notified.reasons, ["cancel_at_period_end", "cancel_at"], "dearer, even notified");
+  // The same and dearer move too and keep ending (cindyz, #proj-commercial:fe9c3c32): left on the seat Price, one kept
+  // after the last run would stay there. Nothing is charged now; keeping it renews at what its letter named.
+  assert.deepEqual(decideProPricingCutover(sub({ ...ending, ...annual, seatQuantity: 2, people: 1 }), PRICES, OPTIONS), {
+    kind: "move", change: "same", proration: "none", refundCents: 0, itemId: "si_1", newPriceId: "price_person_annual", newQuantity: 1, currentCents: 21120, newCents: 21120, held: false, ending: true,
+  });
+  const notified = { ...OPTIONS, notified: new Set(["sub_1"]) };
+  assert.deepEqual(decideProPricingCutover(sub({ ...ending, ...annual, seatQuantity: 1, people: 1 }), PRICES, notified), {
+    kind: "move", change: "up", proration: "none", refundCents: 0, itemId: "si_1", newPriceId: "price_person_annual", newQuantity: 1, currentCents: 10560, newCents: 21120, held: false, ending: true,
+  });
+  // Dearer and ending within 30 days of the notice: waits like any other, still marked ending.
+  const soon = { periodStart: new Date("2026-11-20T00:00:00Z"), periodEnd: new Date("2026-12-20T00:00:00Z") };
+  assert.deepEqual(decideProPricingCutover(sub({ ...ending, ...soon, seatQuantity: 4, people: 3 }), PRICES, notified), {
+    kind: "wait", renewsAt: soon.periodEnd, currentCents: 4000, newCents: 6000, ending: true,
+  });
+  // Dearer and never mailed: not moved, and its cancel is still listed.
+  assert.deepEqual(decideProPricingCutover(sub({ ...ending, seatQuantity: 6, people: 5 }), PRICES, { ...OPTIONS, notified: new Set(["sub_other"]) }), {
+    kind: "manual", reason: "not_notified", reasons: ["not_notified", "cancel_at_period_end", "cancel_at"],
+  });
   assert.deepEqual(reasons({ ...ending, seatQuantity: 3, people: 1, hasDiscount: true }), ["cancel_at_period_end", "cancel_at", "discount"]);
   assert.deepEqual(reasons({ ...ending, seatQuantity: 3, people: 1, status: "past_due" }), ["past_due", "cancel_at_period_end", "cancel_at"], "a payment being retried was promised no refund");
   assert.deepEqual(reasons({ cancelAt: true, seatQuantity: 3, people: 1 }), ["cancel_at"], "a cancel on a chosen date");
@@ -189,7 +204,7 @@ test("a manual decision lists every reason, in order, so a cancelling or retryin
     const decision = decideProPricingCutover(sub(input), PRICES, OPTIONS);
     return decision.kind === "manual" ? [decision.reason, decision.reasons] : decision.kind;
   };
-  assert.deepEqual(reasons({ cancelAtPeriodEnd: true }), ["cancel_at_period_end", ["cancel_at_period_end"]]);
+  assert.deepEqual(reasons({ cancelAtPeriodEnd: true, paused: true }), ["cancel_at_period_end", ["cancel_at_period_end", "paused"]]);
   assert.deepEqual(reasons({ cancelAtPeriodEnd: true, hasDiscount: true, hasTax: true }), ["cancel_at_period_end", ["cancel_at_period_end", "discount", "tax"]]);
   assert.deepEqual(reasons({ status: "past_due", hasSchedule: true, extraItems: true }), ["past_due", ["past_due", "schedule", "extra_items"]]);
   assert.deepEqual(reasons({ currency: "sgd", status: "past_due", hasDiscount: true }), ["currency", ["currency", "past_due", "discount"]]);

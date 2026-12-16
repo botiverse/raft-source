@@ -9,7 +9,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { vi } from "vitest";
 import {
   ACTION_CARD_EXPIRY_MS,
@@ -310,6 +310,9 @@ test("only the person asked answers; the answers become the result and a reply t
   assert.equal(carrier!.content, answeredContent);
   // Search finds the answer, not the asked line (search_text is the app's, from content).
   assert.equal(carrier!.searchText, buildSearchText(answeredContent));
+  // #triage:#859: the Activity rows showing the card (its preview) are logged in this transaction.
+  const inboxRowChanges = await getDb().execute(sql`SELECT entity_id FROM public.change_log WHERE entity = 'inbox_row' AND scope_kind = 'channel' AND entity_id = ${carrier!.channelId}`);
+  assert.equal(inboxRowChanges.rows.length, 1, "one inbox_row change for the card's conversation");
   // Clients get it with the answered card.
   assert.ok(f.emitted.some(({ event, payload }) => event === "message:updated"
     && (payload as { id?: string; content?: string }).id === card.messageId && (payload as { content?: string }).content === answeredContent), JSON.stringify(f.emitted.map(({ event }) => event)));

@@ -4,6 +4,7 @@ import {
   __resetBootTimingForTest,
   bootLandingOf,
   markBootMilestone,
+  emitBootCachedPaintLate,
   markBootTokenRefreshedFirst,
   noteBootWindowRead,
   setBootCachedPaintProvider,
@@ -215,4 +216,15 @@ test("the cached first paint's fields: null without Raft Desktop's provider, its
   assert.equal(events[0].cached_paint_ms, 120);
   assert.equal(events[0].cached_age_bucket, "<1h");
   assert.equal(events[0].cached_diff, "same");
+});
+
+test("the cached first paint's late read goes out as its own event, slock.web.cached_paint_late, not urgent", () => {
+  const sent: Array<[string, Record<string, unknown>, boolean]> = [];
+  __resetBootTimingForTest((name, attrs, urgent) => sent.push([name, attrs, urgent]));
+  startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+  markBootMilestone("content");
+  emitBootCachedPaintLate({ cached_paint: "shadow_ready", cached_paint_ms: 1_600, boot_reported_ms: 700, cached_read_ms: 1_500 });
+  assert.deepEqual(sent.map(([name]) => name), ["slock.web.boot_timing", "slock.web.cached_paint_late"]);
+  assert.deepEqual(sent[1]![1], { cached_paint: "shadow_ready", cached_paint_ms: 1_600, boot_reported_ms: 700, cached_read_ms: 1_500 });
+  assert.equal(sent[1]![2], false);
 });

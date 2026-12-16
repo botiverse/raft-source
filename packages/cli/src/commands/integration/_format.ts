@@ -43,6 +43,17 @@ export interface RegisteredIntegrationService {
   official?: boolean;
   /** One-line purpose the platform records for an official app; empty for ordinary services. */
   purpose?: string;
+  /**
+   * A private-network grant for the App's manifest origin (#proj-apps:#169; manifestRoute.ts): sent
+   * only to an agent on a self-hosted Computer, only while a server owner or admin's grant is in force.
+   */
+  privateNetworkAccess?: { origin: string; addressRanges: string[] };
+  /**
+   * The App's local demo (its manifest or return URL on localhost or a loopback IP) may be reached
+   * (#proj-apps:#170; manifestRoute.ts): sent only to an agent on a self-hosted Computer, only for an
+   * App made on that server and never published.
+   */
+  localDemoAllowed?: boolean;
 }
 
 export interface ActiveAgentLogin {

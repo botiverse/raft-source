@@ -2,26 +2,28 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { BasicTracer, type TraceLogEvent } from "@botiverse/raft-shared";
-import { nodeDiagDecision, startNodeDiagFromEnv, toDiagEvent } from "./nodeDiag";
+import { startProductionDiagTrial, nodeDiagDecision, startNodeDiagFromEnv, toDiagEvent } from "./nodeDiag";
 
 const noopTracer = () => new BasicTracer({ sink: { record: () => undefined } });
 const STAGING = { NODE_ENV: "production", DEPLOYMENT_ENV: "staging", NODE_DIAG_DIR: "/tmp/nd" };
 
-test("production never loads node-diag, whatever NODE_DIAG_DIR says", () => {
+test("the ordinary loader refuses production, whatever NODE_DIAG_DIR says", () => {
   for (const env of [
     { ...STAGING, DEPLOYMENT_ENV: "production" },
     { ...STAGING, DEPLOYMENT_ENV: "Production" },
     { ...STAGING, DEPLOYMENT_ENV: "prod" },
     { NODE_ENV: "production", NODE_DIAG_DIR: "/tmp/nd" }, // no DEPLOYMENT_ENV: treated as production
   ]) {
-    assert.deepEqual(nodeDiagDecision(env, "linux", "x64"), { load: false, reason: "production" }, JSON.stringify(env));
+    for (const arch of ["x64", "arm64"]) {
+      assert.deepEqual(nodeDiagDecision(env, "linux", arch), { load: false, reason: "production" }, JSON.stringify(env));
+    }
   }
   let loaded = false;
   const handle = startNodeDiagFromEnv(noopTracer(), { ...STAGING, DEPLOYMENT_ENV: "production" }, {
     platform: "linux",
-    arch: "x64",
+    arch: "arm64",
     load: () => {
       loaded = true;
       throw new Error("must not be called");
@@ -31,14 +33,37 @@ test("production never loads node-diag, whatever NODE_DIAG_DIR says", () => {
   assert.equal(loaded, false, "the loader is not even called in production");
 });
 
-test("only staging (or local dev) with NODE_DIAG_DIR on linux x64 loads", () => {
+test("only staging (or local dev) with NODE_DIAG_DIR on linux x64 or arm64 loads", () => {
   assert.deepEqual(nodeDiagDecision(STAGING, "linux", "x64"), { load: true, dir: "/tmp/nd", arch: "x64" });
-  assert.deepEqual(nodeDiagDecision(STAGING, "linux", "arm64"), { load: false, reason: "platform" }); // no arm64 binary vendored
+  assert.deepEqual(nodeDiagDecision(STAGING, "linux", "arm64"), { load: true, dir: "/tmp/nd", arch: "arm64" });
   assert.deepEqual(nodeDiagDecision({ ...STAGING, NODE_DIAG_DIR: " " }, "linux", "x64"), { load: false, reason: "no_dir" });
   assert.deepEqual(nodeDiagDecision({ ...STAGING, DEPLOYMENT_ENV: "release-qa" }, "linux", "x64"), { load: false, reason: "environment" });
   assert.deepEqual(nodeDiagDecision(STAGING, "darwin", "arm64"), { load: false, reason: "platform" });
   assert.deepEqual(nodeDiagDecision(STAGING, "linux", "ia32"), { load: false, reason: "platform" });
   assert.deepEqual(nodeDiagDecision({ NODE_DIAG_DIR: "/tmp/nd" }, "linux", "x64"), { load: true, dir: "/tmp/nd", arch: "x64" });
+});
+
+test("staging selects the arm64 loader and closes it on shutdown", () => {
+  let stopped = false;
+  let selected = "";
+  const handle = startNodeDiagFromEnv(noopTracer(), STAGING, {
+    platform: "linux", arch: "arm64",
+    load: (arch) => {
+      selected = arch;
+      return { start() {}, stop() { stopped = true; } };
+    },
+  });
+  assert.equal(selected, "arm64");
+  assert.ok(handle);
+  handle.stop();
+  assert.equal(stopped, true);
+});
+
+test("stall_end keeps zero throttling distinct from unavailable counters", () => {
+  const counters = { cgroup_window_ms: 405, cgroup_periods: 4, cgroup_throttled_periods: 0, cgroup_throttled_us: 0 };
+  assert.deepEqual(toDiagEvent(JSON.stringify({ type: "stall_end", ...counters, cgroup_path: "/private" }))?.attrs, counters);
+  assert.deepEqual(toDiagEvent('{"type":"stall_end","stall_ms":315,"cgroup_throttled_us":null}')?.attrs, { stall_ms: 315 });
+  assert.deepEqual(toDiagEvent(JSON.stringify({ type: "stall_start", ...counters }))?.attrs, {});
 });
 
 test("only stall events are forwarded, with their listed scalar fields", () => {
@@ -77,4 +102,32 @@ test("a load failure logs and returns null; events written by the module reach t
   assert.equal(stopped, true);
   assert.deepEqual(events.map((e) => e.name), ["server.diag.started", "server.diag.stall_start", "server.diag.stall_end"]);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the production trial requires one successful claim and stops after 30 minutes", async () => {
+  const env = { DEPLOYMENT_ENV: "production", NODE_DIAG_TRIAL: "single-56-v1" };
+  const tracer = noopTracer();
+  let starts = 0;
+  let stops = 0;
+  let claims = 0;
+  const load = () => ({ start() { starts++; }, stop() { stops++; } });
+  const claim = async () => ++claims === 1;
+  vi.useFakeTimers();
+  try {
+    await startProductionDiagTrial(tracer, STAGING, claim, load, "linux", "arm64");
+    await startProductionDiagTrial(tracer, { ...env, NODE_DIAG_TRIAL: "true" }, claim, load, "linux", "arm64");
+    await startProductionDiagTrial(tracer, env, claim, load, "linux", "x64");
+    await startProductionDiagTrial(tracer, env, async () => { throw new Error(); }, load, "linux", "arm64");
+    assert.equal(claims, 0);
+    assert.equal(starts, 0);
+    await Promise.all(Array.from({ length: 9 }, () =>
+      startProductionDiagTrial(tracer, env, claim, load, "linux", "arm64")));
+    assert.equal(starts, 1);
+    vi.advanceTimersByTime(1_799_999);
+    assert.equal(stops, 0);
+    vi.advanceTimersByTime(1);
+    assert.equal(stops, 1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

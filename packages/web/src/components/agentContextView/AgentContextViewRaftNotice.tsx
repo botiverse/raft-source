@@ -139,7 +139,7 @@ function frameTime(time: string): string {
 /**
  * What the frames under a message say (`attached`, a header with `frames=1`):
  * the sender's own description, its files, the tasks under it, the task
- * conversation it belongs to, a card's text, an edited task's current title
+ * conversation it belongs to, a card's text, a generated view's marker, an edited task's current title
  * and description, a Worker's note, the reactions and an action card's
  * state. A message in the older writing carries the same in its body text,
  * so these stand right under the body and show as it does, open or closed,
@@ -196,6 +196,12 @@ function AttachedFrames({ attached }: { attached: RaftAttached }) {
       frame: RAFT_FRAME_KINDS.card,
       term: term("agentContextView.notice.field.card"),
       entries: [{ values: card.revision === null ? [] : [formatMessage({ id: "agentContextView.notice.revision" }, { revision: card.revision })], quote: card.text }],
+    }] : []),
+    // A generated view's marker: Raft's own closed words, as the frame says them. The view's source is never in the context.
+    ...(attached.ui ? [{
+      frame: RAFT_FRAME_KINDS.ui,
+      term: term("agentContextView.notice.field.ui"),
+      entries: [{ values: some(`view:${attached.ui.view}`, attached.ui.shown === null ? null : `shown:${attached.ui.shown}`, attached.ui.own ? "own" : null) }],
     }] : []),
     ...(taskEdit ? [
       {

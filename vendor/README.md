@@ -6,7 +6,7 @@ never reach their upstream host.
 | File | Package | Upstream | sha512 (the lockfile's `integrity`) |
 |---|---|---|---|
 | `xlsx-0.20.3.tgz` | SheetJS `xlsx` 0.20.3 (`packages/server`) | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz | `oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==` |
-| `raft-message-sync-core-0.1.0-dev.c1e7d08196.tgz` | `@botiverse/raft-message-sync-core` 0.1.0-dev.c1e7d08196 (`packages/web`, shadow compare only) | CI artifact of botiverse/mobile, see `raft-message-sync-core.provenance.json` | `a5BzyXdfwokhey1REbo5dBHXwygAJ9D786feERCJ+LSpOXJwrQ1Vut1yYrhM8x2DqkI7xkXoL8LPo+gqappgTA==` |
+| `raft-message-sync-core-0.1.0-dev.941fdbebf5.tgz` | `@botiverse/raft-message-sync-core` 0.1.0-dev.941fdbebf5 (`packages/web`, shadow compare only) | CI artifact of botiverse/mobile, see `raft-message-sync-core.provenance.json` | `N3I7czXLhikVJFTTRi914Hk+CFLr9mmFft9XHGlUWCMDRrgQ9dJOEMd3O5VDohf6nJ6Jt1UPKDnyo1SSI1f59A==` |
 
 SheetJS publishes only to its own CDN, which was slow or unreachable from CI runners often enough
 to stall installs.
@@ -25,17 +25,16 @@ published to a registry (artin), so it is vendored here for the shadow-compare p
 #raft-architecture:4d8246dd): before the package replaces the TypeScript merge, it moves to a proper package
 source, and artin decides then whether that is a registry.
 
-Licence: the tarball's own `package.json` says `UNLICENSED` because the package is not published anywhere.
-The copy in this repository is covered by the repository's licence, the Raft License in `LICENSE`, like
-every other file here (tygg, #wg-opensource:43ea53d4, 2026-12-13). Its source stays in the private mobile
-repository; this build is what is licensed.
+Licence: Apache License 2.0 (artin, #wg-opensource:43ea53d4, 2026-12-13). Its source is public in
+`botiverse/mobile` under `compose/message-sync-core`. The tarball declares it (`"license": "Apache-2.0"` in
+its `package.json`) and carries the licence text as `LICENSE`.
 
 `raft-message-sync-core.provenance.json` records where the tarball came from: the mobile commit, the CI run
 and artifact, and its SHA-256. Only one version is kept. To update, run
 
     scripts/vendor/update-raft-message-sync-core.sh <mobile-ci-run-id> <expected-sha256> [<artifact-id> [<mobile-pr-number>]]
 
-It downloads the run's `raft-message-sync-core-npm-tarball-*` artifact (`gh`, or `stamp` when `gh` is not
+It downloads the run's `raft-message-sync-core-npm-tarball-*` artifact (`stamp`, or `gh` when `stamp` is not
 installed), fails unless the tarball's SHA-256 equals the one given (copy it from the mobile PR or the
 artifact's `package-metrics.json` as published by the mobile DRI, not from the download), deletes the old
 tarball, and rewrites the provenance file, the `file:` specifier in `packages/web/package.json`, this

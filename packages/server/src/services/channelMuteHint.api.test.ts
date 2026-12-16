@@ -1,21 +1,19 @@
-// Channel mute hint (#wg-ax:#51, flag channel_mute_hint_v0) through the real
-// send pipeline (broadcastAndDeliver) with a recording orchestrator: which
-// deliveries carry the hint, the exact line, what resets the count, and that
-// the flag off changes nothing.
+// Channel mute hint (#wg-ax:#51) through the real send pipeline
+// (broadcastAndDeliver) with a recording orchestrator: which deliveries carry
+// the hint, the exact line, and what resets the count.
 import { createApiTest } from "../test/integration/apiTest";
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { BasicTracer, CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, MemoryTraceSink, type AgentMessage } from "@botiverse/raft-shared";
+import { BasicTracer, MemoryTraceSink, type AgentMessage } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agentChannelMuteHints, agents, appBotBindings, channelLastPosts, channels, featureFlagRules, oauthClientInstalls, users } from "../db/schema";
+import { agentChannelMuteHints, agents, appBotBindings, channelLastPosts, channels, messages, oauthClientInstalls, users } from "../db/schema";
 import { withTraceRoot } from "../tracing/semanticTrace";
 import { withChannelDelivery } from "../test/orchestratorStub";
 import { revealAllChannelForTest } from "../test/allChannelFixture";
 import { createAgent } from "./agentService";
 import { addAgent, addHuman, createChannel, findOrCreateDM, getOrCreateThread, removeAgent, setInboxTargetActivityMuteState } from "./channelService";
-import { __setFlagReadCacheTtlForTests } from "./featureFlagReadCache";
 import { ensureTaskConversation } from "./taskConversationService";
 import { createTasks } from "./taskService";
 import { broadcastAndDeliver } from "./messageService";
@@ -42,22 +40,12 @@ async function seedUser(label: string) {
   return user!;
 }
 
-async function enableFlag(serverId: string) {
-  await getDb().insert(featureFlagRules).values({
-    flagKey: CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: [serverId],
-  });
+/** An agent's post the send pipeline never saw (written straight to the table), so only the pre-show check can find it. */
+async function postOutsideSendPath(channelId: string, agentId: string) {
+  await getDb().insert(messages).values({ channelId, senderType: "agent", senderId: agentId, content: "posted outside the send path" });
 }
 
-async function disableFlag(serverId: string) {
-  await getDb().delete(featureFlagRules).where(and(eq(featureFlagRules.flagKey, CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY), eq(featureFlagRules.stage, "server")));
-  void serverId;
-}
-
-async function fixture(options: { flag: boolean }) {
+async function fixture() {
   const suffix = randomUUID().slice(0, 8);
   const owner = await seedUser("mh-owner");
   const server = await createServer("Mute Hint", `mh-${suffix}`, owner.id);
@@ -69,7 +57,6 @@ async function fixture(options: { flag: boolean }) {
   await addAgent(channel.id, silent.id);
   await addAgent(channel.id, poster.id);
   await addAgent(channel.id, admin.id, { role: "admin" });
-  if (options.flag) await enableFlag(server.id);
   const delivered: Array<{ agentId: string; message: AgentMessage }> = [];
   const orchestrator = withChannelDelivery({
     deliverMessage: async (agentId: string, message: AgentMessage) => { delivered.push({ agentId, message }); },
@@ -99,8 +86,8 @@ async function fixture(options: { flag: boolean }) {
   return { owner, server, silent, poster, admin, channel, delivered, send, sendTopLevel, suffix };
 }
 
-test("flag on: a silent member's 10th and 20th top-level delivery carry the exact line; 11 and 19 do not", async ({ app }) => {
-  const f = await fixture({ flag: true });
+test("a silent member's 10th and 20th top-level delivery carry the exact line; 11 and 19 do not", async ({ app }) => {
+  const f = await fixture();
   const hinted = await f.sendTopLevel(21, f.silent.id);
   assert.deepEqual(hinted.map((entry) => entry.index), [10, 20]);
   assert.equal(
@@ -113,7 +100,7 @@ test("flag on: a silent member's 10th and 20th top-level delivery carry the exac
 });
 
 test("an App's bot agent is never hinted: it runs no model that reads the line", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   const { client } = await createOAuthClient({
     serverId: f.server.id,
     createdByUserId: f.owner.id,
@@ -147,7 +134,7 @@ test("an App's bot agent is never hinted: it runs no model that reads the line",
 });
 
 test("an agent's post resets its count: top level, and in a thread of the channel", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   assert.deepEqual((await f.sendTopLevel(8, f.poster.id)).length, 0);
   await f.send({ senderType: "agent", senderId: f.poster.id, senderName: f.poster.name, content: "my take" });
   // 8 before the post do not count: the 10th after it is the first hint.
@@ -161,7 +148,7 @@ test("an agent's post resets its count: top level, and in a thread of the channe
 });
 
 test("only top-level messages count, and thread or DM deliveries never carry the hint", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   const parent = await f.send({ content: "parent" });
   const thread = await getOrCreateThread(parent.id, f.owner.id, "user");
   await f.send({ channelId: thread.id, content: `@${f.silent.name} join this thread` });
@@ -176,7 +163,7 @@ test("only top-level messages count, and thread or DM deliveries never carry the
 });
 
 test("a delivery that @mentions the agent carries no hint and starts its count again", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(9, f.silent.id);
   const start = f.delivered.length;
   await f.send({ content: `@${f.silent.name} can you check this?` });
@@ -188,7 +175,7 @@ test("a delivery that @mentions the agent carries no hint and starts its count a
 });
 
 test("a muted member gets no hint; #all is counted like any channel", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await setInboxTargetActivityMuteState({ receiverType: "agent", receiverId: f.silent.id, serverId: f.server.id, sourceChannelId: f.channel.id, activityMuted: true });
   assert.deepEqual(await f.sendTopLevel(12, f.silent.id), []);
 
@@ -204,18 +191,8 @@ test("a muted member gets no hint; #all is counted like any channel", async ({ a
   assert.deepEqual(hinted, ["#all"]);
 });
 
-test("flag off: payloads have no hint and nothing is written", async ({ app }) => {
-  const f = await fixture({ flag: false });
-  assert.deepEqual(await f.sendTopLevel(12, f.silent.id), []);
-  assert.ok(f.delivered.every((entry) => !("attention_hint" in entry.message)));
-  const rows = await getDb().select().from(agentChannelMuteHints).where(eq(agentChannelMuteHints.channelId, f.channel.id));
-  assert.deepEqual(rows, []);
-  const [counter] = await getDb().select({ n: channelLastPosts.topLevelMessages }).from(channelLastPosts).where(eq(channelLastPosts.channelId, f.channel.id));
-  assert.equal(counter?.n ?? null, null);
-});
-
 test("telemetry: shown and a later mute are recorded with hashes and counts only", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   const sink = new MemoryTraceSink();
   let nextSpan = 1;
   const tracer = new BasicTracer({ sink, traceIdGenerator: () => "c".repeat(32), spanIdGenerator: () => String(nextSpan++).padStart(16, "0") });
@@ -243,7 +220,7 @@ test("telemetry: shown and a later mute are recorded with hashes and counts only
 });
 
 test("a channel admin is never hinted, while a member of the same channel is", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(45, f.silent.id);
   const hintedAgents = new Set(f.delivered.filter((entry) => entry.message.attention_hint).map((entry) => entry.agentId));
   assert.equal(hintedAgents.has(f.silent.id), true);
@@ -252,7 +229,7 @@ test("a channel admin is never hinted, while a member of the same channel is", a
 });
 
 test("two deliveries racing at one threshold show it once", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(9, f.silent.id);
   const start = f.delivered.length;
   await Promise.all([f.send({ content: "racing one" }), f.send({ content: "racing two" })]);
@@ -264,7 +241,7 @@ test("two deliveries racing at one threshold show it once", async ({ app }) => {
 });
 
 test("an agent's reply in a task conversation of the channel resets its count", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(8, f.poster.id);
   const { tasks: [task] } = await createTasks(f.channel.id, "user", f.owner.id, [{ title: "ship it" }]);
   const ensured = await ensureTaskConversation(task!.id);
@@ -275,7 +252,7 @@ test("an agent's reply in a task conversation of the channel resets its count", 
 });
 
 test("rejoining after a long gap starts the count again", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(9, f.silent.id);
   await removeAgent(f.channel.id, f.silent.id);
   await f.sendTopLevel(50, f.silent.id);
@@ -284,7 +261,7 @@ test("rejoining after a long gap starts the count again", async ({ app }) => {
 });
 
 test("unmuting after a long gap starts the count again", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(9, f.silent.id);
   const mute = (activityMuted: boolean) => setInboxTargetActivityMuteState({ receiverType: "agent", receiverId: f.silent.id, serverId: f.server.id, sourceChannelId: f.channel.id, activityMuted });
   await mute(true);
@@ -293,41 +270,21 @@ test("unmuting after a long gap starts the count again", async ({ app }) => {
   assert.deepEqual((await f.sendTopLevel(10, f.silent.id)).map((entry) => entry.index), [10]);
 });
 
-test("flag off then on: the agent's post while it was off leaves no false count", async ({ app }) => {
-  const f = await fixture({ flag: true });
+test("an agent's post the send path did not see leaves no false count", async ({ app }) => {
+  const f = await fixture();
   await f.sendTopLevel(5, f.poster.id);
-  await disableFlag(f.server.id);
-  await f.send({ senderType: "agent", senderId: f.poster.id, senderName: f.poster.name, content: "posted while the flag was off" });
-  await f.sendTopLevel(3, f.poster.id);
-  await enableFlag(f.server.id);
-  // Counted 5 before; 5 more would make 10, but the poster posted in between: no hint then,
+  await postOutsideSendPath(f.channel.id, f.poster.id);
+  assert.deepEqual(await f.sendTopLevel(3, f.poster.id), []);
+  // Counted 8 so far; 2 more would make 10, but the poster posted in between: no hint then,
   // and its count starts again at that message (the next 10 make the first hint).
-  assert.deepEqual((await f.sendTopLevel(15, f.poster.id)).map((entry) => entry.index), [15]);
-});
-
-test("flag off: a send reads the flag from the cache, not per send, and writes nothing", async ({ app }) => {
-  __setFlagReadCacheTtlForTests(60_000);
-  try {
-    const f = await fixture({ flag: false });
-    await f.send({});
-    // On in the database now, but within the cache's lifetime the sends do not ask again.
-    await enableFlag(f.server.id);
-    assert.deepEqual(await f.sendTopLevel(12, f.silent.id), []);
-    assert.deepEqual(await getDb().select().from(agentChannelMuteHints).where(eq(agentChannelMuteHints.channelId, f.channel.id)), []);
-    const [counter] = await getDb().select({ n: channelLastPosts.topLevelMessages }).from(channelLastPosts).where(eq(channelLastPosts.channelId, f.channel.id));
-    assert.equal(counter?.n ?? null, null);
-  } finally {
-    __setFlagReadCacheTtlForTests(0);
-  }
+  assert.deepEqual((await f.sendTopLevel(15, f.poster.id)).map((entry) => entry.index), [12]);
 });
 
 test("agents due on the same message are planned together; the plan event carries the cost", async ({ app }) => {
-  const f = await fixture({ flag: true });
+  const f = await fixture();
   await f.sendTopLevel(5, f.silent.id);
-  // The poster posts where this path does not count it (flag off), so at 10 it is reset, not hinted.
-  await disableFlag(f.server.id);
-  await f.send({ senderType: "agent", senderId: f.poster.id, senderName: f.poster.name, content: "posted while the flag was off" });
-  await enableFlag(f.server.id);
+  // The poster posts where this path does not count it, so at 10 it is reset, not hinted.
+  await postOutsideSendPath(f.channel.id, f.poster.id);
   await f.sendTopLevel(4, f.silent.id);
   const sink = new MemoryTraceSink();
   let nextSpan = 1;

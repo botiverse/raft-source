@@ -537,3 +537,109 @@ test("the phone talk bar's box takes Return as a new line and grows to five line
   assert.equal(input.style.height, "24px");
   assert.equal(postComment.mock.calls.length, 0);
 });
+
+test("tapping the talk bar inside the Comments bottom sheet mounts and focuses the composer inline inside the modal Drawer (#proj-workspace:#519)", async () => {
+  mockMedia({ phone: true, touch: true });
+  installHostMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode");
+
+  const storedComments: ArtifactComment[] = [];
+  const storedDrafts: ArtifactCommentDraft[] = [];
+  let seq = 1;
+  setArtifactSourceForTests({
+    ...fakeArtifactSource,
+    backlinks: async () => backlinksFixture,
+    getComments: async () => ({ comments: [...storedComments], olderCursor: null }),
+    reviewDrafts: async () => ({ drafts: [...storedDrafts] }),
+    willNotify: async () => ({ recipients: [] }),
+    mentionCandidates: async () => ({ candidates: [] }),
+    postComment: async (_id, input) => {
+      const comment: ArtifactComment = {
+        id: asArtifactCommentId(`c_00000000-0000-4000-8000-00000000020${seq++}`),
+        version: input.version,
+        target: input.target,
+        replyTo: input.replyTo ?? null,
+        author: { type: "user", id: USER_ID, name: "reader", displayName: "Reader", avatarUrl: null },
+        body: input.body,
+        images: [],
+        createdAt: "2026-12-13T18:40:00.000Z",
+        editedAt: null,
+        deletedAt: null,
+        resolvedAt: null,
+        resolvedBy: null,
+      };
+      storedComments.push(comment);
+      return { comment };
+    },
+    saveReviewDraft: async (_id, input) => {
+      const draft: ArtifactCommentDraft = {
+        id: asArtifactCommentDraftId(`d_00000000-0000-4000-8000-00000000020${seq++}`),
+        artifactId: ID,
+        version: input.version,
+        target: input.target,
+        replyTo: input.replyTo ?? null,
+        author: { type: "user", id: USER_ID, name: "reader", displayName: "Reader", avatarUrl: null },
+        body: input.body,
+        images: [],
+        createdAt: "2026-12-13T18:41:00.000Z",
+        updatedAt: "2026-12-13T18:41:00.000Z",
+        expiresAt: "2026-12-20T18:41:00.000Z",
+      };
+      storedDrafts.push(draft);
+      return { draft };
+    },
+  } as unknown as ArtifactSource);
+
+  renderStandalone(baseData);
+
+  // 1. Open the Comments bottom sheet from the bottom-left comment button.
+  fireEvent.click(await screen.findByTestId("artifact-phone-talk-comments"));
+  const sheet = await screen.findByTestId("artifact-page-comments-sheet");
+  const sheetInputBtn = screen.getByTestId("artifact-phone-sheet-talk-input");
+  assert.ok(sheet.contains(sheetInputBtn));
+
+  // 2. Tap the sheet's talk bar -> composer mounts INLINE inside the modal Drawer (not portaled at z-app behind it) and focuses synchronously.
+  fireEvent.click(sheetInputBtn);
+  const composers = screen.getAllByTestId("artifact-phone-talk-composer");
+  assert.equal(composers.length, 1, "only one talk composer renders (never both sheet inline and page portal)");
+  const composer = composers[0];
+  assert.equal(composer.getAttribute("data-placement"), "sheet");
+  assert.ok(sheet.contains(composer), "sheet talk composer must render inside DrawerContent so modal focus trap & z-dialog never block typing");
+  assert.ok(!composer.className.includes("z-app"), "inline sheet composer must not float at z-app");
+  const textarea = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
+  assert.ok(sheet.contains(textarea));
+  assert.ok(document.activeElement === textarea, "textarea receives focus inside the modal Drawer within the tap gesture");
+  assert.equal(screen.getByTestId("artifact-phone-talk-dock").getAttribute("data-reserved-for-composer"), null);
+
+  // 3. Typing and sending posts the comment, reveals it inside the sheet, and folds back to the sheet talk bar.
+  fireEvent.change(textarea, { target: { value: "23654" } });
+  assert.equal(textarea.value, "23654");
+  fireEvent.click(screen.getByTestId("artifact-comment-send"));
+  await waitFor(() => {
+    assert.ok(screen.queryByTestId("artifact-phone-talk-composer") === null);
+    assert.ok(screen.getByTestId("artifact-phone-sheet-talk-input") !== null);
+    assert.match(sheet.textContent ?? "", /23654/);
+  });
+
+  // 4. Escape inside the sheet talk composer closes only the composer (not the whole Comments sheet) and keeps focus inside the sheet.
+  fireEvent.click(screen.getByTestId("artifact-phone-sheet-talk-input"));
+  const textarea2 = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
+  fireEvent.keyDown(textarea2, { key: "Escape", code: "Escape" });
+  await waitFor(() => {
+    assert.ok(screen.queryByTestId("artifact-phone-talk-composer") === null);
+    assert.ok(screen.getByTestId("artifact-page-comments-sheet") !== null);
+  });
+  assert.ok(sheet.contains(document.activeElement), "closing sheet composer keeps focus inside CommentsSheet");
+
+  // 5. Closing the Comments sheet while the sheet composer is open drops composer state cleanly (no stray page portal, and reopening starts closed).
+  fireEvent.click(screen.getByTestId("artifact-phone-sheet-talk-input"));
+  assert.ok(screen.getByTestId("artifact-phone-talk-composer") !== null);
+  fireEvent.click(screen.getByTestId("artifact-comments-close"));
+  await waitFor(() => {
+    assert.ok(screen.queryByTestId("artifact-page-comments-sheet") === null);
+    assert.ok(screen.queryByTestId("artifact-phone-talk-composer") === null);
+  });
+  fireEvent.click(screen.getByTestId("artifact-phone-talk-comments"));
+  await screen.findByTestId("artifact-page-comments-sheet");
+  assert.ok(screen.queryByTestId("artifact-phone-talk-composer") === null);
+  assert.ok(screen.getByTestId("artifact-phone-sheet-talk-input") !== null);
+});

@@ -78,7 +78,14 @@ export function postReadAllCoalesced(
       noteLocalReadAck(channelId, data?.maxReadSeq ?? data?.seq);
       // #triage:#682: and the read ledger unread is counted from, now (loaded
       // on demand: it reaches the Activity store, which imports this module).
-      void import("../applyReadStateUpdate").then(({ applyReadAllAck }) => applyReadAllAck(identity, channelId, response?.data));
+      // Its own ack ends its in-flight hold once the ledger has it (not another device's read, Tenny 19269854).
+      void import("../applyReadStateUpdate").then(({ applyReadAllAck }) => {
+        try {
+          applyReadAllAck(identity, channelId, response?.data);
+        } finally {
+          if (hold) releaseInFlightRead(channelId, hold, data ?? null);
+        }
+      });
     },
     () => {
       readAllInFlight.delete(key);

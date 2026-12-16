@@ -295,11 +295,6 @@ export class VoiceDictationController {
   /** Report that the user submitted the composer draft so implicit edit metrics are recorded (#wg-call:#6). */
   reportComposerSubmitted(sentText: string): void { this.outcomeTracker.reportSubmitted(sentText); }
 
-  /** Clear the internal-only post-dictation feedback affordance. */
-  dismissFeedbackTarget(): void {
-    if (this.state.recentFeedbackTarget) this.setState({ ...this.state, recentFeedbackTarget: null });
-  }
-
   /** Cancel immediately: stop mic, abort transport, discard uncommitted partial span & retained fallback. */
   cancel(): void {
     if (this.submitFlush.isActive) { this.cancelSubmitFlushAndAbort(); return; }

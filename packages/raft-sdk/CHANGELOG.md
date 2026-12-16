@@ -43,6 +43,13 @@ assistant sent before the removal still carry.
   `standardWebhookSecret(secret)` (`whsec_` + base64 of the secret) and
   `STANDARD_WEBHOOK_ID_HEADER`, `STANDARD_WEBHOOK_TIMESTAMP_HEADER`,
   `STANDARD_WEBHOOK_SIGNATURE_HEADER`.
+- `agent:create` cards (`actions.prepare`) take optional `suggestedModel` (a
+  model id) and `suggestedEffort` (a known reasoning effort id) (#triage:#822):
+  the Create Agent dialog starts on them only where the chosen Computer and
+  runtime offer them (the effort only with the suggested model, when one is
+  given and offered), and drops them once the person changes either. The
+  Server checks only their shape, not a Computer's model list; not with
+  `hosting: "antiproton"` (use `model`). Both are in `operations.json`.
 
 ### Changed
 

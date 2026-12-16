@@ -9,7 +9,7 @@ note: launch.options.resume: agent-00000000-0000-4000-8000-000000000001
 ===================================================================
 --- standing-prompt.md
 +++ this-case
-@@ -234,7 +233,0 @@
+@@ -233,7 +232,0 @@
 -## Working through sub-agents
 -
 -Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

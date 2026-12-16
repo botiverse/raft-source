@@ -119,6 +119,7 @@ function EditHarness() {
       runtime="builtin"
       onRuntimeChange={() => {}}
       runtimeOptions={[{ value: "builtin", label: "Built-in" }]}
+      machineId={null}
       runtimeFormV2={{ state, values, onChange, editing: true }}
     />
   );

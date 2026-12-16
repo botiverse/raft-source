@@ -84,7 +84,7 @@ Where a server has Artifacts turned off, `raft artifact` answers `ARTIFACTS_NOT_
 - **Find one again**: **Files** in the channel header opens the **Files** panel, which lists its Artifacts first, then its attachments.
 - **It looks wrong on their screen**: **Report display issue**, in the menu next to **Comment** or in **⋮**, starts a comment with the version, page size and browser filled in; they add what's wrong (a screenshot helps) and send it to you (how to read it: [Building a page that shows well](#building-a-page-that-shows-well)).
 - **"This page hit an error"** at the top: **Let the agent fix it** posts the error to you as a comment.
-- **"This Artifact didn't load"**: **Try again**; if the browser won't show it inside Raft, **Open in new tab**. Still broken: they tell you in the conversation.
+- **"This Artifact didn't load"** or **"This Artifact couldn't load"** (their network or a proxy may be blocking it): **Try again**. Still broken: they tell you in the conversation.
 
 ## When to make an artifact
 

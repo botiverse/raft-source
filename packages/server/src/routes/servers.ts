@@ -59,6 +59,7 @@ import {
   getComputerLinkedMachineIds,
 } from "../services/computerCredentialService";
 import { getLatestComputerReleaseNotes, getLatestComputerVersion } from "../services/computerVersionService";
+import { getServedSuggestedRuntimeVersions } from "../services/suggestedRuntimeVersionsService";
 import {
   COMPUTER_UPGRADE_PAUSED_FOR_PLATFORM_CODE,
   createBatchBroadcastPolicyEvaluator,
@@ -136,7 +137,6 @@ import {
   storeServerAvatar,
 } from "../services/avatarService";
 import {
-  projectNewAgentRuntimeOptions,
   resolveRuntimeAdmissionPolicy,
   runtimeOptionProjectionFromHeaders,
 } from "../services/runtimeAdmissionService";
@@ -147,6 +147,7 @@ import {
   withBuiltInModelLimitVisibility,
   withCodexAccessVisibility,
   withCodexSpeedVisibility,
+  withPassthroughReasoningEffortCopy,
 } from "../services/runtimeFormV2Registry";
 import {
   localizeRuntimeFormV2,
@@ -156,9 +157,7 @@ import {
 } from "../services/runtimeFormV2Copy";
 import {
   isRuntimeFormV3Request,
-  resolveRuntimeFormV3OptionSource,
   RUNTIME_FORM_V2_RETIRED_REFUSAL,
-  runtimeFormV3Revision,
   serveRuntimeFormV3,
 } from "../services/runtimeFormV3";
 import { BuiltInModelCatalogError } from "../services/builtinModelCatalogCompatibility";
@@ -183,6 +182,7 @@ import { computeActivityUnreadCounts } from "../services/activityUnreadSummarySe
 import { runtimeAccountUsageCacheService } from "../services/runtimeAccountUsageCacheService";
 import { runtimeAccountUsageSnapshotForViewer } from "../services/runtimeAccountUsageViewer";
 import { createBoundedRuntimeFormProbe } from "../services/boundedRuntimeFormProbe";
+import { newAgentRuntimeOptionsForMachine, resolveCreateFormOptionSource } from "../services/createAgentChoices";
 import { builtInTypedModelProvidersFor } from "../services/builtInTypedModelProviders";
 import { codexSpeedModelsFor } from "../services/codexSpeedModels";
 import {
@@ -190,7 +190,6 @@ import {
   computerProbeFreshness,
   type ComputerProbeAnswer,
 } from "../services/computerProbeCacheService";
-import { optionSourceWithProbeState } from "../services/runtimeFormV2SourceStatus";
 import { usageLimitAttentionService } from "../services/usageLimitAttentionService";
 import { machineRuntimeModelCatalogService } from "../services/machineRuntimeModelCatalogService";
 import { MachineCatalogStaleError } from "../services/machineCatalogAuthority";
@@ -3849,7 +3848,16 @@ serverRouter.get("/:id/machines", async (req, res) => {
       callerRole,
     });
     addTraceEvent("response.ready", responseReady);
-    res.json(body);
+    res.json({
+      ...body,
+      // Display-only: OAR's suggested CLI versions for the model field's "newer
+      // version" hint, the live copy merged over the bundled one
+      // (suggestedRuntimeVersionsService.ts). Null while the flag is off or no
+      // live copy was read yet; the web then uses its bundled copy. Additive.
+      // Here, not in buildMachineList, so its other callers (sync pull, the
+      // owner and worker-runtimes routes) neither read the flag nor refresh.
+      suggestedRuntimeVersions: await getServedSuggestedRuntimeVersions(),
+    });
   } catch {
     res.status(500).json({ error: "Failed to list machines" });
   }
@@ -5204,25 +5212,17 @@ serverRouter.get("/:id/machines/:machineId/runtime-options", async (req, res) =>
       refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can see the runtimes on it." });
       return;
     }
-    const projection = runtimeOptionProjectionFromHeaders(req.headers);
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
-    const [capabilityContext, effectiveRuntimes] = await Promise.all([
-      projection.includeRaftCapabilities && typeof agentOrchestrator?.resolveRuntimeCapabilityContext === "function"
-        ? agentOrchestrator.resolveRuntimeCapabilityContext(req.params.id, machine.id, RUNTIMES.map((runtime) => runtime.id))
-        : Promise.resolve(undefined),
-      typeof agentOrchestrator?.resolveEffectiveMachineRuntimes === "function"
-        ? agentOrchestrator.resolveEffectiveMachineRuntimes(req.params.id, machine.id, machine.runtimes ?? [])
-        : Promise.resolve(machine.runtimes),
-    ]);
+    // The same function answers an agent's `raft server runtimes` (services/createAgentChoices.ts).
     res.json({
       context: "new_agent",
       machineId: machine.id,
-      options: projectNewAgentRuntimeOptions(
-        effectiveRuntimes ?? [],
-        projection,
-        await resolveRuntimeAdmissionPolicy({ serverId: req.params.id, userId: req.userId! }),
-        capabilityContext,
-      ),
+      options: await newAgentRuntimeOptionsForMachine({
+        serverId: req.params.id,
+        machine,
+        policy: await resolveRuntimeAdmissionPolicy({ serverId: req.params.id, userId: req.userId! }),
+        projection: runtimeOptionProjectionFromHeaders(req.headers),
+        agentOrchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
+      }),
     });
   } catch {
     res.status(500).json({ error: "Failed to load runtime options" });
@@ -5480,6 +5480,8 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
       const models = await codexSpeedModelsFor({ req, res, machine });
       if (models === "handled") return;
       definition = withCodexSpeedVisibility(definition, models);
+      // #oar-raft:#117: the copy for levels Raft has none for, from the same live list.
+      definition = withPassthroughReasoningEffortCopy(definition, "codex", models);
       // Task #113: the Access field only where codex_access_v0 is on for this server.
       definition = withCodexAccessVisibility(definition, await codexAccessEnabled(req.params.id, { cached: true }));
     }
@@ -5524,18 +5526,9 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
       refuse(res, 410, RUNTIME_FORM_V2_RETIRED_REFUSAL);
       return;
     }
-    const entry = runtimeFormV2Entry(req.params.runtimeId);
-    if (!entry) {
-      // refusal-ok: top-level issues carries the reason (unknown_form_runtime at /runtimeId, unknown_option_source at /sourceId), the runtime form protocol's issue shape; refuse() writes no top-level fields
-      res.status(404).json({
-        error: "Runtime form option source not found",
-        issues: [{ code: "unknown_form_runtime", pointer: "/runtimeId" }],
-      });
-      return;
-    }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     // Definition.revision echoed back (`?formRevision=`): the form-consistency
-    // gate below.
+    // gate in resolveCreateFormOptionSource.
     const formRevision = typeof req.query.formRevision === "string" && req.query.formRevision
       ? req.query.formRevision
       : undefined;
@@ -5552,45 +5545,45 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
         () => agentOrchestrator.hasMachineLocally(req.params.machineId),
       ),
     });
-    // runtime_form.v3: the revision covers every v3 form; a mismatch means
-    // the client refetches the form.
-    const v3Form = entry.buildForm();
-    const v3RevisionStale = formRevision !== undefined
-      && formRevision !== runtimeFormV3Revision(req.params.runtimeId, v3Form, clientCapabilities);
-    const sourceContext = {
+    // The same function answers an agent's `raft server runtimes` (services/createAgentChoices.ts).
+    const result = await resolveCreateFormOptionSource({
+      runtimeId: req.params.runtimeId,
       sourceId: req.params.sourceId,
-      machineId: req.params.machineId,
       machine,
       formRevision,
       clientCapabilities,
       // A client's retry of a non-live source (`option_source.status`).
       refresh: req.query.refresh === "1",
-      agentOrchestrator: computerProbe.probe,
-      routeToComputer: computerProbe.routeToComputer,
-    };
-    const resolution = v3RevisionStale
-      ? {
-        kind: "reply" as const,
-        status: 409,
-        body: {
-          error: "Runtime form has changed; refetch it before loading options",
-          code: "form_revision_stale",
-          recovery: "refetch_form",
-        },
-      }
-      : await resolveRuntimeFormV3OptionSource(v3Form, sourceContext);
-    if (resolution.kind === "handled") return;
+      probe: computerProbe,
+    });
+    if (result.kind === "handled") return;
+    if (result.kind === "unknown_runtime") {
+      // refusal-ok: top-level issues carries the reason (unknown_form_runtime at /runtimeId, unknown_option_source at /sourceId), the runtime form protocol's issue shape; refuse() writes no top-level fields
+      res.status(404).json({
+        error: "Runtime form option source not found",
+        issues: [{ code: "unknown_form_runtime", pointer: "/runtimeId" }],
+      });
+      return;
+    }
     const replayFailure = computerProbe.replayFailure();
     // Still visible in traces although the answer is a 200.
     if (replayFailure) setRequestTraceErrorCode(res, machineLocalReplayFailureCode(replayFailure));
     const probeFreshness = computerProbe.freshness();
     if (probeFreshness) setRequestTraceComputerProbeState(res, probeFreshness.state);
-    if (resolution.kind === "reply") {
-      res.status(resolution.status).json(resolution.body);
+    if (result.kind === "revision_stale") {
+      // refusal-ok: the runtime form protocol's stale-revision answer (recovery: refetch_form), unchanged from before the move to createAgentChoices; refuse() writes no recovery field
+      res.status(409).json({
+        error: "Runtime form has changed; refetch it before loading options",
+        code: "form_revision_stale",
+        recovery: "refetch_form",
+      });
       return;
     }
-    const source = resolution.source;
-    if (!source) {
+    if (result.kind === "reply") {
+      res.status(result.status).json(result.body);
+      return;
+    }
+    if (result.kind === "unknown_source") {
       // refusal-ok: top-level issues carries the reason (unknown_form_runtime at /runtimeId, unknown_option_source at /sourceId), the runtime form protocol's issue shape; refuse() writes no top-level fields
       res.status(404).json({
         error: "Runtime form option source not found",
@@ -5598,17 +5591,13 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
       });
       return;
     }
-    const projectionIssues = entry.validateProjection();
-    if (projectionIssues.length > 0) {
-      res.status(500).json({ error: "Runtime form projection drift", issues: projectionIssues });
+    if (result.kind === "projection_drift") {
+      res.status(500).json({ error: "Runtime form projection drift", issues: result.issues });
       return;
     }
     const locale = runtimeFormCopyLocale(req.get("accept-language"));
     setRuntimeFormCopyHeaders(res, locale);
-    res.json(localizeRuntimeFormV2OptionSource(
-      optionSourceWithProbeState(source, probeFreshness ?? { state: "ok" }),
-      locale,
-    ));
+    res.json(localizeRuntimeFormV2OptionSource(result.source, locale));
   } catch (err) {
     if (err instanceof MachineCatalogStaleError) {
       // refusal-ok: top-level recovery (retry) names the way out, as sendBuiltInCatalogError (agentMigrationStart.ts) answers the same stale catalog for the agent routes; refuse() writes no top-level fields
@@ -5689,12 +5678,17 @@ serverRouter.get("/:id/model-label-catalog", async (req, res) => {
   }
   // Any member — guests included — renders agent name rows, so any member may
   // read the display catalog; the payload is only ids, labels and timestamps.
+  // Built-in labels come from the bundled PI_BUILTIN_PROVIDER_MODELS table on
+  // clients (~1.2k static entries / ~87 KB per Computer); omit `builtin` here
+  // while keeping it in machineRuntimeModelCatalogService for server-side
+  // readiness checks (#proj-runtime:#164).
   const machines = await machineService.listMachines(req.params.id);
   const response: ServerModelLabelCatalog = { machines: {} };
   for (const machine of machines) {
     const catalog = await machineRuntimeModelCatalogService.read(machine.id);
-    if (Object.keys(catalog.runtimes).length > 0) {
-      response.machines[machine.id] = catalog;
+    const { builtin: _builtin, ...runtimes } = catalog.runtimes;
+    if (Object.keys(runtimes).length > 0) {
+      response.machines[machine.id] = { runtimes };
     }
   }
   res.json(response);

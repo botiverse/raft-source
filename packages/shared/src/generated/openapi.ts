@@ -55,6 +55,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/attachments/{attachmentId}/reuse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a new pending attachment on an already-stored sticker */
+        post: operations["reuseAttachment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/attachments/upload-capabilities": {
         parameters: {
             query?: never;
@@ -281,6 +298,25 @@ export type components = {
         };
         /** @enum {string} */
         AttachmentReservationState: "pending" | "consumed" | "canceled" | "expired";
+        AttachmentReuseSourceNotFoundError: {
+            /** @constant */
+            code: "ATTACHMENT_NOT_FOUND";
+            message: string;
+            /** @constant */
+            retryable: false;
+        };
+        AttachmentStickerCapability: {
+            maxBytes: number;
+            maxEdgePx: number;
+            mimeTypes: string[];
+        };
+        AttachmentStickerRefusedError: {
+            /** @enum {string} */
+            code: "sticker_unsupported_type" | "sticker_too_many_bytes" | "sticker_dimensions_unknown" | "sticker_dimensions_too_large";
+            message: string;
+            /** @constant */
+            retryable: false;
+        };
         AttachmentUploadForbiddenError: {
             /** @constant */
             code: "UPLOAD_FORBIDDEN";
@@ -421,6 +457,14 @@ export type components = {
         };
         /** @enum {string} */
         MarkUnreadOutcome: "counted" | "marked" | "nothing";
+        ReadMutationBusyResponse: {
+            /** @constant */
+            code: "read_mutation_busy";
+            error: string;
+            /** @constant */
+            errorCode: "read_mutation_busy";
+            retryAfterSeconds: number;
+        };
         ReadMutationPendingResponse: {
             authoritySeq: number;
             /** @constant */
@@ -437,6 +481,15 @@ export type components = {
             /** @constant */
             code?: "READ_MUTATION_FENCE_REFUSED";
             error: string;
+        };
+        ReuseAttachmentRequest: {
+            /** Format: uuid */
+            channelId: string;
+            /** Format: uuid */
+            clientRequestId: string;
+        };
+        ReuseAttachmentResponse: {
+            attachment: components["schemas"]["AttachmentUploadResponse"];
         };
         UploadObjectMismatchError: {
             /** @constant */
@@ -461,13 +514,13 @@ export type components = {
             retryable: false;
         };
         VoiceDictationClientPolicy: {
-            /** @description Server-permitted streaming audio codecs for this permit (e.g. ['pcm16'] or ['opus', 'pcm16']), controlled by the dictation_opus_v0 feature flag. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16. */
+            /** @description Server-permitted streaming audio codecs for this permit; the server currently always sends ['opus', 'pcm16']. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16. */
             audioCodecs?: string[];
             /** @description Max connect-to-ready wait in integer ms for any single dial (primary or fallbackUrl). Default 10000, client clamp [2000, 30000]. */
             connectTimeoutMs?: number;
             /** @description When fallbackUrl is present, max wait in integer ms on primary url before switching once to fallbackUrl (clamped <= connectTimeoutMs). Default 4000, client clamp [1000, 15000]. */
             fallbackAfterMs?: number;
-            /** @description Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is enabled for this Server/caller, controlled by the dictation_http_fallback_v0 feature flag. Defaults to false when omitted or non-boolean. */
+            /** @description Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is available: true on every v: 2 permit, false on v: 1. Defaults to false when omitted or non-boolean. */
             httpFallback?: boolean;
             /** @description Logical pre-ready audio buffer window in integer ms. Clients clamp and enforce fallbackAfterMs + connectTimeoutMs <= preReadyBufferMs (or connectTimeoutMs <= preReadyBufferMs without fallbackUrl). Default 10000, client clamp [2000, 30000]. */
             preReadyBufferMs?: number;
@@ -782,6 +835,7 @@ export type components = {
             maxBytes: number;
             monthlyUpload: components["schemas"]["AttachmentMonthlyUpload"] | null;
             sessionExpiresInSeconds: number | null;
+            stickers?: components["schemas"]["AttachmentStickerCapability"];
         };
     };
     responses: never;
@@ -933,6 +987,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentCodexRealtimeErrorResponse"];
+                };
+            };
+        };
+    };
+    reuseAttachment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attachmentId: components["schemas"]["AttachmentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReuseAttachmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Pending attachment created (or the earlier one, for the same clientRequestId) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReuseAttachmentResponse"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidUploadRequestError"];
+                };
+            };
+            /** @description The member cannot post files in the target channel */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentUploadForbiddenError"];
+                };
+            };
+            /** @description The source attachment is not readable by the member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentReuseSourceNotFoundError"];
+                };
+            };
+            /** @description clientRequestId was used for a different source or channel */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentUploadIdempotencyConflictError"];
+                };
+            };
+            /** @description The stored file is not a sticker */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentStickerRefusedError"];
                 };
             };
         };
@@ -1269,6 +1394,15 @@ export interface operations {
                     "application/json": components["schemas"]["ReadStateErrorResponse"];
                 };
             };
+            /** @description Too many of the caller's read writes in flight; nothing was written, send it again after Retry-After */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadMutationBusyResponse"];
+                };
+            };
         };
     };
     getVoiceDictationDictionary: {
@@ -1280,7 +1414,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Current personal dictionary settings, entries (newest-updated first), and stable limits (available even when voice_dictation_dictionary_v0 is off) */
+            /** @description Current personal dictionary settings, entries (newest-updated first), and stable limits (available to every authenticated user) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1340,7 +1474,7 @@ export interface operations {
                     "application/json": components["schemas"]["VoiceDictationDictionaryBadRequestError"];
                 };
             };
-            /** @description Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off) */
+            /** @description Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients) */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1378,7 +1512,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description All entries deleted for the authenticated user (available even when voice_dictation_dictionary_v0 is off) */
+            /** @description All entries deleted for the authenticated user (available to every authenticated user) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1409,7 +1543,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Entry deleted (available even when voice_dictation_dictionary_v0 is off) */
+            /** @description Entry deleted (available to every authenticated user) */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -1467,7 +1601,7 @@ export interface operations {
                     "application/json": components["schemas"]["VoiceDictationInvalidRequestError"];
                 };
             };
-            /** @description Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off) */
+            /** @description Personal voice dictation dictionary is disabled (no longer sent: the dictionary is always available; kept for older clients) */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1518,7 +1652,7 @@ export interface operations {
                     "application/json": components["schemas"]["VoiceDictationInvalidRequestError"];
                 };
             };
-            /** @description Voice dictation is disabled for this server / caller is a guest, HTTP fallback (mode: 'http') is disabled, or reusable permits (reusable: true) are disabled */
+            /** @description Voice dictation is disabled for this server / caller is a guest, or reusable permits (reusable: true) are disabled (code voice_dictation_http_fallback_disabled is no longer sent; kept for older clients) */
             404: {
                 headers: {
                     [name: string]: unknown;

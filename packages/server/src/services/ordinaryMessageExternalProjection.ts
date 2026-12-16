@@ -1,4 +1,4 @@
-import { isMessageCardMetadata } from "@botiverse/raft-shared";
+import { isMessageCardMetadata, isMessageUiMetadata } from "@botiverse/raft-shared";
 
 export type OrdinaryMessageExternalProjectionDecision =
   | { eligible: true }
@@ -36,7 +36,8 @@ export function classifyOrdinaryMessageExternalProjection(input: {
   if (input.asTask === true) {
     return { eligible: false, reason: "task" };
   }
-  if (input.actionMetadata != null && !isMessageCardMetadata(input.actionMetadata)) {
+  // A card message and a message with a generated view (#proj-chat:#74) are ordinary messages: their text goes out, as any text does.
+  if (input.actionMetadata != null && !isMessageCardMetadata(input.actionMetadata) && !isMessageUiMetadata(input.actionMetadata)) {
     return { eligible: false, reason: "action_metadata" };
   }
   return { eligible: true };

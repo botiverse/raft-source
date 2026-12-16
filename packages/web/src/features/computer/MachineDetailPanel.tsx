@@ -46,6 +46,7 @@ import { ComputerMigrationLogLink } from "./ComputerMigrationLogLink";
 import { MachineInfoSection } from "./MachineInfoSection";
 import { MachineResourcesSection } from "./MachineResourcesSection";
 import { MachineWorkerRuntimesSection } from "./MachineWorkerRuntimesSection";
+import { MachinePrivateNetworkSection } from "./MachinePrivateNetworkSection";
 import { ComputerRecoveryCard } from "./ComputerRecoveryCard";
 import { ComputerServiceActionsCard } from "./ComputerServiceActionsCard";
 import { ComputerRecoveryGuideCard } from "./ComputerRecoveryGuideCard";
@@ -206,7 +207,12 @@ export function MachineDetailPanel({
   const runtimeDetection = machine.runtimeDetection ?? null;
   const machineId = machine.id;
   const requestRescan = useCallback(() => rescanRuntimes(machineId), [machineId, rescanRuntimes]);
-  const { state: rescanState, rescan: onRescanRuntimes } = useRuntimeRescan(runtimeDetectionAnswerKey(runtimeDetection), requestRescan);
+  // An older Computer reports no detection: its rescan's wait ends as done, not
+  // as a failure. A change of online status ends a rescan too (a refused one
+  // included): the Computer that went or came back is a new state, and an
+  // older one has no detection report to say so.
+  const rescanAnswerKey = `${runtimeDetectionAnswerKey(runtimeDetection)}|${machine.status}@${machine.statusVersion}`;
+  const { state: rescanState, rescan: onRescanRuntimes } = useRuntimeRescan(rescanAnswerKey, requestRescan, { answers: runtimeDetection !== null });
   // Endpoint-equivalent eligibility — never the broader canManageMachines.
   const canRescanRuntimes = useCanRescanRuntimes(machine);
   const openDeleteConfirm = useCallback(() => setShowDeleteConfirm(true), []);
@@ -237,8 +243,6 @@ export function MachineDetailPanel({
       setCopiedCommand((current) => (current === target ? null : current));
     }, 2000);
   }, []);
-
-
 
   // Upgrade state and the one-click Upgrade, shared with the Computers
   // overview rows (useComputerUpgradeCard); Restart likewise.
@@ -281,7 +285,6 @@ export function MachineDetailPanel({
         : statusCommand,
     },
   );
-
 
   const createdDate = formatDate(machine.createdAt, {
     year: "numeric",
@@ -522,6 +525,7 @@ export function MachineDetailPanel({
         />
         <Separator />
         <MachineWorkerRuntimesSection machine={machine} />
+        <MachinePrivateNetworkSection machine={machine} serverId={serverId} />
 
         <div className="px-(--surface-inset) py-4 stack-y-6">
           {/* Rows connected with the retired standalone daemon: the only

@@ -212,7 +212,7 @@ describe("--stdout-file", () => {
     const file = path.join(dir, "late.json");
     const ran = await runToken(file, "require('node:fs').readFileSync(3); process.stdout.write('mine');", { onIssue: () => fs.writeFileSync(file, "theirs") });
     assert.notEqual(ran.exitCode, 0);
-    assert.match(ran.stderr, /child stdout not written to .*late\.json: it was created while the program ran/);
+    assert.match(ran.stderr, /The program's stdout was not written to .*late\.json: a file appeared there while it ran\.\nNext action: The program did run and its stdout was not kept\. If running the program twice is safe, run the command again with a --stdout-file path that does not exist\./);
     assert.equal(fs.readFileSync(file, "utf8"), "theirs");
     assert.deepEqual(leftovers(), []);
   });

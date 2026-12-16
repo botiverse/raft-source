@@ -9,17 +9,26 @@ function pushRecentLines(
   maxLines: number,
   maxLineLength: number,
 ): string[] {
-  const next = [...lines];
-  for (const rawLine of chunk.split(/\r?\n/)) {
-    const text = rawLine.trim();
-    if (!text) continue;
-    next.push(
-      text.length > maxLineLength
-        ? `${text.slice(0, maxLineLength)}...`
-        : text,
-    );
+  if (maxLines <= 0) return [];
+  const tail: string[] = [];
+  let end = chunk.length;
+  while (end > 0 && tail.length < maxLines) {
+    const nl = chunk.lastIndexOf("\n", end - 1);
+    const text = chunk.slice(nl + 1, end).trim();
+    if (text) {
+      tail.push(
+        text.length > maxLineLength
+          ? `${text.slice(0, maxLineLength)}...`
+          : text,
+      );
+    }
+    end = nl;
   }
-  return next.slice(-maxLines);
+  if (tail.length === 0) return lines.slice(-maxLines);
+  tail.reverse();
+  if (tail.length >= maxLines) return tail;
+  const keep = maxLines - tail.length;
+  return [...lines.slice(-keep), ...tail];
 }
 
 export function pushRecentStderr(lines: string[], chunk: string): string[] {

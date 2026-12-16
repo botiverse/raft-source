@@ -9,10 +9,9 @@ import { OPUS_FRAMES_CONTENT_TYPE, packOpusFrames } from "@holtjs/live/opus";
 import { wsDialer } from "@holtjs/live/server/node";
 import type { WsDialer } from "@holtjs/live/server/core";
 import {
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
   VOICE_DICTATION_INTERNAL_FLAG_KEY,
-  VOICE_DICTATION_OPUS_FLAG_KEY,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   VOICE_DICTATION_VIA_ACCEL_FLAG_KEY,
 } from "@botiverse/raft-shared";
@@ -181,8 +180,6 @@ test("dictation_internal_v0 routes v2 WS/HTTP/reusable permits & feedback to Raf
 
   try {
     await enableServerFlag(VOICE_DICTATION_FEATURE_FLAG_KEY, serverId);
-    await enableServerFlag(VOICE_DICTATION_OPUS_FLAG_KEY, serverId);
-    await enableServerFlag(VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY, serverId);
     await enableServerFlag(VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, serverId);
     // Even with dictation_via_accel_v0 enabled, internal mode MUST stay on Raft's own URL.
     await enableServerFlag(VOICE_DICTATION_VIA_ACCEL_FLAG_KEY, serverId, "wss://accel.external.test/v1/stream");
@@ -447,6 +444,8 @@ test("source-available edition auto-enables built-in voice dictation with ONLY S
       const ccBody = (await ccRes.json()) as { flags: Record<string, boolean> };
       assert.equal(ccBody.flags[VOICE_DICTATION_FEATURE_FLAG_KEY], true, `client-config (${platform}) must auto-enable voice_dictation_v1`);
       assert.equal(ccBody.flags[VOICE_DICTATION_INTERNAL_FLAG_KEY], undefined, "server-only dictation_internal_v0 must not leak into client-config");
+      // Retired voice_dictation_dictionary_v0 still reaches old clients that read it (deployment answer: always on).
+      assert.equal(ccBody.flags[VOICE_DICTATION_DICTIONARY_FLAG_KEY], true, `client-config (${platform}) must keep answering voice_dictation_dictionary_v0`);
     }
 
     // Mint permit directly using request origin fallback (no VOICE_DICTATION_PUBLIC_URL or SERVER_URL!).
@@ -588,7 +587,6 @@ test("reusable internal dictation registers per-utterance ready.session_id owner
 
   try {
     await enableServerFlag(VOICE_DICTATION_FEATURE_FLAG_KEY, serverId);
-    await enableServerFlag(VOICE_DICTATION_OPUS_FLAG_KEY, serverId);
     await enableServerFlag(VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, serverId);
     await enableServerFlag(VOICE_DICTATION_INTERNAL_FLAG_KEY, serverId);
     await enableServerFlag(VOICE_DICTATION_FEATURE_FLAG_KEY, otherServerId);

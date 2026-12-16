@@ -78,7 +78,13 @@ export const MAX_LEGACY_READ_ROUTES = 76;
 // -4: GET /api/agents/:id/voice-settings, …/voice-questions, and GET /api/oauth|oidc/:server/api/oauth/agents/:agentId/voice/operations/:operationId (#wg-live:#68: holt-live voice calls & OAuth side-ask retired).
 // +1: GET /api/im-bridges (#botiverse-raft-IM-bridge:#87: every IM bridge provider's flag, the caller's role and connection summary, and the links each provider's own read shows the caller; channel ids and IM conversation ids, no conversation objects).
 // +2: GET /api/channels/:id/im-bridge and GET /api/channels/:id/im-bridge/conversations (#botiverse-raft-IM-bridge:#87: one channel's IM link and each provider's usability for it, and a provider's conversations it could link to, owner or admin only; behind canUserAccessChannel; ids, names and states, no conversation objects).
-export const EXPECTED_NONE_READ_ROUTES = 299;
+// +1: GET /internal/agent-api/server/create-choices (#triage:#821: the runtimes, Computer names and descriptions and model ids a new agent could use, by the agent's own role; no conversation objects).
+// +2: GET /internal/agent-api/ui/guide (#proj-chat:#74: the guide for views in a message, the Server's own text; no conversation objects) and
+// GET /internal/agent-api/messages/:messageId/ui-source (the source of a view, only to the agent that sent the message: what the caller itself wrote, nothing of a conversation's other content).
+// +2: GET /api/integrations/clients/:clientId/private-network-access and GET /api/integrations/private-network-grants
+// (#proj-apps:#169: one App's private-network grant for owner/admin, and the grants in force for anyone who can see the
+// Server's Computers; App ids, names, origins, address ranges and who set them, no conversation objects).
+export const EXPECTED_NONE_READ_ROUTES = 304;
 
 export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassification[] = [
   // Messages: history, context, sync, reactions, search.
@@ -142,7 +148,7 @@ export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassificat
   // Attachments: every projection reads through attachmentAuthorityService (canView); a projection
   // without an object is answered as a missing file (storage step 2b removed the legacy fallback).
   { route: "GET /api/actions/:messageId/external-invite-addresses", entry: "unified", reason: "#wg-rbac:#123 (Warden ca4a0ab4): an open channel:invite_external card's addresses, which its message never carries; canView on the viewer's conversation for the card's message (personLocalConversationId) + the history window, then the card's own authority (assertActionCardWritableByUser: federateChannels on the card's host server), the card open and its flag on; anything else the unknown card's 404 (actionCardsService.readExternalInviteCardAddresses)" },
-  { route: "GET /api/actions/to-answer", entry: "unified", reason: "#triage:#654 (to_answer_list): the open question and request cards waiting on the caller; each card's carrier passes canView on the caller's conversation (personLocalConversationId) + the history window, then the card's own authority (assertActionCardWritableByUser); never an answer (services/toAnswerList.ts)" },
+  { route: "GET /api/actions/to-answer", entry: "unified", reason: "#triage:#654: the open question and request cards waiting on the caller; each card's carrier passes canView on the caller's conversation (personLocalConversationId) + the history window, then the card's own authority (assertActionCardWritableByUser); never an answer (services/toAnswerList.ts)" },
   { route: "GET /api/actions/:messageId/seat-request", entry: "none", reason: "task #10: an owner's pre-pay check of a seat request card, answering two scalars (requesterAllowed, seatsShort), no message or card content; the card is gated by assertActionCardVisibleToUser + history window, then owners only" },
   { route: "GET /api/attachments/:id", entry: "unified", reason: "resolveReadableAttachmentForRequest -> resolveReadableAttachmentAuthorityContext (canView) + history window; no object, no read" },
   { route: "GET /api/attachments/:id/comments", entry: "unified", reason: "resolveReadableAttachmentForRequest -> resolveReadableAttachmentAuthorityContext (canView) + history window; no object, no read" },
@@ -227,6 +233,7 @@ export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassificat
   { route: "GET /internal/agent-api/integrations/marketplace", entry: "none", reason: "public marketplace search" },
   { route: "GET /internal/agent-api/knowledge", entry: "none", reason: "knowledge topic docs" },
   { route: "GET /internal/agent-api/knowledge/search", entry: "none", reason: "knowledge docs search" },
+  { route: "GET /internal/agent-api/ui/guide", entry: "none", reason: "the guide for views in a message (#proj-chat:#74): the Server's own text, built from Raft's Host Manifest; 404 as an unknown route where message_gen_ui_v0 is off; no conversation objects" },
   { route: "GET /internal/agent-api/labs", entry: "none", reason: "server labs settings" },
   { route: "GET /internal/agent-api/actions", entry: "unified", reason: "the agent's own open action cards (requester and server scope); a card's conversation is named only when renderRelatedTargets names it and canView passes on its local conversation, else it is listed with no conversation" },
   { route: "GET /internal/agent-api/actions/:messageId", entry: "unified", reason: "one of the agent's own action cards (requester and server scope, another's is the missing card's 404); its type, answers and result only when canView passes on its local conversation, else its state word only" },
@@ -236,6 +243,7 @@ export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassificat
   { route: "GET /internal/agent-api/mentions", entry: "legacy:routeLocalMentionsQuery", reason: "inline query on messageMentions targetId=self; no channel access recheck" },
   { route: "GET /internal/agent-api/mentions/:messageId/delivery", entry: "legacy:lookupMentionDeliveryOccurrence", reason: "receiver-keyed delivery row (messageId, agentId); no channel access check" },
   { route: "GET /internal/agent-api/messages/:messageId/edit", entry: "unified", reason: "send capability, agent confinement, own message, local conversation visibility and post admission" },
+  { route: "GET /internal/agent-api/messages/:messageId/ui-source", entry: "none", reason: "the source of a view (#proj-chat:#74), only for a message the acting agent itself sent (senderType agent, senderId = the caller; found among messages it can see through resolveMessageIdVisibleToAgent); it returns what the caller wrote and its hash, never another sender's content; every miss is one 404" },
   { route: "GET /internal/agent-api/messages/:messageId/mention-deliveries", entry: "legacy:routeLocalSenderCheck", reason: "message senderId must equal acting agent; then lists delivery occurrences" },
   { route: "GET /internal/agent-api/messages/:msgId/resolve", entry: "legacy:canAgentAccessChannel", reason: "resolveMessageIdVisibleToAgent -> canActorAccessMessageChannel -> canAgentAccessChannel" },
   { route: "GET /internal/agent-api/profile", entry: "none", reason: "profile view via resolveProfileViewForAgent" },
@@ -247,6 +255,7 @@ export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassificat
   { route: "GET /internal/agent-api/reminders/:reminderId/log", entry: "legacy:resolveAppHistoricalReminderIdForOwner", reason: "owner-scoped reminder event log; no channel recheck" },
   { route: "GET /internal/agent-api/search", entry: "unified", reason: "searchMessagesForAgent: visibleRootChannelIds + visibleConversationSql" },
   { route: "GET /internal/agent-api/server", entry: "legacy:listChannelsForAgent", reason: "server info includes agent channel list from listChannelsForAgent" },
+  { route: "GET /internal/agent-api/server/create-choices", entry: "none", reason: "#triage:#821: runtimes, models and efforts a new agent could use and, for an editMachines role, each Computer's name, description and online state; no conversation objects" },
   { route: "GET /internal/agent-api/tasks", entry: "legacy:resolveChannelByName", reason: "channel tasks via resolveAgentApiTaskChannel; mine=true via listAgentFacingTaskChannelRefs" },
   { route: "GET /internal/agent-api/tasks/following", entry: "unified", reason: "task v2: the agent's followed task conversations, filtered by canView (task conversation, or the task's channel before the conversation exists)" },
   { route: "GET /internal/agent-api/tasks/history", entry: "legacy:resolveChannelByName", reason: "task history; channel resolved via resolveAgentApiTaskChannel" },
@@ -451,6 +460,8 @@ export const READ_ROUTE_VISIBILITY_CLASSIFICATION: readonly ReadRouteClassificat
   { route: "GET /api/integrations/installs/:installId/agent-access", entry: "none", reason: "owner/admin preview of an installation's agent range change: agent ids turning on/off and staying; no conversation objects" },
   { route: "GET /api/integrations/link-preview-consents", entry: "none", reason: "link preview consent config; no conversation objects" },
   { route: "GET /api/integrations/app-origins", entry: "none", reason: "the origins of the Apps the viewer can use on this Server (Raft Desktop App tabs); no conversation objects" },
+  { route: "GET /api/integrations/clients/:clientId/private-network-access", entry: "none", reason: "owner/admin view of this Server's own App's private-network grant: the App's manifest origin, the origin and address ranges allowed and who set them; no conversation objects" },
+  { route: "GET /api/integrations/private-network-grants", entry: "none", reason: "the private-network grants in force on this Server (App, origin, address ranges, who set them), for anyone who can see its Computers (viewMachines, not guests); no conversation objects" },
   { route: "GET /api/integrations/marketplace", entry: "none", reason: "app marketplace; no conversation objects" },
   { route: "GET /api/integrations/marketplace/:clientId/release-notes", entry: "none", reason: "release notes this server may read for an App it may see (own, installed, or listed); no conversation objects" },
   { route: "GET /api/integrations/marketplace/listings", entry: "none", reason: "paged app marketplace with MCP App templates; no conversation objects" },

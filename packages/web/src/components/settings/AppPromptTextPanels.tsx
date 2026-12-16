@@ -2,8 +2,7 @@
 // task #4): the developer's view of platform review of a published app's text
 // edit (decided in App Admin, #proj-apps:#147), and an admin confirming a
 // self-built app's agent-made edit.
-// Both read GET /integrations/clients/:id/prompt-text. Rendered only with
-// app_prompt_text_consent on; the callers gate them.
+// Both read GET /integrations/clients/:id/prompt-text.
 //
 // While an edit is pending or rejected, agents keep the last confirmed text,
 // and confirmed text reaches each agent the next time it starts.

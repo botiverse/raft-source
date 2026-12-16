@@ -63,7 +63,7 @@ import {
   normalizeDeclaredOAuthScopes,
 } from "../../lib/oauthScopePresentation";
 import type { RaftOAuthScopeId } from "../../lib/oauthScopePresentation";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import {
   appTextChangedCurrent,
   clientPromptTextPath,
@@ -157,6 +157,8 @@ import { useAppBotLink } from "./useAppBotLink";
 import { useInstalledAppBot } from "./useInstalledAppBot";
 import { useMarketplaceBotHint } from "./useMarketplaceBotHint";
 import { useOwnServerCardButtons } from "./useOwnServerCardButtons";
+import { useAppPrivateNetworkAccess } from "./useAppPrivateNetworkAccess";
+import { AppPrivateNetworkSection } from "./AppPrivateNetworkSection";
 import { AppServerVouchSwitch } from "./AppServerVouchSwitch";
 import { InstalledAppsSkeleton } from "./InstalledAppsSkeleton";
 import { APPS_SCOPE_PARAM, appsScopeFromTab } from "./appsScope";
@@ -210,8 +212,6 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const current = useServerStore((s) => s.current);
   const { capabilities } = useServerPermissions();
   const canManage = capabilities.manageIntegrations;
-  // Off: every Connected Apps surface stays exactly as before.
-  const promptTextConsent = useServerFeatureFlag(APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY).enabled;
   // MCP App accounts (RFC 087, R15): a member opens an MCP App's detail, read-only but for their own
   // accounts. Off: only App managers open it, as before.
   const mcpPersonalAccounts = useServerFeatureFlag(MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY);
@@ -368,7 +368,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   // from their GET /integrations/marketplace row; editable (self-built) apps,
   // which that list doesn't carry, from their own prompt-text state.
   useEffect(() => {
-    if (!promptTextConsent || activeTab !== "yours") return;
+    if (activeTab !== "yours") return;
     let cancelled = false;
     const editableIds = clients
       .filter((client) => client.appType === "server_local" || (client.appType === "third_party_global" && canEditSourceOwnedConnectedApp(client.publishStatus)))
@@ -388,7 +388,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     return () => {
       cancelled = true;
     };
-  }, [activeTab, clients, promptTextConsent]);
+  }, [activeTab, clients]);
 
   useEffect(() => {
     return () => {
@@ -781,7 +781,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
         {
           ...expectedAppPermissionsBody(effectiveAllowedOAuthScopes(listing.allowedScopes), listing.appNotificationGroups),
           // Installing also confirms the agent prompt text shown in the detail.
-          ...(promptTextConsent ? expectedTextRevisionBody(listing.promptTextRevisionId) : {}),
+          ...expectedTextRevisionBody(listing.promptTextRevisionId),
           // Unchecked declines the bot here ("revoked"), so this Server isn't asked again.
           ...(listing.bot ? { bot: installWithBot(listing.id) } : {}), ...(agentAccess ? { agentAccess } : {}),
         },
@@ -803,11 +803,11 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       // "Verify it's you" closed: nothing was installed, nothing to report.
       if (isSecondFactorStepUpCancelled(err)) return;
       if (isAppPermissionsChangedError(err)) {
-        // The 409 carries the app's current set (and, with the flag, its
-        // current text): show it in place, so the next click sends what the
-        // admin now sees. Without them, load() refreshes the open listing.
+        // The 409 carries the app's current set (and its current text): show
+        // it in place, so the next click sends what the admin now sees.
+        // Without them, load() refreshes the open listing.
         const set = appPermissionsChangedCurrentSet(err);
-        const text = promptTextConsent ? appTextChangedCurrent(err, listing.promptTextRevisionId) : null;
+        const text = appTextChangedCurrent(err, listing.promptTextRevisionId);
         const record = marketplaceClients.find((client) => client.id === listing.id);
         if (record && set && (!text || text.fields)) {
           const next: MarketplaceOAuthClientRecord = {
@@ -838,7 +838,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     } finally {
       setSavingClientId(null);
     }
-  }, [addressed, closeDetail, openAddress, formatMessage, installWithBot, load, marketplaceClients, promptTextConsent, setListingDialog]);
+  }, [addressed, closeDetail, openAddress, formatMessage, installWithBot, load, marketplaceClients, setListingDialog]);
 
   const handleUninstallMarketplaceApp = useCallback(async (app: InstalledConnectedApp | ConnectedAppListing) => {
     setSavingClientId(app.id);
@@ -885,7 +885,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       category: app.category,
       publishStatus: app.publishStatus ?? null,
       allowedScopes: app.allowedScopes,
-      promptTextConfirmationRequired: promptTextConsent && app.promptTextConfirmationRequired === true,
+      promptTextConfirmationRequired: app.promptTextConfirmationRequired === true,
       permissionApprovalRequired: app.permissionApprovalRequired === true,
       needsAdminReview: app.needsAdminReview === true,
       bot: app.bot,
@@ -914,7 +914,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       publishStatus: app.status,
       allowedScopes: app.allowedScopes,
       sourceClientId: app.id,
-      promptTextConfirmationRequired: promptTextConsent && textConfirmationByClientId[app.id] === true,
+      promptTextConfirmationRequired: textConfirmationByClientId[app.id] === true,
       // This Server's own installation of its App: the same list row (and
       // the same rule as the notice count) as another Server's App.
       permissionApprovalRequired: marketplaceClients.some((client) => client.id === app.id && client.permissionApprovalRequired === true),
@@ -946,9 +946,11 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   // Card buttons (RFC 076 §17, #proj-apps:#73), read while the editor is open; the installed App's page has its own.
   const cardButtons = useOwnServerCardButtons((showRegisterDrawer || inlineEditing) && editingClient ? editingClient.id : null);
   const cardButtonsShown = !!cardButtons.view;
+  // Private network access (#proj-apps:#169), read again when what decides it changes (its manifest URL, its sharing).
+  const privateNetwork = useAppPrivateNetworkAccess((showRegisterDrawer || inlineEditing) && editingClient ? editingClient.id : null, editingClient ? [editingClient.appType, editingClient.publishStatus, editingClient.agentManifestUrl, editingClient.homepageUrl, editingClient.returnUrl].join("|") : undefined);
   // Yours: every App this Server has, once each (today's Installed and
   // Developer lists merged), those that need someone first.
-  const appViewContext = useMemo(() => ({ serverId, canManage, promptTextConsent }), [canManage, promptTextConsent, serverId]);
+  const appViewContext = useMemo(() => ({ serverId, canManage }), [canManage, serverId]);
   const yoursApps = buildYoursApps({
     installedApps,
     appEntries: connectedAppEntries,
@@ -1023,12 +1025,13 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     { id: "connected-app-editor-notifications", label: formatMessage({ id: "settings.connectedApps.section.webhook" }) },
     ...(editingClient
       ? [
+        ...(privateNetwork.view ? [{ id: "connected-app-editor-private-network", label: formatMessage({ id: "settings.connectedApps.privateNetwork.title" }) }] : []),
         ...(cardButtonsShown ? [{ id: "connected-app-editor-card-buttons", label: formatMessage({ id: "settings.connectedApps.cardButtons.title" }) }] : []),
         { id: "connected-app-editor-distribution", label: formatMessage({ id: "settings.connectedApps.section.distribution" }) },
         { id: "connected-app-editor-danger", label: formatMessage({ id: "settings.connectedApps.section.dangerZone" }) },
       ]
       : []),
-  ], [cardButtonsShown, editingClient, formatMessage]);
+  ], [cardButtonsShown, editingClient, formatMessage, privateNetwork.view]);
   const handleFiltersChange = useCallback((patch: Partial<AppsFilters>) => setFilters((current) => ({ ...current, ...patch })), []);
   const clearFilters = useCallback(() => setFilters(DEFAULT_APPS_FILTERS), []);
   // The bot add link (?app_bot=) opens the same detail, marked as opened from the link, at the App's own address
@@ -1409,7 +1412,6 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       reloadToken={installedReads.permissions}
       service={selectedInstalledApp.clientId}
       canManage={canManage}
-      promptTextConsent={promptTextConsent}
       onError={setError}
       onApprovalUpdated={handleInstalledApprovalUpdated}
       presentation="review"
@@ -1567,7 +1569,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       titleHidden={inlineEditing} // On an App built here's Listing tab the tab names it: its status alone shows.
       status={profileStatus}
     >
-    {promptTextConsent && editingClient ? (
+    {editingClient ? (
       <DeveloperPromptTextPanel
         key={editingClient.id}
         clientId={editingClient.id}
@@ -1765,6 +1767,8 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       onWithdraw={inlineEditing ? handleOwnCardButtonsWithdraw : cardButtons.withdraw}
     />
   ) : null;
+  // Acts at once, not with Save: the access tab of an App built here (beside its manifest URL and who may use it), and the dialog.
+  const editorPrivateNetworkSection = privateNetwork.view ? <AppPrivateNetworkSection view={privateNetwork.view} onAllow={privateNetwork.allow} onRemove={privateNetwork.remove} /> : null;
   // Sharing, publishing and the app's lifecycle act on a saved app; a new app's form stops at what can be filled in
   // now (the Webhook section says that it waits for the save).
   const ShareRows = inlineEditing ? OwnAppSharing : AppEditorShareRows; // An App built here's tab: Who can install it.
@@ -1807,7 +1811,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       {/* v33 E2 app-ff-signin: Sign in with Raft, then Permissions; what it doesn't draw under Advanced, closed (build-12). */}
       {shownOwnTab === "access" ? (
         <>
-          {editorLoginSection}<OwnAppRedirectUrlsSection rows={returnUrls} />{editorPermissionsSection}
+          {editorLoginSection}<OwnAppRedirectUrlsSection rows={returnUrls} />{editorPermissionsSection}{editorPrivateNetworkSection}
           <OwnAppAdvancedSection>{editorManifestField}{editorSetupSection}<DeveloperAppSourceInstallation state={appNotificationState} /><div>{editorBotIdentity}</div>{editorNotificationsSection}</OwnAppAdvancedSection>
         </>
       ) : null}
@@ -1956,7 +1960,6 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           canManage={canManage}
           serverId={serverId}
           serverName={current.name}
-          promptTextConsent={promptTextConsent}
           saving={savingClientId === selectedListing.id}
           // While its add confirmation is open over it, a refusal shows there.
           errorBanner={listingConfirmOpen ? null : <ConnectedAppsErrorBanner surface={connectedAppsErrorSurface} target={CONNECTED_APPS_ERROR_LISTING} error={error} />}
@@ -1973,7 +1976,6 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
         <MarketplaceInstallConfirm
           listing={selectedListing}
           serverName={current.name}
-          promptTextConsent={promptTextConsent}
           saving={savingClientId === selectedListing.id}
           errorBanner={<ConnectedAppsErrorBanner surface={connectedAppsErrorSurface} target={CONNECTED_APPS_ERROR_LISTING} error={error} />}
           installWithBot={installWithBot(selectedListing.id)}
@@ -2036,6 +2038,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
             {editorSetupSection}
             {editorPermissionsSection}
             {editorNotificationsSection}
+            {editorPrivateNetworkSection}
             {editorCardButtonsSection}
             {editorDistributionSection}
             {editorDangerSection}

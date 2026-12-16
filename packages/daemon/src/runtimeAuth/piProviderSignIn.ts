@@ -31,8 +31,9 @@ import {
  *   code);
  * - `blankText`: GitHub Copilot asks for a GitHub Enterprise domain first;
  *   blank means github.com (Enterprise is not offered from the web).
- * OpenAI ("Sign in with ChatGPT") and OpenRouter have one mode: pi waits for
- * its localhost callback or a pasted address, and the person pastes it.
+ * OpenAI ("Sign in with ChatGPT"), OpenRouter, and Google AI Ultra have one
+ * mode: pi waits for its localhost callback or a pasted address, and the person
+ * pastes it.
  * A provider pi lists that is not here is `computer_only`: shown, with why it
  * cannot be signed in from the web, never started.
  */
@@ -41,6 +42,7 @@ export const PI_OAUTH_FLOWS: Readonly<Record<string, { flow: Exclude<RuntimeAuth
   "openai-codex": { flow: "device_code", select: "device_code" },
   openai: { flow: "paste_address" },
   openrouter: { flow: "paste_address" },
+  "google-ai-ultra": { flow: "paste_address" },
   "github-copilot": { flow: "device_code", blankText: true },
   "kimi-coding": { flow: "device_code" },
   xai: { flow: "device_code" },

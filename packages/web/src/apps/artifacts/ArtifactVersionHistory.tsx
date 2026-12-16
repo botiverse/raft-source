@@ -37,6 +37,7 @@ import { readsInOwnServer } from "./artifactOwnServer";
 import { useArtifactVersionSummary } from "./artifactSource";
 import type { ArtifactNewerVersion } from "./artifactSource";
 import { artifactActorName } from "./artifactFacts";
+import { ArtifactActorInlineLink } from "./ArtifactActorLink";
 
 /**
  * An Artifact's version history in the viewer (task #proj-workspace:#62):
@@ -156,11 +157,12 @@ function LatestBadge() {
  * The ⋯ menu's Version history: the submenu of versions on a desktop; on a
  * phone an item that opens the sheet (`onOpenSheet`).
  */
-export function ArtifactVersionHistoryMenuItem({ data, phone, onPick, onOpenSheet }: {
+export function ArtifactVersionHistoryMenuItem({ data, phone, onPick, onOpenSheet, onCloseMenu }: {
   data: ArtifactViewerData;
   phone: boolean;
   onPick: PickVersion;
   onOpenSheet: () => void;
+  onCloseMenu?: () => void;
 }) {
   const { formatMessage } = useIntl();
   const label = formatMessage({ id: "artifacts.menu.versionHistory" });
@@ -179,21 +181,21 @@ export function ArtifactVersionHistoryMenuItem({ data, phone, onPick, onOpenShee
         {label}
       </DropdownMenuSubmenuTrigger>
       <DropdownMenuContent side="left" align="start" aria-label={label} data-testid="artifact-version-list">
-        <VersionRadioItems data={data} onPick={onPick} />
+        <VersionRadioItems data={data} onPick={onPick} onCloseMenu={onCloseMenu} />
       </DropdownMenuContent>
     </DropdownMenuSubmenu>
   );
 }
 
 /** The versions as a menu's radio items, the shown one checked: the ⋯ submenu's and the version tag's menu. */
-function VersionRadioItems({ data, onPick }: { data: ArtifactViewerData; onPick: PickVersion }) {
+function VersionRadioItems({ data, onPick, onCloseMenu }: { data: ArtifactViewerData; onPick: PickVersion; onCloseMenu?: () => void }) {
   const { card, versions } = data;
   const pick = useCallback((value: unknown) => {
     if (typeof value === "number") onPick(pinnedFor(value, card.latestVersion));
   }, [onPick, card.latestVersion]);
   return (
     <DropdownMenuRadioGroup value={card.version} onValueChange={pick}>
-      {versions.map((version) => <VersionRadioItem key={version.number} version={version} latest={card.latestVersion} />)}
+      {versions.map((version) => <VersionRadioItem key={version.number} version={version} latest={card.latestVersion} onCloseMenu={onCloseMenu} />)}
     </DropdownMenuRadioGroup>
   );
 }
@@ -209,7 +211,7 @@ function VersionRadioItems({ data, onPick }: { data: ArtifactViewerData; onPick:
  *   on hover over the line and while the item has the keyboard's focus (the menu moves real focus to its items), so
  *   a keyboard reader gets it too; the line itself is no tab stop.
  */
-function VersionRadioItem({ version, latest }: { version: ArtifactVersionSummary; latest: number }) {
+function VersionRadioItem({ version, latest, onCloseMenu }: { version: ArtifactVersionSummary; latest: number; onCloseMenu?: () => void }) {
   const { formatMessage } = useIntl();
   const id = useId();
   const note = useVersionNote(version);
@@ -233,7 +235,17 @@ function VersionRadioItem({ version, latest }: { version: ArtifactVersionSummary
           {version.number === latest ? <LatestBadge /> : null}
         </span>
         <span id={`${id}-by`} className="truncate text-caption font-normal text-foreground-hint">
-          {formatMessage({ id: "artifacts.versions.published" }, { name: artifactActorName(version.publisher, formatMessage), time: <VersionWhen key="when" version={version} /> })}
+          {formatMessage(
+            { id: "artifacts.versions.published" },
+            {
+              name: (
+                <ArtifactActorInlineLink key="name" actor={version.publisher} onOpened={onCloseMenu} inMenuItem>
+                  {artifactActorName(version.publisher, formatMessage)}
+                </ArtifactActorInlineLink>
+              ),
+              time: <VersionWhen key="when" version={version} />,
+            },
+          )}
         </span>
         {note ? (
           <Tooltip open={hovered || keyboardOn} onOpenChange={setHovered} content={note.detail} contentProps={NOTE_TOOLTIP}>
@@ -266,6 +278,8 @@ export function ArtifactVersionTag({ data, phone, onPick, onOpenSheet }: {
   onOpenSheet: () => void;
 }) {
   const { formatMessage } = useIntl();
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
   const { card, versions } = data;
   if (versions.length < 2 || !readsInOwnServer(card)) return <ArtifactVersionBadge version={card.version} />;
   const label = formatMessage({ id: "artifacts.versions.switchLabel" }, { version: card.version });
@@ -278,7 +292,7 @@ export function ArtifactVersionTag({ data, phone, onPick, onOpenSheet }: {
     );
   }
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger render={<VersionTagButton />} aria-label={label} data-testid="artifact-version-badge">
         {content}
       </DropdownMenuTrigger>
@@ -287,7 +301,7 @@ export function ArtifactVersionTag({ data, phone, onPick, onOpenSheet }: {
         aria-label={formatMessage({ id: "artifacts.menu.versionHistory" })}
         data-testid="artifact-version-list"
       >
-        <VersionRadioItems data={data} onPick={onPick} />
+        <VersionRadioItems data={data} onPick={onPick} onCloseMenu={close} />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -298,8 +312,13 @@ export function ArtifactVersionTag({ data, phone, onPick, onOpenSheet }: {
  * latest marked), then, where the tag above would switch versions (more than one, a reader of its own server),
  * "Version history ›", opening the same versions as a menu (the ⋯ submenu's items).
  */
-export function ArtifactVersionLine({ data, onPick }: { data: ArtifactViewerData; onPick: PickVersion }) {
+export function ArtifactVersionLine({ data, onPick, onOpenedActor }: { data: ArtifactViewerData; onPick: PickVersion; onOpenedActor?: () => void }) {
   const { formatMessage } = useIntl();
+  const [open, setOpen] = useState(false);
+  const closeAll = useCallback(() => {
+    setOpen(false);
+    onOpenedActor?.();
+  }, [onOpenedActor]);
   const { card, versions } = data;
   const label = formatMessage({ id: "artifacts.menu.versionHistory" });
   return (
@@ -307,13 +326,13 @@ export function ArtifactVersionLine({ data, onPick }: { data: ArtifactViewerData
       <span className="font-mono text-mono-meta text-foreground">{formatMessage({ id: "artifacts.card.version" }, { version: card.version })}</span>
       {card.version === card.latestVersion ? <LatestBadge /> : null}
       {versions.length > 1 && readsInOwnServer(card) ? (
-        <DropdownMenu>
+        <DropdownMenu open={open} onOpenChange={setOpen}>
           <DropdownMenuTrigger render={<TextLink className="ms-auto inline-flex shrink-0 items-center gap-0.5 text-caption" />} data-testid="artifact-details-versions">
             {label}
             <ChevronRight aria-hidden className="size-3.5" />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" aria-label={label} data-testid="artifact-version-list">
-            <VersionRadioItems data={data} onPick={onPick} />
+            <VersionRadioItems data={data} onPick={onPick} onCloseMenu={closeAll} />
           </DropdownMenuContent>
         </DropdownMenu>
       ) : null}
@@ -371,6 +390,7 @@ function SheetRow({ version, shown, latest, onClose, onPick }: {
   const { formatMessage } = useIntl();
   const id = useId();
   const note = useVersionNote(version);
+  const closeSheet = useCallback(() => onClose(false), [onClose]);
   const choose = useCallback(() => {
     onClose(false);
     if (!shown) onPick(pinnedFor(version.number, latest));
@@ -379,14 +399,20 @@ function SheetRow({ version, shown, latest, onClose, onPick }: {
     <div role="listitem">
       <ListRow
         variant="plain"
-        aria-current={shown || undefined}
-        aria-labelledby={`${id}-name ${id}-by`}
-        aria-describedby={note ? `${id}-note` : undefined}
-        onClick={choose}
-        className="min-h-13"
-        data-testid="artifact-version-row"
-        data-version={version.number}
+        interactive={false}
+        className="relative min-h-13"
       >
+        {/* Stretched sibling button for picking the version so the publisher link below stays a sibling, never nested inside a button. */}
+        <button
+          type="button"
+          aria-current={shown || undefined}
+          aria-labelledby={`${id}-name ${id}-by`}
+          aria-describedby={note ? `${id}-note` : undefined}
+          onClick={choose}
+          className="absolute inset-0 cursor-pointer border-0 bg-transparent p-0 hover:overlay-subtle active:overlay-medium"
+          data-testid="artifact-version-row"
+          data-version={version.number}
+        />
         <ListRowBody>
           <span id={`${id}-name`} className="flex min-w-0 items-center gap-2">
             <ListRowTitle className={shown ? "flex-none font-bold" : "flex-none font-medium"}>
@@ -397,7 +423,17 @@ function SheetRow({ version, shown, latest, onClose, onPick }: {
           {note ? <ListRowDescription id={`${id}-note`} wrap className="line-clamp-2" data-testid="artifact-version-note">{note.line}</ListRowDescription> : null}
         </ListRowBody>
         <ListRowValue id={`${id}-by`}>
-          {formatMessage({ id: "artifacts.versions.published" }, { name: artifactActorName(version.publisher, formatMessage), time: <VersionWhen key="when" version={version} /> })}
+          {formatMessage(
+            { id: "artifacts.versions.published" },
+            {
+              name: (
+                <ArtifactActorInlineLink key="name" actor={version.publisher} onOpened={closeSheet} className="relative z-raised">
+                  {artifactActorName(version.publisher, formatMessage)}
+                </ArtifactActorInlineLink>
+              ),
+              time: <VersionWhen key="when" version={version} />,
+            },
+          )}
         </ListRowValue>
         <span className="flex size-5 shrink-0 items-center justify-center text-foreground" aria-hidden>
           {shown ? <Check className="size-5" data-testid="artifact-version-current" /> : null}
@@ -496,7 +532,12 @@ export function ArtifactNewVersionNotice({ id, newer, onViewLatest, waiting = nu
   const summary = useArtifactVersionSummary(id, newer.version);
   const note = summary?.note?.trim() || null;
   const changed = useChangedFiles(summary ?? null);
-  const values = { name: newer.publisher, version: newer.version, note };
+  const publisherName = newer.publisher && summary?.publisher ? (
+    <ArtifactActorInlineLink key="name" actor={summary.publisher}>
+      {newer.publisher}
+    </ArtifactActorInlineLink>
+  ) : newer.publisher;
+  const values = { name: publisherName, version: newer.version, note };
   const messageId = newer.publisher
     ? (note ? "artifacts.versions.newerPublishedNote" : "artifacts.versions.newerPublished")
     : (note ? "artifacts.versions.newerAvailableNote" : "artifacts.versions.newerAvailable");

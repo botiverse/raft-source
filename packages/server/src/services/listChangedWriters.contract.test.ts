@@ -145,17 +145,13 @@ const ALLOWED: Record<string, string> = {
     "removes the per-thread joint rows of an online cancel; thread joints never carry invites, and rollbackConversionToSource announces the root joint's invites in the same transaction",
   // permission-updates
   "services/appPromptTextService.ts#ensureCurrentTextRevision#oauthClients":
-    "lazily gives an App with no text revision (rows from before migration 0382) its first one; the backfill must find none before app_prompt_text_consent is on anywhere, and with it off text is on no list",
+    "lazily gives an App with no text revision (rows from before migration 0382) its first one; the backfill had to find none before app_prompt_text_consent (since retired) was turned on anywhere, so no listed App still reaches it",
   "services/appPromptTextService.ts#advanceConfirmationsOfUnchangedAgentText#oauthClientInstalls":
     "its caller (recordPromptTextEdit) announces after it, in the same transaction",
   "services/appPromptTextService.ts#advanceConfirmationsOfUnchangedAgentText#oauthClients":
     "its caller (recordPromptTextEdit) announces after it, in the same transaction",
-  "services/appPromptTextService.ts#advanceConfirmationsWhereConsentOff#oauthClientInstalls":
-    "confirms only on servers where app_prompt_text_consent is off, where text is on no list; its callers announce the App's servers anyway",
-  "services/appPromptTextService.ts#advanceConfirmationsWhereConsentOff#oauthClients":
-    "the source server's local confirmation, only where app_prompt_text_consent is off: text is on no list there",
   "services/appPromptTextService.ts#backfillAppPromptTextRevisions#oauthClientInstalls":
-    "operator backfill (scripts/backfill-app-prompt-text-revisions.ts): runs with no socket server, before app_prompt_text_consent is on anywhere",
+    "operator backfill (scripts/backfill-app-prompt-text-revisions.ts): runs with no socket server; it had to run before app_prompt_text_consent (since retired) was turned on anywhere",
   "services/appSourceInstallationService.ts#ensureLocalAppSourceInstallation#oauthClientInstalls":
     "server_local Apps only: the count reads third_party_global installs, and a server_local App's text confirmation is oauth_clients.localConfirmedTextRevisionId",
   "services/slackBridgeProvisioningControlPlane.ts#connect#oauthClientInstalls":

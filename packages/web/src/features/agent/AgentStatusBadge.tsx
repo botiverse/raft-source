@@ -9,7 +9,7 @@ import { formatRelativeTime } from "../../utils/relativeTime";
 import { externalSetupNeedsSignIn, useAgentDisplayState, useAgentCurrentActivityState, useAgentStore } from "../../store/agentStore";
 import { formatReadiness, readinessBody, readinessHolds, readinessLight } from "../../utils/readinessCopy";
 import type { Agent, ExternalAgentStatus } from "../../store/agentStore";
-import { agentNeedsManualRestart, credentialInvalidReasonOf, formatActivityText, formatAgentAttentionParts, formatAgentBlockedText, formatCredentialInvalidText, formatRunningWorkersText, formatSpawnFailureDetail } from "../../utils/activity";
+import { agentNeedsManualRestart, credentialInvalidReasonOf, formatActivityText, formatAgentAttentionParts, formatAgentBlockedText, formatCredentialInvalidText, formatRunningWorkersText, formatSpawnFailureDetail, raftCredentialRefusedOf } from "../../utils/activity";
 import { showToast } from "../../components/toastBridge";
 import { useAgentStatusCredential } from "./useAgentStatusCredential";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
@@ -265,11 +265,21 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
       lastRuntimeError: credential.lastRuntimeError,
     }) ?? (deliveryHold?.reason === "credential_invalid" ? deliveryHold.detail ?? null : null)
     : null;
+  // #proj-o11y:#47: its Raft credential is refused and its Computer could not
+  // get it a new one: it cannot reach Raft until it is restarted. Every
+  // member sees it (as a delivery hold), the error light, Retry for whoever
+  // may restart it.
+  const raftCredentialRefused = !credentialReason && !deliveryHold && !displayState.blocked && !displayState.likelyOnline
+    && raftCredentialRefusedOf({
+      activity: displayState.activity,
+      activityDetailKind: displayState.activityDetailKind,
+      raftCredentialHold: activityState?.raftCredentialHold,
+    });
   // Held or not, it cannot run until someone acts: the error light. The
   // reason is a detail of the error, for its managers only (DS presence:
   // "Error, or Error and the reason"); a delivery hold's reason is shown to
   // every member on the detailed badge, the compact one says "Can't respond".
-  const chipActivity: AgentActivity = credentialReason || runtimeSignIn || deliveryHold ? "error" : displayState.activity;
+  const chipActivity: AgentActivity = credentialReason || runtimeSignIn || deliveryHold || raftCredentialRefused ? "error" : displayState.activity;
   // Online, its Workers working: busy yellow, "Working through a Worker" (nothing above holds it).
   const workersBusy = !runtimeRetired && chipActivity === "online" && !displayState.blocked && !displayState.likelyOnline
     && (displayState.runningWorkers ?? 0) > 0;
@@ -288,6 +298,8 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     ? (showDetail
       ? formatCredentialInvalidText(formatMessage, credentialReason, credential!)
       : formatActivityText(formatMessage, "error", ""))
+    : raftCredentialRefused
+    ? formatMessage({ id: showDetail ? "agent.status.raftCredentialRefused.detail" : "agent.status.raftCredentialRefused" })
     : displayState.blocked
     ? formatAgentBlockedText(formatMessage, displayState.blocked)
     : displayState.likelyOnline
@@ -339,6 +351,7 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     activity: displayState.activity,
     activityDetailKind: displayState.activityDetailKind,
     credentialReason,
+    raftCredentialRefused,
     deliveryHold,
     spawnFailureReason: spawnFailure?.reason,
     spawnFailurePaused: spawnFailure?.autoRestartPaused,
@@ -391,7 +404,7 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     : undefined;
   const statusRowLeading = (
     <>
-      <Badge appearance="soft" variant={workersBusy ? "busy" : PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? `${BLOCKED_STATUS_CHIP_CLASS_NAME} ${SHRINKING_STATUS_CHIP_CLASS_NAME}` : `max-w-full ${SHRINKING_STATUS_CHIP_CLASS_NAME}`} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? undefined} data-delivery-hold={deliveryHold?.reason} render={chipRender}>
+      <Badge appearance="soft" variant={workersBusy ? "busy" : PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? `${BLOCKED_STATUS_CHIP_CLASS_NAME} ${SHRINKING_STATUS_CHIP_CLASS_NAME}` : `max-w-full ${SHRINKING_STATUS_CHIP_CLASS_NAME}`} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? (raftCredentialRefused ? "raft_credential_refused" : undefined)} data-delivery-hold={deliveryHold?.reason} render={chipRender}>
         <StatusDot activity={chipActivity} runningWorkers={workersBusy ? displayState.runningWorkers : undefined} className="shrink-0" />
         <Tooltip content={runtimeRetired?.detail ?? (runtimeSignIn && !credentialReason ? runtimeSignIn.detail : deliveryHoldText ?? (startFailureAttention?.detail || activityText))}><span className={blocked ? "min-w-0 break-words" : "min-w-0 truncate"}>
           {activityText}

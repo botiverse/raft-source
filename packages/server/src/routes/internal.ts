@@ -36,6 +36,7 @@ import multer from "multer";
 import { randomUUID } from "node:crypto";
 import * as messageService from "../services/messageService";
 import { agentMessageCardFieldNamed } from "../services/messageCardService";
+import { agentMessageUiField } from "../services/messageUi/agentMessageUiField";
 import { agentSystemPartsField } from "../services/agentSystemParts";
 import { agentMessageChangeFields, type AgentMessageChangeRow } from "../services/agentMessageChangeFields";
 import * as channelService from "../services/channelService";
@@ -73,7 +74,7 @@ import { emitTaskCreated } from "../services/taskRealtimeEvents";
 import { INVALID_TASK_SOURCE_STEP, taskSourceRequiredRefusal } from "../services/taskSource";
 import { taskV2ClaimByMessageRefusal } from "../services/taskV2UseCreate";
 import { requestMessageFrames } from "../services/requestMessageFrames";
-import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildTaskStatusNotice, postTaskConversationNotice } from "../services/taskConversationNotice";
+import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildTaskStatusNotice, postTaskConversationNotice, type TaskConversationNoticeMetadata } from "../services/taskConversationNotice";
 import {
   emitTaskMutationToSurfaces,
   withTaskConversationEnsured,
@@ -140,7 +141,8 @@ import { and, desc, eq, gt, isNull, not, sql } from "drizzle-orm";
 import { getStorage, getCdnStorage, isStorageTimeoutError } from "../services/storageService";
 import { FileUploadQuotaExceededError } from "../services/fileUploadQuotaService";
 import { agentFileUploadQuotaExceededResponse } from "../services/agentUploadUpgradeHint";
-import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
+import { uploadAttachmentSources } from "../services/attachmentUploadWriterService";
+import { asSpooledUploadFile, spooledUploadSource } from "../services/attachmentUploadSpool";
 import {
   attachmentTooLargeRefusal,
   canGenerateImagePreview,
@@ -570,6 +572,9 @@ export async function findServerInfoAgentSummaryByName(
   ]);
   return {
     id: agent.id,
+    // The public columns the web hover card shows same-server members (a caller decides who may see them).
+    // An App's bot has none there (the card shows its App instead), so none here either.
+    ...(agent.managedByAppInstallId ? {} : { runtime: agent.runtime, model: agent.model }),
     summary: computers ? { ...summary, computer: computerFactsOf(computers, agent.machineId) } : summary,
   };
 }
@@ -745,6 +750,8 @@ export async function buildAgentResolvedMessagePayload(
     sender_timezone: external ? null : message.senderTimezone ?? null,
     // RFC 077: resolve reads "sent by an assistant for its owner" like every other read.
     ...(await messageService.agentAuthorshipFields(message as messageService.AgentAuthorshipRow)),
+    // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+    ...agentMessageUiField(external ? null : "actionMetadata" in message ? message.actionMetadata : null),
     // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
     ...(await agentMessageCardFieldNamed(external ? null : "actionMetadata" in message ? message.actionMetadata : null)),
     // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
@@ -1940,20 +1947,22 @@ internalRouter.post("/agent/:id/upload", requireAgentScope("attachment:upload"),
     }
     const normalizedFilename = normalizeAttachmentFilename(file.originalname);
     const explicitMimeType = typeof req.body.mimeType === "string" ? req.body.mimeType : undefined;
+    const spooled = asSpooledUploadFile(file);
+    // The type is sniffed from the file's first bytes (its head), not the whole file.
     const normalizedMimeType = normalizeUploadedMimeType(
       normalizedFilename,
       file.mimetype,
-      file.buffer,
+      spooled.head,
       explicitMimeType,
     );
     const cdnStorage = getCdnStorage();
 
-    const [inserted] = await uploadAttachmentBuffers({
+    const [inserted] = await uploadAttachmentSources({
       serverId: req.serverId!,
       channelId,
       uploaderId: agentId,
       uploaderType: "agent",
-      files: [{ buffer: file.buffer, filename: normalizedFilename, mimeType: normalizedMimeType }],
+      files: [spooledUploadSource(spooled, normalizedFilename, normalizedMimeType)],
       storage,
       cdnStorage,
       preview: {
@@ -3441,6 +3450,8 @@ internalRouter.get("/agent/:id/search", requireAgentScope("message:read"), async
       sort: query ? sort : "recent",
       limit,
       offset,
+      // This route takes no cursor: a text-free channel page must be whole.
+      textFreeChannelWalk: false,
       signal: requestAbort.signal,
     });
     const [renderedContents, renderedSnippets, taskFacts] = await Promise.all([
@@ -4614,17 +4625,19 @@ function postAgentTaskLifecycleLine(
   req: Request,
   task: { id: string },
   localChannel: { id: string; serverId?: string; deletedAt: Date | null },
-  buildContent: () => Promise<SystemText>,
+  buildContent: () => Promise<SystemText & { actionMetadata?: TaskConversationNoticeMetadata }>,
 ): void {
   void (async () => {
     try {
       const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
       if (!agentOrchestrator) return;
+      const line = await buildContent();
       await postTaskConversationNotice(req.app.get("io") as SocketServer, agentOrchestrator, {
         taskId: task.id,
         localChannel,
         actor: { type: "agent", id: req.params.id as string },
-        content: await buildContent(),
+        content: line,
+        actionMetadata: line.actionMetadata,
         legacyContent: null,
       });
     } catch (err) {

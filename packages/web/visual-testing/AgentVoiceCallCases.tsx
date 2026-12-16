@@ -1,12 +1,12 @@
 import { AgentVoiceCallPanel } from "../src/features/agent/AgentVoiceCallPanel";
 import type { AgentVoiceCall } from "../src/features/agent/agentVoiceCallStore";
 
-// Raft voice calls (#wg-runtime-form:#22): the call window in its states, one
-// sheet (the React provider shoots one image per case), from fixture calls
-// and a fixed clock, with no room: AgentVoiceCallPanel is what the window
-// draws, without its place on the page or the store. Top to bottom:
-// connecting; live 3:12 with the agent speaking and two caption lines (the
-// person's finished, the agent's unfinished and long enough to be clamped);
+// Raft voice calls (#wg-runtime-form:#22; #wg-live:#75): the call window in its
+// states, one sheet (the React provider shoots one image per case), from
+// fixture calls and a fixed clock, with no room: AgentVoiceCallPanel is what
+// the window draws, without its place on the page or the store. Top to bottom:
+// connecting; live 3:12 with the agent speaking and long unclamped captions;
+// live with multi-turn overflowing captions auto-scrolled to the latest line;
 // live with the microphone lost mid-call; ended 7:45 after the line was lost;
 // failed, the agent offline. `.phone`: the same sheet at a phone's width, as
 // the window takes it there (12px from each side). The window over the
@@ -45,7 +45,17 @@ export const VOICE_CALL_STATES: ReadonlyArray<readonly [string, AgentVoiceCall]>
     agentSpeaking: true,
     captions: [
       { id: "u1", mine: true, text: "Is the deploy to staging done yet?", final: true },
-      { id: "a1", mine: false, text: "Yes, it finished a few minutes ago: all three services are green, the migration ran once, and the smoke tests on staging passed, so the", final: false },
+      { id: "a1", mine: false, text: "Yes, it finished a few minutes ago: all three services are green, the migration ran once, and the smoke tests on staging passed, so the release is ready for verification.", final: false },
+    ],
+  }],
+  ["live-captions-scroll", {
+    ...LIVE,
+    agentSpeaking: true,
+    captions: [
+      { id: "u1", mine: true, text: "那你实际上没有干任何事情吗？如果让我让你帮我干什么事情，你能知道怎么样找到我吗，然后跟我同步进度？", final: true },
+      { id: "a1", mine: false, text: "嗯，我现在确实还没有启动后台任务。如果你让我帮你查代码或者改一个问题，我可以先确认目标仓库和分支，做完以后直接在我们的私信里发结果给你。", final: true },
+      { id: "u2", mine: true, text: "行，那你帮我把今天刚合的语音字幕改动也顺便核对一下，看看移动端和桌面端是不是都不会被截断。", final: true },
+      { id: "a2", mine: false, text: "好的，我现在就去检查浮窗在桌面端和窄屏上的滚动高度、长段落换行以及往上翻看历史字幕时的自动滚底暂停逻辑，查完马上同步你。", final: false },
     ],
   }],
   ["live-mic-blocked", { ...LIVE, micBlocked: "busy" }],

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { ScriptedTask } from "@botiverse/oar/testing";
 import { BACKGROUND_TASK_SILENT_MS } from "../backgroundTaskHealth";
-import { codexShared, harness, message, request, sleep, until, type Harness } from "../testing/oarAgentHostHarness";
+import { harness, message, request, sleep, until, type Harness } from "../testing/oarAgentHostHarness";
 
 function rows(h: Harness): Array<Record<string, unknown>> {
   return h.framesOf("agent:activity").flatMap((frame) => (frame.entries ?? []).flatMap((entry) => {
@@ -421,63 +421,6 @@ test("#proj-runtime:#137: a new message arriving while waiting for background ta
     const summaries = h.framesOf("agent:activity").flatMap((f) => (f.entries ?? []).filter((e) => (e as { kind: string }).kind === "turn_summary")) as Array<{ summary?: { outcome?: string } }>;
     assert.equal(summaries[0]?.summary?.outcome, "completed");
   } finally {
-    await h.cleanup();
-  }
-});
-
-test("#proj-runtime:#156: Codex late task_updated after stopped/completed does not stick agent on Waiting for 1 background task; child turn_active reopens it", async () => {
-  let task!: ScriptedTask;
-  let turns = 0;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const h = await harness({
-    turn: async (turn) => {
-      turns += 1;
-      if (turns === 1) {
-        task = turn.task({ taskType: "agent", background: true });
-        await held;
-      }
-      turn.say("done");
-    },
-  });
-  try {
-    await h.host.start(request({ config: codexShared() }));
-    await until(() => rows(h).length >= 1, "sub-agent started");
-    const agentId = request().agentId;
-    const agent = (h.host as unknown as { agents: Map<string, { session: { id: string } }> }).agents.values().next().value!;
-    const host = h.host as unknown as { onEvent(agent: unknown, session: unknown, event: unknown): void };
-
-    // Parent stops sub-agent, then sends two queue-only messages (subAgentActivity interacted -> task_updated running).
-    task.end("stopped");
-    await until(() => rows(h).some((r) => r.phase === "notification" && r.outcome === "stopped"), "sub-agent stopped");
-    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 98, receivedAt: Date.now(), kind: "task_updated", taskId: task.taskId, status: "running" });
-    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 99, receivedAt: Date.now(), kind: "task_updated", taskId: task.taskId, status: "running" });
-    release();
-
-    // Main turn finishes cleanly to Idle; no spurious progress rows or "Waiting for 1 background task".
-    await until(() => h.framesOf("agent:activity").at(-1)?.detailKind === "idle", "returns to idle despite late task_updated");
-    assert.equal(h.host.idleNoticeFacts(agentId)?.backgroundTasks, 0);
-    assert.deepEqual(rows(h).map((r) => [r.phase, r.outcome]), [
-      ["started", undefined],
-      ["notification", "stopped"],
-    ]);
-
-    // Genuine followup_task: child thread emits turn_active -> reopens sub-agent while quiet, then completes cleanly.
-    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 100, receivedAt: Date.now(), kind: "task_updated", taskId: task.taskId, status: "running" });
-    host.onEvent(agent, agent.session, { sessionId: task.taskId, agentPath: [], seq: 101, receivedAt: Date.now(), kind: "turn_active" });
-    await until(() => h.framesOf("agent:activity").at(-1)?.detail === "Waiting for 1 background task", "reopened on child turn_active");
-    assert.equal(h.host.idleNoticeFacts(agentId)?.backgroundTasks, 1);
-    assert.equal(rows(h).at(-1)?.phase, "progress");
-
-    // Child completes, then another late queue-only task_updated(running) arrives: stays at 0 backgroundTasks and returns to Idle after the wake turn.
-    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 102, receivedAt: Date.now(), kind: "task_ended", taskId: task.taskId, status: "completed" });
-    await until(() => h.host.idleNoticeFacts(agentId)?.backgroundTasks === 0, "cleared on completion");
-    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 103, receivedAt: Date.now(), kind: "task_updated", taskId: task.taskId, status: "running" });
-    await until(() => turns === 2 && h.framesOf("agent:activity").at(-1)?.detailKind === "idle", "returns to idle after completion and wake");
-    assert.equal(h.host.idleNoticeFacts(agentId)?.backgroundTasks, 0);
-    assert.equal(rows(h).at(-1)?.phase, "notification");
-  } finally {
-    release();
     await h.cleanup();
   }
 });

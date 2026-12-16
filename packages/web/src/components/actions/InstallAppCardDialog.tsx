@@ -6,9 +6,8 @@
 //
 // What the admin consents to comes from the server by the App's id, never from
 // the card (Q1, Tenny 6cad605e): the App's name, the permissions installing
-// approves and, with app_prompt_text_consent on, the text it adds to agent
-// prompts are the App's Marketplace record (GET /integrations/marketplace, the
-// row whose `id` is the card's `clientId`, through the cache Settings › Apps
+// approves and the text it adds to agent prompts are the App's Marketplace
+// record (GET /integrations/marketplace, the row whose `id` is the card's `clientId`, through the cache Settings › Apps
 // reads too: lib/marketplaceRecords), as Settings › Apps shows them. A
 // card's fields are written by whoever prepared it, so none of them is shown
 // here. The card's binding (the App's raw name by `clientNameSha256`,
@@ -54,7 +53,6 @@ import { appTextChangedCurrent, installEntryPromptText } from "../../lib/appProm
 import type { AppPromptTextFields } from "../../lib/appPromptText";
 import { forgetMarketplaceRecords, readMarketplaceRecords } from "../../lib/marketplaceRecords";
 import { useAgentStore } from "../../store/agentStore";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
 
 type InstallCardAction = Extract<ActionCardMetadata["action"], { type: "integration:install_marketplace_app" }>;
@@ -187,7 +185,7 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
  * executing it would refuse with a 409 (actionCardsService), said before the
  * click (nothing was tried yet). Null: the record matches the card's binding.
  */
-function staleBindingMessageId(action: InstallCardAction, record: InstallRecord, promptTextConsent: boolean): MessageId | null {
+function staleBindingMessageId(action: InstallCardAction, record: InstallRecord): MessageId | null {
   // The App's raw name against the raw name the card bound (by its hash, as the
   // server checks it): the escaped name is for display only. Without WebCrypto,
   // the escaped name against the card's `clientName`, which the server stores
@@ -201,7 +199,7 @@ function staleBindingMessageId(action: InstallCardAction, record: InstallRecord,
   if (!sameSet(record.scopes, action.installScopes ?? []) || !sameSet(record.groups, action.installGroups ?? [])) {
     return "actionCard.installDialog.beforeInstall.permissionsChanged";
   }
-  if (promptTextConsent && (record.text?.revisionId ?? null) !== (action.installTextRevisionId ?? null)) {
+  if ((record.text?.revisionId ?? null) !== (action.installTextRevisionId ?? null)) {
     return "actionCard.installDialog.beforeInstall.textChanged";
   }
   return null;
@@ -233,12 +231,11 @@ export function InstallAppCardDialog({
   const [blocked, setBlocked] = useState(false);
   // Cards prepared before the server bound the set can't be executed (409).
   const bound = Array.isArray(action.installScopes) && Array.isArray(action.installGroups);
-  const promptTextConsent = useServerFeatureFlag(APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY).enabled;
   // A record that no longer matches the card (or a list without the App): the App
   // moved, or the read reused here is behind it. Either way the next dialog reads
   // it anew, so a fresh card isn't judged by this read (Kirby, P6 review).
   const { load, retry } = useInstallRecord(action.clientId, (found) => {
-    if (bound && (found === null || staleBindingMessageId(action, found, promptTextConsent) !== null)) forgetMarketplaceRecords();
+    if (bound && (found === null || staleBindingMessageId(action, found) !== null)) forgetMarketplaceRecords();
   });
   const record = load.status === "loaded" ? load.record : null;
   // The agent who asked, as this Server names it (the server checks the card's name against it on execute).
@@ -246,10 +243,10 @@ export function InstallAppCardDialog({
     const agent = state.agents.find((candidate) => candidate.id === action.agentId);
     return agent ? agent.displayName || agent.name : null;
   }) ?? action.agentName;
-  const shownText = promptTextConsent ? record?.text ?? null : null;
+  const shownText = record?.text ?? null;
   const staleId = useMemo(
-    () => (record && bound ? staleBindingMessageId(action, record, promptTextConsent) : null),
-    [action, bound, promptTextConsent, record],
+    () => (record && bound ? staleBindingMessageId(action, record) : null),
+    [action, bound, record],
   );
   const copyValues = { client: record?.name ?? "", agent: agentName };
   const canInstall = bound && record !== null && staleId === null && !blocked;

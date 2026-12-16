@@ -162,7 +162,7 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.workerEnd({ how: "stopped_by", who: "@<who did it>" }), cli: `raft worker end --stopped-by @<who did it>`, tool: RAFT_NO_TOOL_WORDING },
   ],
   workerFollow: [
-    { hint: RAFT_HINTS.workerFollow("app:stamp/github/botiverse/slock#16909"), cli: `raft worker follow "app:stamp/github/botiverse/slock#16909"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerFollow("app:stamp/github/acme/web#128"), cli: `raft worker follow "app:stamp/github/acme/web#128"`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.workerFollow("<app item>"), cli: `raft worker follow <app item>`, tool: RAFT_NO_TOOL_WORDING },
   ],
   manualGetTopic: [

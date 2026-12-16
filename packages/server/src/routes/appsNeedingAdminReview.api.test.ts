@@ -1,26 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { oauthClientMaintainers, oauthClients, serverMembers, users } from "../db/schema";
+import { oauthClientMaintainers, oauthClients, serverMembers, servers, users } from "../db/schema";
+import { PLATFORM_SERVER_ID } from "../platform/actors";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import {
-  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
-  createFeatureFlag,
-  createFeatureFlagRule,
-} from "../services/featureFlagService";
-import { __setPromptTextConsentEvaluatorForTests, backfillAppPromptTextRevisions } from "../services/appPromptTextService";
+import { backfillAppPromptTextRevisions } from "../services/appPromptTextService";
 import { updateOAuthClientForAgent } from "../services/oauthService";
 
 // #proj-apps task #24: the Apps page shows owners/admins a dot on the rail
 // entry (`needsAdminReview` on GET /api/integrations/permission-updates) and
 // on each installed App row (`needsAdminReview` on GET /marketplace and
 // GET /clients) that has something only this Server's admin can handle: a
-// permission update to approve, or (app_prompt_text_consent on) new prompt
-// text to confirm. Opening the page does not clear it; handling does.
+// permission update to approve, or new prompt text to confirm. Opening the page does not clear it; handling does.
 const test = createApiTest();
 
 const BASE = ["openid", "profile"];
@@ -39,9 +34,13 @@ async function seedUser(label: string) {
   return user!;
 }
 
-async function consentOn(...serverIds: string[]) {
-  await createFeatureFlag({ key: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  await createFeatureFlagRule({ flagKey: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: serverIds });
+/** A person who is a Botiverse admin: who approves a published App's prompt text in App Admin. */
+async function botiverseReviewer() {
+  const reviewer = await seedUser("t24-reviewer");
+  await getDb().insert(servers).values({ id: PLATFORM_SERVER_ID, name: "Botiverse", slug: `botiverse-${randomUUID().slice(0, 8)}`, ownerId: reviewer.id })
+    .onConflictDoNothing();
+  await getDb().insert(serverMembers).values({ serverId: PLATFORM_SERVER_ID, userId: reviewer.id, role: "admin" }).onConflictDoNothing();
+  return reviewer;
 }
 
 type Headers = Record<string, string>;
@@ -154,12 +153,17 @@ async function seedMarketplaceApp(baseUrl: string, name: string) {
     "X-Server-Id": publisher.id,
     "Content-Type": "application/json",
   };
-  // The publisher's flag is off, so the edit is current at once (no marketplace review).
+  // The edit waits for marketplace review; App Admin approves it, so it becomes the current text.
   const editText = async (whenToUse: string) => {
     const res = await fetch(`${baseUrl}/api/integrations/clients/${client!.id}`, {
       method: "PATCH", headers: developerHeaders, body: JSON.stringify({ whenToUse }),
     });
     assert.equal(res.status, 200, await res.clone().text());
+    const { promptTextPendingRevisionId } = await res.json() as { promptTextPendingRevisionId: string | null };
+    assert.ok(promptTextPendingRevisionId);
+    const reviewer = await botiverseReviewer();
+    await getDb().execute(sql`SELECT public.app_admin_decide_prompt_text_review(
+      ${client!.id}::uuid, 'approve', ${promptTextPendingRevisionId}::uuid, ${null}, 'human', ${reviewer.id}::uuid)`);
   };
   const widenScopes = () => getDb().update(oauthClients).set({ allowedScopes: WIDER }).where(eq(oauthClients.id, client!.id));
   return { client: client!, editText, widenScopes };
@@ -169,7 +173,6 @@ const NOTHING = { count: 0, needsAdminReview: false };
 
 test("nothing waiting: no dot, on the rail or any row", async ({ app }) => {
   const t = await seedTeam(app.baseUrl, "t24-none");
-  await consentOn(t.server.id);
   const market = await seedMarketplaceApp(app.baseUrl, "none");
   await t.install(market.client.id);
   // A person writing an App's text confirms it: nothing to confirm afterwards.
@@ -198,13 +201,10 @@ test("a permission update only: dot until an admin approves it", async ({ app })
   assert.deepEqual(await t.dotted(), []);
 });
 
-test("new prompt text only (flag on): dot until an admin confirms it; flag off, nothing to confirm", async ({ app }) => {
+test("new prompt text only: dot until an admin confirms it", async ({ app }) => {
   const t = await seedTeam(app.baseUrl, "t24-text");
-  const off = await seedTeam(app.baseUrl, "t24-text-off");
-  await consentOn(t.server.id);
   const market = await seedMarketplaceApp(app.baseUrl, "text");
   await t.install(market.client.id);
-  await off.install(market.client.id);
   await market.editText("use it for standups");
 
   // Not a permission update: the notice count stays 0, the dot shows.
@@ -213,26 +213,14 @@ test("new prompt text only (flag on): dot until an admin confirms it; flag off, 
   const row = (await t.rows("/marketplace")).find((candidate) => candidate.id === market.client.id)!;
   assert.equal(row.promptTextConfirmationRequired, true);
   assert.equal(row.permissionApprovalRequired, false);
-  // A Server with the flag off took the edit as confirmed: nothing waits there.
-  assert.deepEqual(await off.rail(), NOTHING);
-  assert.deepEqual(await off.dotted(), []);
-  // The flag decides on its own: the same unconfirmed row is no dot while it reads off.
-  __setPromptTextConsentEvaluatorForTests(async () => false);
-  try {
-    assert.deepEqual(await t.rail(), NOTHING);
-    assert.deepEqual(await t.dotted(), []);
-  } finally {
-    __setPromptTextConsentEvaluatorForTests(null);
-  }
 
   await t.approve(market.client.id, { confirmText: true });
   assert.deepEqual(await t.rail(), NOTHING);
   assert.deepEqual(await t.dotted(), []);
 });
 
-test("an agent's edit to a server-local App (flag on): its row on GET /clients dots until a person confirms", async ({ app }) => {
+test("an agent's edit to a server-local App: its row on GET /clients dots until a person confirms", async ({ app }) => {
   const t = await seedTeam(app.baseUrl, "t24-local");
-  await consentOn(t.server.id);
   const local = await t.createLocalApp("Local edited");
   const agent = await createAgent(t.server.id, `t24-maintainer-${randomUUID().slice(0, 6)}`, { runtime: "external", model: "external" });
   await getDb().insert(oauthClientMaintainers).values({
@@ -257,7 +245,6 @@ test("an agent's edit to a server-local App (flag on): its row on GET /clients d
 
 test("both on one App: approving the permissions alone leaves the text's dot; uninstalling clears it", async ({ app }) => {
   const t = await seedTeam(app.baseUrl, "t24-both");
-  await consentOn(t.server.id);
   const both = await seedMarketplaceApp(app.baseUrl, "both");
   const textOnly = await seedMarketplaceApp(app.baseUrl, "text-only");
   await t.install(both.client.id);
@@ -284,7 +271,6 @@ test("both on one App: approving the permissions alone leaves the text's dot; un
 
 test("a member gets no needsAdminReview field and no rail read, while an admin sees the dot", async ({ app }) => {
   const t = await seedTeam(app.baseUrl, "t24-member");
-  await consentOn(t.server.id);
   const market = await seedMarketplaceApp(app.baseUrl, "member");
   await t.install(market.client.id);
   await market.widenScopes();

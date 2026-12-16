@@ -4,9 +4,8 @@
 // waits for Raft review, then for each Server's admins; until then agents keep
 // the last confirmed text.
 //
-// The UI reads the API only through the readers below. The flag key
-// (APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY) and the install card's bound text
-// come from packages/shared; the REST shapes the server doesn't share are read
+// The UI reads the API only through the readers below. The install card's
+// bound text comes from packages/shared; the REST shapes the server doesn't share are read
 // here. The rendering is shared too: appPromptTextLines from packages/shared.
 
 import type { ActionCardMetadata } from "@botiverse/raft-shared";

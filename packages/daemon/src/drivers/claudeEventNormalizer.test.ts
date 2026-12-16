@@ -867,8 +867,9 @@ test("task #379: an assistant message with the SDK error field is an error, not 
       message: QUOTA_TEXT,
       nativeReasonPresent: true,
       reasonProvenance: "runtime_error_event",
-      // #proj-runtime:#102: the text names the model's own window.
-      providerLimit: { kind: "quota_exhausted", modelWindow: "Fable" },
+      // #proj-runtime:#161: modelWindow is populated only from structured rate_limit_type;
+      // cross-model isolation is enforced unconditionally by `(credential, model)` ledger pools.
+      providerLimit: { kind: "quota_exhausted" },
       // The typed code, for the error's trace class (RateLimitError).
       providerError: { codes: ["rate_limit"] },
     },

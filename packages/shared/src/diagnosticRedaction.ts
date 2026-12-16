@@ -20,6 +20,8 @@
 // This is a SCRUBBER, not a guarantee. It masks the credential shapes we know
 // about; callers must still gate any new upload surface on the machine owner's
 // explicit opt-in and say so in the consent copy.
+import { eitherContext, LeftContextRegExp, notAfter, replaceMatches } from "./leftContextRegExp";
+import type { LeftContext } from "./leftContextRegExp";
 import { makeIsMember } from "./typeGuards";
 
 export interface DiagnosticRedactionOptions {
@@ -70,7 +72,7 @@ const MARKER_PATTERN = /«redacted:([a-z_]+)»/g;
 
 interface SecretRule {
   kind: DiagnosticRedactionKind;
-  re: RegExp;
+  re: RegExp | LeftContextRegExp;
   /**
    * The rule's first capture group is a label to keep (`"api_key": "`,
    * `Authorization: Basic `, `--token `); only the rest of the match is
@@ -98,7 +100,11 @@ interface SecretRule {
 // Where a shape may start: not inside a word, but right after a literal
 // escape (`\n`, `\r`, `\t` in JSON-escaped text) or a URL escape (`%3D`) —
 // there `\b` sees `n`/`D` as part of the word and would let the key through.
-const LEFT = String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))`;
+// These starts were lookbehinds (`(?<![A-Za-z0-9_])|(?<=\\[nrt])|…`), which
+// Safari < 16.4 cannot parse: a rule is the context and the pattern after it
+// (leftContextRegExp.ts), with the same matches.
+const AFTER_ESCAPE: LeftContext = { after: [String.raw`\\[nrt]`, "%[0-9A-Fa-f]{2}"], atStart: false };
+const LEFT = eitherContext(notAfter("A-Za-z0-9_"), AFTER_ESCAPE);
 
 // Linear by construction, because the server runs these on text it is sent
 // (agent context view search, runtime error text): a secret-shaped NAME is read
@@ -111,12 +117,14 @@ const LEFT = String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))`
 // `refresh_token…`, `auth_token…` count anywhere, as they always have); `auth` only as a
 // quoted key or before `=` (`"auth": "…"`, `HTTP_AUTH=…`), so prose like
 // `auth: login required` / `oauth: refresh failed` stays readable.
+const SECRET_NAME_START = notAfter("A-Za-z0-9_.-");
 const SECRET_NAME =
-  String.raw`(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|passphrase|credentials?|(?:access|refresh|auth)[_-]?token|token(?=[\\"']*\s*[:=])|auth(?=\\*["']\s*:|\s*=)))[A-Za-z0-9_.-]+`;
+  String.raw`(?=[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|passphrase|credentials?|(?:access|refresh|auth)[_-]?token|token(?=[\\"']*\s*[:=])|auth(?=\\*["']\s*:|\s*=)))[A-Za-z0-9_.-]+`;
 // `--api-key <v>`, `--token=<v>`, `--client-secret "<v>"`: the flag word must
 // END the flag (`--tokens`, `--auth-type`, `--secret-file` are not secrets).
+const SECRET_FLAG_START = eitherContext(notAfter("A-Za-z0-9_-"), AFTER_ESCAPE);
 const SECRET_FLAG =
-  String.raw`(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))--(?:[A-Za-z0-9]+[-_])*(?:api[-_]?key|access[-_]?key|private[-_]?key|token|password|passwd|passphrase|secret|auth|credentials?)`;
+  String.raw`--(?:[A-Za-z0-9]+[-_])*(?:api[-_]?key|access[-_]?key|private[-_]?key|token|password|passwd|passphrase|secret|auth|credentials?)`;
 // Case-insensitive spelling for a regex that must stay case-sensitive elsewhere.
 const anyCase = (word: string): string => [...word].map((c) => `[${c.toUpperCase()}${c.toLowerCase()}]`).join("");
 const AUTH_SCHEME = String.raw`(?:${["Basic", "Bearer", "Digest", "Token", "Negotiate", "NTLM", "Bot"].map(anyCase).join("|")})\s+`;
@@ -136,7 +144,7 @@ const NOT_LITERAL = String.raw`(?!\s)(?!(?:true|false|null)(?![^\s"',;\\}\]]))`;
 
 // Where a URL scheme may start: its own run (no `.`/`+`/`-` before it, so a
 // dotted run is read once), or right after a literal escape.
-const URL_START = String.raw`(?:(?<![A-Za-z0-9+.-])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))`;
+const URL_START = eitherContext(notAfter("A-Za-z0-9+.-"), AFTER_ESCAPE);
 // The user of a URL and its `:`. Not a `«` marker: a URL whose userinfo a
 // surface already replaced (`git+https://«redacted:url_credentials»@host`) is
 // not read again as `user «redacted` with password `url_credentials»`.
@@ -144,7 +152,7 @@ const URL_USER = String.raw`[^\s:/?#@"'<>«]*:`;
 // The scheme, user and `:` of a non-HTTP connection string, kept as a label;
 // http(s) URLs (also right after a literal `\n`) are left to the URL handling
 // of each surface.
-const CONNECTION_STRING_USER = String.raw`(${URL_START}(?![nrt]?https?:\/\/)[A-Za-z][A-Za-z0-9+.-]*:\/\/${URL_USER})`;
+const CONNECTION_STRING_USER = String.raw`((?![nrt]?https?:\/\/)[A-Za-z][A-Za-z0-9+.-]*:\/\/${URL_USER})`;
 // A URL password that may hold an unencoded `/` or `@`: it ends at the last
 // `@` of the authority. Before its first `@` it may hold `/`; after an `@`, a
 // `/` ends the authority (`u:pw@db/x?to=alice@corp` is password `pw`, host
@@ -156,7 +164,8 @@ const URL_PASSWORD_TAIL = String.raw`(?:@(?:[^\s@/?#"'<>:]|:(?!\/\/))*)*`;
 // The same, holding a `/` before its first `@`: the shape a URL parser
 // misreads (`https://u:ab/cd@host` parses as host `u`, port `ab`).
 const URL_PASSWORD_WITH_SLASH = String.raw`(?:[^\s@?#"'<>:/]|:(?!\/\/))*\/${URL_PASSWORD_HEAD}*${URL_PASSWORD_TAIL}`;
-const HTTP_SLASH_PASSWORD_SOURCE = String.raw`(${URL_START}https?:\/\/${URL_USER})${URL_PASSWORD_WITH_SLASH}(?=@)`;
+// After URL_START.
+const HTTP_SLASH_PASSWORD_SOURCE = String.raw`(https?:\/\/${URL_USER})${URL_PASSWORD_WITH_SLASH}(?=@)`;
 
 // A YAML block scalar under a secret name (`private_key: |`, `password: >-`):
 // the key line is kept with the indentation of the first content line, and
@@ -169,25 +178,34 @@ const HTTP_SLASH_PASSWORD_SOURCE = String.raw`(${URL_START}https?:\/\/${URL_USER
 // column is two past the dash's indentation and the block's lines are indented
 // at least three past it. A tag or anchor may come before the indicator
 // (`password: !!binary |`, `password: &pw |`).
-function yamlBlockRule(start: string, nl: string, ch: string, first: string, space: string, sequenceItem = false): RegExp {
+// `start`: a line start (`^`), or the context a key line follows. The name
+// needs no SECRET_NAME_START of its own: it follows the indentation, a quote,
+// the dash of an item or the key line's start, none of them a name character,
+// except the literal `\n` before an unindented, unquoted key in JSON-escaped
+// text, which YAML_ESCAPED_KEY_START leaves out as the name's start did.
+function yamlBlockRule(start: "^" | LeftContext, nl: string, ch: string, first: string, space: string, sequenceItem = false): RegExp | LeftContextRegExp {
   const word = String.raw`[^\s|>\\"]`;
   const header = String.raw`[\\"']*${space}*:${space}*(?:[!&]${word}*${space}+){0,2}[|>](?:[+-][1-9]?|[1-9][+-]?)?${space}*(?:#${ch}*)?`;
   const item = sequenceItem ? String.raw`-${space}(?!${space})` : "";
   const deeper = sequenceItem ? String.raw`\2${space}{3,}` : String.raw`\2${space}+`;
-  return new RegExp(
-    String.raw`(${start}(${space}*)${item}["']?${SECRET_NAME}${header}${nl}(?:${space}*${nl})*${deeper})${first}${ch}*(?:(?:${nl}${space}*(?=${nl}))*${nl}${deeper}${first}${ch}*)*`,
-    "gim",
-  );
+  const source = String.raw`(${start === "^" ? "^" : ""}(${space}*)${item}["']?${SECRET_NAME}${header}${nl}(?:${space}*${nl})*${deeper})${first}${ch}*(?:(?:${nl}${space}*(?=${nl}))*${nl}${deeper}${first}${ch}*)*`;
+  return start === "^" ? new RegExp(source, "gim") : new LeftContextRegExp(start, source, "gim");
 }
 const YAML_RAW = [String.raw`\r?\n`, String.raw`[^\r\n]`, String.raw`[^ \t\r\n]`, String.raw`[ \t]`] as const;
 const YAML_ESCAPED = [String.raw`(?:\\r)?\\n`, String.raw`(?:[^\\"\r\n]|\\[^nr\r\n])`, String.raw`(?:[^ \\"\r\n]|\\[^nr\r\n])`, " "] as const;
-const YAML_ESCAPED_START = String.raw`(?<=\\n|"|^)`;
+// A key line inside a JSON string: after a literal `\n`, the opening quote or a
+// line start (`^` with the `m` flag: the text's start or a line break).
+const YAML_ESCAPED_START: LeftContext = { after: [String.raw`\\n`, '"', "[\\n\\r\\u2028\\u2029]"], atStart: true };
+// The same for a key that is not an item: after a literal `\n` only when
+// indented or quoted (the `n` of `\n` right before a name is a name character).
+const YAML_ESCAPED_KEY_START: LeftContext = { after: [String.raw`\\n(?=[ "'])`, '"', "[\\n\\r\\u2028\\u2029]"], atStart: true };
 
 // `Cookie:` / `Set-Cookie:` (any case). The whole value goes, cookie names
 // with it: one rule masks every value whatever its quoting, and a per-cookie
 // form would need either a quadratic lookbehind or a value grammar that a
 // quoted `a="x;y"` breaks.
-const COOKIE = String.raw`${LEFT}(?:set-)?cookie[\\"']*\s*:\s*`;
+// After LEFT.
+const COOKIE = String.raw`(?:set-)?cookie[\\"']*\s*:\s*`;
 // A list of quoted values (`"set-cookie": ["a=b; Path=/", "c=d"]`, Node's
 // `'set-cookie': [ 'a=b' ]`), each closed by its own quote; a bare scalar
 // after the first value (`42`, `null`) does not end the list. The first must be
@@ -229,13 +247,13 @@ const SECRET_RULES: readonly SecretRule[] = [
   // masked as before.
   {
     kind: "url_credentials",
-    re: new RegExp(String.raw`${CONNECTION_STRING_USER}${URL_PASSWORD_HEAD}+${URL_PASSWORD_TAIL}(?=@)`, "gi"),
+    re: new LeftContextRegExp(URL_START, String.raw`${CONNECTION_STRING_USER}${URL_PASSWORD_HEAD}+${URL_PASSWORD_TAIL}(?=@)`, "gi"),
     keepLabel: true,
     structural: true,
   },
   {
     kind: "url_credentials",
-    re: new RegExp(String.raw`${CONNECTION_STRING_USER}[^\s/@"'<>]+(?=@)`, "gi"),
+    re: new LeftContextRegExp(URL_START, String.raw`${CONNECTION_STRING_USER}[^\s/@"'<>]+(?=@)`, "gi"),
     keepLabel: true,
     structural: true,
   },
@@ -244,34 +262,34 @@ const SECRET_RULES: readonly SecretRule[] = [
   // `cd@host.tld` as an email). The other surfaces mask it in their URL
   // handling (`redactUrl`); `raft-computer logs` / `doctor` show URL
   // credentials by design, so the full catalogue leaves it alone.
-  { kind: "url_credentials", re: new RegExp(HTTP_SLASH_PASSWORD_SOURCE, "gi"), keepLabel: true, structural: "only" },
+  { kind: "url_credentials", re: new LeftContextRegExp(URL_START, HTTP_SLASH_PASSWORD_SOURCE, "gi"), keepLabel: true, structural: "only" },
   // A YAML block scalar under a secret name, in plain text and inside a JSON
   // string (literal `\n` line breaks; a key line starts after one, after the
   // opening quote or at the start of the text).
   { kind: "secret_assignment", re: yamlBlockRule("^", ...YAML_RAW), keepLabel: true, structural: true, multiline: true },
   { kind: "secret_assignment", re: yamlBlockRule("^", ...YAML_RAW, true), keepLabel: true, structural: true, multiline: true },
-  { kind: "secret_assignment", re: yamlBlockRule(YAML_ESCAPED_START, ...YAML_ESCAPED), keepLabel: true, structural: true },
+  { kind: "secret_assignment", re: yamlBlockRule(YAML_ESCAPED_KEY_START, ...YAML_ESCAPED), keepLabel: true, structural: true },
   { kind: "secret_assignment", re: yamlBlockRule(YAML_ESCAPED_START, ...YAML_ESCAPED, true), keepLabel: true, structural: true },
   // Raft-issued keys: at a word start (after an escape included), or anywhere
   // when the tail looks issued (8+ chars with a digit within the first 64),
   // so `disk_usage_bytes` is not read as `sk_usage_bytes`.
-  { kind: "raft_key", re: new RegExp(String.raw`${LEFT}sk_[a-z]+_[A-Za-z0-9._-]+`, "g") },
+  { kind: "raft_key", re: new LeftContextRegExp(LEFT, String.raw`sk_[a-z]+_[A-Za-z0-9._-]+`, "g") },
   { kind: "raft_key", re: /sk_[a-z]+_(?=[A-Za-z0-9._-]{0,63}[0-9])(?=[A-Za-z0-9._-]{8})[A-Za-z0-9._-]+/g },
-  { kind: "raft_key", re: new RegExp(String.raw`${LEFT}sap_[A-Za-z0-9_-]+`, "g") },
+  { kind: "raft_key", re: new LeftContextRegExp(LEFT, String.raw`sap_[A-Za-z0-9_-]+`, "g") },
   { kind: "raft_key", re: /sap_(?=[A-Za-z0-9_-]{0,63}[0-9])(?=[A-Za-z0-9_-]{8})[A-Za-z0-9_-]+/g },
   // Bearer tokens and any Authorization header value, with or without a scheme
   // (`Basic <base64>` included); the header name and scheme stay readable.
-  { kind: "bearer", re: new RegExp(String.raw`${LEFT}Bearer\s+[A-Za-z0-9._~+/=-]{8,}`, "gi") },
+  { kind: "bearer", re: new LeftContextRegExp(LEFT, String.raw`Bearer\s+[A-Za-z0-9._~+/=-]{8,}`, "gi") },
   // Google OAuth access tokens and refresh tokens, bare (they are Bearer values
   // or exchange for one).
-  { kind: "bearer", re: new RegExp(String.raw`${LEFT}ya29\.[0-9A-Za-z._-]{20,}`, "g") },
-  { kind: "bearer", re: /(?<![A-Za-z0-9/])1\/\/0[0-9A-Za-z_-]{30,}/g },
+  { kind: "bearer", re: new LeftContextRegExp(LEFT, String.raw`ya29\.[0-9A-Za-z._-]{20,}`, "g") },
+  { kind: "bearer", re: new LeftContextRegExp(notAfter("A-Za-z0-9/"), String.raw`1\/\/0[0-9A-Za-z_-]{30,}`, "g") },
   // An Authorization value: a scheme and its value, or one value that looks
   // like a credential (a digit or symbol, a capital after the first letter, or
   // 20+ chars), so `Authorization: required` / `=none` stay readable.
   {
     kind: "authorization",
-    re: new RegExp(String.raw`(${LEFT}${AUTHORIZATION}[\\"']*\s*[:=]\s*[\\"']*${AUTH_SCHEME})[^\s"',;\\]+|(${LEFT}${AUTHORIZATION}[\\"']*\s*[:=]\s*[\\"']*)(?=[^\s"',;\\]{20}|[^\s"',;\\]*[0-9_\-./+=:~*\[«]|[^\s"',;\\]+[A-Z])[^\s"',;\\]+`, "g"),
+    re: new LeftContextRegExp(LEFT, String.raw`(${AUTHORIZATION}[\\"']*\s*[:=]\s*[\\"']*${AUTH_SCHEME})[^\s"',;\\]+|(${AUTHORIZATION}[\\"']*\s*[:=]\s*[\\"']*)(?=[^\s"',;\\]{20}|[^\s"',;\\]*[0-9_\-./+=:~*\[«]|[^\s"',;\\]+[A-Z])[^\s"',;\\]+`, "g"),
     keepLabel: true,
   },
   // `Basic <base64>` outside a header (curl -v, a client's error echo). The
@@ -279,7 +297,7 @@ const SECRET_RULES: readonly SecretRule[] = [
   // first letter) so "Basic Authentication failed" stays readable.
   {
     kind: "authorization",
-    re: new RegExp(String.raw`(${LEFT}Basic\s+)(?=[A-Za-z0-9+/]{8,})(?=[A-Za-z0-9+/]*[0-9+/=]|[A-Za-z0-9+/]+[A-Z])[A-Za-z0-9+/]+={0,2}`, "g"),
+    re: new LeftContextRegExp(LEFT, String.raw`(Basic\s+)(?=[A-Za-z0-9+/]{8,})(?=[A-Za-z0-9+/]*[0-9+/=]|[A-Za-z0-9+/]+[A-Z])[A-Za-z0-9+/]+={0,2}`, "g"),
     keepLabel: true,
   },
   // Cookie headers: a quoted value (JSON, a Python/Node dump, JSON-escaped),
@@ -287,22 +305,22 @@ const SECRET_RULES: readonly SecretRule[] = [
   // the line (or a literal `\n`) and must start with `name=` (a cookie name
   // is a token: no `:`, `/`, `@`, …), so prose such as `Set-Cookie: header
   // missing` stays readable.
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}")${DQ_VALUE}`, "gi"), keepLabel: true },
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}')${SQ_VALUE}`, "gi"), keepLabel: true },
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}\\")${ESCAPED_DQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}")${DQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}')${SQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}\\")${ESCAPED_DQ_VALUE}`, "gi"), keepLabel: true },
   // Deeper (`\\\"…\\\"`), as for secret names.
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}(\\{2,})")(?:[^\\"\r\n]|(?!\2")\\+[^\\\r\n])+`, "gi"), keepLabel: true },
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}\[\s*)${quotedList('"', DQ_VALUE)}`, "gi"), keepLabel: true },
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}\[\s*)${quotedList("'", SQ_VALUE)}`, "gi"), keepLabel: true },
-  { kind: "authorization", re: new RegExp(String.raw`(${COOKIE}\[\s*)${quotedList(String.raw`\\"`, ESCAPED_DQ_VALUE)}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}(\\{2,})")(?:[^\\"\r\n]|(?!\2")\\+[^\\\r\n])+`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}\[\s*)${quotedList('"', DQ_VALUE)}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}\[\s*)${quotedList("'", SQ_VALUE)}`, "gi"), keepLabel: true },
+  { kind: "authorization", re: new LeftContextRegExp(LEFT, String.raw`(${COOKIE}\[\s*)${quotedList(String.raw`\\"`, ESCAPED_DQ_VALUE)}`, "gi"), keepLabel: true },
   {
     kind: "authorization",
-    re: new RegExp(String.raw`(${LEFT}(?:set-)?cookie[ \t]*:[ \t]*)(?=[^\s=;,:"'\\()<>@/[\]?{}]{1,256}=)(?:[^\r\n\\]|\\(?![nr]))+`, "gi"),
+    re: new LeftContextRegExp(LEFT, String.raw`((?:set-)?cookie[ \t]*:[ \t]*)(?=[^\s=;,:"'\\()<>@/[\]?{}]{1,256}=)(?:[^\r\n\\]|\\(?![nr]))+`, "gi"),
     keepLabel: true,
   },
   // Common vendor key shapes; Google OAuth client secrets.
-  { kind: "vendor_key", re: new RegExp(String.raw`${LEFT}(?:sk|sk-ant|sk-proj|xox[baprs]?)-[A-Za-z0-9_-]{8,}\b`, "g") },
-  { kind: "vendor_key", re: new RegExp(String.raw`${LEFT}GOCSPX-[A-Za-z0-9_-]{20,}`, "g") },
+  { kind: "vendor_key", re: new LeftContextRegExp(LEFT, String.raw`(?:sk|sk-ant|sk-proj|xox[baprs]?)-[A-Za-z0-9_-]{8,}\b`, "g") },
+  { kind: "vendor_key", re: new LeftContextRegExp(LEFT, String.raw`GOCSPX-[A-Za-z0-9_-]{20,}`, "g") },
   // Hugging Face (`hf_` + 34), npm (`npm_` + 36), GitLab tokens (`glpat-`,
   // `gldt-`, `glrt-`, `glptt-`, … + 20, newer ones with `.`-separated parts;
   // the tail must hold a digit or capital in its first 20, so a kebab-case
@@ -312,49 +330,49 @@ const SECRET_RULES: readonly SecretRule[] = [
   // and a bare `rk_test` stay readable.
   {
     kind: "vendor_key",
-    re: new RegExp(String.raw`${LEFT}(?:hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|gl[a-z]{2,6}-(?=[A-Za-z0-9_-]{0,19}[0-9A-Z])[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*|rk_(?:live|test)_[A-Za-z0-9]{20,})`, "g"),
+    re: new LeftContextRegExp(LEFT, String.raw`(?:hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|gl[a-z]{2,6}-(?=[A-Za-z0-9_-]{0,19}[0-9A-Z])[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*|rk_(?:live|test)_[A-Za-z0-9]{20,})`, "g"),
   },
   // GitHub tokens (classic ghp_/gho_/ghu_/ghs_/ghr_ and fine-grained github_pat_).
-  { kind: "github_token", re: new RegExp(String.raw`${LEFT}gh[oprsu]_[A-Za-z0-9]{20,}\b`, "g") },
-  { kind: "github_token", re: new RegExp(String.raw`${LEFT}github_pat_[A-Za-z0-9_]{20,}\b`, "g") },
+  { kind: "github_token", re: new LeftContextRegExp(LEFT, String.raw`gh[oprsu]_[A-Za-z0-9]{20,}\b`, "g") },
+  { kind: "github_token", re: new LeftContextRegExp(LEFT, String.raw`github_pat_[A-Za-z0-9_]{20,}\b`, "g") },
   // AWS access key ids. IAM AccessKeyId: the public API contract allows
   // 16–128 chars; issued ids are usually 20 today, but the rule must not encode
   // "usually". Covers the documented unique-id prefixes for access keys and
   // STS temporary keys. Secret access keys have no shape of their own; they
   // are caught by name (`aws_secret_access_key = …`, `"SecretAccessKey": "…"`).
-  { kind: "aws_key", re: new RegExp(String.raw`${LEFT}(?:AKIA|ASIA)[0-9A-Z]{12,124}\b`, "g") },
+  { kind: "aws_key", re: new LeftContextRegExp(LEFT, String.raw`(?:AKIA|ASIA)[0-9A-Z]{12,124}\b`, "g") },
   // Google API keys: documented shape is "AIza" + 35 URL-safe chars (39 total).
   // Trailing lookahead instead of \b: the last char may be `-` or `_`, and a
   // `-` before a space is not a word boundary (XX, #7792 review).
-  { kind: "google_api_key", re: new RegExp(String.raw`${LEFT}AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`, "g") },
+  { kind: "google_api_key", re: new LeftContextRegExp(LEFT, String.raw`AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`, "g") },
   // xAI API keys: "xai-" prefix; exact length is not published, so this is a
   // lower bound on the shape (Kabi, #263 R6: shape unverified against a spec).
-  { kind: "xai_key", re: new RegExp(String.raw`${LEFT}xai-[A-Za-z0-9]{20,}\b`, "g") },
+  { kind: "xai_key", re: new LeftContextRegExp(LEFT, String.raw`xai-[A-Za-z0-9]{20,}\b`, "g") },
   // Bare JWT / JWS (base64url header, no Bearer prefix).
-  { kind: "jwt", re: new RegExp(String.raw`${LEFT}eyJ[A-Za-z0-9._-]{20,}`, "g") },
+  { kind: "jwt", re: new LeftContextRegExp(LEFT, String.raw`eyJ[A-Za-z0-9._-]{20,}`, "g") },
   // Secret-named assignments in logs, config echoes and JSON bodies, the name
   // kept: `api_key=v`, `"client_secret": "v"`, `{"token":"v"}`. Quoted: the
   // whole value up to its closing unescaped quote (or the end of the line when
   // the text was cut inside it). Quotes may be JSON-escaped when the text is
   // embedded in a JSON record (`\"`, `\\\"`, …), each depth to its own closing quote.
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*")${DQ_VALUE}`, "gi"), keepLabel: true },
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*')${SQ_VALUE}`, "gi"), keepLabel: true },
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\")${ESCAPED_DQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*")${DQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*')${SQ_VALUE}`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\")${ESCAPED_DQ_VALUE}`, "gi"), keepLabel: true },
   // Deeper (`\\\"…\\\"`): the value runs to the same backslash run + quote; a
   // longer run is an escaped quote inside the value.
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*(\\{2,})")(?:[^\\"\r\n]|(?!\2")\\+[^\\\r\n])+`, "gi"), keepLabel: true },
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\{2,}')[^'\\\r\n]+`, "gi"), keepLabel: true },
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\')[^'\\\r\n]+`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*(\\{2,})")(?:[^\\"\r\n]|(?!\2")\\+[^\\\r\n])+`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\{2,}')[^'\\\r\n]+`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*\\')[^'\\\r\n]+`, "gi"), keepLabel: true },
   // Bare: one word of at least 4 characters that is not a JSON literal (a
   // literal `\n` escape in front of it goes with it).
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*)(?:\\+[nrt])*(?![\\"'])${NOT_LITERAL}[^\s"',;\\]{4,}`, "gi"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(SECRET_NAME_START, String.raw`(${SECRET_NAME}[\\"']*\s*[:=]\s*)(?:\\+[nrt])*(?![\\"'])${NOT_LITERAL}[^\s"',;\\]{4,}`, "gi"), keepLabel: true },
   // PINs: a name ending in `pin` (`pin`, `user_pin`, `"PIN"`) and 4–12 digits.
   // Digits only, so a version pin (`pin: 3.11`) stays readable.
-  { kind: "secret_assignment", re: /((?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_.-])?pin[\\"']*\s*[:=]\s*[\\"']*)\d{4,12}(?![\w.])/gi, keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(notAfter("A-Za-z0-9"), String.raw`((?:[A-Za-z0-9]+[_.-])?pin[\\"']*\s*[:=]\s*[\\"']*)\d{4,12}(?![\w.])`, "gi"), keepLabel: true },
   // Environment-style names ending in _TOKEN or _KEY (HF_TOKEN=, STRIPE_KEY=),
   // which the rules above miss unless the name also says api/access/secret.
   // Upper case only: lower-case `sort_key: name` / `cache_key = id` are data.
-  { kind: "secret_assignment", re: new RegExp(String.raw`(${LEFT}[A-Z][A-Z0-9_]*_(?:TOKEN|KEY)\b[\\"']*\s*[:=]\s*[\\"']*)${NOT_LITERAL}[^\s"',;\\]{4,}`, "g"), keepLabel: true },
+  { kind: "secret_assignment", re: new LeftContextRegExp(LEFT, String.raw`([A-Z][A-Z0-9_]*_(?:TOKEN|KEY)\b[\\"']*\s*[:=]\s*[\\"']*)${NOT_LITERAL}[^\s"',;\\]{4,}`, "g"), keepLabel: true },
   // Command-line flags. `--token=v` / `--password "a b"` (quotes possibly
   // JSON-escaped): any value. `--api-key v`: a value that looks like one (8+
   // chars, or a digit or one of `_-./+=:`), so `missing --token flag` and
@@ -362,7 +380,7 @@ const SECRET_RULES: readonly SecretRule[] = [
   // flag.
   {
     kind: "secret_assignment",
-    re: new RegExp(String.raw`(${SECRET_FLAG}(?:=|[ \t]+))(?:\\*"[^"\\\r\n]*(?:\\*")?|\\*'[^'\\\r\n]*(?:\\*')?)|(${SECRET_FLAG}=)[^\s"'\\]+|(${SECRET_FLAG}[ \t]+)(?!-)(?=[^\s"'\\]{8}|[^\s"'\\]*[0-9_\-./+=:])[^\s"'\\]+`, "gi"),
+    re: new LeftContextRegExp(SECRET_FLAG_START, String.raw`(${SECRET_FLAG}(?:=|[ \t]+))(?:\\*"[^"\\\r\n]*(?:\\*")?|\\*'[^'\\\r\n]*(?:\\*')?)|(${SECRET_FLAG}=)[^\s"'\\]+|(${SECRET_FLAG}[ \t]+)(?!-)(?=[^\s"'\\]{8}|[^\s"'\\]*[0-9_\-./+=:])[^\s"'\\]+`, "gi"),
     keepLabel: true,
   },
   // Long hex blobs (hashes, raw keys).
@@ -396,7 +414,7 @@ function applySecretRules(
   for (const rule of SECRET_RULES) {
     if (!hexBlobs && rule.kind === "hex_blob") continue;
     if (structuralOnly ? !rule.structural : rule.structural === "only") continue;
-    out = out.replace(rule.re, (match: string, ...groups: unknown[]) => {
+    out = replaceMatches(out, rule.re, (match: string, ...groups: unknown[]) => {
       // Alternations put their label in different groups: the first one set.
       const label = rule.keepLabel ? String(groups.find((g) => typeof g === "string") ?? "") : "";
       return label + replace(rule.kind, match.slice(label.length));
@@ -428,7 +446,7 @@ export function redactDiagnosticCredentialLines(lines: readonly string[], option
   let joined = lines.join("\n");
   for (const rule of SECRET_RULES) {
     if (!rule.multiline) continue;
-    joined = joined.replace(rule.re, (match: string, ...groups: unknown[]) => {
+    joined = replaceMatches(joined, rule.re, (match: string, ...groups: unknown[]) => {
       const label = rule.keepLabel ? String(groups.find((g) => typeof g === "string") ?? "") : "";
       const covered = match.slice(label.length).split("\n");
       return label + covered.map((line, i) => (i === 0 ? "" : /^[ \t]*/.exec(line)![0]) + options.mask).join("\n");
@@ -441,8 +459,8 @@ export function redactDiagnosticCredentialLines(lines: readonly string[], option
 // The address's local part is read from the start of its run only: `\b`
 // retried every `-`/`.` of a long run with no `@` (quadratic; same fix as
 // runtimeErrorVisibility's EMAIL_PATTERN).
-const IDENTITY_PATTERNS: readonly RegExp[] = [
-  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+const IDENTITY_PATTERNS: readonly (RegExp | LeftContextRegExp)[] = [
+  new LeftContextRegExp(notAfter("A-Za-z0-9._%+-"), String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`, "g"),
   /\/Users\/[^\s"'<>:]+(?:\/[^\s"'<>:]+)*/g,
   /\/home\/[^\s"'<>:]+(?:\/[^\s"'<>:]+)*/g,
   /[A-Za-z]:\\Users\\[^\s"'<>:]+(?:\\[^\s"'<>:]+)*/g,
@@ -480,7 +498,7 @@ export function redactDiagnosticText(text: string, options: DiagnosticRedactionO
   const urls = options.urls ?? "query";
   let out = text.replace(URL_PATTERN, (url) => (urls === "drop" ? "[url]" : redactUrl(url)));
   out = redactDiagnosticCredentials(out, { mask: MASK });
-  for (const re of IDENTITY_PATTERNS) out = out.replace(re, MASK);
+  for (const re of IDENTITY_PATTERNS) out = replaceMatches(out, re, () => MASK);
   return out;
 }
 

@@ -7,6 +7,13 @@ import { verifyToken } from "../middleware/auth";
 import { accessTokenForTest } from "../test/integration/credentials";
 import { machines } from "../db/schema";
 import { clearAuthCache, findMachineByApiKey, registerMachine } from "../services/machineService";
+import { afterEach, beforeEach } from "vitest";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+// These tests sign in through the legacy grantless device login, which the
+// rollout switch (device_login_grant_required_v0) can turn back on.
+beforeEach(() => __setGrantlessDeviceLoginRefusedForTests(false));
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 const test = createApiTest();
 

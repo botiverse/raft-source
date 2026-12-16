@@ -64,8 +64,8 @@ export function seedLastCounts(): void {
   }
 
   if (saved.followed && !surfaces.followed.confirmed && useThreadStore.getState().followedThreads.length === 0) {
-    useThreadStore.setState({ followedThreads: saved.followed });
     markRwSeeded("followed");
+    useThreadStore.setState({ followedThreads: saved.followed });
   }
 
   const inbox = useInboxStore.getState();

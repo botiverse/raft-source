@@ -7,13 +7,31 @@
 // brief, a message body, a tool's arguments or output, or a working
 // directory: no event has a field for them, and every schema is strict.
 
+import { replaceLoneSurrogates } from "./loneSurrogates";
 import { z } from "zod";
 
-import { WORKER_REPORT_KINDS } from "./agentText/workerCli";
 import { lazySchema } from "./lazySchema";
 import { WORKER_HOLDINGS_MAX } from "./workerHoldings";
 import { PROC_STOPPED_BY_PATTERN } from "./procJobs";
 import { quoted, systemText, type SystemText } from "./systemText";
+import {
+  CONVERSATION_WORKER_STATES,
+  CONVERSATION_WORKER_STATE_SOCKET_EVENT,
+  WORKER_HUMAN_WAITING_AFTER_MS,
+  WORKER_QUIET_AFTER_MS,
+  WORKER_REPORT_KINDS,
+  WORKER_WAITING_EXPIRES_MS,
+  type ConversationWorkerStateKind,
+} from "./workerConstants";
+
+export {
+  CONVERSATION_WORKER_STATES,
+  CONVERSATION_WORKER_STATE_SOCKET_EVENT,
+  WORKER_HUMAN_WAITING_AFTER_MS,
+  WORKER_QUIET_AFTER_MS,
+  WORKER_WAITING_EXPIRES_MS,
+  type ConversationWorkerStateKind,
+};
 
 export const WORKER_EVENTS_PROTOCOL_VERSION = 1 as const;
 /** Events in one `agent:worker:events` frame, at most. */
@@ -37,12 +55,6 @@ export const WORKER_EVENT_SEQ_MAX = 2_147_483_647;
 export const WORKER_EVENT_END_REPORT_TAKEN_SEQ = WORKER_EVENT_SEQ_MAX;
 /** The oldest an event may be when sent (its `ageMs`); older is malformed (skipped, acked): the server dates by it. */
 export const WORKER_EVENT_AGE_MAX_MS = 30 * 24 * 60 * 60_000;
-/** A running turn with no runtime event this long is quiet (`quiet`; the next event writes `active`). */
-export const WORKER_QUIET_AFTER_MS = 10 * 60_000;
-/** A person's message unanswered this long is `human_waiting` (the hand-back's wait). */
-export const WORKER_HUMAN_WAITING_AFTER_MS = 2 * 60_000;
-/** A person's message nobody answered in this long is settled `expired_24h`. */
-export const WORKER_WAITING_EXPIRES_MS = 24 * 60 * 60_000;
 
 /**
  * The daemon sends `agent:worker:events` and the snapshot's observability
@@ -508,7 +520,7 @@ export function workerEventNote(text: string | null | undefined): string | null 
 
 /** `text` without NUL or a lone surrogate (dropped): what jsonb can keep. */
 export function storableText(text: string): string {
-  return text.replace(/\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu, "");
+  return replaceLoneSurrogates(text, "").replace(/\u0000/g, "");
 }
 
 /** At most `units` UTF-16 units of `text`, never half of a surrogate pair (an emoji is kept whole or left out). */
@@ -677,12 +689,6 @@ export function formatWorkerUndelegatedRecord(input: { worker: string; parentHan
   const held = input.heldMs === null ? "" : ` after ${input.formatDuration(input.heldMs)}`;
   return `Worker ${input.worker} of ${parent} handed this conversation back${held}. ${parent} answers here again.`;
 }
-
-/** The web's socket event (to the conversation's channel room) and the read's answer: who handles this conversation now. */
-export const CONVERSATION_WORKER_STATE_SOCKET_EVENT = "conversation:worker:state";
-
-export const CONVERSATION_WORKER_STATES = ["handling", "stalled", "waiting", "handed_back", "none"] as const;
-export type ConversationWorkerStateKind = (typeof CONVERSATION_WORKER_STATES)[number];
 
 /**
  * One conversation's Worker state (design §6): pushed only when it changes;

@@ -14,7 +14,7 @@ description: Auto-generated matrix of user-facing Raft runtime capabilities (mid
 
 ## Picker capabilities
 
-These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability. Experimental flag-gated runtimes (`Bottega`, `Muse Code`, `Devin CLI`) appear only on servers where they are enabled; `Devin CLI` is restricted to internal trial servers until compaction reporting or bounded prompt re-send is wired (a Devin session can drop its initial standing prompt after compaction).
+These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability. Experimental flag-gated runtimes (`Bottega`, `Muse Code`, `Devin CLI`, `MiniMax Code`) appear only on servers where they are enabled; `Devin CLI` is restricted to internal trial servers until compaction reporting or bounded prompt re-send is wired (a Devin session can drop its initial standing prompt after compaction).
 
 | Runtime | Mid-turn steering | Sub-agents | Compaction events | Default badge |
 | --- | --- | --- | --- | --- |
@@ -33,6 +33,7 @@ These three capabilities drive the picker's `Limited` badge (missing mid-turn st
 | Bottega (`bottega`) | Yes | No | No | — |
 | Muse Code (`muse`) | Yes | Yes | No | — |
 | Devin CLI (`devin`) | Yes | No | No | — |
+| MiniMax Code (`minimax-code`) | No | No | No | Limited |
 
 ## Retired runtimes
 

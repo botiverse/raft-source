@@ -36,6 +36,7 @@ import {
 } from "./ambientTransaction";
 import {
   dbPoolCheckoutQueuedTotal,
+  dbPoolCheckoutWait,
   dbPoolConnectPermitWait,
   dbPoolConnections,
   dbPoolWaitingRequests,
@@ -611,6 +612,34 @@ function preparePoolClient(
         if (checkout && timesFirstQuery && checkout.firstQueryMs === undefined && checkout.firstQueryStartMs !== undefined) {
           checkout.firstQueryMs = Date.now() - checkout.firstQueryStartMs;
         }
+        // Time only the actual COMMIT round trip of a message send. Drizzle
+        // issues it after the transaction callback returns. Includes network
+        // and scheduling latency, so this is not a measurement of WAL alone.
+        if (checkout && timesStatement && statementKind === "transaction" && _tracer !== noopTracer) {
+          const transaction = dbTraceAttributes.getStore()?.query_name;
+          if ((transaction === "messages.agent_send_transaction" ||
+               transaction === "messages.user_random_send_transaction" ||
+               transaction === "messages.direct_send_transaction") &&
+              /^\s*commit\s*;?\s*$/i.test(queryTextFromInput(args[0]) ?? "")) {
+            try {
+              _tracer.startSpan("server.db.query", {
+                parent: checkout.traceParent,
+                surface: "server",
+                kind: "client",
+                startTimeMs: statementStartMs,
+                attrs: {
+                  event_kind: "db_query",
+                  query_name: "messages.commit",
+                  phase: "message_persist",
+                  db_system: "postgresql",
+                  transaction_name: transaction,
+                },
+              }).end(err ? "error" : "ok");
+            } catch {
+              // A trace failure must never turn a successful COMMIT into a retry.
+            }
+          }
+        }
         if (checkout && timesStatement) observeStatement(checkout.label, statementKind, statementStartMs, err);
         // Rare, so the statement's identity is only built when one happens.
         if (err) recordLockConflict(checkout?.label ?? label, err, () => queryIdentityFromInput(args[0]));
@@ -731,6 +760,18 @@ function checkoutQueued(pool: pg.Pool): boolean {
   return max === null || pool.totalCount >= max;
 }
 
+function observeCheckoutWait(start: number, parent: TraceContext | null, failed: boolean) {
+  const waitMs = Math.max(0, Date.now() - start);
+  dbPoolCheckoutWait.labels("primary").observe(waitMs / 1000);
+  if (waitMs > 100 && parent) {
+    _tracer.emitEvent("server.db.pool.checkout_wait", {
+      surface: "server",
+      parent,
+      attrs: { pool: "primary", wait_ms: waitMs, outcome: failed ? "failed" : "acquired" },
+    });
+  }
+}
+
 /** The callsite or statement hash an unattributed checkout is labelled by (see poolHolderLabel). */
 function unattributedCheckoutHint(checkout: PoolCheckoutState): UnattributedCheckoutHint {
   const callsite = checkout.traceAttributes?.db_callsite;
@@ -796,7 +837,7 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
   });
 
   const connect = pool.connect.bind(pool) as (...args: unknown[]) => Promise<pg.PoolClient> | void;
-  const originalConnect = (...args: unknown[]) => {
+  const originalConnect = (queueStart: number, parent: TraceContext | null, ...args: unknown[]) => {
     if ((label === "primary" || label === "auth") && primaryCheckoutBlocked()) {
       const error = new PrimaryUnavailableError();
       const callback = args[0];
@@ -804,10 +845,28 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
       return Promise.reject(error);
     }
     countHistoryPrimaryBorrow(label);
+    // pg-pool may invoke the callback in the releasing request's context.
+    // Keep the waiting request's parent, even when the holder is unrelated.
+    let queuedPrimary = false;
+    const callback = args[0];
+    if (label === "primary" && typeof callback === "function") {
+      args[0] = (...values: unknown[]) => {
+        if (queuedPrimary) observeCheckoutWait(queueStart, parent, Boolean(values[0]));
+        return callback(...values);
+      };
+    }
     const result = connect(...args);
     // pg-pool queues this checkout synchronously inside connect(); a few
     // length reads decide whether it has to wait.
     if (checkoutQueued(pool)) {
+      queuedPrimary = label === "primary";
+      if (queuedPrimary && result) {
+        // Leave the original promise and its rejection semantics intact.
+        void result.then(
+          () => observeCheckoutWait(queueStart, parent, false),
+          () => observeCheckoutWait(queueStart, parent, true),
+        );
+      }
       dbPoolCheckoutQueuedTotal.labels(label).inc();
       queueSnapshotter.noteQueued();
     }
@@ -820,7 +879,7 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
     const traceParent = getCurrentTraceContext();
     const callback = args[0];
     if (typeof callback === "function") {
-      return originalConnect((err: Error | undefined, client: pg.PoolClient | undefined, release: unknown) => {
+      return originalConnect(queueStart, traceParent, (err: Error | undefined, client: pg.PoolClient | undefined, release: unknown) => {
         if (!client) {
           recordConnectionCheckoutFailure(
             label,
@@ -838,7 +897,7 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
       });
     }
 
-    return (originalConnect(...args) as Promise<pg.PoolClient>).then(
+    return (originalConnect(queueStart, traceParent, ...args) as Promise<pg.PoolClient>).then(
       (client) => preparePoolClient(label, client, Date.now() - queueStart, readOnlyRecoveryState),
       (err) => {
         recordConnectionCheckoutFailure(
@@ -880,7 +939,7 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
 
     if (typeof callback === "function") {
       const queryArgs = args.slice(0, -1);
-      (originalConnect() as Promise<pg.PoolClient>).then((client) => {
+      (originalConnect(queueStart, traceParent) as Promise<pg.PoolClient>).then((client) => {
         const connectionReused = markClientCheckedOut(client);
         const checkout: PoolCheckoutState = {
           label,
@@ -912,7 +971,7 @@ export function instrumentPool(label: string, pool: pg.Pool, options: Instrument
       return;
     }
 
-    return (originalConnect() as Promise<pg.PoolClient>).then((client) => {
+    return (originalConnect(queueStart, traceParent) as Promise<pg.PoolClient>).then((client) => {
       const connectionReused = markClientCheckedOut(client);
       const checkout: PoolCheckoutState = {
         label,

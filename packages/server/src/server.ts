@@ -3,6 +3,7 @@ import { jointDepartureRegistry, configureJointDepartureEffects } from "./servic
 import { jointMembershipDepartureEffects } from "./services/jointMembershipDepartureEffects";
 import { configureJointHostSideArchiveEffects, jointHostSideArchiveRegistry } from "./services/jointHostSideArchive";
 import { agentMigrationChunkCleanupRegistry } from "./services/agentMigrationChunkCleanup";
+import { agentMigrationStarterNoticeRegistry, configureAgentMigrationStarterNoticeEffects } from "./services/agentMigrationStarterNotice";
 import { managedMcpOAuthAppAttemptCleanupRegistry } from "./services/managedMcpOAuthAppAttemptCleanup";
 import { serverAdminNoticeRegistry } from "./services/serverAdminNoticeService";
 import { appAdminReviewDigestRegistry, checkAppAdminReviewDigest } from "./services/appAdminReviewDigest";
@@ -124,9 +125,12 @@ import { startReminderAppMigrationWorker } from "./services/reminderAppMigration
 import { startNotificationDispatcher } from "./services/notifications/dispatcher";
 import { warmNotificationTransports } from "./services/notifications/transports/warmup";
 import {
-  DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY,
-  startDirectUploadThumbnailWorker,
-} from "./services/attachmentDirectUploadThumbnailService";
+  ATTACHMENT_THUMBNAIL_CONCURRENCY,
+  startAttachmentThumbnailWorker,
+  type AttachmentThumbnailSource,
+} from "./services/attachmentThumbnailWorkerService";
+import { directUploadThumbnailSource } from "./services/attachmentDirectUploadThumbnailService";
+import { cleanupSettledAttachmentThumbnailJobs, multipartThumbnailSource } from "./services/attachmentThumbnailJobService";
 import { startDirectUploadContentHashWorker } from "./services/attachmentDirectUploadContentHashService";
 import { emitAttachmentPreviewMessageUpdate } from "./routes/messages";
 import { startSeatRequestExpiryWorker } from "./services/seatRequestService";
@@ -163,7 +167,7 @@ import { sweepExternalChannelFreezes } from "./services/externalChannelFreezeSer
 import { scrubDeviceAuthorizationRequesterDetails } from "./services/deviceAuthService";
 import { revokeKeysOfRevokedDeviceSessions } from "./services/deviceSessionKeys";
 import { runSecurityRevokeCascade } from "./services/securityRevokeCascade";
-import { initRedis, shutdownRedis } from "./redis";
+import { getRedis, initRedis, shutdownRedis } from "./redis";
 import { configureMetricsDeploymentIdentity, startMetricsServer } from "./metrics";
 import { createServerTracerFromEnv } from "./tracing/serverTracer";
 import { initPrivacyModeFromEnv } from "./config/privacyMode";
@@ -172,8 +176,9 @@ import { productScopeDbStore } from "./services/productEventScopeDbWriter";
 import { startContinuousCpuProfilerFromEnv, stopContinuousCpuProfiler } from "./tracing/continuousCpuProfiler";
 import { cpuProfileSaturationUtilization, cpuProfileSummaryEnabled, startCpuProfileSummarySampler } from "./tracing/cpuProfileSummary";
 import { startEventLoopDelaySampler } from "./tracing/eventLoopDelay";
+import { startEmfAutoscalingMetricsFromEnv } from "./tracing/emfAutoscalingMetrics";
 import { startProcessMemorySampler } from "./tracing/processMemory";
-import { startNodeDiagFromEnv } from "./tracing/nodeDiag";
+import { startNodeDiagFromEnv, startProductionDiagTrial } from "./tracing/nodeDiag";
 import { startEventLoopStallDetector, trackHttpServer } from "./tracing/eventLoopStall";
 import { startDbLatencyProbe } from "./db/latencyProbe";
 import { startPgActivityMonitor } from "./db/pgActivityMonitor";
@@ -206,6 +211,7 @@ import {
   setAdmissionRefusalSink,
 } from "./services/reconnectAdmission";
 import { isRisingWaveConfigured } from "./db/risingwave";
+import { primeRisingWaveReadTarget } from "./db/risingwaveReadTarget";
 import { DAEMON_CAPABILITY_AGENT_FOCUS_V1, warmContractSchemas } from "@botiverse/raft-shared";
 
 
@@ -667,6 +673,14 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] External channel freeze sweep failed:", serializeErrorForLog(err));
     });
+    // Settled multipart thumbnail jobs (#75 step 3): done and skipped ones after 7 days, failed ones after 30.
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "cleanup_attachment_thumbnail_jobs" },
+      () => cleanupSettledAttachmentThumbnailJobs(),
+    ).catch((err) => {
+      console.error("[Slock] Attachment thumbnail job cleanup failed:", serializeErrorForLog(err));
+    });
     runBackgroundWork(
       "server.background.maintenance",
       { site: "cleanup_webhook_events" },
@@ -1003,23 +1017,30 @@ async function bootstrap() {
   // read_model_heartbeats row a second, deduplicated across instances, for
   // RisingWave to ingest. Only where this server reads RisingWave.
   const stopReadModelHeartbeatWriter = isRisingWaveConfigured() ? startReadModelHeartbeatWriter() : () => {};
-  // Thumbnails for direct uploads (task #57); concurrency bounded by the
-  // peak-memory measurement (DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY).
+  // Thumbnails made after the upload: direct uploads' (task #57) and the
+  // multipart ones the inline attempt lost to a busy decoder (#75 step 3,
+  // rows only written with SLOCK_ATTACHMENT_THUMBNAIL_RETRY=1). One worker over
+  // both; concurrency bounded by the peak-memory measurement
+  // (ATTACHMENT_THUMBNAIL_CONCURRENCY).
   const thumbnailSourceStorage = getStorage();
-  const directUploadThumbnailWorker = attachmentUploadSessionService && thumbnailSourceStorage
-    ? startDirectUploadThumbnailWorker({
+  const thumbnailSources: AttachmentThumbnailSource[] = [
+    ...(attachmentUploadSessionService ? [directUploadThumbnailSource] : []),
+    multipartThumbnailSource,
+  ];
+  const attachmentThumbnailWorker = thumbnailSourceStorage
+    ? startAttachmentThumbnailWorker({
       storage: thumbnailSourceStorage,
       cdnStorage: getCdnStorage(),
       notifyMessagesUpdated: async (messageIds) => {
         for (const messageId of messageIds) {
           await emitAttachmentPreviewMessageUpdate(io, messageId).catch((err) => {
-            console.error("[direct-upload-thumbnail] message update broadcast failed", { messageId, err });
+            console.error("[attachment-thumbnail] message update broadcast failed", { messageId, err });
           });
         }
       },
-    }, { concurrency: DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY, tracer: serverTracer.tracer })
+    }, thumbnailSources, { concurrency: ATTACHMENT_THUMBNAIL_CONCURRENCY, tracer: serverTracer.tracer })
     : null;
-  if (directUploadThumbnailWorker) kickDirectUploadThumbnails = directUploadThumbnailWorker.kick;
+  if (attachmentThumbnailWorker) kickDirectUploadThumbnails = attachmentThumbnailWorker.kick;
   // sha256 of agents' direct uploads, read back after completion
   // (#wg-agent-migration:#32); streams, so bounded by concurrency and a read timeout.
   const directUploadContentHashWorker = attachmentUploadSessionService && thumbnailSourceStorage
@@ -1128,6 +1149,9 @@ async function bootstrap() {
   const jointHostSideArchiveRecovery = startDurableTaskRecovery({ registry: jointHostSideArchiveRegistry, tracer: serverTracer.tracer, enabled: true });
   // Ended migrations' bundle chunks deleted from object storage (services/agentMigrationChunkCleanup.ts): always, as above.
   const agentMigrationChunkCleanupRecovery = startDurableTaskRecovery({ registry: agentMigrationChunkCleanupRegistry, tracer: serverTracer.tracer, enabled: true });
+  // A migration's starter told how it ended, in their DM with the agent (services/agentMigrationStarterNotice.ts): always, as above.
+  configureAgentMigrationStarterNoticeEffects({ io, orchestrator: agentOrchestrator });
+  const agentMigrationStarterNoticeRecovery = startDurableTaskRecovery({ registry: agentMigrationStarterNoticeRegistry, tracer: serverTracer.tracer, enabled: true });
   // Desktop app MCP sign-ins nobody finished (services/managedMcpOAuthAppAttemptCleanup.ts, #proj-desktop:#63): always, as above.
   const managedMcpOAuthAppAttemptCleanupRecovery = startDurableTaskRecovery({ registry: managedMcpOAuthAppAttemptCleanupRegistry, tracer: serverTracer.tracer, enabled: true });
   // Retired server-admin notices: queued rows are drained (completed, nothing sent), always, as above.
@@ -1192,6 +1216,11 @@ async function bootstrap() {
   // Unset: only PORT, as before.
   const gaIngress = createGaIngressListener(server, PORT);
 
+  // RisingWave main-read target (#proj-deploy:#93): read the switch flag before
+  // taking traffic, at most 2 s, so a task started during a switched period
+  // serves from the flag's cluster from its first request.
+  if (isRisingWaveConfigured()) await primeRisingWaveReadTarget();
+
   // Start server
   trackHttpServer(server);
   gaIngress?.server.listen(gaIngress.port, () => {
@@ -1209,13 +1238,24 @@ async function bootstrap() {
           saturationUtilization: cpuProfileSaturationUtilization(process.env),
         })
       : null;
+    const emfAutoscalingMetrics = startEmfAutoscalingMetricsFromEnv(process.env);
     startEventLoopDelaySampler(serverTracer.tracer, undefined, () => ({
       machine_connections: agentOrchestrator.machineConnectionCount,
       ...countSocketClients(io.of("/").sockets.values()),
-    }), cpuProfileSampler?.observe);
+    }), cpuProfileSampler || emfAutoscalingMetrics ? (sample, profiling) => {
+      cpuProfileSampler?.observe(sample, profiling);
+      emfAutoscalingMetrics?.observe(sample, profiling);
+    } : undefined);
     startProcessMemorySampler(serverTracer.tracer);
-    // Staging trial only; refuses to load in production (see tracing/nodeDiag.ts).
     startNodeDiagFromEnv(serverTracer.tracer);
+    void startProductionDiagTrial(serverTracer.tracer, process.env, async () => {
+      const redis = getRedis();
+      if (redis.status !== "ready") {
+        console.warn("[Slock] node-diag trial skipped: Redis not ready");
+        return false;
+      }
+      return await redis.set("slock:prod:node-diag:single-56-v1", "claimed", "NX") === "OK";
+    });
     startEventLoopStallDetector(serverTracer.tracer);
     startDbLatencyProbe(serverTracer.tracer);
     startReplicationSlotMonitor();
@@ -1265,7 +1305,7 @@ async function bootstrap() {
     agentOrchestrator.off("machine:ready-accepted", onMachineReadyAcceptedQuotaResume);
     stopFailedTurnExpirySweeper();
     stopReadModelHeartbeatWriter();
-    directUploadThumbnailWorker?.stop();
+    attachmentThumbnailWorker?.stop();
     directUploadContentHashWorker?.stop();
     stopAttachmentLifecycleSweep();
     reminderArmWatchdog.stop();
@@ -1298,6 +1338,7 @@ async function bootstrap() {
     jointDepartureRecovery.stop();
     jointHostSideArchiveRecovery.stop();
     agentMigrationChunkCleanupRecovery.stop();
+    agentMigrationStarterNoticeRecovery.stop();
     managedMcpOAuthAppAttemptCleanupRecovery.stop();
     serverAdminNoticeRecovery.stop();
     appAdminReviewDigestRecovery.stop();

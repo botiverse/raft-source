@@ -140,6 +140,28 @@ test("both merges keep a terminal action card from regressing", () => {
   assert.equal(result.outcome, "match", JSON.stringify(result));
 });
 
+test("both merges take a reopened action card whose confirmation version is higher (#triage:#831)", () => {
+  // The reopen rewrites the carrier, so its copy is newer (updatedAt) as well as of a higher version.
+  const stored = message({ updatedAt: "2026-12-01T00:00:01.000Z", actionMetadata: { kind: "action-card", state: "executed", confirmationVersion: 1, result: { kind: "agent-call-approval", status: "unavailable" } } });
+  const incoming = message({ updatedAt: "2026-12-01T00:00:02.000Z", actionMetadata: { kind: "action-card", state: "prepared", confirmationVersion: 2, result: null } });
+  const merged = mergeIncomingMessage(stored, incoming);
+  assert.equal((merged.actionMetadata as { state: string }).state, "prepared");
+  assert.equal((merged.actionMetadata as { confirmationVersion: number }).confirmationVersion, 2);
+  const result = compareMessageMerge(stored, incoming, merged);
+  assert.equal(result.outcome, "match", JSON.stringify(result));
+});
+
+test("both merges keep a terminal action card when the open copy's confirmation version is not higher", () => {
+  for (const [heldVersion, incomingVersion] of [[2, 2], [2, 1], [undefined, 2], [2, undefined]] as const) {
+    const stored = message({ actionMetadata: { kind: "action-card", state: "executed", confirmationVersion: heldVersion } });
+    const incoming = message({ actionMetadata: { kind: "action-card", state: "prepared", confirmationVersion: incomingVersion } });
+    const merged = mergeIncomingMessage(stored, incoming);
+    assert.equal((merged.actionMetadata as { state: string }).state, "executed", `held ${heldVersion}, incoming ${incomingVersion}`);
+    const result = compareMessageMerge(stored, incoming, merged);
+    assert.equal(result.outcome, "match", JSON.stringify(result));
+  }
+});
+
 test("both merges refuse an older card revision and keep the card", () => {
   const stored = message({ actionMetadata: { kind: "message-card", revision: 3, card: { title: "new" } } });
   const incoming = message({ actionMetadata: { kind: "message-card", revision: 2, card: { title: "old" } } });
@@ -154,6 +176,36 @@ test("a refetched copy of the same action card is the same card, not a replaced 
   const incoming = message({ actionMetadata: { kind: "action-card", state: "executed" } });
   const result = compareMessageMerge(stored, incoming, mergeIncomingMessage(stored, incoming));
   assert.equal(result.outcome, "match", JSON.stringify(result));
+});
+
+test("a refetched message card of the same revision is the same card (the lattice takes the incoming one, of the same value)", () => {
+  const card = { kind: "message-card", card: { title: "t" }, revision: 1 };
+  const stored = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:01.000Z", actionMetadata: card });
+  const incoming = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:01.000Z", actionMetadata: { ...card } });
+  const result = compareMessageMerge(stored, incoming, mergeIncomingMessage(stored, incoming));
+  assert.equal(result.outcome, "match", JSON.stringify(result));
+});
+
+test("new words drop the stored resolvedQuotes even when the copy leaves the key out; the same words keep them (#61)", () => {
+  const quotes = { "0": { id: "q", content: "old quote" } } as unknown as Message["resolvedQuotes"];
+  const stored = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:01.000Z", resolvedQuotes: quotes });
+  const edited = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:02.000Z", content: "hello, edited" });
+  const merged = mergeIncomingMessage(stored, edited);
+  assert.equal(merged.content, "hello, edited");
+  assert.ok(!("resolvedQuotes" in merged), "the old map is gone, so the fresh answer shows");
+  assert.equal(compareMessageMerge(stored, edited, merged).outcome, "match");
+
+  const editedNull = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:02.000Z", content: "hello, edited", resolvedQuotes: null } as never);
+  const mergedNull = mergeIncomingMessage(stored, editedNull);
+  assert.equal(mergedNull.resolvedQuotes ?? null, null, "an explicit null clears them too");
+  assert.equal(compareMessageMerge(stored, editedNull, mergedNull).outcome, "match");
+
+  const fresh = { "0": { id: "q2", content: "new quote" } } as unknown as Message["resolvedQuotes"];
+  const editedFresh = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:02.000Z", content: "hello, edited", resolvedQuotes: fresh });
+  assert.equal(mergeIncomingMessage(stored, editedFresh).resolvedQuotes, fresh, "a copy with its own map brings it");
+
+  const same = message({ bodyRevision: "1", updatedAt: "2026-12-01T00:00:02.000Z" });
+  assert.equal(mergeIncomingMessage(stored, same).resolvedQuotes, quotes, "a copy without them keeps them for the same words");
 });
 
 test("metadata that is no card is not compared as one", () => {

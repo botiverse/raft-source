@@ -25,12 +25,11 @@ import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { dropActivityUnreadRowsIf, keptActivityUnreadRow } from "./activityUnreadSnapshot";
 import { noteInboxDoneEventElsewhere } from "./inboxDoneRows";
 import { getInboxItemKey, inboxItemChannelId } from "./inboxItem";
+import { forgetObjectActivityHold, holdObjectActivity } from "./inboxObjectActivityHolds";
 import { requestRowInsert } from "./inboxRowPosition";
 import {
   compareActivitySeq,
   forgetInboxLocalDoneSuppression,
-  forgetObjectActivityHold,
-  holdObjectActivity,
   inboxBackgroundRefreshPending,
   inboxListSettled,
   rememberInboxLocalDoneSuppression,

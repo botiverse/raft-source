@@ -2,6 +2,7 @@ import { z } from "zod";
 import { lazySchema } from "./lazySchema";
 import { externalProviderCapabilities } from "./externalProviderCapabilities";
 import type { AgentMessageCardMarker, MessageCardInput } from "./messageCard";
+import type { AgentMessageUiMarker } from "./messageUi";
 import type { AgentMessageActionCardStatus } from "./agentMessageText";
 
 const optionalStringSchema = lazySchema("optionalStringSchema", () => z.string().trim().optional());
@@ -141,6 +142,14 @@ export const agentApiSendV2BodySchema = lazySchema("agentApiSendV2BodySchema", (
   card: agentApiSendCardSchema.optional(),
   actions: agentApiSendCardActionsSchema.optional(),
   for: z.string().optional(),
+  /**
+   * #proj-chat:#74: the source of one generated view (TSX), sent with the
+   * message's text. Read loosely here: the Server checks it (the flag
+   * `message_gen_ui_v0`, the size, Sprout's check) and refuses the send with a
+   * `message_ui_*` code, nothing posted. Older Servers ignore the field
+   * (passthrough) and post the text; the receipt then has no `messageUi`.
+   */
+  ui: z.string().optional(),
 }).passthrough());
 
 /**
@@ -415,6 +424,12 @@ export const agentApiMessageEnvelopeSchema = lazySchema("agentApiMessageEnvelope
    */
   message_card: z.object({ revision: z.number().int().positive(), updated_at: z.string(), text: z.string().optional() }).nullable().optional(),
   /**
+   * #proj-chat:#74: the message carries a generated view (messageUi.ts
+   * AgentMessageUiMarker): that it is there and where people see it, never
+   * its source. Absent on every other message and from an older Server.
+   */
+  message_ui: z.object({ view: z.string(), shown: z.string(), own: z.boolean().optional() }).nullable().optional(),
+  /**
    * A system message whose text holds values someone else wrote (a task's
    * title, a reason, a Worker's note): the text cut into Raft's own segments
    * (`kind: "raft"`) and those values (`kind: "quoted"`, with its `key`), in
@@ -574,6 +589,8 @@ export const agentApiSendSentResponseSchema = lazySchema("agentApiSendSentRespon
   peerCard: agentApiPeerCardSchema.optional(),
   /** RFC 082: the card stored with the message (a send with `card`; a replay: its revision now). Absent: no card was stored (an older Server ignores `card` and posts the text). */
   messageCard: passthroughObject({ revision: z.number().int().positive() }).optional(),
+  /** #proj-chat:#74: the generated view stored with the message (a send with `ui`). Absent: no view was stored (an older Server ignores `ui` and posts the text). */
+  messageUi: passthroughObject({ sourceHash: z.string() }).optional(),
 
   /**
    * A plain `#name` target whose name another channel had before it was
@@ -608,6 +625,8 @@ export const agentApiSendCommittedResponseSchema = lazySchema("agentApiSendCommi
   receiptComplete: z.literal(false),
   /** RFC 082: the committed message carries a card (its revision now). Absent: no card (a text message, or an older Server). */
   messageCard: passthroughObject({ revision: z.number().int().positive() }).optional(),
+  /** #proj-chat:#74: the committed message carries a generated view. Absent: none. */
+  messageUi: passthroughObject({ sourceHash: z.string() }).optional(),
 }));
 
 export const agentApiSendResponseSchema = lazySchema("agentApiSendResponseSchema", () => z.discriminatedUnion("state", [
@@ -800,6 +819,8 @@ export interface AgentApiMessageEnvelope {
   replyCount?: number | null;
   /** RFC 082: set on a card message; `content` is its fallback text, `message_card.text` the card as markdown. */
   message_card?: AgentMessageCardMarker | null;
+  /** #proj-chat:#74: set on a message with a generated view; `content` is the sender's text, and the view's source is never here. */
+  message_ui?: AgentMessageUiMarker | null;
   /** A system message's text cut into Raft's segments and its quoted values (agentApiMessageEnvelopeSchema `system_parts`; agentText/systemParts.ts AgentSystemPart[] today). A part of any shape parses; the reader checks each (agentSystemPartsPrint) and prints `content`, still the whole string, when it meets one it does not know. */
   system_parts?: unknown[];
   /** When the author last edited the message (ISO; agentApiMessageEnvelopeSchema `editedAt`): `edited=<UTC>` in the header. */

@@ -5,6 +5,7 @@ import { mergedMessages } from "../src/i18n/messages";
 import {
   formatAttachmentUploadClientError,
   formatAttachmentUploadServerError,
+  formatComposerUploadError,
 } from "../src/utils/attachmentUploadErrorPresentation";
 import { AttachmentUploadClientError } from "../src/utils/directAttachmentUpload";
 
@@ -34,5 +35,20 @@ test("upload failure reasons resolve through the active locale", () => {
     formatAttachmentUploadServerError("A future server reason", zh),
     "A future server reason",
     "unknown server reasons must remain precise instead of collapsing to a generic error",
+  );
+});
+
+test("a full upload spool (503 ATTACHMENT_UPLOAD_BUSY) reads as busy in the active locale, not the server's English", () => {
+  const zh = createIntl({ locale: "zh-cn", messages: mergedMessages("zh-cn") }).formatMessage;
+  const busy = {
+    response: {
+      status: 503,
+      data: { error: "The server is receiving too many uploads right now. Try again in a minute.", errorCode: "ATTACHMENT_UPLOAD_BUSY" },
+    },
+  };
+  assert.equal(formatComposerUploadError(busy, zh), "服务器当前正在接收的上传过多，请一分钟后重试。");
+  assert.equal(
+    formatComposerUploadError({ response: { data: { error: "A future server reason", errorCode: "SOMETHING_ELSE" } } }, zh),
+    "A future server reason",
   );
 });

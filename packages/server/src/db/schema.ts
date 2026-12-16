@@ -1,5 +1,6 @@
 import type { SlackLifecycleClock, SlackChannelLifecycleObservation } from "../services/slackChannelLifecycleObservation";
 import type { SlackIngressReleaseRecord } from "../services/slackVerifiedIngressRolloutContracts";
+import type { SlackIngressReceiptDetail } from "../services/slackIngressOutcomeDetail";
 import type { SlackReconciliationScan } from "../services/slackReconciliationScan";
 import type { AgentRuntimeApprovalItem } from "../services/agentRuntimeApprovalItem";
 import type { AgentCliInboxItemsObservation } from "../services/agentCliInboxItems";
@@ -10,6 +11,7 @@ import type { AppCardEncryptionKey, AppLinkPreviewRevision, AppLinkPreviewVersio
 import type { SsoConnectionConfig } from "../services/sso/ssoConnectionConfig";
 import type { McpStoredServerInfo } from "../services/managedMcpServerSuggestion";
 import { DISPLAY_LOCALES } from "@botiverse/raft-shared/src/displayLocales";
+import { ATTACHMENT_PRESENTATIONS } from "@botiverse/raft-shared/src/attachmentPresentation";
 import { APP_AGENT_EVENT_OBJECT_STATES, APP_AGENT_EVENT_RELATIONS, type AppNotificationCategory } from "@botiverse/raft-shared/src/appAgentEventFields";
 import type { DisplayLocale } from "@botiverse/raft-shared/src/displayLocales";
 import type { AgentCallApprovalDecidedBy, AgentContextViewGrantId, AgentVoiceCallId, ChannelSideLayout, ComputerRevokedVia, FailedTurnFailureClass, FailedTurnTarget, ReadinessFact, ServerRole, StoredShortcutOverrides, WorkerEvent, WorkerEventKind } from "@botiverse/raft-shared";
@@ -1029,8 +1031,8 @@ export const sessionFamilies = pgTable("session_families", {
   // passkey signs out only the sign-ins that used it
   // (secondFactor/passkeyManagement.ts removePasskey). Plain ids, no foreign
   // key (passkey rows are kept when removed). Null on families from before
-  // the columns; removal treats families created before
-  // SESSION_FAMILY_PASSKEY_IDS_CUTOFF (db/sessionFamilyPasskeyIds.ts) as old.
+  // the columns; removal treats families created before the cut-off
+  // (sessionFamilyPasskeyIdsCutoff, db/sessionFamilyPasskeyIds.ts) as old.
   //   sign_in_passkey_id: the passkey that completed the sign-in (its second
   //     step, or passkey sign-in), or for an app login the approver's
   //     passkey; written once by createSession.
@@ -1086,6 +1088,15 @@ export const sessionFamilies = pgTable("session_families", {
     sql`(${t.secondFactorVerifiedAt} IS NULL AND ${t.secondFactorMethod} IS NULL) OR (${t.secondFactorVerifiedAt} IS NOT NULL AND ${t.secondFactorMethod} IS NOT NULL AND ${t.secondFactorMethod} IN ('passkey', 'totp', 'backup_code'))`,
   ),
 ]);
+
+// One row: when the passkey_use_ids_migration migration ran on this database
+// (its transaction's now()), written by that migration and never by the
+// server (the runtime role may only read it). Removing a passkey treats
+// families created before the cut-off derived from it as "old"
+// (db/sessionFamilyPasskeyIds.ts).
+export const passkeyUseIdsMigration = pgTable("passkey_use_ids_migration", {
+  ranAt: timestamp("ran_at", { withTimezone: true }).primaryKey(),
+});
 
 // --- Two-step verification (passkey / TOTP second factor) ---
 // Services live in services/secondFactor/; sign-in enforces it through
@@ -2334,6 +2345,39 @@ export const oauthAppLinkPreviews = pgTable("oauth_app_link_previews", {
   check("oauth_app_link_previews_pending_action_endpoint", sql`(${t.pendingActionEndpoint} IS NULL) = (${t.pendingActionEndpointRequestedAt} IS NULL)`),
   check("oauth_app_link_previews_suspension", sql`(${t.suspendedAt} IS NULL) = (${t.suspendedReason} IS NULL)`),
   check("oauth_app_link_previews_own_server_actions", sql`(${t.ownServerActionEndpoint} IS NULL) = (${t.ownServerActionsConfirmedAt} IS NULL)`),
+]);
+/**
+ * A private-network grant (#proj-apps:#169): a human owner or admin of
+ * `server_id` lets one of that Server's own Apps (`server_local`) be reached
+ * at `origin` (exactly `https://host[:port]`) where its name resolves to
+ * private addresses inside `address_ranges`, for agents on this Server's
+ * self-hosted Computers only (a Computer's runner key; never a Raft-hosted
+ * runtime), and only those whose Owner is an owner or admin of the Server. The App cannot write it. One per (server, App); the ranges are
+ * canonical private-use CIDRs (shared privateNetworkGrant.ts), 1 to 8 of them.
+ *
+ * In force only while the App is `server_local` on `server_id`, enabled, and
+ * the origin of its agent manifest URL is `origin`
+ * (services/appPrivateNetworkGrants.ts); otherwise the row stays, shown as
+ * not in force, and agents get nothing. Goes with the App (ON DELETE CASCADE).
+ * No foreign key to servers (a hot table): a closed server's own Apps are
+ * deleted by its purge, and the rows with them. Every write is audited
+ * (`app.private_network_access_set` / `_removed`).
+ */
+export const appPrivateNetworkGrants = pgTable("app_private_network_grants", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull(),
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  origin: text("origin").notNull(),
+  addressRanges: text("address_ranges").array().notNull(),
+  /** The person who last set it; null once their account is deleted. */
+  updatedByUserId: uuid("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("uq_app_private_network_grants_server_client").on(t.serverId, t.clientId),
+  index("idx_app_private_network_grants_client").on(t.clientId),
+  check("app_private_network_grants_origin_https", sql`${t.origin} LIKE 'https://%'`),
+  check("app_private_network_grants_ranges_count", sql`cardinality(${t.addressRanges}) BETWEEN 1 AND 8`),
 ]);
 /**
  * Every `kid` an App has set a card encryption key under (RFC 086 §5.2; Tenny):
@@ -6634,6 +6678,12 @@ export const slackVerifiedIngressEvents = pgTable("slack_verified_ingress_events
   lastIsolatedNormalizedId: uuid("last_isolated_normalized_id"),
   lastIsolatedNormalizedDigest: text("last_isolated_normalized_digest"),
   outcomeReason: text("outcome_reason"),
+  // Event type, subtype, claimed actor kind and decision branch of the last
+  // discard or isolation; never body text or identifiers. NULL on receipts
+  // settled before it was recorded, or settled by older replicas. A delivered
+  // message's receipt instead names the Slack files it went without and why
+  // (slack-ingress-attachments.v1).
+  outcomeDetail: jsonb("outcome_detail").$type<SlackIngressReceiptDetail>(),
   nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
   materializedInboundEventId: uuid("materialized_inbound_event_id")
     .references((): AnyPgColumn => externalInboundEvents.id, { onDelete: "restrict" }),
@@ -10112,6 +10162,11 @@ export const attachments = pgTable("attachments", {
   uploaderId: text("uploader_id").notNull(),
   uploaderType: text("uploader_type", { enum: attachmentUploaderTypes }).notNull(),
   filename: text("filename").notNull(),
+  // How the message shows this link (#proj-mobile:#667): null = an ordinary
+  // attachment; 'sticker' = drawn as a sticker. Per link, not per object: the
+  // same bytes may be an image in one message and a sticker in another.
+  // Written only by the ordered linking transaction, after the sticker rules.
+  presentation: text("presentation", { enum: ATTACHMENT_PRESENTATIONS }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   index("idx_attachments_message").on(t.messageId),
@@ -10129,6 +10184,10 @@ export const attachments = pgTable("attachments", {
   check(
     "attachments_uploader_type",
     sql`${t.uploaderType} IN ('user', 'agent', 'external_projection')`,
+  ),
+  check(
+    "attachments_presentation",
+    sql`${t.presentation} IS NULL OR ${t.presentation} IN ('sticker')`,
   ),
   check(
     "attachments_revocation_consistency",
@@ -10616,6 +10675,37 @@ export const attachmentUploadSessions = pgTable("attachment_upload_sessions", {
       OR (${t.state} IN ('canceled', 'expired', 'failed') AND ${t.quotaState} = 'released')
       OR (${t.state} IN ('pending', 'verifying') AND ${t.quotaState} = 'reserved')`,
   ),
+]);
+
+// A multipart upload's thumbnail to make again (#raft-architecture:#75 §3.4).
+// The upload request tries it inline; when the decoder was busy or could not
+// run (not when the bytes are at fault), this row is written in the same
+// transaction as the attachment, and the thumbnail worker
+// (attachmentThumbnailJobService.ts) makes it later, under the same lease and
+// attempt rules as a direct upload's. One row per object at most. Written only
+// with SLOCK_ATTACHMENT_THUMBNAIL_RETRY=1. Settled done/skipped rows are
+// deleted after 7 days by the hourly maintenance.
+export const attachmentThumbnailJobs = pgTable("attachment_thumbnail_jobs", {
+  objectId: uuid("object_id").primaryKey().references(() => attachmentObjects.id, { onDelete: "cascade" }),
+  // The projection the upload created: thumbnail keys are named after it.
+  attachmentId: uuid("attachment_id").notNull(),
+  serverId: uuid("server_id").notNull(),
+  uploaderType: text("uploader_type", { enum: attachmentUploaderTypes }).notNull(),
+  uploaderId: text("uploader_id").notNull(),
+  storageKey: text("storage_key").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  state: text("state", { enum: ["pending", "done", "failed", "skipped"] }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_attachment_thumbnail_jobs_pending")
+    .on(t.leaseExpiresAt, t.createdAt)
+    .where(sql`${t.state} = 'pending'`),
+  check("attachment_thumbnail_jobs_state", sql`${t.state} IN ('pending', 'done', 'failed', 'skipped')`),
+  check("attachment_thumbnail_jobs_uploader_type", sql`${t.uploaderType} IN ('user', 'agent', 'external_projection')`),
+  check("attachment_thumbnail_jobs_attempts_nonnegative", sql`${t.attempts} >= 0`),
 ]);
 
 // Attachment comment refs — scopes a thread message to one attachment.

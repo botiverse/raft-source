@@ -231,6 +231,81 @@ test("message:new and message:updated emitters stay on inventoried projection su
   }
 });
 
+/** The top-level function `name` in `source` (up to the next top-level function), or null. */
+function topLevelFunctionBody(source: string, name: string): string | null {
+  const start = source.search(new RegExp(`^(?:export )?(?:async )?function ${name}\\(`, "m"));
+  if (start < 0) return null;
+  const rest = source.slice(start + 1);
+  const next = rest.search(/^(?:export )?(?:async )?function /m);
+  return next < 0 ? rest : rest.slice(0, next);
+}
+
+/**
+ * Every `message:updated` producer names how a client that was away learns of
+ * its change (RFC 082 §4.4): change_log writers that each call
+ * logMessageChanged / logMessageChangedById, or why there is no row.
+ */
+function changeLogFindings(entries: readonly ProducerRegistryEntry[], sources: Array<{ rel: string; source: string }>): string[] {
+  const findings: string[] = [];
+  for (const entry of entries) {
+    if (entry.event !== "message:updated") continue;
+    const changeLog = entry.changeLog;
+    if (!changeLog) {
+      findings.push(`${entry.id}: names no change_log writer (or a reason it has none)`);
+      continue;
+    }
+    if ("none" in changeLog) {
+      if (!changeLog.none.trim()) findings.push(`${entry.id}: empty reason for no change_log row`);
+      continue;
+    }
+    if (changeLog.writers.length === 0) findings.push(`${entry.id}: empty change_log writer list`);
+    for (const writer of changeLog.writers) {
+      const [path, name] = writer.split("#");
+      const source = sources.find(file => file.rel === path)?.source;
+      const body = source && name ? topLevelFunctionBody(source, name) : null;
+      if (!body) findings.push(`${entry.id}: change_log writer ${writer} not found`);
+      else if (!/\blogMessageChanged(?:ById)?\(/.test(body)) findings.push(`${entry.id}: ${writer} does not call logMessageChanged`);
+    }
+  }
+  return findings;
+}
+
+test("every message:updated producer names its change_log write", async () => {
+  const sources: Array<{ rel: string; source: string }> = [];
+  for (const file of await sourceFiles(srcRoot)) {
+    sources.push({ rel: relative(srcRoot, file), source: await readFile(file, "utf8") });
+  }
+  assert.deepEqual(changeLogFindings(MESSAGE_REALTIME_PRODUCER_REGISTRY, sources), []);
+});
+
+test("the change_log guard fails a producer that skips change_log", () => {
+  const base = {
+    event: "message:updated" as const, audience: "a", authority: "a", applyTarget: "a", presence: "a", payloadKeys: ["id", "channelId"],
+  };
+  const sources = [{
+    rel: "services/fake.ts",
+    source: [
+      "export async function writes(tx) {",
+      "  await logMessageChangedById(tx, id);",
+      "}",
+      "export async function skips(tx) {",
+      "  await tx.update(messages);",
+      "}",
+    ].join("\n"),
+  }];
+  assert.deepEqual(changeLogFindings([
+    { ...base, id: "services/fake.ts#ok#message:updated", changeLog: { writers: ["services/fake.ts#writes"] } },
+    { ...base, id: "services/fake.ts#none-given#message:updated" },
+    { ...base, id: "services/fake.ts#skips#message:updated", changeLog: { writers: ["services/fake.ts#skips"] } },
+    { ...base, id: "services/fake.ts#gone#message:updated", changeLog: { writers: ["services/fake.ts#renamed"] } },
+    { ...base, id: "services/fake.ts#reason#message:updated", changeLog: { none: "no stored change" } },
+  ], sources), [
+    "services/fake.ts#none-given#message:updated: names no change_log writer (or a reason it has none)",
+    "services/fake.ts#skips#message:updated: services/fake.ts#skips does not call logMessageChanged",
+    "services/fake.ts#gone#message:updated: change_log writer services/fake.ts#renamed not found",
+  ]);
+});
+
 test("producer marker comments are a bijection with producer callsites", () => {
   assert.throws(
     () => producerInventoryFromSources([{

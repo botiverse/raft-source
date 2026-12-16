@@ -72,8 +72,8 @@ test("the file across a Worker's life: start, delegate, undelegate, end --object
     // The second-conversation notice (Sage's wording): a PR's updates arrive in none of them unless it names one.
     f.release();
     const handed = () => [...f.workerInputs, ...f.workerSteered].join("\n");
-    await until(() => handed().includes("updates on a PR you open arrive in none of them"), "the notice");
-    assert.ok(handed().includes(`You now hold more than one conversation, so updates on a PR you open arrive in none of them unless you name one: stamp pr create --conversation "${THREAD_B}" for this one (--conversation "" names none).`));
+    await until(() => handed().includes("updates on a PR you open with Stamp arrive in none of them"), "the notice");
+    assert.ok(handed().includes(`You now hold more than one conversation, so updates on a PR you open with Stamp arrive in none of them unless you name one: stamp pr create --conversation "${THREAD_B}" for this one (--conversation "" names none).`));
     // Its end: the file goes with its state dir.
     await call(f, "stop", { to: "w1" });
     await until(() => !existsSync(fileOf(f)), "the file removed");

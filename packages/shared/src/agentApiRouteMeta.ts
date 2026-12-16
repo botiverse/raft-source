@@ -57,6 +57,9 @@ const CORE_AGENT_API_ROUTE_META = {
   historyRead: read,
   knowledgeGet: read,
   knowledgeSearch: read,
+  // #proj-chat:#74: the guide for views in a message, and a view's source read back by its author.
+  uiGuide: read,
+  messageUiSource: read,
   // #wg-ax:#15: POST only for its body; it reads a context and records the view, changes nothing else.
   contextSearch: read,
   contextRead: read,
@@ -115,6 +118,7 @@ const CORE_AGENT_API_ROUTE_META = {
   serverInfo: read,
   // #wg-rbac:#142: a read; the Server logs it for the target's creator and the server's admins.
   agentStateHistory: read,
+  serverCreateChoices: read,
   userChannels: read,
   serverUpdate: naturalDestructive,
   serverLabs: read,

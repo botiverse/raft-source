@@ -45,11 +45,8 @@ import {
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   PRO_PREPAID_FEATURE_FLAG_KEY,
   AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
-  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
-  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
-  MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
+  MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, MESSAGE_GEN_UI_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
   ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY,
-  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY, FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY,
   DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
@@ -58,9 +55,8 @@ import {
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
   SERVER_LABS_UI_FEATURE_FLAG_KEY,
   TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
-  TO_ANSWER_LIST_FEATURE_FLAG_KEY,
   SLACK_BRIDGE_FEATURE_FLAG_KEYS, FEISHU_BRIDGE_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+  VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, TAB_BAR_APPS_FEATURE_FLAG_KEY, TAB_BAR_PLACES_FEATURE_FLAG_KEY,
   clearClockTimeout,
   currentRandomUnit,
@@ -97,18 +93,6 @@ export const CHAT_OBJECT_WINDOW_FLAG_KEY = "chat_object_window_v0";
 export const AGENT_LOUNGE_FLAG_KEY = "agent_lounge_v0";
 
 /**
- * Activity inbox refresh, step 3a (#triage:#244, Tenny): a persisted read of a
- * row Activity already lists leaves that row as the read made it, without the
- * GET /api/channels/inbox re-read (inboxInPlaceUnread readPersistedSkipsReread).
- * Only `read_persisted`; live messages and thread replies still re-read, and
- * so does a read of a row the list does not show. Web only: the server stores
- * and evaluates it and reads it nowhere. Server-scoped, default off, no rules
- * (migration inbox_read_inplace_flag); turning it on needs a human's approval.
- * Off: every persisted read re-reads, as before.
- */
-export const INBOX_READ_INPLACE_FLAG_KEY = "inbox_read_inplace_v1";
-
-/**
  * Sync Core 1B (#raft-architecture:#61): shadow-compare mobile's Kotlin merge with mergeIncomingMessage and report
  * differences (store/messageMergeShadow.ts); the TS merge always applies. Web only, code-only (no row: off in
  * production, on under staging's default-on). Off: the package is never downloaded.
@@ -123,6 +107,14 @@ export const MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY = "message_sync_core_shadow_web_v
  * variant the head knows: Search, as before (#16464).
  */
 export const MOBILE_PHONE_HEADER_ACTION_FLAG_KEY = "mobile_phone_header_action_v0";
+
+/**
+ * The agent status row above the composer as chips (#proj-mobile:#640, option C, artin): a failed-turn chip
+ * and a working chip on one row that never wraps (components/message/AgentTypingLine, AgentFailedTurnChip).
+ * The flag the mobile App reads too (created and rolled out by Tenny; per server, delivered to the App via
+ * /api/client-config, read here through the same evaluation). Off: the text line, exactly as before.
+ */
+export const AGENT_STATUS_CHIPS_FLAG_KEY = "agent_status_chips_v0";
 
 /**
  * The expanded composer's live Markdown editor (#triage:#671, step 1 of
@@ -170,10 +162,8 @@ export {
   PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   PRO_PREPAID_FEATURE_FLAG_KEY,
-  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
-  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+  VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
 };
 
 const SERVER_FEATURE_FLAG_REGISTRY = {
@@ -182,17 +172,13 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // agent other agents' context); its routes answer 404 while it is off.
   agentContextView: AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   agentLounge: AGENT_LOUNGE_FLAG_KEY,
+  agentStatusChips: AGENT_STATUS_CHIPS_FLAG_KEY, // The status row above the composer as chips: see AGENT_STATUS_CHIPS_FLAG_KEY.
   agentMigrationHosted: AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
   // Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97): direct
   // browser <-> OpenAI WebRTC call attached to a live Codex OAR session, for
   // server owners/admins and the agent's creator.
   codexRealtimeVoice: CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY,
   antiprotonHostedRuntime: ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY,
-  appPromptTextConsent: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
-  // Channel announcements (#proj-chat:#29): the strip under the channel header
-  // and the Announcement row in channel details (components/channel/
-  // ChannelAnnouncement*). Off: neither, and no announcement is read.
-  channelAnnouncement: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   // Claude limit resets on the Computer usage card (RuntimeAccountUsageChip,
   // features/computer/ClaudeLimitResetsDialog): Use a limit reset (read, then
   // use one kind), where the Computer also advertises the Claude driver. Off:
@@ -206,11 +192,10 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // (HumanAvatarEditMenu), read for the current server. Off: Upload a photo
   // only. A stored built avatar draws whatever this reads.
   humanAvatarBuilder: HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
-  inboxReadInPlace: INBOX_READ_INPLACE_FLAG_KEY,
   messageSyncCoreShadow: MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY, // See MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY.
-  // Interactive link cards (RFC 076): App links read in one batched v2 read
-  // per message (components/message/useAppLinkPreviews.ts). Off: the GET.
-  interactiveLinkCards: INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  // Generated views in messages (docs/contracts/message-gen-ui.md): the view
+  // under a message's text (components/message/messageUi). Off: the text only.
+  messageGenUi: MESSAGE_GEN_UI_FEATURE_FLAG_KEY,
   // MCP App accounts (RFC 087): members open an MCP App's detail, with their
   // own accounts in it (features/apps/IntegrationsSection, R15), the
   // Connected accounts section of Settings › App authorizations, and the
@@ -252,20 +237,13 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // listed task row when `task:updated` hands the task to the reader
   // (utils/taskWaiting.ts). Off: no row carries it, and nothing is re-read.
   taskWaitingOnYou: TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
-  // Activity's "To answer" filter (#triage:#654; store/toAnswerStore.ts): the
-  // cards waiting on the person. Off: no menu choice, a kept choice reads as
-  // All, and nothing is fetched.
-  toAnswerList: TO_ANSWER_LIST_FEATURE_FLAG_KEY,
   // The expanded composer's live Markdown editor: see COMPOSER_LIVE_MARKDOWN_FLAG_KEY.
   composerLiveMarkdown: COMPOSER_LIVE_MARKDOWN_FLAG_KEY,
   // Channels, DMs and threads in object windows of their own (#proj-workspace:#377).
   chatObjectWindow: CHAT_OBJECT_WINDOW_FLAG_KEY,
-  // Composer voice dictation (#raft-feature-flag:#24, #wg-live:#47, #wg-live:#62): default off in prod, not seeded.
+  // Composer voice dictation (#raft-feature-flag:#24, #wg-live:#62): default off in prod, not seeded.
   voiceDictation: VOICE_DICTATION_FEATURE_FLAG_KEY,
-  voiceDictationDictionary: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   voiceDictationReusablePermit: VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
-  // Internal-only voice dictation bad-case sample opt-in (#wg-call:#6): server-scoped, default off.
-  voiceFeedbackSample: VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   workspaceArtifacts: WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   // The workspace tabs shell: see WORKSPACE_TABS_FLAG_KEY.
   workspaceTabs: WORKSPACE_TABS_FLAG_KEY,

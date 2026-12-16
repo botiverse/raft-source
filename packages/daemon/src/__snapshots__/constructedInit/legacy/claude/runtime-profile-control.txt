@@ -20,7 +20,7 @@ note: driver: supportsNativeStandingPrompt=true standingPromptRefreshesOnResume=
 +
 +Daemon updated from 1.0.0 to 1.0.1.
 +
-@@ -233,0 +243,7 @@
+@@ -232,0 +242,7 @@
 +## Working through sub-agents
 +
 +Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

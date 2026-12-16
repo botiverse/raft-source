@@ -186,7 +186,8 @@ export function classifyLinkTarget(url: unknown, raftHostnames: readonly string[
 export function isRaftAuthorizeUrl(url: unknown, raftHostnames: readonly string[] = []): boolean {
   if (classifyLinkTarget(url, raftHostnames) !== "raft") return false;
   // One trailing slash is the same route; a second is not (Express answers 404).
-  const pathname = new URL(url as string).pathname.replace(/(?<=[^/])\/$/, "").toLowerCase();
+  // (No lookbehind: Safari < 16.4 cannot parse one, docs/frontend/browser-support.md.)
+  const pathname = new URL(url as string).pathname.replace(/([^/])\/$/, "$1").toLowerCase();
   if (/^\/oidc\/[^/]+\/api\/oauth\/authorize$/.test(pathname)) return true;
   if (pathname === "/api/oauth/authorize" || pathname === "/oauth/authorize") return true;
   // The consent page and its two older names (packages/web App.tsx routes all three to it).

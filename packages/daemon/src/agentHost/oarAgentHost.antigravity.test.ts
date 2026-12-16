@@ -1,10 +1,12 @@
 // Antigravity on the OAR host: a session OAR can't find (`ResumeCwdError`
-// `not_listed`, a legacy driver id `agy` never lists) starts a new OAR session
-// here; any other cwd refusal is handed back to the driver as before.
+// `not_listed`, a legacy driver id `agy` never lists) or one `agy` lists under
+// another folder (`other_cwd`, #proj-raft-computer:#151) starts a new OAR
+// session here; an unconfirmed or unexplained cwd refusal is handed back to the
+// driver as before.
 import assert from "node:assert/strict";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { harness, makeConfig, message, request, until } from "../testing/oarAgentHostHarness";
-import { ANTIGRAVITY_SESSION_NOT_LISTED_TEXT, modelConfirmationFailure, type OarAgentHostDeps } from "./oarAgentHost";
+import { ANTIGRAVITY_SESSION_ELSEWHERE_TEXT, ANTIGRAVITY_SESSION_NOT_LISTED_TEXT, modelCatalogTraceAttrs, modelConfirmationFailure, type OarAgentHostDeps } from "./oarAgentHost";
 import { antigravityOarLaunch } from "./oarAntigravityLaunch";
 
 /** The real Antigravity launch shape, with a fixed command and environment. */
@@ -19,7 +21,7 @@ const resumeCwdError = (reason: string) => Object.assign(
   { name: "UnsupportedOptionError", option: "cwd", reason, sessionId: "driver-1", requestedCwd: "/work/agent-1" },
 );
 
-test("a session agy doesn't list (not_listed: the legacy driver's id) starts a new OAR session here, told in the Activity Log", async () => {
+for (const [reason, text] of [["not_listed", ANTIGRAVITY_SESSION_NOT_LISTED_TEXT], ["other_cwd", ANTIGRAVITY_SESSION_ELSEWHERE_TEXT]] as const) test(`a session agy doesn't list (not_listed: the legacy driver's id) or lists under another folder (other_cwd) starts a new OAR session here, told in the Activity Log: ${reason}`, async () => {
   const opened: Array<string | undefined> = [];
   const inputs: string[] = [];
   const fresh = scriptedRuntime({ turn: (turn) => { inputs.push(turn.input); turn.say("ok"); } });
@@ -28,7 +30,7 @@ test("a session agy doesn't list (not_listed: the legacy driver's id) starts a n
       ...antigravityDeps,
       openSession: async (launch) => {
         opened.push(launch.options.resume);
-        if (launch.options.resume) throw resumeCwdError("not_listed");
+        if (launch.options.resume) throw resumeCwdError(reason);
         return fresh.session({ kind: "available", via: "bundled" }, launch.options);
       },
     },
@@ -39,19 +41,19 @@ test("a session agy doesn't list (not_listed: the legacy driver's id) starts a n
     assert.deepEqual(opened, ["driver-1", undefined], "one refused resume, then a fresh open");
     const event = h.events.find((e) => e.name === "daemon.agent.oar.resume_elsewhere_new_session");
     assert.equal(event?.attrs.runtime, "antigravity");
-    assert.equal(event?.attrs.resume_cwd_reason, "not_listed");
+    assert.equal(event?.attrs.resume_cwd_reason, reason);
     assert.equal(h.events.some((e) => e.name === "daemon.agent.oar.fallback"), false, "not handed back");
     assert.deepEqual(h.framesOf("agent:session:invalidate").map((frame) => [frame.sessionId, frame.reason]), [["driver-1", "runtime_host_migration"]]);
     await until(() => inputs.length > 0, "the new session's first input");
-    await until(() => h.framesOf("agent:activity").some((frame) => frame.entries?.some((entry) => entry.kind === "system" && entry.text === ANTIGRAVITY_SESSION_NOT_LISTED_TEXT)), "the Activity Log row");
+    await until(() => h.framesOf("agent:activity").some((frame) => frame.entries?.some((entry) => entry.kind === "system" && entry.text === text)), "the Activity Log row");
     assert.ok(h.framesOf("agent:activity").every((frame) => frame.runtimeError === undefined), "not an error");
   } finally {
     await h.cleanup();
   }
 });
 
-test("any other cwd refusal (listing_unavailable, other_cwd, no reason) is handed back to the driver on the same session", async () => {
-  for (const reason of ["listing_unavailable", "other_cwd", undefined]) {
+test("an unconfirmed or unexplained cwd refusal (listing_unavailable, cwd_unreported, no reason) is handed back to the driver on the same session", async () => {
+  for (const reason of ["listing_unavailable", "cwd_unreported", undefined]) {
     const opened: Array<string | undefined> = [];
     const h = await harness({
       deps: {
@@ -101,6 +103,9 @@ test("a model agy no longer confirms fails the start here as an unusable model, 
       outcome.failHere,
       "Antigravity CLI on this Computer no longer offers the model \"gemini-4-hydrogen\". Choose another model in the agent's settings. Available: gemini-3.8-flash, gemini-4-carbon-medium.",
     );
+    const fallback = h.events.find((e) => e.name === "daemon.agent.oar.fallback");
+    assert.equal(fallback?.attrs.model_catalog_state, "excludes_model");
+    assert.equal(JSON.stringify(fallback?.attrs).includes("gemini-4-carbon-medium"), false, "no catalog ids in the trace");
   } finally {
     await h.cleanup();
   }
@@ -122,6 +127,9 @@ test("an empty agy model catalog falls back instead of failing as model_unsuppor
     assert.equal(outcome.reason, "open_failed:ModelConfirmationError");
     assert.equal(outcome.failHere, undefined, "falls back to legacy driver rather than blaming the model");
     assert.equal(outcome.failHereReason, undefined);
+    // #proj-raft-computer:#151: the fallback says which catalog case it was.
+    const fallback = h.events.find((e) => e.name === "daemon.agent.oar.fallback");
+    assert.equal(fallback?.attrs.model_catalog_state, "empty");
   } finally {
     await h.cleanup();
   }
@@ -143,4 +151,24 @@ test("only a gone model with a non-empty catalog that does not name it is a mode
   assert.equal(modelConfirmationFailure("antigravity", "m-1", gone({ requested: "m-1", catalogSelectorIds: ["m-1", "m-2"] })), null);
   assert.equal(modelConfirmationFailure("antigravity", "m-1-xhigh", gone({ requested: "m-1-xhigh", catalogSelectorIds: ["m-1"] })), null);
   assert.equal(modelConfirmationFailure("antigravity", "m-1", new Error("boom")), null);
+});
+
+// #proj-raft-computer:#151: the catalog case of a ModelConfirmationError, for the fallback trace.
+test("model_catalog_state says absent, empty, names_model or excludes_model, by the same match as the model-gone failure", () => {
+  const gone = (details: Record<string, unknown>) => Object.assign(new Error("x"), { name: "ModelConfirmationError", ...details });
+  assert.deepEqual(modelCatalogTraceAttrs("m-1", gone({ requested: "m-1" })), { model_catalog_state: "absent" });
+  assert.deepEqual(modelCatalogTraceAttrs(undefined, gone({})), { model_catalog_state: "absent" });
+  assert.deepEqual(modelCatalogTraceAttrs("m-1", gone({ requested: "m-1", catalogSelectorIds: [] })), { model_catalog_state: "empty" });
+  assert.deepEqual(modelCatalogTraceAttrs("m-1", gone({ requested: "m-1", catalogSelectorIds: ["", 123] })), { model_catalog_state: "empty" });
+  assert.deepEqual(modelCatalogTraceAttrs("m-1", gone({ requested: "m-1", catalogSelectorIds: ["m-1", "m-2"] })), { model_catalog_state: "names_model" });
+  // A requested id with a level suffix is the listed base model's, as in modelConfirmationFailure.
+  assert.deepEqual(modelCatalogTraceAttrs("m-1-xhigh", gone({ requested: "m-1-xhigh", catalogSelectorIds: ["m-1"] })), { model_catalog_state: "names_model" });
+  assert.deepEqual(modelCatalogTraceAttrs("old", gone({ requested: "old", catalogSelectorIds: ["m-1"] })), { model_catalog_state: "excludes_model" });
+  // The launch's model stands in when the error does not name one.
+  assert.deepEqual(modelCatalogTraceAttrs("old", gone({ catalogSelectorIds: ["m-1"] })), { model_catalog_state: "excludes_model" });
+  // Nothing names the requested model and the catalog is not empty: no claim.
+  assert.deepEqual(modelCatalogTraceAttrs(undefined, gone({ catalogSelectorIds: ["m-1"] })), {});
+  assert.deepEqual(modelCatalogTraceAttrs("m-1", new Error("boom")), {});
+  // excludes_model is exactly the case modelConfirmationFailure names.
+  assert.ok(modelConfirmationFailure("antigravity", "old", gone({ requested: "old", catalogSelectorIds: ["m-1"] })));
 });

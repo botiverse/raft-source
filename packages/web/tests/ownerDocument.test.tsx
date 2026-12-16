@@ -1,7 +1,10 @@
 import "./helpers/domSetup";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { cleanup, render } from "@testing-library/react";
+import { vi } from "vitest";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { useCopyText } from "../src/hooks/useCopyText";
 import {
   OwnerDocumentContext,
   animationFramesOf,
@@ -31,6 +34,7 @@ function child(): OwnerWindow {
 
 afterEach(() => {
   cleanup();
+  Reflect.deleteProperty(navigator, "clipboard");
   for (const win of windows.splice(0)) win.close();
 });
 
@@ -98,4 +102,35 @@ test("useOwnerDocument and useOwnerWindow: the globals, or the window the subtre
   assert.equal(seen.length, 2);
   assert.ok(seen[0]?.doc === document && seen[0]?.view === window, "the main window by default");
   assert.ok(seen[1]?.doc === win.document && seen[1]?.view === win, "the object window's");
+});
+
+/** A clipboard for `view` whose writeText is `writeText` (jsdom has none). */
+function stubClipboard(view: Window, writeText: (text: string) => Promise<void>) {
+  Object.defineProperty(view.navigator, "clipboard", { configurable: true, value: { writeText } });
+}
+
+// Every copy button on useCopyText (a code block's Copy, a file's, Mermaid's) wrote to the main window's clipboard,
+// which a browser refuses while an object window has the focus: a code block's Copy in an Artifact comment did
+// nothing in the Artifact's window while Wrap beside it worked (#Anton-X-Raft:#31).
+test("useCopyText copies through the window it is drawn in: an object window's clipboard there, the main one's otherwise", async () => {
+  const win = child();
+  const ownWrite = vi.fn(async (_text: string) => {});
+  const mainWrite = vi.fn(async (_text: string) => {});
+  stubClipboard(win, ownWrite);
+  // The main window's code reads the global navigator, which under Node is Node's own, not jsdom's window.navigator.
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: mainWrite } });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <OwnerDocumentContext value={{ doc: win.document, win }}>{children}</OwnerDocumentContext>
+  );
+
+  const inObjectWindow = renderHook(() => useCopyText({ resetKey: "code" }), { wrapper });
+  await act(() => inObjectWindow.result.current.copyText("git fetch origin"));
+  assert.deepEqual(ownWrite.mock.calls, [["git fetch origin"]]);
+  assert.equal(mainWrite.mock.calls.length, 0, "not the main window's: it has no focus, so a browser refuses it");
+  assert.equal(inObjectWindow.result.current.copied, true);
+
+  const inMainWindow = renderHook(() => useCopyText({ resetKey: "code" }));
+  await act(() => inMainWindow.result.current.copyText("pnpm install"));
+  assert.deepEqual(mainWrite.mock.calls, [["pnpm install"]]);
+  assert.equal(ownWrite.mock.calls.length, 1);
 });

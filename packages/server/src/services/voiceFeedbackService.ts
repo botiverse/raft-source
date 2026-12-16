@@ -9,12 +9,11 @@
  *    server-generated `ready.session_id` -> `{ userId, serverId, traceId, streamUrlSource }`
  *    from the cryptographically verified reusable permit on `{ deck: "start" }`.
  *    Clients cannot forge another user's session or trace ID.
- * 2. Transcript `sample` payloads are gated by server feature flag
- *    `voice_feedback_sample_v0` (default off) + `rating === "bad"` +
- *    `sample.consent === true`; non-internal servers strip `sample` on Raft
- *    server BEFORE forwarding to holt-live.
- * 3. Neither `note` nor `sample` text is ever written to Raft logs or traces
- *    (boolean `has_note` / `has_sample` flags only).
+ * 2. Transcript samples are never collected: the route drops a legacy
+ *    `sample` field from older clients before calling this service, so it is
+ *    never forwarded to holt-live.
+ * 3. `note` text is never written to Raft logs or traces (boolean `has_note`
+ *    flag only).
  * 4. External fallback sessions forward with `HOLT_LIVE_DICTATION_API_TOKEN`
  *    (`voice:permit`); built-in dictation sessions (`streamUrlSource === "internal"`)
  *    stay inside Raft and never forward to `holt-live`.
@@ -22,12 +21,10 @@
 import {
   VOICE_DICTATION_FEATURE_FLAG_KEY,
   VOICE_FEEDBACK_BURST_LIMIT,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   VOICE_STREAM_URL_SOURCES,
   type ServerId,
   type VoiceDictationClientMetrics,
   type VoiceFeedbackRating,
-  type VoiceFeedbackSample,
   type VoiceFeedbackTag,
   type VoiceStreamUrlSource,
 } from "@botiverse/raft-shared";
@@ -310,7 +307,6 @@ export async function submitVoiceDictationFeedback(input: {
   tags?: VoiceFeedbackTag[];
   note?: string;
   clientMetrics?: VoiceDictationClientMetrics;
-  sample?: VoiceFeedbackSample;
   client: HoltLiveDictationClient | null;
 }): Promise<SubmitVoiceDictationFeedbackResult> {
   const { serverId, userId, sessionId, rating, clientMetrics, client } = input;
@@ -343,24 +339,13 @@ export async function submitVoiceDictationFeedback(input: {
     return { ok: false, code: "voice_feedback_rate_limited", retryAfterSeconds: limitCheck.retryAfterSeconds };
   }
 
-  const sampleFlag = input.sample
-    ? await evaluateFeatureFlag({ key: VOICE_FEEDBACK_SAMPLE_FLAG_KEY, serverId, userId }).catch(() => ({ enabled: false as const }))
-    : { enabled: false as const };
-  const allowSample = Boolean(
-    input.sample
-    && input.sample.consent === true
-    && rating === "bad"
-    && sampleFlag.enabled,
-  );
-  const sampleStripped = Boolean(input.sample && !allowSample);
-
   const tags = mapFeedbackTagsForHoltLive(input.tags, "dictation");
   const note = normalizeFeedbackNote(input.note);
   const country = owner.viewerCountry ?? normalizeViewerCountry(input.viewerCountry) ?? undefined;
 
   // Sessions minted by Raft's built-in voice dictation engine (`dictation_internal_v0`,
   // #wg-live:#67) stay 100% inside Raft: record sanitized privacy-safe telemetry in Raft's
-  // own OTel sink (never raw note or sample text) and NEVER forward to external `holt-live`.
+  // own OTel sink (never raw note text) and NEVER forward to external `holt-live`.
   if (owner.streamUrlSource === "internal") {
     trace("submitted", {
       has_rating: Boolean(rating),
@@ -368,8 +353,6 @@ export async function submitVoiceDictationFeedback(input: {
       ...(tags && tags.length > 0 ? { tags: tags.join(",") } : {}),
       has_client_metrics: Boolean(clientMetrics),
       has_note: Boolean(note),
-      has_sample: allowSample,
-      sample_stripped: sampleStripped,
       stream_url_source: "internal",
       ...(country ? { country } : {}),
       ...(clientMetrics?.usedFallback !== undefined ? { used_fallback: clientMetrics.usedFallback } : {}),
@@ -393,16 +376,6 @@ export async function submitVoiceDictationFeedback(input: {
     ...(tags ? { tags } : {}),
     ...(note ? { note } : {}),
     ...(clientMetrics ? { client_metrics: mapDictationClientMetrics(clientMetrics, owner.streamUrlSource) } : {}),
-    ...(allowSample && input.sample
-      ? {
-        sample: {
-          consent: true,
-          raw: input.sample.raw,
-          refined: input.sample.refined,
-          ...(input.sample.sent !== undefined ? { sent: input.sample.sent } : {}),
-        },
-      }
-      : {}),
   };
 
   try {
@@ -422,8 +395,6 @@ export async function submitVoiceDictationFeedback(input: {
     has_rating: Boolean(rating),
     has_client_metrics: Boolean(clientMetrics),
     has_note: Boolean(note),
-    has_sample: allowSample,
-    sample_stripped: sampleStripped,
     stream_url_source: owner.streamUrlSource,
     ...(clientMetrics?.usedFallback !== undefined ? { used_fallback: clientMetrics.usedFallback } : {}),
   });

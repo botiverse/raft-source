@@ -1,8 +1,9 @@
-import type { ExecutableInstallation, ProviderAuthFacade, Runtime, Session } from "@botiverse/oar";
+import type { AvailableInstallation, ExecutableInstallation, ProviderAuthFacade, Runtime, Session, SessionOptions } from "@botiverse/oar";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import type { CodexRealtimeSession } from "@botiverse/oar/runtimes/codex";
 import type { OpencodeProviderAuth, OpencodeProviderAuthOptions } from "@botiverse/oar/runtimes/opencode";
 import type { PiDurableRuntimeOptions } from "@botiverse/oar/pi-durable";
+import type { PiCliProviderAuth } from "@botiverse/oar/runtimes/pi";
 import type { QwenProviderAuth, QwenProviderAuthOptions } from "@botiverse/oar/runtimes/qwen";
 import type { RuntimeAccountUsageProvider } from "@botiverse/raft-shared";
 import { pathToFileURL } from "node:url";
@@ -27,7 +28,7 @@ import { CURSOR_SDK_MIN_NODE } from "./runtimeNative/cursorSdkPins";
  * which loads any runtime adapter or native SDK (oarLoader.test.ts source guard).
  */
 /** The runtimes with no legacy driver, which only the OAR host runs (drivers/oarOnly.ts). */
-export type OarOnlyRuntimeId = "qwen" | "qoder" | "dsh" | "bottega" | "muse" | "devin";
+export type OarOnlyRuntimeId = "qwen" | "qoder" | "dsh" | "bottega" | "muse" | "devin" | "minimax-code";
 
 type OarRuntimeId = RuntimeAccountUsageProvider | "antigravity" | "cursor" | "opencode" | "pi" | OarOnlyRuntimeId;
 
@@ -187,6 +188,10 @@ const LOADERS = {
   muse: async () => (await import("@botiverse/oar/runtimes/muse")).museRuntime,
   // OAR `devinRuntime` (`devin acp` over stdio, one process per session; #oar-raft:#105).
   devin: async () => (await import("@botiverse/oar/runtimes/devin")).devinRuntime,
+  // OAR 0.150 community runtime (#oar-raft:#116): `mcode acp` over stdio, one
+  // process per session. A community runtime is a factory on its own subpath,
+  // not in OAR's `runtimes/*`; it is made once here and shared like the others.
+  "minimax-code": async () => (await import("@botiverse/oar/community/minimax-code")).createMiniMaxCodeRuntime(),
 } as const satisfies Record<OarRuntimeId, () => Promise<Runtime>>;
 
 /**
@@ -289,6 +294,20 @@ export function loadOarQwenProviderAuth(): Promise<OarProviderAuth> {
 export async function loadOarPiProviderAuth(paths: { authPath: string; modelsPath: string }): Promise<ProviderAuthFacade> {
   const { createPiProviderAuth } = await import("@botiverse/oar/runtimes/pi");
   return createPiProviderAuth(paths);
+}
+
+/**
+ * External official Pi CLI provider sign-ins (OAR 0.151 `createPiCliProviderAuth`,
+ * from the Pi runtime entry, never OAR's root; #proj-runtime:#163). Runs the
+ * official `pi` CLI (`google-ai-ultra` OAuth on Linux/macOS, Pi >= 1.9.0);
+ * Built-in Pi and Windows return an empty `loginProviders()` list.
+ */
+export async function loadOarPiCliProviderAuth(
+  installation: AvailableInstallation,
+  options?: { readonly env?: SessionOptions["env"] },
+): Promise<PiCliProviderAuth> {
+  const { createPiCliProviderAuth } = await import("@botiverse/oar/runtimes/pi");
+  return createPiCliProviderAuth(installation, options);
 }
 
 /**

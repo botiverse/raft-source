@@ -2688,6 +2688,59 @@ test("FH-001: unseen cold first-touch holds send (strip-red boundary flip)", asy
   });
 });
 
+// The CLI's ledger says the model saw up to 500. Older pending rows the model
+// has also seen (preview-seen rows stay queued) must not pull the forwarded
+// boundary down to their own max: the Server would hold the send for 301..500.
+test("agent credential proxy never forwards a send with a lower seenUpToSeq than it carried", async () => {
+  const forwarded: Array<Record<string, unknown>> = [];
+  await withUpstream(async (req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      if (req.url === "/internal/agent-api/send") forwarded.push(JSON.parse(raw) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ state: "sent", messageId: "sent-1" }));
+    });
+  }, async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: "launch-keep-higher-seen",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "send,read",
+      inboxCoordinator: {
+        getBoundary: () => undefined,
+        getPendingMessages: () => [299, 300].map((seq) => ({
+          seq,
+          id: `pending-${seq}`,
+          channel_type: "channel",
+          channel_name: "general",
+          sender_id: "human-9",
+          sender_type: "human",
+          sender_name: "tygg",
+          content: `already previewed ${seq}`,
+        })),
+        isMessageModelSeen: () => true,
+        consumeVisibleMessages: () => {},
+      },
+    });
+
+    const res = await fetch(`${handle.proxyUrl}/internal/agent-api/send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${handle.proxyToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ target: "#general", content: "reply", seenUpToSeq: 500 }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { state?: string }).state, "sent");
+    assert.equal(forwarded.length, 1);
+    assert.equal(forwarded[0]!.seenUpToSeq, 500);
+  });
+});
+
 // Model-seen axis (FH-001 amendment A, @Tao/@Adspectum) — the承重 anti-false-fix axis.
 // The conjunction `(counterparty ∧ ¬model-seen)` requires a SECOND discrimination:
 // the SAME unconsumed counterparty row must FORWARD when the model has provably
@@ -3447,6 +3500,38 @@ test("agent credential proxy tells the server which launch and model context a r
   ]);
 });
 
+test("#proj-raft-computer:#204: agent credential proxy forwards standalone getContextId (OAR host path), rotates on compaction, clears on null, and strips forged caller headers", async () => {
+  const seen: Array<[string | undefined, string | undefined]> = [];
+  await withUpstream((req, res) => {
+    seen.push([req.headers["x-agent-launch-id"] as string | undefined, req.headers["x-agent-context-id"] as string | undefined]);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ messages: [] }));
+  }, async (serverUrl) => {
+    let contextId: string | null = "oar-context-1";
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-oar",
+      launchId: "launch-oar-1",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "send,read",
+      getContextId: () => contextId,
+    });
+    const history = () => fetch(`${handle.proxyUrl}/internal/agent-api/history?channel=%23board`, {
+      headers: { Authorization: `Bearer ${handle.proxyToken}`, "X-Agent-Context-Id": "forged-ctx" },
+    });
+    assert.equal((await history()).status, 200);
+    contextId = "oar-context-2"; // compaction rotates to a new id
+    assert.equal((await history()).status, 200);
+    contextId = null; // session ended
+    assert.equal((await history()).status, 200);
+  });
+  assert.deepEqual(seen, [
+    ["launch-oar-1", "oar-context-1"],
+    ["launch-oar-1", "oar-context-2"],
+    ["launch-oar-1", undefined],
+  ]);
+});
+
 test("reviewer-isolation request does not consume bodies from a legacy server held response", async () => {
   const consumed: unknown[] = [];
   const poison = {
@@ -4044,10 +4129,10 @@ function ledgerCoordinator(
       ledger.recordConsumed(agentId, { ...input, contextId: context.contextId });
     },
     recordHeldWriteSpan: (input: { target: string; writeKey: string; seenUpToSeq: number }) => {
-      ledger.recordHeldWriteSpan(agentId, { ...input, contextId: context.contextId });
+      ledger.recordHeldWriteSpan(agentId, input);
     },
     getHeldWriteSpan: ({ target, writeKey }: { target: string; writeKey: string }) =>
-      ledger.getHeldWriteSpan(agentId, context, target, writeKey),
+      ledger.getHeldWriteSpan(agentId, target, writeKey),
     getThreadTargetOfMessage: ({ parentTarget, messageId }: { parentTarget: string; messageId: string }) =>
       ledger.threadTargetOfMessage(agentId, parentTarget, messageId),
   };
@@ -4128,18 +4213,55 @@ test("a held task write's rerun attests the hold's whole span, not only the mess
     assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/claim", { channel: "#proj-o11y", task_numbers: [35] })).state, "held");
     assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", { ...assignBody, assignee: "@Kirby" })).state, "held");
     assert.notEqual((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held", "the identical rerun goes through");
-    // A new model context has seen none of it: evidence stays context-scoped.
+    // A compaction (a new model context) between the hold and its rerun: the
+    // span still covers that same write, as a held send's saved draft does.
+    // Everything else stays context-scoped: a write no hold has shown yet
+    // attests nothing.
     context.contextId = "context-next";
-    assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held");
+    assert.notEqual((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held", "the identical rerun passes after a compaction");
+    assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", { ...assignBody, assignee: "@Nova" })).state, "held");
   });
-  assert.equal(forwarded.length, 5);
+  assert.equal(forwarded.length, 6);
   assert.equal(forwarded[0]!.seenUpToSeq, 0);
   assert.notEqual(forwarded[1]!.seenUpToSeq, 140, "a claim does not attest the assignment's hold");
   assert.notEqual(forwarded[2]!.seenUpToSeq, 140, "an assignment to someone else does not attest it");
   assert.equal(forwarded[3]!.seenUpToSeq, 140, "the rerun attests the hold's seenUpToSeq");
   assert.equal(forwarded[3]!.seenFor, "task_conversation");
-  assert.equal(forwarded[4]!.seenUpToSeq, 0, "a new context attests nothing it has not seen");
+  assert.equal(forwarded[4]!.seenUpToSeq, 140, "the rerun in a new context still attests the hold's seenUpToSeq");
+  assert.equal(forwarded[5]!.seenUpToSeq, 0, "another write in the new context attests nothing it has not seen");
+  // A message send reads the freshness view, which the span never enters: in
+  // the new context it holds only the three rows that context's own hold showed.
+  const nextView = ledger.freshnessView("agent-1", context);
+  assert.equal(nextView.getBoundary("#proj-o11y:#35"), undefined);
+  assert.deepEqual(nextView.getExactSeenSeqs("#proj-o11y:#35"), [138, 139, 140]);
   assert.equal(ledger.getBoundary("agent-1", "#proj-o11y:#35"), undefined, "never a delivery boundary: omitted rows stay deliverable");
+});
+
+// The span lasts as long as a held send's draft (LOCAL_DRAFT_TTL_MINUTES):
+// after that the rerun is a new write, checked for what the model has seen.
+test("a held task write's span covers its rerun for ten minutes, then no longer", async () => {
+  let nowMs = 1_000_000;
+  const ledger = new AgentVisibleDeliveryLedger({ now: () => nowMs });
+  const context = { contextId: "context-1" };
+  const forwarded: Array<Record<string, unknown>> = [];
+  const assignBody = { channel: "#proj-o11y", task_number: 35, assignee: "@Grace" };
+  await withUpstream(holdingTaskWriteServer(140, [], forwarded), async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: "launch-task-hold-span-expiry",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "read,tasks",
+      inboxCoordinator: ledgerCoordinator(ledger, "agent-1", context),
+    });
+    assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held");
+    context.contextId = "context-next";
+    nowMs += 10 * 60 * 1000;
+    assert.notEqual((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held", "still covered at ten minutes");
+    nowMs += 1;
+    assert.equal((await postTaskWrite(handle, "/internal/agent-api/tasks/assign", assignBody)).state, "held", "no longer covered after ten minutes");
+  });
+  assert.deepEqual(forwarded.map((body) => body.seenUpToSeq), [0, 140, 0]);
 });
 
 // The held span must not reach the send planner: a message send to the same
@@ -7747,6 +7869,154 @@ test("raft reminder ack with an empty local store acks the full reminder id on t
       "Next action: Run the ack with the full reminder id from its ack: line in raft inbox check.",
     ].join("\n") + "\n");
     assert.equal(requests.length, before);
+  });
+  await __resetAgentCredentialProxyForTest();
+});
+
+test("#proj-raft-computer:#206: OAR proxy taskWriteFreshness gates task writes on oar_task_write_freshness_v0, survives compaction for 10m, and keeps sends/events untouched", async () => {
+  let flagOn = false;
+  let nowMs = 1_700_000_000_000;
+  let contextId: string | null = "ctx-1";
+  const ledger = new AgentVisibleDeliveryLedger({ now: () => nowMs });
+  const receivedBodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+  let eventsUpstreamHits = 0;
+
+  await withUpstream((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/internal/agent-api/events") {
+      eventsUpstreamHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ events: [] }));
+      return;
+    }
+    if (pathname === "/internal/agent-api/tasks/read") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        target: "#proj:#7",
+        conversation_id: "conv-task-7",
+        messages: [
+          { id: "msg-20", seq: 20, senderType: "human", senderName: "alice", content: "new note" },
+        ],
+      }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+      receivedBodies.push({ path: pathname, body: parsed });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (pathname === "/internal/agent-api/tasks/assign" && parsed.seenFor === "task_conversation" && Number(parsed.seenUpToSeq ?? 0) < 12) {
+        res.end(JSON.stringify({
+          state: "held",
+          seenUpToSeq: 12,
+          conversationId: "conv-task-7",
+          heldMessages: [
+            { id: "msg-12", seq: 12, senderType: "human", senderName: "alice", content: "wait before assigning" },
+          ],
+        }));
+        return;
+      }
+      if (pathname === "/internal/agent-api/send") {
+        res.end(JSON.stringify({ state: "sent", messageId: "sent-1", messageSeq: 99 }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, state: "applied" }));
+    });
+  }, async (serverUrl) => {
+    const agentId = "agent-oar-206";
+    const handle = await registerAgentCredentialProxy({
+      agentId,
+      launchId: "launch-oar-206",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "send,read,tasks",
+      getExactSeenSeqs: () => [5],
+      taskWriteFreshness: {
+        isEnabled: () => flagOn,
+        getBoundary: (target) => ledger.freshnessView(agentId, { contextId }).getBoundary(target),
+        getExactSeenSeqs: (target) => ledger.freshnessView(agentId, { contextId }).getExactSeenSeqs(target),
+        consumeVisibleMessages: (input) => {
+          ledger.recordConsumed(agentId, { ...input, contextId });
+        },
+        learnConversationId: ({ conversationId, targets, name }) => {
+          ledger.learnConversationId(agentId, conversationId, targets, name);
+        },
+        recordHeldWriteSpan: (input) => {
+          ledger.recordHeldWriteSpan(agentId, input);
+        },
+        getHeldWriteSpan: ({ target, writeKey }) => ledger.getHeldWriteSpan(agentId, target, writeKey),
+        recordCutPreviewsShown: (input) => {
+          ledger.recordCutPreviewShown(agentId, { ...input, contextId });
+        },
+        heldCutPreviewUnseen: () => false,
+        getThreadTargetOfMessage: ({ parentTarget, messageId }) => ledger.threadTargetOfMessage(agentId, parentTarget, messageId),
+      },
+    });
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const response = await fetch(`${handle.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.proxyToken}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return response.json() as Promise<Record<string, unknown>>;
+    };
+
+    try {
+      // 1. Flag OFF: task write forwards without seenFor/seenUpToSeq (existing OAR behavior).
+      const offRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+      assert.equal(offRes.state, "applied");
+      assert.equal(receivedBodies[0]!.body.seenFor, undefined);
+      assert.equal(receivedBodies[0]!.body.seenUpToSeq, undefined);
+
+      // 2. Flag ON: first assign attests seenFor=task_conversation, seenUpToSeq=0 -> Server holds (seenUpToSeq=12).
+      flagOn = true;
+      const heldRes = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+      assert.equal(heldRes.state, "held");
+      assert.equal(receivedBodies[1]!.body.seenFor, "task_conversation");
+      assert.equal(receivedBodies[1]!.body.seenUpToSeq, 0);
+
+      // 3. Simulate compaction (contextId rotates, context-scoped freshnessView empties).
+      // Identical rerun within 10 minutes STILL attests seenUpToSeq=12 via #18989 held-write span!
+      contextId = "ctx-2";
+      const rerunAfterCompaction = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+      assert.equal(rerunAfterCompaction.state, "applied");
+      assert.equal(receivedBodies[2]!.body.seenFor, "task_conversation");
+      assert.equal(receivedBodies[2]!.body.seenUpToSeq, 12);
+
+      // 4. Different write (different assignee) does NOT inherit the held-write span.
+      const differentAssign = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@carol" });
+      assert.equal(differentAssign.state, "held");
+      assert.equal(receivedBodies[3]!.body.seenUpToSeq, 0);
+
+      // 5. After 10-minute held-write span expires (and in a fresh context), identical rerun drops back to 0.
+      contextId = "ctx-3";
+      nowMs += 10 * 60 * 1000 + 1;
+      const expiredRerun = await post("/internal/agent-api/tasks/assign", { channel: "#proj", task_number: 7, assignee: "@bob" });
+      assert.equal(expiredRerun.state, "held");
+      assert.equal(receivedBodies[4]!.body.seenUpToSeq, 0);
+
+      // 6. Reading /tasks/read books exact seen seq 20 (alongside seq 12 shown by step 5's hold in ctx-3).
+      const readRes = await fetch(`${handle.proxyUrl}/internal/agent-api/tasks/read?channel=%23proj&task_number=7`, {
+        headers: { Authorization: `Bearer ${handle.proxyToken}` },
+      });
+      assert.equal(readRes.status, 200);
+      await post("/internal/agent-api/tasks/update-status", { channel: "#proj", task_number: 7, status: "in_progress" });
+      assert.equal(receivedBodies[5]!.body.seenFor, "task_conversation");
+      assert.deepEqual(receivedBodies[5]!.body.seenExactSeqs, [12, 20]);
+
+      // 7. Sends and /events still use OAR path (no local hold, /events hits upstream directly).
+      const sendRes = await post("/internal/agent-api/send", { target: "#proj:#7", content: "hello" });
+      assert.equal(sendRes.state, "sent");
+      assert.deepEqual(receivedBodies[6]!.body.seenExactSeqs, [5]);
+      const evRes = await fetch(`${handle.proxyUrl}/internal/agent-api/events`, {
+        headers: { Authorization: `Bearer ${handle.proxyToken}` },
+      });
+      assert.equal(evRes.status, 200);
+      assert.equal(eventsUpstreamHits, 1);
+    } finally {
+      unregisterAgentCredentialProxyForLaunch({ agentId, launchId: "launch-oar-206" });
+    }
   });
   await __resetAgentCredentialProxyForTest();
 });

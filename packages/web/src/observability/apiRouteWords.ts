@@ -34,7 +34,7 @@ export const API_ROUTE_WORDS: ReadonlySet<string> = new Set([
   "number", "oauth", "offer", "onboarding-identity-adoption", "onboarding-settings", "operations",
   "operator-events", "options", "order", "overview", "owner", "passkey", "passkeys",
   "payment-method", "pending-link", "period-metrics", "permissions", "permission-updates", "permits",
-  "platforms", "portal", "prepaid", "prepare", "preview", "pricing", "probe", "probes", "proc-jobs",
+  "platforms", "portal", "prepaid", "prepare", "preview", "pricing", "private-network-access", "private-network-grants", "probe", "probes", "proc-jobs",
   "product-analytics-settings", "product-feedback", "profile", "prompt-events",
   "providers", "public", "public-search", "public-visibility", "push", "quote", "raftbench",
   "read", "read-all", "readers", "recent", "reconfirm", "redemption", "refresh", "regenerate-secret", "registration",

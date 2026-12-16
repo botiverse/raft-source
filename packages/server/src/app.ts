@@ -164,7 +164,7 @@ import { agentContextViewForwardHandler, agentContextViewResultHandler } from ".
 import { AGENT_CONTEXT_VIEW_FORWARD_ROUTE } from "./services/agentContextViewRelay";
 import { createAgentContextViewRelay } from "./services/agentContextViewService";
 import { perfAttributionMiddleware } from "./middleware/perfAttribution";
-import { refuseNulCharacterInAgentApiBody, refuseNulCharacterInBody } from "./middleware/nulCharacterRefusal";
+import { refuseNulCharacters } from "./middleware/nulCharacterRefusal";
 import { requestObservabilityMiddleware, setRequestTraceRateLimiter, TRACE_ID_RESPONSE_HEADER } from "./middleware/requestObservability";
 import {
   forwardAdmissionTraceMiddleware,
@@ -1231,6 +1231,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(raftdevActivityMiddleware);
   app.use(requestObservabilityMiddleware);
   app.use(perfAttributionMiddleware);
+  // The one NUL-character check (U+0000 cannot be stored in Postgres): query,
+  // encoded path and JSON body, before any route or auth (middleware/nulCharacterRefusal.ts).
+  app.use(refuseNulCharacters);
   if (options.beforePrimaryRoutes && primaryAvailabilityEnforced()) app.use(options.beforePrimaryRoutes);
 
   // Public-unlisted share pages made by the retired Share to X: existing links
@@ -1861,7 +1864,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
     requireVerified,
     serverFromChannelResource,
     requireServer,
-    refuseNulCharacterInBody,
     threadReplyLimiter,
     channelRouter,
   );
@@ -1876,13 +1878,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
     markForwardAdmissionStage("server"),
     serverFromMessageResource,
     requireServer,
-    refuseNulCharacterInBody,
     markForwardAdmissionStage("limiter"),
     messageLimiter,
     markForwardAdmissionStage("handler"),
     messageRouter,
   );
-  app.use("/api/v2/messages", requireAuth, requireVerified, serverFromMessageV2Resource, requireServer, refuseNulCharacterInBody, messageLimiter, messageV2Router);
+  app.use("/api/v2/messages", requireAuth, requireVerified, serverFromMessageV2Resource, requireServer, messageLimiter, messageV2Router);
   // Mount the agent CLI resource-explicit surfaces BEFORE the generic
   // agentRouter so Express's first-match wins and we skip `requireServer`.
   // These routes derive server context from the subject (agent row /
@@ -1893,9 +1894,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // See `#proj-runtime:3d515727` (XX msg=dc316ca3 / Hao msg=b50c93bd).
   app.get("/api/agents/manageable", requireAuth, requireVerified, listManageableAgentsHandler);
   // The credential's name is stored as text: a NUL in it is the 400, not the insert's 500.
-  app.post("/api/agents/:id/credentials", requireAuth, requireVerified, refuseNulCharacterInBody, agentCredentialsHandler);
-  app.get("/api/agents/:id/credentials", requireAuth, requireVerified, refuseNulCharacterInBody, listAgentCredentialsHandler);
-  app.delete("/api/agents/:id/credentials/:credentialId", requireAuth, requireVerified, refuseNulCharacterInBody, revokeAgentCredentialHandler);
+  app.post("/api/agents/:id/credentials", requireAuth, requireVerified, agentCredentialsHandler);
+  app.get("/api/agents/:id/credentials", requireAuth, requireVerified, listAgentCredentialsHandler);
+  app.delete("/api/agents/:id/credentials/:credentialId", requireAuth, requireVerified, revokeAgentCredentialHandler);
   app.use("/api/raftbench", requireAuth, requireVerified, requireServer, raftbenchRouter);
   app.use("/api/agents", requireAuth, requireVerified, serverFromAgentResource, requireServer, agentRouter);
   // Worker v1 observability (docs/contracts/worker-events.md): who handles a conversation now.
@@ -1907,14 +1908,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Task writes post messages (a created task's system message, claim and
   // status notices) and wake agents: they spend the message budget too. The
   // limiter skips GETs, so reading the board is not counted.
-  app.use("/api/tasks", requireAuth, requireVerified, serverFromTaskResource, requireServer, refuseNulCharacterInBody, messageLimiter, taskRouter);
+  app.use("/api/tasks", requireAuth, requireVerified, serverFromTaskResource, requireServer, messageLimiter, taskRouter);
   app.use("/api/reminders", requireAuth, requireVerified, requireServer, reminderRouter);
   // Attachment-comment creation is MESSAGE-shaped traffic, not an upload:
   // it must ride the message limiter (120/min/user, skipped in the pglite
   // harness), not the 10/min upload limiter — otherwise a review session
   // hits 429 after ten comments (surfaced by the task #15 anchor tests).
   const attachmentWriteLimiter: RequestHandler = (req, res, next) => {
-    if (req.method === "POST" && /^\/[^/]+\/comments$/.test(req.path)) {
+    // A comment, and a sticker reused for a send (#proj-mobile:#667), count as messages, not uploads.
+    if (req.method === "POST" && /^\/[^/]+\/(comments|reuse)$/.test(req.path)) {
       return messageLimiter(req, res, next);
     }
     return uploadLimiter(req, res, next);
@@ -1984,7 +1986,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     skip: () => isTestEnv && searchMax === undefined,
   });
   // The NUL guard also reads the query string: a NUL in ?q= reached SQL as a 500 (#proj-deploy:#77).
-  app.use("/api/search", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, searchLimiter, searchRouter);
+  app.use("/api/search", requireAuth, requireVerified, requireServer, searchLimiter, searchRouter);
   app.use("/api/integration-invites", requireAuth, requireVerified, integrationInviteRouter);
   app.use("/api/integrations", requireAuth, requireVerified, requireServer, integrationRouter);
   app.use("/api/actions", requireAuth, requireVerified, requireServer, actionsRouter);
@@ -2101,7 +2103,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Before it, the `after`-cursor poll interval (#proj-deploy:#43), per credential
   // and conversation, ahead of any database query: a refused poll is not counted again.
   const agentHistoryReadLimiter = createAgentHistoryReadLimiter({ config: agentHistoryRateLimitConfigFromEnv(), validate: rateLimitValidate });
-  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorOneLine, agentApiErrorTrace, authFromRegistry(), agentHistoryAfterReadInterval, agentHistoryReadLimiter, refuseNulCharacterInAgentApiBody, internalAgentApiRouter);
+  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorOneLine, agentApiErrorTrace, authFromRegistry(), agentHistoryAfterReadInterval, agentHistoryReadLimiter, internalAgentApiRouter);
 
   // First-party apps' internal routes (apps/firstPartyApps.ts): callers the app
   // authenticates itself (its own bearer tokens, never a machine, agent or

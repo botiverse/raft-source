@@ -15,7 +15,16 @@ import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { AGENT_CONTEXT_READ_DEFAULT_LIMIT, AGENT_CONTEXT_SEARCH_DEFAULT_LIMIT, channelSupportsRoles, CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, CONTINUATIONS_PILOT_RUNTIMES, RAFT_CLIENT_VERSION_HEADER, raftbenchFindingsQuerySchema, type AgentContextQuery } from "@botiverse/raft-shared";
 import { hasRaftbenchReaderGrant, readFindings } from "../raftbench/readers";
 import { admitAgentStateHistoryRead, readAgentStateHistory } from "../services/agentStateHistoryService";
+import { buildAgentCreateChoices } from "../services/createAgentChoices";
+import { computerProbeCacheFor } from "../services/computerProbeCacheService";
+import { handleMachineLocalProbeRouting, verifyReplicaRequestSignature } from "../machineLocalReplay";
 import {
+  AGENT_CREATE_CHOICES_COMPUTER_AMBIGUOUS_CODE,
+  AGENT_CREATE_CHOICES_COMPUTER_NOT_FOUND_CODE,
+  AGENT_CREATE_CHOICES_FORBIDDEN_CODE,
+  AGENT_CREATE_CHOICES_PROBE_WINDOW_SECONDS,
+  agentApiCreateChoicesResponseSchema,
+  AGENT_CREATE_CHOICES_RUNTIME_NOT_OFFERED_CODE,
   AGENT_STATE_HISTORY_NOT_FOUND_CODE,
   AGENT_STATE_HISTORY_RATE_WINDOW_SECONDS,
   AGENT_STATE_HISTORY_READS_PER_WINDOW,
@@ -107,6 +116,7 @@ import {
   hasForwardedResolveCapability,
   hasResolveBodyPagesCapability,
   hasInboxItemsCapability,
+  hasMessageUiCapability,
   hasReminderAppCliCapability,
   buildApmFreshnessDecisionProducerFactId,
   agentApiContract,
@@ -232,12 +242,18 @@ import {
   type MessageCardRefusal,
   type MessageCardSend,
 } from "../services/messageCardService";
+import {
+  admitMessageUiSend, agentMessageUiField, MESSAGE_UI_DISABLED_REFUSAL, MESSAGE_UI_JOINT_REFUSAL, messageGenUiEnabled, messageUiReceiptField,
+  messageUiRequestRefusal, prepareMessageUiSend, MESSAGE_UI_SOURCE_NOT_FOUND_REFUSAL,
+} from "../services/messageUi/messageUiService";
+import { messageUiGuideText } from "../services/messageUi/messageUiGuide";
+import { requestedPath, unknownRouteBody } from "../lib/unknownRoute";
 import { admitAppBotHandleDmOpen, appBotHoldsGroup } from "../services/appBotIdentityService";
 import {
   admitMessageCardActionsSend, assertMessageCardActionsAllowed, MessageCardActionsRefusedError, messageCardMemberHandle, messageCardSenderApp, resolveMessageCardFor,
 } from "../services/messageCardActionService";
 import {
-  isMessageCardMetadata, MESSAGE_CARD_ERROR_CODES, messageCardActingButtons, messageCardForUser, refusalSentenceProblem, type MessageCard, type MessageCardActions,
+  isMessageCardMetadata, isMessageUiMetadata, MESSAGE_CARD_ERROR_CODES, messageCardActingButtons, messageCardForUser, refusalSentenceProblem, type MessageCard, type MessageCardActions, type MessageUiMetadata,
   type AgentMessageSourceTask,
 } from "@botiverse/raft-shared";
 import {
@@ -255,6 +271,7 @@ import * as machineService from "../services/machineService";
 import * as agentScopesService from "../services/agentScopesService";
 import * as oauthService from "../services/oauthService";
 import { agentManifestOrigins } from "../services/installedAppOrigins";
+import { isSelfHostedComputerAgentRequest, privateNetworkAccessFor, privateNetworkGrantRowsForAgentRequest } from "../services/appPrivateNetworkGrants";
 import * as appReleaseNotesService from "../services/appReleaseNotesService";
 import { resolveAgentFacingPromptText } from "../services/appPromptTextService";
 import * as integrationAppQueryService from "../services/integrationAppQueryService";
@@ -302,7 +319,7 @@ import { conversationPersonAccountGone, isLiveUser } from "../platform/actors";
 import { agentDelegatedByLabelField, agentDelegatedByOf, agentSenderMarkField, agentTaskAssigneeMarkOf, isLiveAgentRow, isLiveUserRow, withAgentAccountMarks } from "../services/agentAccountMarks";
 import { ChannelConversionInProgressError } from "../services/channelConversionFenceService";
 import { getHistoryCutoff, getServerPlan, channelBillingReadOnlyRefusal, getChannelBillingReadOnly, isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
-import { agentSearchUpgradeCardHint, agentUpgradeCardHint } from "../services/agentUpgradeCardService";
+import { agentSearchUpgradeCardHint, agentUpgradeCardHint, isJointConversation } from "../services/agentUpgradeCardService";
 import { noteAgentHistoryBlock } from "../services/agentHistoryBlocks";
 import { agentHistoryLimitedRefusal, agentHistoryLimitNote, agentSearchHistoryLimitNote, getServerHistoryWindowForRead, isAttachmentBehindWindow, isBehindHistoryWindow, lastSeqBehindWindow } from "../services/historyWindow";
 import type { HistoryWindow } from "../services/historyWindow";
@@ -311,7 +328,8 @@ import { emitProjectedMessageUpdate, MAX_MESSAGE_LENGTH, projectUpdatedMessageFo
 import { resolveCardMessageForSender } from "../services/messageCardConversation";
 import { getAttachmentFileSizeLimitBytes, getLegacyAttachmentFileSizeLimitBytes } from "../services/attachmentUploadPolicy";
 import { attachmentUploadCapabilitiesSchema } from "@botiverse/raft-shared/src/attachmentUploadContract";
-import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
+import { uploadAttachmentSources } from "../services/attachmentUploadWriterService";
+import { asSpooledUploadFile, spooledUploadSource } from "../services/attachmentUploadSpool";
 import type { AttachmentUploadSessionService } from "./attachmentUploadSessions";
 import { resolveScheduleInput } from "../services/reminderScheduleInput";
 import { computeNextFire, parseRecurrenceString, type Recurrence } from "../services/recurrence";
@@ -571,7 +589,8 @@ import { respondToDmTargetResolutionError, sendJsonServerError, transientSendCon
 import { handleAgentMigrationRetry } from "./agentMigrationRetryRoute";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { transientTransactionSqlState } from "../db/transientTransactionRetry";
-import { APP_LOGO_BAD_FORMAT_MESSAGE } from "../services/integrationIconImage";
+import { APP_LOGO_BAD_FORMAT_MESSAGE, renderIntegrationLogo, renderMonochromeIcon } from "../services/integrationIconImage";
+import { imageDecodeKey } from "../services/attachmentImageDecode/decodeScheduler";
 import {
   createAvatarUpload,
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
@@ -1203,17 +1222,45 @@ const APP_BOT_TASK_NOT_OWN_REFUSAL: RefusalInput = {
 };
 
 /**
- * Whether every task an App Bot's change request names (`task_number`, or
- * `task_numbers` for a claim) exists in the gated channel and was created by
- * the Bot itself, read from each task row now: the creator is the Bot's own
- * agent id, never a name, title or anything the request says. A claim by
- * message id, a malformed number, or a task that does not exist is no for
- * the same answer.
+ * The one body field each route in APP_BOT_OWN_TASK_ROUTES acts on: a claim
+ * reads `task_numbers`, the other four read `task_number` alone. The gate
+ * checks exactly that field, so the tasks checked are the tasks changed.
  */
-async function appBotOwnsNamedTasks(req: Request, ctx: AgentApiTaskChannelContext, agentId: string): Promise<boolean> {
+const APP_BOT_OWN_TASK_FIELD: Readonly<Partial<Record<AgentApiRouteKey, "task_number" | "task_numbers">>> = {
+  taskAssign: "task_number",
+  taskUpdateStatus: "task_number",
+  taskAmend: "task_number",
+  taskUnclaim: "task_number",
+  taskClaim: "task_numbers",
+};
+
+/** Body fields that name tasks; on an App Bot's change request only the route's own (APP_BOT_OWN_TASK_FIELD) may. */
+const APP_BOT_TASK_NAMING_FIELDS = ["task_number", "task_numbers", "message_ids"] as const;
+
+/** Whether a body field names any task: absent, null and an empty list name none. */
+function bodyFieldNamesTasks(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return !Array.isArray(value) || value.length > 0;
+}
+
+/**
+ * Whether every task an App Bot's change request names exists in the gated
+ * channel and was created by the Bot itself, read from each task row now:
+ * the creator is the Bot's own agent id, never a name, title or anything the
+ * request says. Only the field the route's handler acts on is read
+ * (APP_BOT_OWN_TASK_FIELD); a body that also names tasks in another field
+ * (`task_number` beside `task_numbers`, or `message_ids`) is no, since the
+ * handler would act on a field the gate did not check. A claim by message
+ * id, a malformed number, or a task that does not exist is no for the same
+ * answer.
+ */
+async function appBotOwnsNamedTasks(req: Request, ctx: AgentApiTaskChannelContext, agentId: string, routeKey: AgentApiRouteKey): Promise<boolean> {
+  const field = APP_BOT_OWN_TASK_FIELD[routeKey];
+  if (!field) return false;
   const body = req.body as Record<string, unknown> | undefined;
-  if (Array.isArray(body?.message_ids) && body.message_ids.length > 0) return false;
-  const numbers = Array.isArray(body?.task_numbers) ? body.task_numbers : [body?.task_number];
+  if (APP_BOT_TASK_NAMING_FIELDS.some((other) => other !== field && bodyFieldNamesTasks(body?.[other]))) return false;
+  const named = body?.[field];
+  const numbers: unknown[] = field === "task_numbers" ? (Array.isArray(named) ? named : []) : [named];
   if (numbers.length === 0) return false;
   for (const taskNumber of numbers) {
     if (typeof taskNumber !== "number" || !Number.isInteger(taskNumber) || taskNumber <= 0) return false;
@@ -1297,7 +1344,7 @@ function requireTaskCapability(routeKey: AgentApiRouteKey) {
           refuse(res, 403, APP_BOT_TASK_CHANNEL_NOT_JOINED_REFUSAL);
           return;
         }
-        if (APP_BOT_OWN_TASK_ROUTES.has(routeKey) && !await appBotOwnsNamedTasks(req, ctx, req.actingAgentId)) {
+        if (APP_BOT_OWN_TASK_ROUTES.has(routeKey) && !await appBotOwnsNamedTasks(req, ctx, req.actingAgentId, routeKey)) {
           refuse(res, 403, APP_BOT_TASK_NOT_OWN_REFUSAL);
           return;
         }
@@ -1387,6 +1434,7 @@ function agentApiRequestValidators<K extends AgentApiRouteKey>(routeKey: K): Req
  *   threadUnfollow                POST   /agent/:id/threads/unfollow        thread:unfollow
  *   channelMembers                GET    /agent/:id/channel-members         channel:read
  *   serverInfo                    GET    /agent/:id/server                  server:read
+ *   serverCreateChoices           GET    /agent/:id/server/create-choices   server:read
  *   serverUpdate                  PATCH  /agent/:id/server                  server:update
  *   channelCreate                 POST   /agent/:id/channels                channel:create
  *   channelUpdate                 PATCH  /agent/:id/channels/:c             channel:update
@@ -1451,6 +1499,7 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   threadUnfollow: "thread:unfollow",
   channelMembers: "channel:read",
   serverInfo: "server:read",
+  serverCreateChoices: "server:read",
   // Plus server:read inline: it replaces serverInfo and channelMembers.
   userChannels: "channel:read",
   serverUpdate: "server:update",
@@ -1461,6 +1510,10 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   channelMemberRole: "channel:update",
   knowledgeGet: "knowledge:read",
   knowledgeSearch: "knowledge:read",
+  // #proj-chat:#74: no legacy twin; the guide is read as a Manual page is.
+  uiGuide: "knowledge:read",
+  // #proj-chat:#74: no legacy twin; the agent's own message, read as history is.
+  messageUiSource: "message:read",
   taskList: "task:read",
   taskCreate: "task:write",
   taskClaim: "task:write",
@@ -2172,6 +2225,8 @@ function toAgentApiMessageEnvelope(
     content,
     createdAt,
     timestamp,
+    // #proj-chat:#74: a `[raft ui …]` frame under the text; never the view's source.
+    ...agentMessageUiField("actionMetadata" in message ? message.actionMetadata : null, message.senderType === "agent" && message.senderId === viewerAgentId),
     // RFC 082: `card=r<revision>` in the reader's header; `content` is the card's fallback.
     ...agentMessageCardField("actionMetadata" in message ? message.actionMetadata : null, messageCardForNames),
     ...systemParts,
@@ -3224,10 +3279,16 @@ async function serializeOAuthClientForAgentApi(
   // The origins each App's manifest may be derived from here (agentManifestOrigins), read once for a whole list.
   manifestOrigins: ReadonlyMap<string, readonly string[]>,
   // Each App's return URLs after the first (listExtraReturnUrls), read once for a list; read here for one App.
-  extraReturnUrls?: ReadonlyMap<string, readonly string[]>,
+  extraReturnUrls: ReadonlyMap<string, readonly string[]> | undefined,
+  // #proj-apps:#169: the grants an agent on a self-hosted Computer may get (agentPrivateNetworkGrants); empty for any other.
+  privateNetworkGrants: Awaited<ReturnType<typeof agentPrivateNetworkGrants>>,
+  // #proj-apps:#170: whether the request comes from an agent on a self-hosted Computer (isSelfHostedComputerAgentRequest).
+  selfHostedComputer: boolean,
 ) {
   const isThirdPartyGlobal = client.appType === "third_party_global";
   const agentManifest = oauthService.resolveAgentManifest({ ...client, origins: manifestOrigins.get(client.id) ?? [] });
+  const privateNetworkAccess = privateNetworkAccessFor(privateNetworkGrants, client, agentManifest.url);
+  const localDemoAllowed = selfHostedComputer && appLocalDemoEligible(client, serverId);
   return {
     id: client.id,
     clientId: client.clientId,
@@ -3256,10 +3317,42 @@ async function serializeOAuthClientForAgentApi(
     } : {}),
     agentManifestUrl: agentManifest.url,
     agentManifestUrlSource: agentManifest.source ?? null,
+    // Only while a grant is in force and only to an agent on a self-hosted Computer whose Owner is an owner or admin here;
+    // absent otherwise (older CLIs ignore it).
+    ...(privateNetworkAccess ? { privateNetworkAccess } : {}),
+    // Only to an agent on a self-hosted Computer, for an App made here and never published; absent otherwise
+    // (absent, the CLI allows no local demo; an older CLI ignores the field).
+    ...(localDemoAllowed ? { localDemoAllowed: true as const } : {}),
     createdAt: client.createdAt.toISOString(),
     updatedAt: client.updatedAt.toISOString(),
     ...await oauthService.projectOfficialAppDiscoveryForAgent(client),
   };
+}
+
+/**
+ * #proj-apps:#170: an App whose manifest or return URL on localhost or a loopback IP (a developer's
+ * local demo) an agent on a self-hosted Computer may reach: made on this Server (not one installed
+ * here from another server, whose owner has no role here), never published (not listed, not
+ * leaving the Marketplace) and not Raft's own. The CLI then allows loopback only, and only on the
+ * origin of that manifest or return URL (manifestRoute.ts). Statuses are listed, not excluded, so a
+ * new one gets no local demo until someone decides.
+ */
+const LOCAL_DEMO_PUBLISH_STATUSES: ReadonlySet<string> = new Set(["private", "publish_requested", "in_review", "rejected"]);
+
+function appLocalDemoEligible(client: { serverId: string; appType: string; publishStatus: string }, serverId: string): boolean {
+  return client.serverId === serverId
+    && client.appType !== "slock_builtin"
+    && LOCAL_DEMO_PUBLISH_STATUSES.has(client.publishStatus);
+}
+
+/**
+ * #proj-apps:#169, #173: the private-network grants of these Apps on this Server, for an agent on
+ * one of its self-hosted Computers whose Owner is an owner or admin of the Server now; none for any
+ * other request, so a Raft-hosted runtime or a member's Computer never learns or uses one. The
+ * serializer keeps those in force for the manifest URL it resolved (privateNetworkAccessFor).
+ */
+async function agentPrivateNetworkGrants(req: Request, serverId: string, apps: ReadonlyArray<{ id: string }>) {
+  return privateNetworkGrantRowsForAgentRequest(req, serverId, apps.map((app) => app.id));
 }
 
 async function serializeMarketplaceOAuthClientForAgentApi(
@@ -4007,7 +4100,7 @@ internalAgentApiRouter.post("/credentials/self/revoke", async (req, res) => {
  */
 async function agentContextFeatures(
   serverId: string,
-): Promise<{ reminderApp: boolean; vaultApp: boolean; taskConversations: true; continuationsPilot?: true; enabledApps: string[] }> {
+): Promise<{ reminderApp: boolean; vaultApp: boolean; taskConversations: true; continuationsPilot?: true; genUi?: true; enabledApps: string[] }> {
   // The continuation pilot: present (true) only while on.
   let continuationsPilot = false;
   try {
@@ -4020,6 +4113,8 @@ async function agentContextFeatures(
     // CLIs / Computers that still read it to pick their task wording.
     taskConversations: true as const,
     ...(continuationsPilot ? { continuationsPilot: true as const } : {}),
+    // #proj-chat:#74: this Server takes a generated view on a send; present (true) only while on.
+    ...(await messageGenUiEnabled(serverId) ? { genUi: true as const } : {}),
   };
   // First-party apps on for the server (their registry ids),
   // beside the booleans older clients read; the Reminder and Vault apps stay on those.
@@ -4107,11 +4202,14 @@ registerAgentApiRoute("agentContext", async (req, res) => {
             serverRole,
           }, {
             agentFocus: await agentFocusEnabled(serverId),
+            // #proj-chat:#74: the Inline views entry only where the Server takes views, and only for a CLI that
+            // declares it has `--ui` and `raft ui guide`.
+            genUi: features.genUi === true && hasMessageUiCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER)),
             dmReplyPlacement: await dmReplyPlacementPromptEnabled(serverId),
             enabledApps: guideApps,
             // RFC 081: entries 1 and 13 teach `raft inbox read` only where inbox
             // items are on, and only to a CLI that declares it has the command.
-            inboxItems: hasInboxItemsCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER)) && await inboxItemsEnabled(serverId),
+            inboxItems: hasInboxItemsCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER)) && inboxItemsEnabled(),
             // Where reminders live in the Reminder app, `raft reminder` reaches it for an
             // external agent too, but only a CLI that declares it routes there.
             reminderApp: features.reminderApp === true && hasReminderAppCliCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER)),
@@ -4160,7 +4258,7 @@ registerAgentApiRoute("serverInfo", async (req, res) => {
     }
 
     const listedChannels = await channelService.listChannelsForAgent(serverId, actingAgentId);
-    // Channel announcements: `announcement` on each channel that can have one, only while channel_announcement_v0 is on.
+    // Channel announcements: `announcement` on each channel that can have one, only while announcements are on (Artifacts are).
     const announcements = await resolveChannelAnnouncementsOf({ type: "agent", id: actingAgentId, serverId: asServerId(serverId) }, listedChannels);
     // Archived channels stay out of `channels` (every listing reads it); the
     // count tells the agent they exist, and `?archived=include` lists them.
@@ -4284,7 +4382,12 @@ registerAgentApiRoute(
 
       const page = { total: channels.length, offset, limit };
       if (agentMatch) {
-        sendAgentApiResponse("userChannels", res, { user: agentMatch.summary, kind: "agent", memberships, uncheckedCount, page });
+        // Runtime and model: the web hover card's public fields for this server's
+        // agents. The lookup is this server's agents only (never another server's
+        // or a joint peer's), and the caller is an agent of this server, never a
+        // Guest (agents hold no Guest role). Private config (effort, args, env) is not read here.
+        const publicFacts = { runtime: agentMatch.runtime, model: agentMatch.model };
+        sendAgentApiResponse("userChannels", res, { user: { ...agentMatch.summary, ...publicFacts }, kind: "agent", memberships, uncheckedCount, page });
       } else {
         sendAgentApiResponse("userChannels", res, { user: humanMatch!.summary, kind: "human", memberships, uncheckedCount, page });
       }
@@ -4405,6 +4508,64 @@ registerAgentApiRoute("knowledgeGet", async (req, res) => {
     return;
   }
   await handleAgentKnowledgeGet(req, res, { agentId: actingAgentId, serverId });
+});
+
+// ---------------------------------------------------------------------------
+// Views in a message (#proj-chat:#74, docs/contracts/message-gen-ui.md "Agent
+// guidance"): the guide an agent reads before its first view, and a view's
+// source read back by the agent that sent it. Both exist only where
+// `message_gen_ui_v0` is on for the agent's Server: off, each answers the 404
+// of a route that isn't there, so an agent on another Server learns nothing
+// of the feature.
+
+registerAgentApiRoute("uiGuide", async (req, res) => {
+  const serverId = req.serverId;
+  if (!req.actingAgentId || !serverId) {
+    res.status(500).json({ error: "Agent credential state missing" });
+    return;
+  }
+  try {
+    if (!await messageGenUiEnabled(serverId)) {
+      // refusal-ok: the catch-all's body, as from a server without the route
+      res.status(404).json(unknownRouteBody(requestedPath(req)));
+      return;
+    }
+    sendAgentApiResponse("uiGuide", res, { text: messageUiGuideText() });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to read the guide", logPrefix: "internal.agent-api.ui.guide error:", err });
+  }
+});
+
+registerAgentApiRoute("messageUiSource", ...agentApiRequestValidators("messageUiSource"), async (req, res) => {
+  const actingAgentId = req.actingAgentId;
+  const serverId = req.serverId;
+  if (!actingAgentId || !serverId) {
+    res.status(500).json({ error: "Agent credential state missing" });
+    return;
+  }
+  try {
+    if (!await messageGenUiEnabled(serverId)) {
+      // refusal-ok: the catch-all's body, as from a server without the route
+      res.status(404).json(unknownRouteBody(requestedPath(req)));
+      return;
+    }
+    // One answer for every message that is not a view the caller sent: an
+    // unknown or malformed id, a message it cannot see, another sender's
+    // message (its view's source is never read by another agent), a message
+    // without a view, a deleted or retracted one.
+    const resolved = await messageService.resolveMessageIdVisibleToAgent(
+      serverId, actingAgentId, typeof req.params.messageId === "string" ? req.params.messageId : "",
+    );
+    const message = resolved.ok ? resolved.message : null;
+    const metadata = message?.actionMetadata;
+    if (!message || message.senderType !== "agent" || message.senderId !== actingAgentId || message.deletedAt || !isMessageUiMetadata(metadata)) {
+      refuse(res, 404, MESSAGE_UI_SOURCE_NOT_FOUND_REFUSAL);
+      return;
+    }
+    sendAgentApiResponse("messageUiSource", res, { messageId: message.id, source: metadata.source, sourceHash: metadata.sourceHash });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to read the view's source", logPrefix: "internal.agent-api.messages.ui-source error:", err });
+  }
 });
 
 // #wg-ax:#15: an agent searching or reading its own View Context, or another
@@ -8237,6 +8398,8 @@ async function handleAgentApiMessageSend(
     // RFC 086: an App's acting buttons on that card, and the one person they are for.
     const requestedActions = routeKey === "messageSendV2" ? sendBody.actions : undefined;
     const requestedFor = routeKey === "messageSendV2" ? sendBody.for : undefined;
+    // #proj-chat:#74: a generated view on a v2 send (its source; checked below).
+    const requestedUi = routeKey === "messageSendV2" ? sendBody.ui : undefined;
     const isSendDraft = !noSession && sendDraft === true;
     const isContinueAnyway = !noSession && requestedContinueAnyway === true;
     const withholdFreshnessContext = freshnessContextMode === "withheld";
@@ -8427,6 +8590,24 @@ async function handleAgentApiMessageSend(
         return;
       }
     }
+    // #proj-chat:#74: a send with a view is refused (nothing posted) while the
+    // sender's Server's `message_gen_ui_v0` flag is off, never sent without
+    // its view; then it needs the sender's own text and a source of a size a
+    // view may have, and carries no card. A retry under a key that already
+    // committed skips the flag, as a card's does: the send stays committed if
+    // the flag was turned off since, and the send-key replay answers it.
+    if (requestedUi !== undefined) {
+      const committedBefore = typeof idempotencyKey === "string" && idempotencyKey.length > 0 && await isAgentSendKeyCommitted(actingAgentId, idempotencyKey);
+      const uiRefusal = !committedBefore && !await messageGenUiEnabled(serverId)
+        ? MESSAGE_UI_DISABLED_REFUSAL
+        : messageUiRequestRefusal({ ui: requestedUi, content: requestedContent, hasCard: requestedCard !== undefined });
+      if (uiRefusal) {
+        addTraceEvent("agent_api_send.message_ui.refused", { code: uiRefusal.body.code, stage: "request" });
+        traceSendRouteFailure("bad_request", uiRefusal.status);
+        res.status(uiRefusal.status).json(uiRefusal.body);
+        return;
+      }
+    }
     const content = messageCardSend ? messageCardSend.content : requestedContent;
     if (!content || typeof content !== "string") {
       traceSendRouteFailure("bad_request", 400);
@@ -8573,6 +8754,45 @@ async function handleAgentApiMessageSend(
       traceSendRouteFailure("target_forbidden", 403);
       refuseKeepingTraceReason(res, 403, channelBillingReadOnlyRefusal(billingReadOnly));
       return;
+    }
+
+    // #proj-chat:#74: the view is decided here, before any hold, so a view
+    // that can't be sent is refused before a draft is saved for it. Not in a
+    // conversation shared with another Server (its people would get a
+    // different message from the same send, by their own Server's flag); one
+    // unit of the sender's send limit; then Sprout's check, in a process of
+    // its own. A held send is checked again when its draft is sent.
+    let messageUiMetadata: MessageUiMetadata | null = null;
+    if (requestedUi !== undefined) {
+      // A string: messageUiRequestRefusal refused anything else above.
+      const uiSource = typeof requestedUi === "string" ? requestedUi : "";
+      if (await isJointConversation(resolved.channelId)) {
+        addTraceEvent("agent_api_send.message_ui.refused", { code: MESSAGE_UI_JOINT_REFUSAL.body.code, stage: "target" });
+        traceSendRouteFailure("bad_request", 400);
+        res.status(MESSAGE_UI_JOINT_REFUSAL.status).json(MESSAGE_UI_JOINT_REFUSAL.body);
+        return;
+      }
+      const uiBudget = await admitMessageUiSend(actingAgentId);
+      if (!uiBudget.admitted) {
+        addTraceEvent("agent_api_send.message_ui.refused", { code: AGENT_API_RATE_LIMITED_CODE, stage: "limit" });
+        traceSendRouteFailure("bad_request", 429);
+        refuse(res, 429, {
+          code: AGENT_API_RATE_LIMITED_CODE,
+          error: `Too many messages with a view: at most ${uiBudget.limit} ${uiBudget.windowSeconds === 60 ? "a minute" : "an hour"}. Nothing was posted. Wait ${uiBudget.retryAfterSeconds} second${uiBudget.retryAfterSeconds === 1 ? "" : "s"}, or send the message as text.`,
+          retryAfterSeconds: uiBudget.retryAfterSeconds,
+          details: { operation: "messageSendV2", limit: uiBudget.limit, windowSeconds: uiBudget.windowSeconds, retryAfterSeconds: uiBudget.retryAfterSeconds },
+        });
+        return;
+      }
+      const preparedUi = await withTraceTimingSpan("send.message_ui_check", () => prepareMessageUiSend(uiSource));
+      if (!preparedUi.ok) {
+        addTraceEvent("agent_api_send.message_ui.refused", { code: preparedUi.refusal.body.code, stage: "check", outcome: preparedUi.outcome, diagnostic_codes: preparedUi.codes.slice(0, 8).join(",") });
+        traceSendRouteFailure("bad_request", preparedUi.refusal.status);
+        res.status(preparedUi.refusal.status).json(preparedUi.refusal.body);
+        return;
+      }
+      addTraceEvent("agent_api_send.message_ui.checked", { nodes: preparedUi.nodes, source_bytes: Buffer.byteLength(uiSource, "utf8") });
+      messageUiMetadata = preparedUi.metadata;
     }
 
     // Cards (passive AX): the target's channel card (`seenCards.channel`) and
@@ -8825,6 +9045,8 @@ async function handleAgentApiMessageSend(
             ...(messageCardSend.forMention ? { raftMentions: [messageCardSend.forMention] } : {}),
           }
           : {}),
+        // #proj-chat:#74: the view's metadata (source, hash, registry version, first render); the text is the sender's own.
+        ...(messageUiMetadata ? { actionMetadata: messageUiMetadata } : {}),
         // RFC 086 §4.1: a card's acting buttons and `for`, checked in the send's transaction.
         ...(messageCardActing
           ? {
@@ -8917,6 +9139,7 @@ async function handleAgentApiMessageSend(
       ...(notStartedAgents.length > 0 ? { notStartedAgents } : {}),
       ...cardFields,
       ...(messageCardSend ? messageCardReceiptField(enriched.actionMetadata) : {}),
+      ...(messageUiMetadata ? messageUiReceiptField(enriched.actionMetadata) : {}),
       ...(reusedNameNote ? { reusedNameNote } : {}),
       ...(notFollowingWriters && notFollowingWriters.length > 0 ? { notFollowingWriters } : {}),
     });
@@ -9314,20 +9537,22 @@ registerAgentApiRoute("attachmentUpload", parseAgentApiAttachmentUpload, async (
 
     const normalizedFilename = normalizeAttachmentFilename(file.originalname);
     const explicitMimeType = typeof req.body.mimeType === "string" ? req.body.mimeType : undefined;
+    const spooled = asSpooledUploadFile(file);
+    // The type is sniffed from the file's first bytes (its head), not the whole file.
     const normalizedMimeType = normalizeUploadedMimeType(
       normalizedFilename,
       file.mimetype,
-      file.buffer,
+      spooled.head,
       explicitMimeType,
     );
     const cdnStorage = getCdnStorage();
 
-    const [inserted] = await uploadAttachmentBuffers({
+    const [inserted] = await uploadAttachmentSources({
       serverId,
       channelId,
       uploaderId: agentId,
       uploaderType: "agent",
-      files: [{ buffer: file.buffer, filename: normalizedFilename, mimeType: normalizedMimeType }],
+      files: [spooledUploadSource(spooled, normalizedFilename, normalizedMimeType)],
       storage,
       cdnStorage,
       preview: {
@@ -9439,9 +9664,10 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
     }
     const sort = queryInput.sort === "recent" ? "recent" : "relevance";
     const cursor = queryInput.cursor ? searchService.parseMessageSearchWalkCursor(queryInput.cursor) : undefined;
-    // A cursor continues a recent page, or a relevance page answered newest
-    // first (relevanceFallback).
-    if (cursor === null || (cursor && !query)) {
+    // A cursor continues a recent page, a relevance page answered newest
+    // first (relevanceFallback), or a text-free channel page (#proj-o11y:#72).
+    // A text-free cursor already marks where to continue: no offset with it.
+    if (cursor === null || (cursor && !query && (!channelId || offset > 0))) {
       refuse(res, 400, { code: "search_cursor_invalid", error: "That search cursor can't continue this search: pass back nextCursor unchanged, with the same query." });
       return;
     }
@@ -10047,7 +10273,7 @@ registerAgentApiRoute("inboxList", ...agentApiRequestValidators("inboxList"), as
   const limit = Math.min(Number(query.limit ?? AGENT_API_INBOX_DEFAULT_LIMIT), AGENT_API_INBOX_MAX_LIMIT);
   try {
     // RFC 081 `items=true`: rows beside the list, only where the server has inbox items on.
-    const withItems = query.items === "true" && await inboxItemsEnabled(req.serverId!);
+    const withItems = query.items === "true" && inboxItemsEnabled();
     const { list, shownTargets, pageRows } = await channelService.listAgentInboxWithShownTargets(req.actingAgentId!, req.serverId!, {
       view: query.view ?? "unread",
       beforeSeq: query.before_seq === undefined ? undefined : Number(query.before_seq),
@@ -10101,7 +10327,7 @@ registerAgentApiRoute("inboxList", ...agentApiRequestValidators("inboxList"), as
  */
 registerAgentApiRoute("inboxRead", ...agentApiRequestValidators("inboxRead"), async (req, res) => {
   try {
-    if (!await inboxItemsEnabled(req.serverId!)) {
+    if (!inboxItemsEnabled()) {
       refuseInboxItemsDisabled(res);
       return;
     }
@@ -10128,7 +10354,7 @@ registerAgentApiRoute("inboxRead", ...agentApiRequestValidators("inboxRead"), as
 /** RFC 081 `raft inbox dismiss`: without reading, by `target` or `before`; traced (agentInboxItemsRoutes.ts). */
 registerAgentApiRoute("inboxDismiss", ...agentApiRequestValidators("inboxDismiss"), async (req, res) => {
   try {
-    if (!await inboxItemsEnabled(req.serverId!)) {
+    if (!inboxItemsEnabled()) {
       refuseInboxItemsDisabled(res);
       return;
     }
@@ -10185,7 +10411,7 @@ registerAgentApiRoute("inboxAppMute", ...agentApiRequestValidators("inboxAppMute
  */
 registerAgentApiRoute("inboxRows", ...agentApiRequestValidators("inboxRows"), async (req, res) => {
   try {
-    if (!await inboxItemsEnabled(req.serverId!)) {
+    if (!inboxItemsEnabled()) {
       refuseInboxItemsDisabled(res);
       return;
     }
@@ -10406,11 +10632,14 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
     // App that happens to have that name. Left out for an ambiguous name, which
     // the CLI's and SDK's own name match has always taken as the first.
     const serviceQuery = (req.query as AgentApiRequestQueryByRoute["integrationList"]).service;
-    const extraReturnUrls = await listExtraReturnUrls(getDb(), services.map((client) => client.id));
+    const [extraReturnUrls, privateNetworkGrants] = await Promise.all([
+      listExtraReturnUrls(getDb(), services.map((client) => client.id)),
+      agentPrivateNetworkGrants(req, serverId, services),
+    ]);
     const resolvedService = serviceQuery ? await resolveAgentLoginClient(clients, serviceQuery) : null;
     sendAgentApiResponse("integrationList", res, {
       services: await Promise.all(services.map((client) => serializeOAuthClientForAgentApi(
-        client, serverId, manifestOrigins, extraReturnUrls,
+        client, serverId, manifestOrigins, extraReturnUrls, privateNetworkGrants, isSelfHostedComputerAgentRequest(req),
       ))),
       activeLogins,
       ...(mcpApps ? { mcpApps } : {}),
@@ -10668,7 +10897,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
         status: "install_required",
         nextAction: "install_from_marketplace",
         agentHandoffProtocol: marketplaceResolved.client.agentHandoffProtocol,
-        service: await serializeOAuthClientForAgentApi(marketplaceResolved.client, serverId, await agentManifestOrigins(serverId, [marketplaceResolved.client])),
+        service: await serializeOAuthClientForAgentApi(marketplaceResolved.client, serverId, await agentManifestOrigins(serverId, [marketplaceResolved.client]), undefined, await agentPrivateNetworkGrants(req, serverId, [marketplaceResolved.client]), isSelfHostedComputerAgentRequest(req)),
         scopes,
         installation: {
           serverSlug: server.slug,
@@ -10747,7 +10976,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
       const response: AgentApiResponseByRoute["integrationLogin"] = {
         status: "approval_required",
         agentHandoffProtocol: resolved.client.agentHandoffProtocol,
-        service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client])),
+        service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client]), undefined, await agentPrivateNetworkGrants(req, serverId, [resolved.client]), isSelfHostedComputerAgentRequest(req)),
         scopes: requested.request.scopes ?? [],
         requestId: requested.request.id,
         approval: {
@@ -10813,7 +11042,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
     sendAgentApiResponse("integrationLogin", res, {
       status: responseStatus,
       agentHandoffProtocol: resolved.client.agentHandoffProtocol,
-      service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client])),
+      service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client]), undefined, await agentPrivateNetworkGrants(req, serverId, [resolved.client]), isSelfHostedComputerAgentRequest(req)),
       scopes: requested.request.scopes ?? [],
       requestId: requested.request.id,
     });
@@ -11483,13 +11712,16 @@ registerAgentApiRoute("integrationAppLogoUpdate", async (req, res) => {
       refuse(res, 403, appManageAuthorityRefusal("update its logo"));
       return;
     }
+    // Rendered (and refused if bad or too slow) before the transaction, so no
+    // image is decoded while the App's row is locked (#proj-apps:#164).
+    const rendered = await renderIntegrationLogo(uploaded.buffer, { decodeKey: imageDecodeKey({ uploaderType: "agent", uploaderId: agentId }) });
     // The logo IS every bound bot's avatar (all servers): one transaction, so
     // the logo and the bots never disagree; the bots re-read after commit.
     const written = await getDb().transaction(async (tx) => {
       const logo = await oauthService.updateOAuthClientLogo({
         serverId,
         clientId: resolved.value.client.id,
-        fileBuffer: uploaded.buffer,
+        logo: rendered,
         actorAgentId: agentId,
       }, { executor: tx });
       if (!logo) return null;
@@ -11569,10 +11801,12 @@ registerAgentApiRoute("integrationAppMonochromeIconUpdate", async (req, res) => 
       refuse(res, 403, appManageAuthorityRefusal("update its monochrome icon"));
       return;
     }
+    // Rendered before the transaction, as the logo above.
+    const icon = await renderMonochromeIcon(uploaded.buffer, { decodeKey: imageDecodeKey({ uploaderType: "agent", uploaderId: agentId }) });
     const written = await oauthService.updateOAuthClientMonochromeIcon({
       serverId,
       clientId: resolved.value.client.id,
-      fileBuffer: uploaded.buffer,
+      icon,
       actorAgentId: agentId,
     });
     if (!written?.client.monochromeIconUrl) {
@@ -12935,12 +13169,14 @@ registerAgentApiRoute("taskUpdateStatus", ...agentApiRequestValidators("taskUpda
           const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
           if (!agentOrchestrator) return;
           const actor = { type: "agent" as const, id: agentId };
+          // The actor by display name, as every lifecycle line names it.
+          const line = await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: storedStatus, backlogReason });
           await postTaskConversationNotice(io, agentOrchestrator, {
             taskId: task.id,
             localChannel: ctx.localChannel,
             actor,
-            // The actor by display name, as every lifecycle line names it.
-            content: await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: storedStatus, backlogReason }),
+            content: line,
+            actionMetadata: line.actionMetadata,
             // No conversation (the task's channel is gone): the pre-v2
             // host-thread line, word for word (it named the agent by handle).
             legacyContent: messageService.buildTaskStatusChangeNotice(ctx.agent.name || "Someone", task.taskNumber, task.title, storedStatus, backlogReason),
@@ -14840,6 +15076,82 @@ registerAgentApiRoute(
       sendJsonServerError(req, res, {
         error: "Failed to read the agent's state history",
         logPrefix: "internal.agent-api.agent-state-history error:",
+        err,
+      });
+    }
+  },
+);
+
+// #triage:#821: what the Create Agent dialog would offer (`raft server runtimes`),
+// read-only, by the agent's OWN server role on the server of its credential
+// (services/createAgentChoices.ts, the same functions the dialog's routes call).
+// A role without viewMachines is refused; a member gets the server-wide runtimes
+// and their compiled model lists only; editMachines adds the Computers, read
+// from the shared cache except for one Computer and runtime named together,
+// which is asked now (rate-limited per agent and per Computer). It never starts,
+// wakes or changes anything.
+registerAgentApiRoute(
+  "serverCreateChoices",
+  ...agentApiRequestValidators("serverCreateChoices"),
+  validateAgentApiResponseMiddleware("serverCreateChoices"),
+  async (req, res) => {
+    try {
+      const query = req.query as AgentApiRequestQueryByRoute["serverCreateChoices"];
+      const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+      const result = await buildAgentCreateChoices(
+        { serverId: req.serverId!, agentId: req.actingAgentId!, query },
+        {
+          agentOrchestrator,
+          probes: computerProbeCacheFor(req.app),
+          routeToComputer: (machineId) => handleMachineLocalProbeRouting(req, res, machineId, () => agentOrchestrator.hasMachineLocally(machineId)),
+          isVerifiedReplay: (machineId) => verifyReplicaRequestSignature(req, machineId) === "valid",
+        },
+      );
+      if (result.kind === "handled") return;
+      res.setHeader("Cache-Control", "private, no-store");
+      switch (result.kind) {
+        case "forbidden":
+          refuse(res, 403, { code: AGENT_CREATE_CHOICES_FORBIDDEN_CODE, error: "Your role on this server can't list what a new agent could run on. On an agent:create card, leave the Computer and the runtime out: the person who confirms it picks them in the dialog." });
+          return;
+        case "computer_not_found":
+          refuse(res, 404, {
+            code: AGENT_CREATE_CHOICES_COMPUTER_NOT_FOUND_CODE,
+            error: "No Computer by that name that your role on this server may see. Agents with the admin role see Computers here: list without naming a Computer to see what your role is shown.",
+          });
+          return;
+        case "computer_ambiguous":
+          refuse(res, 409, {
+            code: AGENT_CREATE_CHOICES_COMPUTER_AMBIGUOUS_CODE,
+            error: `${result.count} Computers on this server have that name, so it can't tell which one you mean, and it picks none.`,
+            suggestedNextAction: "List without naming a Computer to see them all, or ask a person to rename one of them.",
+          });
+          return;
+        case "runtime_not_offered":
+          refuse(res, 404, {
+            code: AGENT_CREATE_CHOICES_RUNTIME_NOT_OFFERED_CODE,
+            error: `That runtime is not one this server offers for new agents now. Offered: ${result.offered.join(", ") || "none"}.`,
+          });
+          return;
+        case "rate_limited":
+          setRequestTraceRateLimiter(res, `agent-api-create-choices-probe-${result.scope}`);
+          refuse(res, 429, {
+            code: AGENT_API_RATE_LIMITED_CODE,
+            error: `${result.scope === "agent" ? "This agent asked Computers for their models too often" : "That Computer was asked for its models too often"}: the limit is ${result.limit} every ${AGENT_CREATE_CHOICES_PROBE_WINDOW_SECONDS / 60} minutes. Wait ${result.retryAfterSeconds} second${result.retryAfterSeconds === 1 ? "" : "s"}, then run the same command again.`,
+            suggestedNextAction: "Meanwhile, list without naming both a Computer and a runtime: that shows the last answer each Computer gave, and asks none of them.",
+            retryAfterSeconds: result.retryAfterSeconds,
+            details: { operation: "serverCreateChoices", limit: result.limit, windowSeconds: AGENT_CREATE_CHOICES_PROBE_WINDOW_SECONDS, retryAfterSeconds: result.retryAfterSeconds },
+          });
+          return;
+        case "ok":
+          // The closed emit schema is the allow-list: a field outside it is a 500,
+          // never sent. (The contract's read schema is open, for older clients.)
+          sendAgentApiResponse("serverCreateChoices", res, agentApiCreateChoicesResponseSchema.parse(result.body));
+          return;
+      }
+    } catch (err) {
+      sendJsonServerError(req, res, {
+        error: "Failed to list the Create Agent choices",
+        logPrefix: "internal.agent-api.server-create-choices error:",
         err,
       });
     }

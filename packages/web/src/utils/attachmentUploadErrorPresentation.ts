@@ -29,6 +29,12 @@ const SERVER_UPLOAD_ERROR_MESSAGE_ID: Record<string, MessageId> = {
   "Attachment storage timed out": UPLOAD_FAILED,
 };
 
+// A multipart upload's answer by its errorCode, ahead of its English `error`.
+const SERVER_UPLOAD_ERROR_CODE_MESSAGE_ID: Record<string, MessageId> = {
+  // 503: the server's upload spool is full for now; Retry works in a minute.
+  ATTACHMENT_UPLOAD_BUSY: "message.composer.uploadError.busy",
+};
+
 export function formatAttachmentUploadClientError(
   error: AttachmentUploadClientError,
   formatMessage: IntlShape["formatMessage"],
@@ -52,7 +58,10 @@ export function formatComposerUploadError(
   formatMessage: IntlShape["formatMessage"],
 ): string {
   if (error instanceof AttachmentUploadClientError) return formatAttachmentUploadClientError(error, formatMessage);
-  const responseError = (error as { response?: { data?: { error?: unknown } } } | null)?.response?.data?.error;
+  const data = (error as { response?: { data?: { error?: unknown; errorCode?: unknown } } } | null)?.response?.data;
+  const codeId = typeof data?.errorCode === "string" ? SERVER_UPLOAD_ERROR_CODE_MESSAGE_ID[data.errorCode] : undefined;
+  if (codeId) return formatMessage({ id: codeId });
+  const responseError = data?.error;
   if (typeof responseError === "string") return formatAttachmentUploadServerError(responseError, formatMessage);
   return formatMessage({ id: "message.composer.uploadRetryHint" });
 }

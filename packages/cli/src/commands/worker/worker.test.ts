@@ -80,8 +80,8 @@ Options:
                            Without this flag the brief is read from stdin
   --rule <text>            Which of your dispatch rules you followed (shown by raft worker list)
   --expires-in <duration>  When to take it back if the Worker has not finished, e.g. 90m or 4h. Default 8h, at most 24h
-  --no-output-after <dur>  Tell you once when, while its turn runs, the Worker has not committed, changed a file or posted
-                           for this long, e.g. 30m. Default 20m, at least 5m; off: never. Output is what the daemon saw
+  --no-output-after <dur>  Tell you once when the Worker's running turn makes no output for this long, e.g. 30m.
+                           Default 20m, at least 5m, at most 24h; off: never. Output is what the daemon saw
                            the Worker produce: a commit, a file change, a post, or a task status change. The Worker's own
                            progress line does not count. Nothing is stopped, and you are told again only after it makes
                            output and then goes without output again
@@ -114,7 +114,7 @@ For now, until a fix ships: do not hand over a conversation where someone is wai
 
   raft worker start --target "#eng:#7" --rule "task conversations always go out" <<'RAFTMSG'
   Goal: get the migration window agreed with @bob and post the final plan.
-  Known: the schema change is in PR botiverse/x#12.
+  Known: the schema change is in PR acme/web#128.
   Do not touch: the deploy settings.
   Deliverables path: ~/work/migration (put any file that must be kept here)
   RAFTMSG
@@ -470,11 +470,11 @@ test("list: the page's rows (padded per column, the rule and the wait last), one
   ].join("\n"));
   // The app items it follows (`raft worker follow`), before its progress line; past 3, counted.
   const following = [
-    { ...rows[0], follows: ["app:stamp/github/botiverse/slock#16909"], progress: { text: "PR opened.", ageMs: 60_000 } },
+    { ...rows[0], follows: ["app:stamp/github/acme/web#128"], progress: { text: "PR opened.", ageMs: 60_000 } },
     { ...rows[1], follows: ["app:stamp/github/botiverse/slock#1", "app:stamp/github/botiverse/slock#2", "app:stamp/github/botiverse/slock#3", "app:stamp/github/botiverse/slock#4"] },
   ];
   assert.equal((await run(["worker", "list"], () => ok({ workers: following }))).stdout, [
-    "#eng:#7 (w1)        drafting the migration plan         for 32m  rule: task conversations always go out  follows: app:stamp/github/botiverse/slock#16909  progress 1m ago: PR opened.",
+    "#eng:#7 (w1)        drafting the migration plan         for 32m  rule: task conversations always go out  follows: app:stamp/github/acme/web#128  progress 1m ago: PR opened.",
     "#ops:5be3e1aa (w2)  asked about the maintenance window  for 7m   waiting for @alice since 10:12Z  follows: app:stamp/github/botiverse/slock#1, app:stamp/github/botiverse/slock#2, app:stamp/github/botiverse/slock#3 and 1 more",
     "",
   ].join("\n"));
@@ -565,7 +565,7 @@ test("send --all / --to refusals: one way only, --interrupt, more than 50, nothi
   }
   assert.equal(errorText(await run(["worker", "send", "--all", "--interrupt"], never, { stdin: "x" })), "Error: --interrupt stops one Worker's turn; it does not go with --all or --to.\nNext: raft worker send <worker> --interrupt");
   assert.equal(errorText(await run(["worker", "send", "--to", Array.from({ length: 51 }, (_, i) => `w${i + 1}`).join(",")], never, { stdin: "x" })), "Error: --to names at most 50 Workers. Use --all, or split the list.");
-  assert.match(errorText(await run(["worker", "send", "--to", " , "], never, { stdin: "x" })), /^Error: Name the Worker's conversation or the Worker/);
+  assert.match(errorText(await run(["worker", "send", "--to", " , "], never, { stdin: "x" })), /^Error: Name who gets it: a conversation or Worker/);
   assert.equal(errorText(await run(["worker", "send", "--all"], never, { stdin: " " })), "Error: The message is empty. Write it on stdin.");
   assert.equal(errorText(await run(["worker", "send", "--to", "w1,w2"], () => refused(404, "No raft worker broadcast."), { stdin: "x" })),
     "Error: Raft on this Computer can't send to several Workers at once yet.\nNext: send to each one at a time: raft worker send <worker> (text on stdin). An upgrade of Raft on this Computer, by its owner, lifts this limit.");
@@ -667,7 +667,7 @@ test("end: the two results, and its refusals", async () => {
 });
 
 test("follow: its help, the two results (the item as given, '#' and '/' kept), and its refusals as the daemon words them", async () => {
-  const ITEM = "app:stamp/github/botiverse/slock#16909";
+  const ITEM = "app:stamp/github/acme/web#128";
   assert.equal((await run(["worker", "follow", "--help"])).stdout, `Usage: raft worker follow <app item>
 
 Have an app item's notices come to you, not to the agent you work for, while you hold your conversation
@@ -678,9 +678,10 @@ Arguments:
 Options:
   --target <app item>  The same as the argument
 
-After you open a pull request with Stamp, follow its item so its CI, review and merge notices come to you:
-  raft worker follow "app:stamp/github/botiverse/slock#16909"
+If this server has Stamp (the agent you work for can check: raft integration list shows it), follow the item of a pull request you open with it so its CI, review and merge notices come to you:
+  raft worker follow "app:stamp/github/acme/web#128"
 Read them with raft inbox read --target "<app item>". When you end, they go to the agent you work for again.
+If this server has no Stamp, the agent you work for can find it with raft integration marketplace; an owner or admin installs it.
 `);
   const followed = await run(["worker", "follow", ITEM], (method, pathname, body) => {
     assert.deepEqual([method, pathname, body], ["POST", "/internal/agent-api/worker/follow", { target: ITEM }]);
@@ -714,8 +715,8 @@ test("start --also: sent (repeatable), part of the start's id, said back in the 
     : ok({ worker: "w2", object: "#eng:bbbb2222" })), { stdin: BRIEF });
   assert.equal(older.exitCode, 1);
   assert.deepEqual(older.requests.at(-1), { method: "POST", path: "/internal/agent-api/worker/stop", body: { to: "w2" } });
-  assert.equal(errorText(older), "Error: w2 was stopped and #eng:bbbb2222 is yours again: this Computer's daemon is too old for --also, so the Worker could not post there.\n"
-    + "Next: start it again without --also, and post there yourself.");
+  assert.equal(errorText(older), "Error: w2 was stopped and #eng:bbbb2222 is yours again: Raft on this Computer is too old for --also, so the Worker could not post there.\n"
+    + "Next: start it again without --also, and post there yourself. An upgrade of Raft on this Computer, by its owner, lifts this limit.");
   const listed = await run(["worker", "list"], () => ok({ workers: [{ object: "#eng:bbbb2222", worker: "w1", doing: "idle", forMs: 60_000, also: ["#eng"] }] }));
   assert.equal(listed.stdout, "#eng:bbbb2222 (w1)  idle  for 1m  also posts in: #eng\n");
 });
@@ -798,7 +799,9 @@ test("stop, send and list name their value a conversation or a Worker, in help a
   for (const verb of ["stop", "send"]) {
     const missing = await run(["worker", verb], never, { stdin: "x" });
     assert.notEqual(missing.exitCode, 0, verb);
-    assert.match(errorText(missing), new RegExp(`Name the Worker's conversation or the Worker, e\\.g\\. raft worker ${verb} "#eng:#7"\\.`), verb);
+    assert.equal(errorText(missing), verb === "send"
+      ? "Error: Name who gets it: a conversation or Worker (raft worker send \"#eng:#7\"), --to w3,w5, or --all."
+      : "Error: Name the Worker's conversation or the Worker, e.g. raft worker stop \"#eng:#7\".", verb);
   }
 });
 
@@ -830,7 +833,7 @@ test("start --no-output-after: sent as ms (off: 0); under 5m or not a duration r
   ].join("\n"));
   // A daemon that does not say it back ignored it: the Worker runs, and the caller is told it will hear nothing.
   const older = await run(["worker", "start", "--target", "#eng:#7", "--no-output-after", "30m"], () => ok({ worker: "w3", object: "#eng:#7" }), { stdin: BRIEF });
-  assert.equal(older.stdout, "#eng:#7 is with w3 now. Its messages go to w3, not to you, until w3 ends or you stop it.\nThis Computer's daemon is older and ignored --no-output-after: it will not tell you when this Worker goes without output. This Computer needs upgrading for that; until then check it with raft worker list.\n");
+  assert.equal(older.stdout, "#eng:#7 is with w3 now. Its messages go to w3, not to you, until w3 ends or you stop it.\nRaft on this Computer is too old for --no-output-after: it will not tell you when this Worker goes without output. An upgrade of Raft on this Computer, by its owner, lifts this limit; until then check it with raft worker list.\n");
 });
 
 test("list --help says what output is, and that CPU is a share of one core", async () => {

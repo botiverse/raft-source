@@ -36,6 +36,7 @@ import { CreateChannelDialog } from "../channel/DeferredCreateChannelDialog";
 import ConfirmDialog from "../ConfirmDialog";
 import { actionCardErrorText, classifyClientError } from "./actionCardCommon";
 import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
+import { readActionCardStaleVersionRefusal } from "./actionCardStaleVersionRefusal";
 import type { ActionCardMutationResponse, useActionCardEvents } from "./actionCardCommon";
 import { deferredDialog, lazyDialog } from "../../boot/deferredUi";
 import type { FeedbackCardDialog as FeedbackCardDialogComponent } from "./FeedbackCardDialog";
@@ -154,8 +155,9 @@ export function useFeedbackCardDialog({ messageId, metadata, emitEvent, applyMut
     if (actionCard) applyMutation(actionCard);
     setIsOpen(false);
   }, [applyMutation]);
-  const submitStart = useCallback(() => emitEvent("action_card.execute_attempt", {}), [emitEvent]);
-  const submitError = useCallback((err: unknown) => emitEvent("action_card.execute_fail", classifyClientError(err)), [emitEvent]);
+  // The dialog funnel's events; changed since drawn (CONFIRMATION_VERSION_MISMATCH): redrawn, the form says to open it again.
+  const redraw = useCallback((current: ActionCardMetadata) => applyMutation({ messageId, metadata: current }), [applyMutation, messageId]);
+  const { submitStart, submitError } = useActionCardDialogFunnel(emitEvent, redraw);
   const action = metadata.action;
   const dialog = action.type === "feedback:submit" && isOpen ? (
     <FeedbackCardDialog
@@ -204,11 +206,11 @@ export interface ActionCardDialogFunnel {
   close: () => void;
   /** The dialog's `onSubmitStart`. */
   submitStart: () => void;
-  /** The dialog's `onSubmitError`. */
+  /** The dialog's `onSubmitError`; a CONFIRMATION_VERSION_MISMATCH with the card also hands it to `onCardChanged`. */
   submitError: (err: unknown) => void;
 }
 
-export function useActionCardDialogFunnel(emitEvent: EmitEvent): ActionCardDialogFunnel {
+export function useActionCardDialogFunnel(emitEvent: EmitEvent, onCardChanged?: (current: ActionCardMetadata) => void): ActionCardDialogFunnel {
   // Suppresses `dismiss` when the dialog closes after a successful submit.
   // Dialogs call `onCreated`/`onSubmitted` then `onClose`; flagging success in
   // the success handler lets the close handler tell the difference between
@@ -232,7 +234,9 @@ export function useActionCardDialogFunnel(emitEvent: EmitEvent): ActionCardDialo
   }, [emitEvent]);
   const submitError = useCallback((err: unknown) => {
     emitEvent("action_card.execute_fail", classifyClientError(err));
-  }, [emitEvent]);
+    const current = readActionCardStaleVersionRefusal(err);
+    if (current) onCardChanged?.(current);
+  }, [emitEvent, onCardChanged]);
   return useMemo(() => ({ open, succeeded, close, submitStart, submitError }), [close, open, submitError, submitStart, succeeded]);
 }
 
@@ -302,9 +306,9 @@ export function useMarkActionCardExecuted({ messageId, metadata, emitEvent, appl
       // the Agent can now use the MCP server, while the runtime keeps refusing it. Everything else
       // keeps the old behaviour -- the resource really does exist and the card catches up on refresh.
       // Withdrawn by its agent or closed by a person while the dialog was open (CARD_WITHDRAWN / CARD_CLOSED):
-      // the card is drawn as it ended; what the dialog made stands, and the card no longer claims it.
-      const ended = readActionCardEndedRefusal(err);
-      if (ended) applyMutation({ messageId, metadata: ended });
+      // the card is drawn as it ended; what the dialog made stands. Changed since drawn (CONFIRMATION_VERSION_MISMATCH): as it is now.
+      const redrawn = readActionCardEndedRefusal(err) ?? readActionCardStaleVersionRefusal(err);
+      if (redrawn) applyMutation({ messageId, metadata: redrawn });
       const shown = shownMarkExecutedRefusal(err);
       if (shown) setError(shown.text ?? formatMessage({ id: "actionCard.executeFailed" }));
       // Don't surface other mark-executed failures — the resource is already
@@ -468,6 +472,8 @@ export function useActionCardCreateDialog({ messageId, metadata, dialogFunnel, m
         prefilledHosting={action.hosting}
         prefilledHostedModel={action.model}
         prefilledRuntime={action.suggestedRuntime}
+        prefilledModel={action.suggestedModel}
+        prefilledReasoningEffort={action.suggestedEffort}
         prefilledEnvVars={action.suggestedEnvVars}
         prefilledEnvVarsProposer={requesterAgent ? requesterAgent.displayName || requesterAgent.name : undefined}
         actionCardMessageId={messageId}

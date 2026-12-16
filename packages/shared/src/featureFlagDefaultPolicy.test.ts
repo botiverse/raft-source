@@ -7,7 +7,7 @@ import {
   featureFlagDefaultPolicyFromEnv,
   parseFeatureFlagsDefaultOn,
 } from "./featureFlagDefaultPolicy";
-import { MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY } from "./featureFlags";
+import { MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY, PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY } from "./featureFlags";
 
 const off = { key: "some_feature_v0", defaultEnabled: false };
 
@@ -81,7 +81,7 @@ test("exception entries: exact keys, `prefix_*` entries, and a reason for every 
 
 test("flags under security review stay off under default-on (Tenny, task #255)", () => {
   const policy = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
-  for (const key of ["prepared_request_card_v0", "data_export_v0", "external_invite_card_v0", "app_release_notes_v0", "agent_create_external_card_v0"]) {
+  for (const key of ["prepared_request_card_v0", "data_export_v0", "external_invite_card_v0", "app_release_notes_v0", "agent_create_external_card_v0", "message_gen_ui_v0"]) {
     assert.match(featureFlagDefaultOnException(key) ?? "", /^security: /, key);
     assert.equal(effectiveDefaultEnabled({ key, defaultEnabled: false }, policy), false, key);
   }
@@ -112,10 +112,16 @@ test("minimum supported mobile build gates stay off under default-on", () => {
 
 test("flags under staged acceptance stay off under default-on", () => {
   const policy = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
-  for (const key of ["composer_live_markdown_v0", "to_answer_list"]) {
+  for (const key of ["composer_live_markdown_v0"]) {
     assert.match(featureFlagDefaultOnException(key) ?? "", /^acceptance: /, key);
     assert.equal(effectiveDefaultEnabled({ key, defaultEnabled: false }, policy), false, key);
   }
+});
+
+test("to_answer_list stays listed for the mobile App versions that still read it (#raft-feature-flag:#122)", () => {
+  const policy = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
+  assert.match(featureFlagDefaultOnException("to_answer_list") ?? "", /mobile App/);
+  assert.equal(effectiveDefaultEnabled({ key: "to_answer_list", defaultEnabled: false }, policy), false);
 });
 
 test("people_activity_rows_v0 (code-only, read side, #proj-raft-ui:#321) stays off under default-on and with no row elsewhere", () => {
@@ -132,4 +138,12 @@ test("mcp_account_model (#wg-apps-ux:#61) stays off under default-on until a rul
   assert.match(featureFlagDefaultOnException(MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY) ?? "", /^data: /);
   assert.equal(effectiveDefaultEnabled({ key: MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, defaultEnabled: false }, staging), false);
   assert.equal(effectiveDefaultEnabled({ key: MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, defaultEnabled: false }, featureFlagDefaultPolicyFromEnv({})), false);
+});
+
+test("pi_google_ai_ultra_v0 (#proj-runtime:#163) stays off under default-on until real Ultra subscription sign-in and inference are verified", () => {
+  const staging = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
+  assert.equal(PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, "pi_google_ai_ultra_v0");
+  assert.match(featureFlagDefaultOnException(PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY) ?? "", /^pilot: /);
+  assert.equal(effectiveDefaultEnabled({ key: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, defaultEnabled: false }, staging), false);
+  assert.equal(effectiveDefaultEnabled({ key: PI_GOOGLE_AI_ULTRA_FEATURE_FLAG_KEY, defaultEnabled: false }, featureFlagDefaultPolicyFromEnv({})), false);
 });

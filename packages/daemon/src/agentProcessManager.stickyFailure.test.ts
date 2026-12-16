@@ -441,3 +441,39 @@ describe("reconciler step 12: crashes the daemon counted after the start was rea
     }, { capable: true });
   }, 30_000);
 });
+
+describe("#proj-runtime:#165: upstream model-not-found hands off immediately as model_unsupported without retries or restarts", () => {
+  test("formatted Built-in upstream model-not-found error trips model_unsupported on first error with 0 restarts", async () => {
+    await withManager(async (h) => {
+      await h.startReady("launch-1");
+      await h.emit([
+        {
+          kind: "error",
+          message: 'Model "gpt-future-99" is not supported or was not found by provider "openai": 404 The model `gpt-future-99` does not exist (model_not_found)',
+        },
+        { kind: "turn_end", sessionId: "session-1" },
+      ]);
+      await settle();
+      expect(h.children.length, "no restart/retry spawn").toBe(1);
+      expect(h.m.agents.has(AGENT), "process stopped and handed back").toBe(false);
+      expect(startFailures(h)).toEqual([{ reason: "model_unsupported", launchId: "launch-1" }]);
+      expect(handOffs(h).at(-1)?.cause).toBe("model_unsupported");
+      expect(h.m.lifecycleRecords.getRestartSnapshot(AGENT), "daemon does not auto-restart it").toBeUndefined();
+      expect(await h.deliver("follow-up after model_unsupported")).toBe(false);
+      expect(h.children.length).toBe(1);
+    }, { capable: true });
+  }, 20_000);
+
+  test("generic non-marker 404 (e.g. Requested entity was not found) does NOT falsely trip sticky model_unsupported on other runtimes", async () => {
+    await withManager(async (h) => {
+      await h.startReady("launch-1");
+      await h.emit([
+        { kind: "error", message: "404 Requested entity was not found." },
+        { kind: "turn_end", sessionId: "session-1" },
+      ]);
+      await settle();
+      expect(startFailures(h)).toEqual([]);
+      expect(handOffs(h)).toEqual([]);
+    }, { capable: true });
+  }, 20_000);
+});

@@ -43,7 +43,6 @@ import { findAllowed, withoutFind } from "./artifactFrameFind";
 import { ArtifactFrameConfirm } from "./ArtifactFrameConfirm";
 import { ArtifactFrameFallback } from "./ArtifactFrameState";
 import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
-import { openArtifactWindow } from "./artifactWindow";
 import { createEscapeDeduper, pageEscaped, pagePressed } from "./artifactPageSignals";
 import { sameMarkAgain } from "./useArtifactDismiss";
 import { signedInArtifactLinks, useArtifactLinkLabels } from "./useArtifactLinkLabels";
@@ -310,8 +309,6 @@ interface ArtifactFrameProps {
   /** For `artifact_frame_loaded`. */
   kind: ArtifactFramedKind;
   title: string;
-  /** Raft's own page for the Artifact (artifactUrl), for "Open in new tab". */
-  pageUrl: string;
   onDownload?: ArtifactDownloadAction;
   /**
    * Where the frame comes from: the signed-in viewer's frame route
@@ -344,7 +341,7 @@ const signedInFrame = async (id: ArtifactId, version: number): Promise<ArtifactW
   return artifactSource().frame(id, { version });
 };
 
-export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDownload, locate = signedInFrame, analytics = true, onOpenInRaft, files, onOpenFile, links = signedInArtifactLinks }: ArtifactFrameProps) {
+export default function ArtifactFrame({ id, version, kind, title, onDownload, locate = signedInFrame, analytics = true, onOpenInRaft, files, onOpenFile, links = signedInArtifactLinks }: ArtifactFrameProps) {
   const { formatMessage } = useIntl();
   const toast = useToast();
   const ownerWindow = useOwnerWindow();
@@ -634,7 +631,6 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   const findProps = finding ? { onFindRequested: findBar.requested, onFindUpdated: findBar.updated } : null;
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  const openInTab = useCallback(() => { openArtifactWindow(pageUrl, id); }, [pageUrl, id]);
 
   // Shared fixed iframe host layer (#proj-workspace:#467): inside the workspace row, mount the
   // frame DOM inside `<FrameHostLayer>` so expand, column moves, and future tab drags never
@@ -785,7 +781,6 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
     <ArtifactFrameFallback
       state={state}
       retry={retry}
-      openInTab={openInTab}
       onDownload={onDownload}
       onOpenInRaft={onOpenInRaft}
     />

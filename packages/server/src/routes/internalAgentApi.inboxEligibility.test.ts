@@ -38,6 +38,7 @@ import { startAgentInboxPushWorker, type AgentInboxNotice } from "../services/ag
 import type { WebhookPost } from "../services/appNotificationDeliveryService";
 import { INBOX_NOISE_SYSTEM_SUBTYPES, countsTowardTaskConversationUnread, isMessageUnreadEligibleForReceiver } from "../services/inboxUnreadEligibility";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
+import { AGENT_ONLY_SYSTEM_SUBTYPES } from "../services/systemMessageBornReadRegistry";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -302,6 +303,17 @@ test.skipIf(inSourceSnapshot)("the chain SQL's noise subtypes are exactly the re
     assert.ok(lists.some((entry) => entry.file === file), `${file} still carries the list`);
   }
   for (const { file, list } of lists) assert.deepEqual(list, [...INBOX_NOISE_SYSTEM_SUBTYPES], file);
+});
+
+test.skipIf(inSourceSnapshot)("081's unread-kind comparison names exactly the registry's agents-only subtypes", () => {
+  // unread-kind-parity.sql recomputes the Postgres person rule on Postgres,
+  // where messageVisibleToPeopleSql reads the agents-only subtypes, not the
+  // agent_only column the 081 arms read (#raft-architecture:#76).
+  const sql = chainSql("081-computed-joint-members/unread-kind-parity.sql");
+  const lists = [...sql.matchAll(/system_subtype\s+IN\s*\(([^)]*)\)/gi)]
+    .map((match) => match[1]!.split(",").map((item) => item.trim().replace(/^'|'$/g, "")).sort());
+  assert.ok(lists.length > 0, "the comparison carries the agents-only list");
+  for (const list of lists) assert.deepEqual(list, [...AGENT_ONLY_SYSTEM_SUBTYPES]);
 });
 
 test("a task conversation's unread is on the reply basis; the transport rule is unchanged", () => {

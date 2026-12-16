@@ -25,7 +25,7 @@ import { recordAppEvent } from "../../platform/tracing";
 import { recordAgentCliInboxItems } from "../../services/agentCliInboxItems";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItems } from "../../services/agentInboxItems";
 import { createAgent } from "../../services/agentService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../../services/featureFlagService";
+import { createFeatureFlag } from "../../services/featureFlagService";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../../services/inboxItemsLaunch";
 import {
   approveAccessRequest,
@@ -76,12 +76,13 @@ async function seedUser(label: string) {
 /**
  * A published App ("Vault <suffix>") installed on a server with an owner, an
  * admin and a member who created an agent; the owner created two more.
- * `notices` / `items`: the two flags (on unless false). Every agent's CLI
+ * `notices`: the flag (on unless false); `items: false` unsets the inbox
+ * items launch time. Every agent's CLI
  * lists app inbox items unless `cli` is false.
  */
 async function seedWorld(options: { agentAccess?: "all" | "selected"; notices?: boolean; items?: boolean; cli?: boolean } = {}) {
   const db = getDb();
-  if (options.items !== false) await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  if (options.items === false) vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   if (options.notices !== false) await createFeatureFlag({ key: APP_ACCESS_NOTICES_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const suffix = randomUUID().slice(0, 8);
   const owner = await seedUser("aan-owner");

@@ -17,6 +17,7 @@ import { getDb } from "../db/index";
 import { agents, users } from "../db/schema";
 import { PROFILE_AVATAR_MAX_SIZE_LABEL } from "./avatarLimits";
 import { APP_LOGO_BAD_FORMAT_MESSAGE } from "./integrationIconImage";
+import { ATTACHMENT_IMAGE_MAX_PIXELS } from "./attachmentImageDecode/nativeThumbnail";
 
 export { MAX_PROFILE_AVATAR_BYTES };
 
@@ -31,6 +32,15 @@ export const PROFILE_AVATAR_MIME_TYPES = new Set([
 export const PROFILE_AVATAR_BAD_FORMAT_MESSAGE = "Only image files are allowed (JPEG, PNG, GIF, WebP)";
 export const PROFILE_AVATAR_TOO_LARGE_MESSAGE = `Avatar image must be ${PROFILE_AVATAR_MAX_SIZE_LABEL} or smaller`;
 const USER_PROVIDER_AVATAR_FETCH_TIMEOUT_MS = 10_000;
+/**
+ * The most pixels an avatar may declare: the attachment raster cap. sharp reads
+ * the width and height from the header and refuses before decoding, so a small
+ * file declaring a huge canvas never has its pixels allocated in the server
+ * process (sharp's own default allows 268 MP; Tenny, #raft-architecture:#75).
+ */
+export const PROFILE_AVATAR_MAX_PIXELS = ATTACHMENT_IMAGE_MAX_PIXELS;
+/** The longest an avatar decode, resize and encode may run before sharp stops it. */
+export const PROFILE_AVATAR_DECODE_TIMEOUT_SECONDS = 5;
 const STORED_USER_AVATAR_PATH_PATTERN = /^\/(?:api\/)?avatars\/users\/[0-9a-f]{32}\.webp$/i;
 
 type AvatarFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -260,10 +270,19 @@ export async function storeProfileAvatar(
     throw new Error("Storage not configured");
   }
 
-  const processed = await withImageDecodeSlot(() => sharp(fileBuffer)
-    .resize(256, 256, { fit: "cover" })
-    .webp({ quality: 85 })
-    .toBuffer());
+  let processed: Buffer;
+  try {
+    processed = await withImageDecodeSlot(() => sharp(fileBuffer, { limitInputPixels: PROFILE_AVATAR_MAX_PIXELS })
+      .resize(256, 256, { fit: "cover" })
+      .webp({ quality: 85 })
+      .timeout({ seconds: PROFILE_AVATAR_DECODE_TIMEOUT_SECONDS })
+      .toBuffer());
+  } catch (err) {
+    // Over the pixel cap or too slow to decode: refused like an image that is
+    // not one, with the bad-format message every caller already answers.
+    if (isAvatarDecodeLimitError(err)) throw new Error(PROFILE_AVATAR_BAD_FORMAT_MESSAGE);
+    throw err;
+  }
 
   const contentHash = createHash("sha256").update(processed).digest("hex").slice(0, 32);
   const storageKey = `avatars/${namespace}/${contentHash}.webp`;
@@ -275,6 +294,12 @@ export async function storeProfileAvatar(
   }
 
   return avatarUrl;
+}
+
+/** sharp refused the image for PROFILE_AVATAR_MAX_PIXELS or stopped it at PROFILE_AVATAR_DECODE_TIMEOUT_SECONDS. */
+export function isAvatarDecodeLimitError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return /exceeds pixel limit/i.test(err.message) || /^timeout: /i.test(err.message);
 }
 
 export async function storeAgentAvatar(
@@ -329,7 +354,9 @@ export async function materializeUserProviderAvatar(input: {
     });
     if (!response.ok) return null;
     const fileBuffer = await readBoundedAvatarResponse(response);
-    return storeUserAvatar(input.existingAvatarUrl, fileBuffer);
+    // Awaited here so a refused image (over the pixel cap, too slow, not an
+    // image) lands in the catch below: the sign-in goes on without an avatar.
+    return await storeUserAvatar(input.existingAvatarUrl, fileBuffer);
   } catch (err) {
     console.warn("[Avatar] Failed to materialize provider avatar for user:", err);
     return null;

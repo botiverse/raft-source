@@ -296,8 +296,10 @@ function defaultQueryPath(): OnboardingFunnelQueryPath {
 
 export interface OnboardingFunnelFailure {
   /**
-   * `statement_timeout`: the primary's 60 s limit (SQLSTATE 57014).
-   * `aborted`: the replica read cancelled after 60 s.
+   * `statement_timeout` (SQLSTATE 57014): on the replica, the 28 s deadline
+   * executeSearchSql gives each query (SEARCH_DEADLINE_MS); on the primary,
+   * its 60 s limit.
+   * `aborted`: the replica read cancelled by its caller's signal (60 s).
    * `query_error`: any other database error (see `sqlstate`).
    */
   reason: "statement_timeout" | "aborted" | "query_error" | "other";
@@ -333,8 +335,31 @@ export interface OnboardingFunnelDeps {
 }
 
 export interface OnboardingFunnelRunResult {
-  outcome: "ok" | "error" | "skipped_claimed";
+  /** `partial`: some cohort days failed; aggregates cover only the days that succeeded. */
+  outcome: "ok" | "partial" | "error" | "skipped_claimed";
   aggregates: OnboardingFunnelAggregate[];
+}
+
+/**
+ * The run's UTC cohort days, oldest first: [start, end) per day, the last one
+ * ending at `now`. One query per day: the 14-day query took 20 s to over 33 s
+ * on the production replica (one day of 78 servers, about 2 s), past both the
+ * 28 s search deadline and the replica's recovery-conflict cancel near 30 s
+ * (#proj-o11y:#75). Every CTE is per cohort server, and owner_first reads all
+ * of an owner's servers whatever the window, so the days' rows together are
+ * exactly the rows of one query over the whole window.
+ */
+export function onboardingFunnelCohortDays(now: Date): { start: Date; end: Date }[] {
+  const first = new Date(now.getTime());
+  first.setUTCHours(0, 0, 0, 0);
+  first.setUTCDate(first.getUTCDate() - (ONBOARDING_FUNNEL_COHORT_DAYS - 1));
+  const days: { start: Date; end: Date }[] = [];
+  for (let i = 0; i < ONBOARDING_FUNNEL_COHORT_DAYS; i += 1) {
+    const start = new Date(first.getTime() + i * DAY_MS);
+    const end = i === ONBOARDING_FUNNEL_COHORT_DAYS - 1 ? now : new Date(start.getTime() + DAY_MS);
+    days.push({ start, end });
+  }
+  return days;
 }
 
 export async function runOnboardingFunnel(deps: OnboardingFunnelDeps = {}): Promise<OnboardingFunnelRunResult> {
@@ -346,36 +371,55 @@ export async function runOnboardingFunnel(deps: OnboardingFunnelDeps = {}): Prom
   const startedAt = Date.now();
   // An injected reader (tests) names its own path; `getSearchDb` needs an initialized database.
   const path = deps.queryPath ?? (deps.queryPg ? "injected" : defaultQueryPath());
+  const queryPg = deps.queryPg ?? defaultQueryPg;
   const span = tracer.startSpan(ONBOARDING_FUNNEL_SPAN, { surface: "server", kind: "internal", attrs: { slot, path } });
-  const from = new Date(now.getTime());
-  from.setUTCHours(0, 0, 0, 0);
-  from.setUTCDate(from.getUTCDate() - (ONBOARDING_FUNNEL_COHORT_DAYS - 1));
-  let servers: OnboardingFunnelServerRow[];
-  try {
-    servers = parseOnboardingFunnelRows(await (deps.queryPg ?? defaultQueryPg)(buildOnboardingFunnelSql(from, now)));
-  } catch (error) {
-    // The slot stays claimed: a failed or timed-out query skips this cycle, no retry.
-    const failure = classifyOnboardingFunnelFailure(error);
-    console.warn(`[OnboardingFunnel] Slot ${slot} skipped on ${path}: ${failure.reason} ${failure.sqlstate}`.trimEnd());
-    span.end("error", {
-      attrs: {
-        outcome: "error",
-        error_class: errorClassOf(error),
-        reason: failure.reason,
-        sqlstate: failure.sqlstate,
-        duration_ms: Date.now() - startedAt,
-      },
-    });
-    return { outcome: "error", aggregates: [] };
+  const servers: OnboardingFunnelServerRow[] = [];
+  let daysOk = 0;
+  let daysFailed = 0;
+  let maxDayMs = 0;
+  let firstFailure: { error: unknown; failure: OnboardingFunnelFailure } | null = null;
+  // One day at a time, never in parallel: the replica is shared with search.
+  for (const day of onboardingFunnelCohortDays(now)) {
+    const dayStartedAt = Date.now();
+    try {
+      servers.push(...parseOnboardingFunnelRows(await queryPg(buildOnboardingFunnelSql(day.start, day.end))));
+      daysOk += 1;
+    } catch (error) {
+      // A failed day is skipped this slot, no retry; the other days still run.
+      // Readers take the latest slot per cohort day, so that day keeps its last good numbers.
+      const failure = classifyOnboardingFunnelFailure(error);
+      daysFailed += 1;
+      firstFailure ??= { error, failure };
+      const dayKey = day.start.toISOString().slice(0, 10);
+      console.warn(`[OnboardingFunnel] Slot ${slot} cohort ${dayKey} skipped on ${path}: ${failure.reason} ${failure.sqlstate}`.trimEnd());
+    } finally {
+      maxDayMs = Math.max(maxDayMs, Date.now() - dayStartedAt);
+    }
   }
   const aggregates = summarizeOnboardingFunnel(servers);
   for (const aggregate of aggregates) {
     tracer.emitEvent(ONBOARDING_FUNNEL_EVENT, { surface: "server", attrs: { ...aggregate, slot } });
   }
-  span.end("ok", {
-    attrs: { outcome: "ok", cohort_servers: servers.length, rows: aggregates.length, duration_ms: Date.now() - startedAt },
+  const outcome = daysFailed === 0 ? "ok" : daysOk > 0 ? "partial" : "error";
+  span.end(outcome === "ok" ? "ok" : "error", {
+    attrs: {
+      outcome,
+      cohort_servers: servers.length,
+      rows: aggregates.length,
+      days_ok: daysOk,
+      days_failed: daysFailed,
+      max_day_ms: maxDayMs,
+      duration_ms: Date.now() - startedAt,
+      ...(firstFailure
+        ? {
+          error_class: errorClassOf(firstFailure.error),
+          reason: firstFailure.failure.reason,
+          sqlstate: firstFailure.failure.sqlstate,
+        }
+        : {}),
+    },
   });
-  return { outcome: "ok", aggregates };
+  return { outcome, aggregates };
 }
 
 export function isOnboardingFunnelDisabled(env: NodeJS.ProcessEnv = process.env): boolean {

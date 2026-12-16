@@ -41,7 +41,7 @@ import { applyMessageChannelActivity, createChannelRealtimeBindings, isMessageAc
 import type { ScheduleInboxRefresh } from "./channelRealtimeSync";
 import { useChannelStore } from "./channelStore";
 import { dispatchServerNotificationPrefsUpdated } from "./events/notificationPrefsEvents";
-import { cancelInboxBackgroundRefresh, compareActivitySeq, requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
+import { cancelInboxBackgroundRefresh, requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
 import { installResumeActivityReread } from "./resumeActivityReread";
 import { holdLoadedWindowsForResume, settleLoadedWindowsAfterResume } from "./resumeWindowContinuity";
 import { receiveLiveByPosition } from "./inboxRowPosition";
@@ -57,18 +57,18 @@ import type { InboxLiveUnread, LiveRowReceipt } from "./inboxInPlaceUnread";
 import { useLiveAgentActivityStore } from "./liveAgentActivityStore";
 import { resubscribeAgentActivity, setAgentActivitySubscriptionSocket } from "./agentActivitySubscriptions";
 import { applyAgentActivityState } from "./agentActivityStateEvent";
-import type { DeliveryHoldCarrier } from "./agentActivityStateEvent";
+import type { DeliveryHoldCarrier, RaftCredentialHoldCarrier } from "./events/activityTypedCarriers";
 import { mintAgentActivityClientEventId } from "./agentActivityClientEventId";
 import { clearAgentTypingForMessage, readAgentTypingEvent, useAgentTypingStore } from "./agentTypingStore";
 import { useMachineStore } from "./machineStore";
 import { noteThreadFollowFrame } from "./loungeFollowListing";
+import { followedNotListed, noteThreadFollowChanged } from "./followedNotListed";
 import { applyLoungeThreadReply, replyAlreadyCounted } from "./loungeThreadReply";
 import { useNotificationSettingsStore } from "./notificationSettingsStore";
 import { reportLiveMessageReceive, reportSyncResumeGap } from "../utils/messageDeliveryTrace";
 import { consumeNotificationPrefsUpdateWithSyncCore } from "./notificationPrefsSyncDomain";
 import type { NotificationPrefsUpdate } from "./notificationPrefsSyncDomain";
 import {
-  getAcceptedReadState,
   normalizeReadStateUpdated,
   normalizeReadStateUpdatedBulk,
 } from "./readStateSync";
@@ -108,8 +108,10 @@ import { liveReplyUnread, replyMentionsCurrentUser } from "./visibleConversation
 import { refreshServerUnreadSummaryAfterRead } from "./serverUnreadSummaryRefresh";
 import { notifyAllChannelMembersChanged, notifyChannelMembersChanged } from "./channelMemberEvents";
 import { SyncChangesSession } from "./syncChangesClient";
+import { applySyncConversation } from "./syncConversationApply";
 import type { ListFetchReason } from "./listFetchReason";
-import type { SyncConversationState, SyncSnapshotLoaders } from "./syncChangesClient";
+import type { SyncSnapshotLoaders } from "./syncChangesClient";
+import { cancelPageLoadSync, schedulePageLoadSync, sessionSyncCursorStore } from "./syncPageLoadCursor";
 import { createCoalescedRefresh } from "../utils/coalescedRefresh";
 import { dropOwedReads, heldWhileHidden, noteLiveSessionRecovery, setOwedGapReadsPaidListener, traceLiveSession } from "./hiddenOwedReads";
 import { channelOwesGapFill } from "./liveGapFill";
@@ -353,13 +355,12 @@ function loadFollowedThreads(reason: ListFetchReason) {
 
 /** Task v2: a message in a task's own conversation (taskConversationReply.ts). */
 export function applyTaskConversationReply(msg: Message): void {
-  applyTaskConversationReplyTo(msg, followedThreadsRefresh.request);
+  applyTaskConversationReplyTo(msg, () => { if (liveReplyUnread(msg.channelId, msg) === "unread") followedThreadsRefresh.request(); }); // the list is unread-only (#102)
 }
 
-// A reply into a followed thread that is not in the local list (e.g. the
-// server auto-followed it) reloads the list. In a busy channel that is one
-// reload per reply, so replies within this window share one reload, and a
-// hidden page defers it until it is visible again.
+// A reply that may add a thread to the local list (e.g. the server
+// auto-followed it; followedNotListed.ts says when) reloads the list. Replies
+// within this window share one reload; a hidden page defers it until visible.
 const FOLLOWED_THREADS_REFRESH_DELAY_MS = 1500;
 const followedThreadsRefresh = createCoalescedRefresh({
   run: (coalesced) => { void useThreadStore.getState().loadFollowedThreads("realtime_fallback", { trigger: "followed_not_listed", coalesced }); }, // #triage:#389
@@ -444,8 +445,12 @@ function cancelBootConnectFallback() {
 // reconnects within seconds, and the full-list reloads below were most of the
 // 12.5x handling time of the v1.21.35 cut-over. On a reconnect (not the first
 // connect of this bridge) they wait one uniform 0–20 s delay per client, so the
-// burst spreads out. Message catch-up (sync:resume, visible scopes), unread
-// counts and the inbox are not delayed. Goes away with incremental sync.
+// burst spreads out. Message catch-up (sync:resume, visible scopes) and
+// unread counts are not delayed. The inbox, the list-changed re-reads and
+// (without a cursor) the cursor request ride the same delay too
+// (#proj-deploy:#102: after the v1.68.0 drain the inbox, followed-thread,
+// sync/changes and sidebar-order reads were a third of primary connection
+// time): one batch per reconnect, the inbox read once per batch.
 // Object summaries ride the same delay: `activity:changed` sent while the
 // socket was down is not replayed, so the summaries kept for this page are
 // dropped and the cards on screen ask again (one batched request each kind);
@@ -455,7 +460,14 @@ function cancelBootConnectFallback() {
 // keeps its own failure backoff).
 const RECONNECT_RELOAD_JITTER_MS_DEFAULT = 20_000;
 let reconnectReloadJitterMs = RECONNECT_RELOAD_JITTER_MS_DEFAULT;
-type ReconnectReloadPart = "snapshot" | "channels" | "agents" | "machines" | "servers" | "resnapshot" | "object_summaries" | "feedback_unread";
+type ReconnectReloadPart =
+  | "snapshot" | "channels" | "agents" | "machines" | "servers" | "resnapshot" | "object_summaries" | "feedback_unread"
+  /** No cursor: take one first, then `resnapshot` (or, refused, `snapshot` + `channels`). */
+  | "sync_start"
+  /** The Activity list (GET /channels/inbox), reason `reconnect`; skipped when a resnapshot in the batch reads it. */
+  | "inbox"
+  /** The list-changed pings lost while away (listChangedSocket.ts requestListsAfterReconnect). */
+  | "lists";
 let reconnectReload: {
   timer: ReturnType<typeof setTimeout>;
   parts: Set<ReconnectReloadPart>;
@@ -471,6 +483,30 @@ function runReconnectReload() {
   const { parts, deferred } = pending;
   if (parts.has("object_summaries")) invalidateObjectSummaries({ reason: "reconnect" });
   if (parts.has("feedback_unread")) refreshFeedbackUnreadAfterReconnect();
+  if (parts.has("lists")) requestListsAfterReconnect(useServerStore.getState().current?.id);
+  if (!parts.has("sync_start")) {
+    runReconnectReloadLists(parts, deferred);
+    return;
+  }
+  // Cursor first, then every list after it (contract), all inside this batch's delay.
+  const session = mainLayoutSync;
+  if (!session || session.isDisposed) {
+    runReconnectReloadLists(new Set([...parts, "snapshot", "channels"]), deferred);
+    return;
+  }
+  void session.start().then((ok) => {
+    if (mainLayoutSync !== session) return;
+    const next = new Set(parts);
+    if (ok) next.add("resnapshot");
+    else {
+      next.add("snapshot");
+      next.add("channels");
+    }
+    runReconnectReloadLists(next, deferred);
+  });
+}
+
+function runReconnectReloadLists(parts: ReadonlySet<ReconnectReloadPart>, deferred: NonNullable<typeof reconnectReload>["deferred"]) {
   const covered = new Set<string>();
   // A full resnapshot in the same batch reads every list anyway.
   if (!parts.has("resnapshot")) {
@@ -481,10 +517,11 @@ function runReconnectReload() {
     }
   }
   if (parts.has("resnapshot")) {
-    // A new sync cursor: every list again, each after it (syncChangesClient).
+    // A new sync cursor: every list again, each after it (syncChangesClient), the inbox included.
     mainLayoutSync?.resnapshotAll("reconnect");
     return;
   }
+  if (parts.has("inbox") && !covered.has("inbox")) loadInboxReset({ background: true, reason: "reconnect" });
   if (parts.has("snapshot")) loadConnectSnapshotSet("reconnect");
   // Another server's agents (joint channels) are in no `/agents` list: their
   // current activity comes from the open channel rosters. A push they sent
@@ -587,68 +624,6 @@ function buildSyncSnapshotLoaders(serverId: string): SyncSnapshotLoaders {
   };
 }
 
-/**
- * A read this tab can't count from loaded messages: when it reaches the
- * newest activity the conversation's Activity row shows, nothing there is
- * unread any more, so clear it here (sidebar, Activity, followed thread)
- * without reading anything. Otherwise (or with no row to judge by) false.
- */
-function clearIfReadCoversRows(channelId: string, readSeq: number): boolean {
-  const latest = useInboxStore.getState().conversationLatestReadableSeq(channelId);
-  if (latest === null || compareActivitySeq(String(readSeq), latest) < 0) return false;
-  // Same guard as applyReadStateUpdate: a followed thread with a newer reply.
-  const thread = useThreadStore.getState().followedThreads.find((t) => t.threadChannelId === channelId);
-  if (thread?.latestActivitySeq != null && compareActivitySeq(thread.latestActivitySeq, String(readSeq)) > 0) return false;
-  useMessageStore.getState().clearUnread(channelId);
-  useThreadStore.getState().clearThreadUnreadLocally(channelId);
-  return true;
-}
-
-/**
- * Patch one conversation from the state a sync change carries (Activity
- * multi-device spec v3 §4.2). False: read the lists again.
- * - read: the same ledger as a realtime `read_state:updated` (one version
- *   counter, so a read seen both ways applies once), then the rows: counted
- *   from loaded messages, or cleared when the read covers them.
- * - done: dropped from Activity when the Done covers the row.
- * - undone, follow: need the row as the server has it (single-row read: next step).
- */
-/**
- * Removing a row on another device's Done compares the change's
- * `doneFrontierSeq` with the row's `latestActivitySeq` (inboxStore
- * applyRemoteDone). On since Ray's parity test passed against the real view
- * (#11685; Tenny's condition). Set false to read the lists instead.
- */
-const APPLY_REMOTE_DONE_LOCALLY = true;
-
-/** Exported for the Activity Done contract cases (tests/contractCases.activityDone.test.ts, remote_done). */
-export function applySyncConversation(serverId: string, channelId: string, state: SyncConversationState): boolean {
-  if (state.done?.done === false || state.follow) return false;
-  if (state.done && !APPLY_REMOTE_DONE_LOCALLY) return false;
-  if (state.read) {
-    applyReadStateUpdate({
-      serverId,
-      scopeId: channelId,
-      maxReadSeq: state.read.readSeq,
-      readStateVersion: state.read.readStateVersion,
-      ...(state.read.markedUnread ? { markedUnread: true as const } : {}),
-    });
-    // Newer or not (a realtime `read_state:updated` may have brought it
-    // first), bring the rows to the read the ledger holds.
-    const accepted = getAcceptedReadState(serverId, channelId);
-    if (!accepted) return false;
-    const projection = useMessageStore.getState().applyReadStateProjection(channelId);
-    if (projection.complete) {
-      useInboxStore.getState().applyReadStateProjection(channelId, projection);
-      useThreadStore.getState().applyReadStateProjection(channelId, projection);
-    } else if (!clearIfReadCoversRows(channelId, accepted.maxReadSeq)) {
-      return false;
-    }
-  }
-  if (state.done && !useInboxStore.getState().applyRemoteDone(channelId, state.done.doneFrontierSeq)) return false;
-  return true;
-}
-
 function ensureMainLayoutSync(serverId: string): SyncChangesSession {
   // Never pull one server's changes with another's cursor, even if a server
   // switch someday stops tearing the bridge down.
@@ -673,6 +648,7 @@ function ensureMainLayoutSync(serverId: string): SyncChangesSession {
       deferReset: (run, snapshots) => {
         ensureReconnectReload().deferred.push({ run, snapshots, session: mainLayoutSync });
       },
+      cursorStore: sessionSyncCursorStore(serverId, () => useMessageStore.getState().currentUserId),
     });
   }
   return mainLayoutSync;
@@ -701,6 +677,7 @@ function handleSyncChanged() {
 }
 
 function disposeMainLayoutSync() {
+  cancelPageLoadSync();
   if (syncPullTimer) {
     clearTimeout(syncPullTimer);
     syncPullTimer = null;
@@ -899,7 +876,7 @@ export function buildMainLayoutSocketBindings(
     toolStuck?: ToolStuckActivityDiagnostic;
     credentialHold?: CredentialHoldActivityDiagnostic;
     errorCode?: RuntimeErrorCode; runningWorkers?: number; // #wg-rbac:#57: an error activity's code, for every viewer; its Workers working (a joint peer: 1 for some)
-  } & DeliveryHoldCarrier) => {
+  } & DeliveryHoldCarrier & RaftCredentialHoldCarrier) => {
     const joinKeys = { launchId: data.launchId, clientSeq: data.clientSeq, probeId: data.probeId };
     const traceJoin = { clientEventId: mintAgentActivityClientEventId(), arrivedAtMs: Date.now() };
     traceAgentActivitySocketReceived({
@@ -932,7 +909,7 @@ export function buildMainLayoutSocketBindings(
       wakeCrashLoop: data.wakeCrashLoop,
       spawnFailure: data.spawnFailure,
       toolStuck: data.toolStuck,
-      credentialHold: data.credentialHold,
+      credentialHold: data.credentialHold, raftCredentialHold: data.raftCredentialHold,
       errorCode: data.errorCode, deliveryHold: data.deliveryHold, serviceTier: data.serviceTier, appliedReasoningEffort: data.appliedReasoningEffort, runningWorkers: data.runningWorkers,
     });
     // #proj-raft-computer:#48: the stored error is not pushed; re-read it (bounded).
@@ -1079,7 +1056,7 @@ export function buildMainLayoutSocketBindings(
       const applied = useNotificationSettingsStore.getState().applyPrefsUpdate(payload);
       // A thread's level is its follow state: the followed-threads list follows it, and so does where a Lounge is listed.
       if (applied && type === "thread") void useThreadStore.getState().loadFollowedThreads("sync_scope_change");
-      if (applied && type === "thread") noteThreadFollowFrame(payload);
+      if (applied && type === "thread") { noteThreadFollowFrame(payload); noteThreadFollowChanged(payload); }
       if (type !== "server") return;
     }
     const update = readNotificationPrefsUpdate(payload);
@@ -1250,7 +1227,7 @@ export function buildMainLayoutSocketBindings(
                   : {}),
               });
             } else {
-              followedThreadsRefresh.request();
+              followedNotListed({ parentMessageId: replyResult.parentMessageId, threadChannelId: replyResult.threadChannelId, latestReply: presentation.latestReply }, followedThreadsRefresh);
             }
             if (presentation.latestReply) {
               releaseActivityReadHoldForLiveMessage(presentation.latestReply);
@@ -1325,9 +1302,8 @@ export function buildMainLayoutSocketBindings(
           : {}),
       });
     } else {
-      // The backend can auto-follow a thread for the current user when
-      // another actor creates or replies in it; refresh sidebar state.
-      followedThreadsRefresh.request();
+      // The backend can auto-follow this person on another's reply: reload the list when that could add it (#102).
+      followedNotListed(data, followedThreadsRefresh);
     }
     if (data.latestReply) releaseActivityReadHoldForLiveMessage(data.latestReply);
     const suppressActivity = data.latestReply
@@ -1409,6 +1385,8 @@ export function buildMainLayoutSocketBindings(
     if (!syncOn) disposeMainLayoutSync();
     reconnectBySync = false;
     if (connectedBefore) {
+      // A reconnect before the page-load cursor's delay ended: this path takes over.
+      cancelPageLoadSync();
       traceLiveSession("reconnect", "socket", "reconnected");
       scheduleReconnectReload("object_summaries");
       scheduleReconnectReload("feedback_unread");
@@ -1422,19 +1400,12 @@ export function buildMainLayoutSocketBindings(
         scheduleReconnectReload("machines");
         scheduleReconnectReload("servers");
       } else if (session) {
-        // No cursor yet: how sync starts (the first connect takes none), or
+        // No cursor yet: the page-load one was not taken before this drop, or
         // an earlier start failed (e.g. the server's sync_changes_api is off).
-        // Cursor first; then every list, jittered, each read after it.
+        // Cursor first; then every list, each read after it, all in the
+        // jittered batch (the cursor request too: #proj-deploy:#102).
         reconnectBySync = true;
-        void session.start().then((ok) => {
-          if (mainLayoutSync !== session) return;
-          if (ok) {
-            scheduleReconnectReload("resnapshot");
-          } else {
-            scheduleReconnectReload("snapshot");
-            scheduleReconnectReload("channels");
-          }
-        });
+        scheduleReconnectReload("sync_start");
       } else {
         scheduleReconnectReload("snapshot");
       }
@@ -1444,12 +1415,16 @@ export function buildMainLayoutSocketBindings(
       // a deploy's reconnect wave. The retain read may have answered before
       // this socket joined the user's room (feedbackUnreadState.ts).
       refreshFeedbackUnreadAfterReconnect();
-      // The first connect takes no cursor: it reuses the lists the boot path
-      // loaded moments ago (a cursor would have to re-read all of them, a
-      // second GET /channels per page load). Sync starts at the first
-      // reconnect, below. This is what production ran while
-      // web_sync_changes_v0 existed: its flags were still loading here.
+      // The first connect reuses the lists the boot path loaded moments ago
+      // and reads none again after a cursor (that would be a second
+      // GET /channels per page load). Its cursor comes after a short random
+      // delay (schedulePageLoadSync), so the next reconnect is one pull.
       loadConnectSnapshotSet("initial");
+      if (syncOn) {
+        const session = ensureMainLayoutSync(serverId);
+        // No push carries another device's sidebar order: read it once after the new cursor.
+        schedulePageLoadSync(session, () => mainLayoutSync === session, () => socket.connected, () => session.resnapshot("sidebar_order", "sync_reset"));
+      }
     }
     // Unread counts and the inbox are deliberately NOT loaded here. They are
     // loaded by `roomsJoined` below, and doing it twice per reconnect is not
@@ -1482,7 +1457,12 @@ export function buildMainLayoutSocketBindings(
     resumeOnRoomsJoined(useMessageStore.getState(), (resume) => { if (socket.connected) socket.emit("sync:resume", resume); return socket.connected; });
     void syncVisibleScopes("rooms_joined");
     // Pings sent while away are lost (listChangedSocket.ts); not on the first join.
-    if (listsJoinedBefore) requestListsAfterReconnect(useServerStore.getState().current?.id);
+    // Visible: in the jittered batch (#proj-deploy:#102). Hidden: at once, as
+    // before; each list's hook holds its read until the page shows (one read).
+    if (listsJoinedBefore) {
+      if (isPageVisible()) scheduleReconnectReload("lists");
+      else requestListsAfterReconnect(useServerStore.getState().current?.id);
+    }
     listsJoinedBefore = true;
     // The server closes a connection when this user's channel eligibility
     // changed (visibility, guest policy, role) and no longer tells non-members
@@ -1508,7 +1488,11 @@ export function buildMainLayoutSocketBindings(
     useMessageStore.getState().loadUnreadCounts();
     const { current: inboxServer, serverEpoch: inboxEpoch } = useServerStore.getState();
     if (listReason === "initial" && inboxServer && (bootFresh(listReason, bootListKey.inbox(inboxServer.id, inboxEpoch)) || useInboxStore.getState().loading)) return;
-    if (listReason !== "reconnect" || !heldWhileHidden("inbox_reset", () => loadInboxReset({ background: true, reason: listReason }))) loadInboxReset({ background: true, reason: listReason });
+    // A reconnect's inbox read rides the jittered batch (#proj-deploy:#102);
+    // a hidden page owes it as before (one read on show with any realtime
+    // re-read owed meanwhile). The first join reads at once.
+    if (listReason !== "reconnect") loadInboxReset({ background: true, reason: listReason });
+    else if (!heldWhileHidden("inbox_reset", () => loadInboxReset({ background: true, reason: listReason }))) scheduleReconnectReload("inbox");
   };
 
   // An on-demand room is joined (useChannelRoom's `join:channel`, acknowledged). For the open Lounge, whose room nobody

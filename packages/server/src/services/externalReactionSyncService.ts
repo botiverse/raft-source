@@ -1,6 +1,7 @@
 import { readExcludedSlackOriginal, ReactionTargetWaiting } from "./slackExcludedMessageOrigin";
 import { ConfirmedHistoricalReceiptMissing, externalMessageReceiptLocation, externalMessageReceiptScope, historicalProviderReceiptIsAbsent } from "./externalMessageReceiptScope";
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
+import { logMessageChangedById } from "./messageChangeLog";
 import { createHash } from "node:crypto";
 
 import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
@@ -240,7 +241,12 @@ export async function applyExternalReactionObservation(input: {
     } else {
       await input.tx.insert(externalReactionStates).values({ ...values, createdAt: input.now });
     }
-    if (changed) await bumpDiscussionVersion(input.tx, link.raftMessageId, mapping.canonicalEmoji);
+    if (changed) {
+      await bumpDiscussionVersion(input.tx, link.raftMessageId, mapping.canonicalEmoji);
+      // RFC 082 §4.4: a client that was away reads the bridged reaction
+      // through sync (one `message` change row, in this transaction).
+      await logMessageChangedById(input.tx, link.raftMessageId);
+    }
   }
   await input.tx.insert(externalReactionFacts).values({
     inboundEventId: event.id,

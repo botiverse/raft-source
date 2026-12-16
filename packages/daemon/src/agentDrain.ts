@@ -327,7 +327,9 @@ export class AgentDrain {
         this.armDeadline(waiting, leftMs);
         return;
       }
-      this.settle(waiting, "deadline", this.deps.progress());
+      // Quiet first, as on every other edge: the last agent may have gone
+      // quiet since the last poll by an edge no reconcile reported.
+      this.settleIfDone(waiting, this.deps.progress());
     }, Math.max(0, delayMs));
   }
 

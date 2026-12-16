@@ -359,11 +359,6 @@ export class ComposerVoiceDictationRuntime {
     this.controller.reportComposerSubmitted(sentText);
   }
 
-  /** Dismiss the internal-only post-dictation bad-case feedback affordance. */
-  dismissFeedbackTarget(): void {
-    this.controller.dismissFeedbackTarget();
-  }
-
   resetSession(): void {
     this.stopTimer();
     this.cancelPostStartFocusCheck();

@@ -1,7 +1,7 @@
 import { createApiTest } from "../test/integration/apiTest";
 // "To answer" (#triage:#654; services/toAnswerList.ts, services/toAnswerRealtime.ts,
 // docs/contracts/to-answer.md): GET /api/actions/to-answer lists the open question
-// and request cards waiting on the caller, only where to_answer_list is on.
+// and request cards waiting on the caller.
 // Each card passes canView on the caller's conversation (a private channel's
 // and a private thread's cards never reach a non-member) and the card's own
 // authority (a card asked of someone else, a public channel the caller can't
@@ -13,14 +13,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   TO_ANSWER_CHANGED_SOCKET_EVENT,
-  TO_ANSWER_LIST_FEATURE_FLAG_KEY,
   type ActionCardMetadata,
   type QuestionAskAction,
   type ToAnswerChangedEvent,
   type ToAnswerListResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channelHumans, channels, featureFlagRules, featureFlags, jointChannelServers, messages, servers, tasks } from "../db/schema";
+import { actionCards, channelHumans, channels, jointChannelServers, messages, servers, tasks } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { tokenForHuman } from "../test/integration/credentials";
 import { seedBoundGuest } from "../test/guestFixture";
@@ -45,12 +44,6 @@ const CONFIRM = [{ id: "ship", kind: "single", text: "OK to ship 1.4.2?", option
 const ask = (to: string, questions: unknown[] = QUESTIONS) => ({ type: "question:ask", to, ref: "t654", questions });
 /** Typed into an answer: must never come back in the list. */
 const ANSWER_SENTINEL = "answer-sentinel-654";
-
-async function flagOn(serverId: string) {
-  const db = getDb();
-  await db.insert(featureFlags).values({ key: TO_ANSWER_LIST_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false }).onConflictDoNothing();
-  await db.insert(featureFlagRules).values({ flagKey: TO_ANSWER_LIST_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [serverId] });
-}
 
 async function prepared(baseUrl: string, f: Fixture, action: unknown, target = `#${f.channel.name}`): Promise<string> {
   const res = await fetch(`${baseUrl}/internal/agent-api/prepare-action`, {
@@ -95,18 +88,8 @@ function changes(f: Fixture, messageId: string): Array<{ room: string; payload: 
     .map((emit) => ({ room: emit.room, payload: emit.payload as ToAnswerChangedEvent }));
 }
 
-test("flag off: the route is not there, and no to-answer:changed is sent", async ({ app }) => {
-  const f = await seed(app);
-  const card = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
-  const res = await toAnswer(app.baseUrl, f, "alice");
-  assert.equal(res.status, 404, res.text);
-  assert.equal(res.body.items, undefined);
-  assert.deepEqual(changes(f, card), []);
-});
-
 test("lists cards asked of the caller and of anyone, newest first; a card asked of someone else, or in a channel the caller can't operate cards in, is not theirs", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   const forAlice = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
   const forOwner = await prepared(app.baseUrl, f, ask(`@${f.owner.name}`));
   const forAnyone = await legacyCard(app.baseUrl, f, "anyone", CONFIRM);
@@ -133,7 +116,6 @@ test("lists cards asked of the caller and of anyone, newest first; a card asked 
 
 test("a private channel's card and a private thread's card reach only the private channel's members", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   await channelService.addAgent(f.hidden.id, f.agent.id);
   const inPrivate = await prepared(app.baseUrl, f, ask("anyone"), `#${f.hidden.name}`);
   const parent = await createMessage(f.hidden.id, "user", f.bob.id, "private parent");
@@ -163,7 +145,6 @@ test("a private channel's card and a private thread's card reach only the privat
 
 test("answered or withdrawn: the card leaves, the people who listed it are told who ended it, and no answer is returned", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   const forAnyone = await prepared(app.baseUrl, f, ask("anyone"));
   const forAlice = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
   const aliceRoom = socketUserServerRoom(f.alice.id, f.server.id);
@@ -189,7 +170,6 @@ test("answered or withdrawn: the card leaves, the people who listed it are told 
 
 test("an item carries exactly its contract's fields: no answer, form value or submitted input can ride along", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
   const { body } = await toAnswer(app.baseUrl, f, "alice");
   assert.deepEqual(Object.keys(body).sort(), ["count", "items"]);
@@ -198,7 +178,6 @@ test("an item carries exactly its contract's fields: no answer, form value or su
 
 test("a card in someone else's DM, a card for a Guest, and a card behind the history window are not listed", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   // Alice's DM with the agent: the owner, an owner of the Server, does not read it.
   const inDm = await prepared(app.baseUrl, f, { type: "question:ask", ref: "dm", questions: QUESTIONS }, `dm:@${f.alice.name}`);
   assert.deepEqual(await listed(app.baseUrl, f, "alice"), [inDm]);
@@ -214,7 +193,6 @@ test("a card in someone else's DM, a card for a Guest, and a card behind the his
 
 test("the history window: a Free server does not list a card older than its window, Pro does", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   const card = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
   // 31 days old, its own deadline still ahead.
   const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
@@ -227,8 +205,6 @@ test("the history window: a Free server does not list a card older than its wind
 
 test("a Joint Channel's card is listed on each Server through that Server's own projection, never by its storage channel", async ({ app, db, seed: seedFixture }) => {
   const x = await connected({ db, seed: seedFixture });
-  await flagOn(x.a.id);
-  await flagOn(x.b.id);
   const agent = await createAgent(x.a.id, `joint-asker-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const action = { type: "question:ask", to: "anyone", ref: "joint", questions: QUESTIONS, expiresInMinutes: 1440, addressee: { kind: "anyone" }, expiresAt: new Date(Date.now() + 86_400_000).toISOString() };
   const [carrier] = await db.insert(messages).values({
@@ -256,7 +232,6 @@ test("a Joint Channel's card is listed on each Server through that Server's own 
 
 test("a question card past its deadline is still listed: its expiry is soft (#triage:#763)", async ({ app }) => {
   const f = await seed(app);
-  await flagOn(f.server.id);
   const card = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
   assert.deepEqual(await listed(app.baseUrl, f, "alice"), [card]);
   // Its expiresAt in the past, on its row and its carrier alike.
@@ -271,7 +246,6 @@ test("a question card past its deadline is still listed: its expiry is soft (#tr
 test("a request card asked of the caller is listed with its note and its card's title", async ({ app }) => {
   const w = await world(app);
   try {
-    await flagOn(w.server.id);
     const card = await prepareArchive(app.baseUrl, w, "owner", "Archiving the old ops room.");
     const { body } = await toAnswer(app.baseUrl, w, "owner");
     assert.deepEqual(body.items.map((item) => item.messageId), [card.messageId]);
@@ -288,7 +262,6 @@ test("a request card asked of the caller is listed with its note and its card's 
 
 test("the candidate bound is a superset: a Joint thread's card stays a candidate when the root projection is disconnected (the checks decide)", async ({ app, db, seed: seedFixture }) => {
   const x = await jointHumanReadFixture({ db, seed: seedFixture });
-  await flagOn(x.b.id);
   const thread = x.children[0]!;
   const agent = await createAgent(x.a.id, `joint-thread-asker-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const action = { type: "question:ask", to: "anyone", ref: "joint-thread", questions: QUESTIONS, expiresInMinutes: 1440, addressee: { kind: "anyone" }, expiresAt: new Date(Date.now() + 86_400_000).toISOString() };
@@ -311,7 +284,6 @@ test("the candidate bound is a superset: a Joint thread's card stays a candidate
 
 test("a Joint thread's and task's card on a participant Server names the local parent channel, the thread's parent message, and the canonical id (#triage:#800)", async ({ app, db, seed: seedFixture }) => {
   const x = await jointHumanReadFixture({ db, seed: seedFixture });
-  await flagOn(x.b.id);
   const [thread, task] = x.children as [typeof x.children[number], typeof x.children[number]];
   // As production links them: the parent message names its canonical thread, the task its canonical conversation,
   // and a thread's local face is created with no parent of its own (channelService.ensureJointThreadProjectionForLocalParent).

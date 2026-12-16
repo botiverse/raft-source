@@ -16,7 +16,12 @@ import {
 import type { StorageBackend } from "./storageService";
 import { createChannel } from "./channelService";
 import { createServer } from "./serverService";
-import { uploadAttachmentBuffers } from "./attachmentUploadWriterService";
+import {
+  ATTACHMENT_INLINE_PREVIEW_MAX_SOURCE_BYTES,
+  uploadAttachmentBuffers,
+  uploadAttachmentSources,
+  type AttachmentUploadSource,
+} from "./attachmentUploadWriterService";
 import {
   canGenerateImagePreview,
   generateSvgRasterPreview,
@@ -266,6 +271,34 @@ test("fresh SVG thumbnails and raster previews use content/v2 keys when public-c
   }
 });
 
+test("previews are decoded under the uploader's fair-scheduler key", async () => {
+  const input = await fixture();
+  const contexts: Array<{ attachmentId: string; key: string }> = [];
+  const [row] = await uploadAttachmentBuffers({
+    serverId: input.server.id,
+    channelId: input.channel.id,
+    uploaderId: input.owner.id,
+    uploaderType: "user",
+    files: [{ buffer: Buffer.from("<svg/>"), filename: "logo.svg", mimeType: "image/svg+xml" }],
+    storage: recordingPreviewStorage(),
+    cdnStorage: recordingPreviewStorage(),
+    preview: {
+      ...svgPreviewWriter,
+      generateThumbnail: async (_buffer, _mimeType, context) => {
+        contexts.push(context);
+        return Buffer.from("thumbnail");
+      },
+      generateSvgRasterPreview: async (_buffer, context) => {
+        contexts.push(context);
+        return Buffer.from("raster");
+      },
+    },
+    now: new Date("2026-08-12T00:00:00.000Z"),
+  });
+  const expected = { attachmentId: row.id, key: `user:${input.owner.id}` };
+  assert.deepEqual(contexts, [expected, expected]);
+});
+
 test("fresh thumbnails stay on legacy keys when the public-content domain is missing", async () => {
   const input = await fixture();
   const previousCdnBase = process.env.CDN_BASE_URL;
@@ -460,4 +493,119 @@ test("a multipart HEIC gets its thumbnail from the native decoder; a broken one,
   } finally {
     setNativeImageDecodeConfigForTests(null);
   }
+});
+
+test("a streamed source is written with putStream at its counted size; only an image under the inline-preview cap is read whole (#triage:#843)", async () => {
+  const input = await fixture();
+  const streamed: Array<{ key: string; bytes: Buffer; contentLength: number }> = [];
+  const storage: StorageBackend = {
+    put: async () => { throw new Error("a streamed source must not be written as one buffer"); },
+    putStream: async (key, data, _contentType, contentLength) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of data) chunks.push(chunk as Buffer);
+      streamed.push({ key, bytes: Buffer.concat(chunks), contentLength });
+    },
+    get: async () => Readable.from([]),
+    delete: async () => undefined,
+  };
+  const cdnStorage = recordingPreviewStorage();
+  const reads: string[] = [];
+  const thumbnailInputs: string[] = [];
+  const source = (filename: string, bytes: Buffer, sizeBytes = bytes.length): AttachmentUploadSource => ({
+    filename,
+    mimeType: "image/png",
+    sizeBytes,
+    contentHash: createHash("sha256").update(bytes).digest("hex"),
+    openStream: async () => Readable.from([bytes]),
+    readBytes: async () => { reads.push(filename); return bytes; },
+  });
+  // The big one claims a size over the cap; its bytes stay small so the test does not allocate them.
+  const rows = await uploadAttachmentSources({
+    serverId: input.server.id,
+    channelId: input.channel.id,
+    uploaderId: input.owner.id,
+    uploaderType: "user",
+    files: [
+      source("small.png", Buffer.from("small png")),
+      source("huge.png", Buffer.from("huge png"), ATTACHMENT_INLINE_PREVIEW_MAX_SOURCE_BYTES + 1),
+    ],
+    storage,
+    cdnStorage,
+    preview: {
+      ...svgPreviewWriter,
+      isSvg: () => false,
+      generateThumbnail: async (buffer) => { thumbnailInputs.push(buffer.toString()); return Buffer.from("thumbnail"); },
+    },
+    now: new Date("2026-08-12T00:00:00.000Z"),
+  });
+
+  assert.deepEqual(reads, ["small.png"], "only the image under the cap is read whole, for its preview");
+  assert.deepEqual(thumbnailInputs, ["small png"]);
+  assert.equal(typeof rows[0]!.thumbnailKey, "string");
+  assert.equal(rows[1]!.thumbnailKey, null, "over the cap, stored without an inline preview");
+  assert.equal(cdnStorage.puts.length, 1);
+  assert.deepEqual(streamed.map((write) => [write.key, write.contentLength]).sort(), [
+    [rows[0]!.storageKey, Buffer.from("small png").length],
+    [rows[1]!.storageKey, ATTACHMENT_INLINE_PREVIEW_MAX_SOURCE_BYTES + 1],
+  ].sort());
+  const objects = await getDb().select().from(attachmentObjects).where(eq(attachmentObjects.storageKey, rows[0]!.storageKey));
+  assert.equal(objects[0]!.contentHash, createHash("sha256").update("small png").digest("hex"));
+  const huge = await getDb().select().from(attachmentObjects).where(eq(attachmentObjects.storageKey, rows[1]!.storageKey));
+  assert.equal(huge[0]!.sizeBytes, ATTACHMENT_INLINE_PREVIEW_MAX_SOURCE_BYTES + 1);
+});
+
+test("a streamed original the store failed is sent again from a fresh stream; a refusal is not (#triage:#843)", async () => {
+  const input = await fixture();
+  const failWith = (status: number) => Object.assign(new Error(`injected ${status}`), { $metadata: { httpStatusCode: status } });
+  const upload = (storage: StorageBackend) => uploadAttachmentSources({
+    serverId: input.server.id,
+    channelId: input.channel.id,
+    uploaderId: input.owner.id,
+    uploaderType: "agent",
+    files: [{
+      filename: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 5,
+      contentHash: createHash("sha256").update("notes").digest("hex"),
+      openStream: async () => Readable.from([Buffer.from("notes")]),
+      readBytes: async () => Buffer.from("notes"),
+    }],
+    storage,
+    cdnStorage: null,
+    preview: {
+      canGenerate: () => false,
+      generateThumbnail: async () => Buffer.alloc(0),
+      isSvg: () => false,
+      generateSvgRasterPreview: async () => Buffer.alloc(0),
+    },
+    now: new Date("2026-08-12T00:00:00.000Z"),
+  });
+  const storageFailing = (status: number, failures: number) => {
+    const bodies: string[] = [];
+    const storage: StorageBackend = {
+      put: async () => { throw new Error("not a buffer write"); },
+      putStream: async (_key, data) => {
+        let text = "";
+        for await (const chunk of data) text += (chunk as Buffer).toString();
+        bodies.push(text);
+        if (bodies.length <= failures) throw failWith(status);
+      },
+      get: async () => Readable.from([]),
+      delete: async () => undefined,
+    };
+    return { storage, bodies };
+  };
+
+  const flaky = storageFailing(503, 1);
+  const [row] = await upload(flaky.storage);
+  assert.equal(typeof row.id, "string");
+  assert.deepEqual(flaky.bodies, ["notes", "notes"], "the retry reads the whole file again");
+
+  const refusing = storageFailing(403, 1);
+  await assert.rejects(upload(refusing.storage), /injected 403/);
+  assert.equal(refusing.bodies.length, 1);
+
+  const down = storageFailing(500, 10);
+  await assert.rejects(upload(down.storage), /injected 500/);
+  assert.equal(down.bodies.length, 3);
 });

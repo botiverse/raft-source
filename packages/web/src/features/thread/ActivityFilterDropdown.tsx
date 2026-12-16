@@ -8,13 +8,11 @@ import { ACTIVITY_FILTER_ICON, ACTIVITY_FILTER_LABEL_ID, ACTIVITY_FILTER_MENU } 
 
 /**
  * Activity's Filter button and its menu (task #172): the lists in their
- * groups, To answer only where to_answer_list is on (`flagged`), with its
- * count of cards waiting (#triage:#654).
+ * groups, To answer with its count of cards waiting (#triage:#654).
  */
-export function ActivityFilterDropdown({ activeFilter, onChange, toAnswerOn, toAnswerCount, triggerRef }: {
+export function ActivityFilterDropdown({ activeFilter, onChange, toAnswerCount, triggerRef }: {
   activeFilter: ActivityFilterChoice;
   onChange: (value: unknown) => void;
-  toAnswerOn: boolean;
   toAnswerCount: number;
   triggerRef: Ref<HTMLButtonElement>;
 }) {
@@ -34,7 +32,7 @@ export function ActivityFilterDropdown({ activeFilter, onChange, toAnswerOn, toA
       </DropdownMenuTrigger>
       <DropdownMenuContent aria-label={formatMessage({ id: "thread.filter.ariaLabel" })} data-testid="inbox-filter-menu">
         <DropdownMenuRadioGroup value={activeFilter} onValueChange={onChange}>
-          {ACTIVITY_FILTER_MENU.filter(({ flagged }) => !flagged || toAnswerOn).map(({ choice, separated }) => {
+          {ACTIVITY_FILTER_MENU.map(({ choice, separated }) => {
             const Icon = ACTIVITY_FILTER_ICON[choice];
             return (
               <Fragment key={choice}>

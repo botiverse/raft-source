@@ -16,7 +16,11 @@
 //
 // The cap runs from the write only (the shared done_frontier_hold rule): while
 // the write is in flight the hold stands, up to INBOX_DONE_FRONTIER_WRITE_HOLD_MS
-// from markDone, so a write that never settles does not hide the row for good.
+// from the write's send, so a write that never settles does not hide the row
+// for good. Since #triage:#823 a Done write can wait in its server's queue
+// (inboxActivityWrites) before it is sent: until then the hold has no
+// deadline (startInboxDoneFrontierHoldCap starts it), so a long queue does not
+// show rows whose writes have not been sent yet.
 // Before #triage:#767 the cap ran from markDone too: in a burst of Dones (189
 // in 2.5 min) writes took longer than it, and a list answer then (often the
 // next Done's own refresh) showed the row and dropped its hold before its
@@ -26,6 +30,7 @@
 // row held" reads (hasInboxLocalRowHold, the live reopen check, the
 // unconfirmed-Done count): this hold yields to new activity instead of
 // standing against it. Keys are getInboxItemKey's.
+import { AWAITING_SEND } from "./inboxActivityWrites";
 import { getInboxItemKey } from "./inboxItem";
 import type { InboxItem } from "./inboxStore";
 
@@ -33,7 +38,7 @@ type ConversationRow = Extract<InboxItem, { kind: "channel" | "dm" | "thread" }>
 
 /** capMs (= inboxStore INBOX_LOCAL_MUTATION_HOLD_MS; not imported: inboxStore imports this module). */
 export const INBOX_DONE_FRONTIER_HOLD_MS = 90_000;
-/** The bound while the write is in flight: the same INBOX_LOCAL_MUTATION_HOLD_MS, from markDone. */
+/** The bound while the write is in flight: the same INBOX_LOCAL_MUTATION_HOLD_MS, from the write's send. */
 export const INBOX_DONE_FRONTIER_WRITE_HOLD_MS = 90_000;
 
 const holds = new Map<string, { frontier: string; messageId: string; until: number }>();
@@ -47,11 +52,22 @@ function hold(key: string, frontier: string, messageId: string, nowMs: number, c
   return until;
 }
 
-/** Hold `item` on its frontier while its write is in flight: the hold's deadline, or null for a row with none (an older server's). */
-export function holdInboxDoneFrontier(item: ConversationRow, nowMs: number): number | null {
+/**
+ * Hold `item` on its frontier until its write is sent and while it is in
+ * flight: the hold's deadline (none yet: AWAITING_SEND, until
+ * startInboxDoneFrontierHoldCap), or null for a row with no frontier (an
+ * older server's).
+ */
+export function holdInboxDoneFrontier(item: ConversationRow): number | null {
   const key = getInboxItemKey(item);
   holds.delete(key);
-  return typeof item.doneFrontierSeq === "string" ? hold(key, item.doneFrontierSeq, latestMessageId(item), nowMs, INBOX_DONE_FRONTIER_WRITE_HOLD_MS) : null;
+  return typeof item.doneFrontierSeq === "string" ? hold(key, item.doneFrontierSeq, latestMessageId(item), 0, AWAITING_SEND) : null;
+}
+
+/** The write for this row is sent now: its hold, if still armed, runs INBOX_DONE_FRONTIER_WRITE_HOLD_MS from here (the new deadline; null: none). */
+export function startInboxDoneFrontierHoldCap(key: string, nowMs: number): number | null {
+  const held = holds.get(key);
+  return held ? hold(key, held.frontier, held.messageId, nowMs, INBOX_DONE_FRONTIER_WRITE_HOLD_MS) : null;
 }
 
 /**

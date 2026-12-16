@@ -93,7 +93,7 @@ export function refuseInboxItemNotFound(res: Response): void {
   refuse(res, 404, { code: "NOT_FOUND", error: "Not found, or you don't have access." });
 }
 
-/** RFC 081: inbox items are off for this server (the flag): list the inbox as before and read each conversation's unread messages. */
+/** RFC 081: inbox items are off (no RAFT_INBOX_ITEMS_LAUNCH_AT): list the inbox as before and read each conversation's unread messages. */
 export function refuseInboxItemsDisabled(res: Response): void {
   refuse(res, 404, {
     code: "INBOX_ITEMS_DISABLED",

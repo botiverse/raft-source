@@ -191,6 +191,7 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "announcements.created_by_user_id": setNull,
   "announcements.published_by_user_id": setNull,
   "announcements.updated_by_user_id": setNull,
+  "app_private_network_grants.updated_by_user_id": setNull,
   "appsumo_license_bindings.bound_by_user_id": setNull,
   "channel_conversion_jobs.created_by_user_id": setNull,
   "channel_external_invites.accepted_user_id": setNull,

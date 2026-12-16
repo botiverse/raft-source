@@ -155,6 +155,51 @@
         "message": "The upload session does not exist.",
         "retryable": false
       }
+    },
+    {
+      "operation": "reuse",
+      "status": 400,
+      "body": {
+        "code": "UPLOAD_INVALID_REQUEST",
+        "message": "The reuse request is invalid.",
+        "retryable": false
+      }
+    },
+    {
+      "operation": "reuse",
+      "status": 403,
+      "body": {
+        "code": "UPLOAD_FORBIDDEN",
+        "message": "The member cannot upload to this channel.",
+        "retryable": false
+      }
+    },
+    {
+      "operation": "reuse",
+      "status": 404,
+      "body": {
+        "code": "ATTACHMENT_NOT_FOUND",
+        "message": "Attachment not found.",
+        "retryable": false
+      }
+    },
+    {
+      "operation": "reuse",
+      "status": 409,
+      "body": {
+        "code": "UPLOAD_IDEMPOTENCY_CONFLICT",
+        "message": "This clientRequestId was already used for another attachment or channel.",
+        "retryable": false
+      }
+    },
+    {
+      "operation": "reuse",
+      "status": 422,
+      "body": {
+        "code": "sticker_too_many_bytes",
+        "message": "A sticker must be at most 262144 bytes (256 KB).",
+        "retryable": false
+      }
     }
   ]
 }

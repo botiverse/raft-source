@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
 import { Button } from "@botiverse/raft-ui";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { MarketplaceListing, MarketplaceListingId, McpAppListItem } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
@@ -285,14 +285,11 @@ function primeAppsDiscover(caseId: string, primeShell: () => void) {
     }
     return { data: [] };
   }) as typeof api.get;
-  // The agent-text consent flag reads as off (on for #24's cases: its install sends the agent text's revision). The add
-  // dialog's case has MCP App accounts on, so it asks the account type.
+  // The add dialog's case has MCP App accounts on, so it asks the account type.
   const addService = caseId.includes(".add-service");
-  api.post = (async (url: string) => (b24 && url === "/feature-flags/evaluate"
-    ? { data: { evaluations: [{ key: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, enabled: true }] } }
-    : addService && url === "/feature-flags/evaluate"
-      ? { data: { evaluations: [{ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, enabled: true }] } }
-      : { data: { enabled: false } })) as typeof api.post;
+  api.post = (async (url: string) => (addService && url === "/feature-flags/evaluate"
+    ? { data: { evaluations: [{ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, enabled: true }] } }
+    : { data: { enabled: false } })) as typeof api.post;
 }
 
 /** The chat card's action as the server prepared it for Retro Board: bound to its raw name, its set and its text revision. */

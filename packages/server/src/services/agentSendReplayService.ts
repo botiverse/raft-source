@@ -9,6 +9,7 @@ import { resolveAttachmentThumbnailUrl } from "./mediaSignedUrlService";
 import { AttachmentLinkError, linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import type { ResolvedAttachment } from "./attachmentRecord";
 import { sameMessageCard } from "./messageCardService";
+import { sameMessageUi } from "./messageUi/agentMessageUiField";
 
 type LinkedAttachment = {
   id: string;
@@ -49,9 +50,9 @@ export class AgentSendIdempotencyConflictError extends Error {
   readonly status = 409 as const;
   readonly code = "idempotency_key_reused" as const;
   readonly suggestedNextAction = "use a new idempotencyKey for different content";
-  readonly mismatch: "target" | "content" | "attachments" | "card";
+  readonly mismatch: "target" | "content" | "attachments" | "card" | "view";
 
-  constructor(mismatch: "target" | "content" | "attachments" | "card") {
+  constructor(mismatch: "target" | "content" | "attachments" | "card" | "view") {
     super(`idempotencyKey was already used for a message with a different ${mismatch}; use a new idempotencyKey for different content`);
     this.name = "AgentSendIdempotencyConflictError";
     this.mismatch = mismatch;
@@ -210,6 +211,10 @@ export async function createOrReplayAgentSend<TInserted = never>(opts: {
       // RFC 082: the same key with another card (or a card where there was none) is another send.
       if (!sameMessageCard(replayedMessage.actionMetadata, opts.actionMetadata)) {
         throw new AgentSendIdempotencyConflictError("card");
+      }
+      // #proj-chat:#74: the same key with another view (or a view where there was none) is another send.
+      if (!sameMessageUi(replayedMessage.actionMetadata, opts.actionMetadata)) {
+        throw new AgentSendIdempotencyConflictError("view");
       }
     }
 

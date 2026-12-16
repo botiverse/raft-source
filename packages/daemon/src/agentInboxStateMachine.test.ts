@@ -227,6 +227,31 @@ test("agent inbox state machine forwards exact-target pending messages inside mo
   ]);
 });
 
+// The send already says the model saw up to 500. Pending rows it has also
+// seen (a whole notice preview, a cut hold preview) are older: forwarding
+// their max would lower the boundary, and the Server would hold the send for
+// everything between the two.
+test("agent inbox state machine never lowers the boundary a send carries to the already-seen pending max", () => {
+  const plan = planAgentInboxSideEffect({
+    agentId: "agent-1",
+    action: "send",
+    target: "dm:@tygg",
+    continueAnyway: false,
+    existingSeenUpToSeq: 500,
+    pendingMessages: [message(299), message(300)],
+    recentMessages: [],
+    isMessageModelSeen: () => true,
+  });
+
+  assert.equal(plan.outcome, "forward");
+  assert.equal(recordedDecision(plan.effects).reason, "exact_target_pending_already_seen");
+  assert.equal(plan.forwardSeenUpToSeq, 500);
+  // The pending rows are still consumed up to their own max.
+  const consume = consumeEffect(plan.effects);
+  assert.deepEqual(consume.messages.map((item) => item.seq), [299, 300]);
+  assert.equal(consume.boundarySeq, 300);
+});
+
 test("agent inbox state machine forwards self-authored pending messages without holding", () => {
   const pendingMessages = [
     message(101, { sender_id: "agent-1", content: "self-authored pending row" }),
@@ -401,7 +426,10 @@ test("agent inbox state machine preserves generated exact-target freshness bound
           const pendingBoundary = maxSeq(pendingMessages);
           assert.equal(plan.outcome, "forward");
           assert.equal(plan.localResponse, undefined);
-          assert.equal(plan.forwardSeenUpToSeq, knownBoundary >= (pendingBoundary ?? 0) ? pendingBoundary : undefined);
+          assert.equal(
+            plan.forwardSeenUpToSeq,
+            knownBoundary >= (pendingBoundary ?? 0) ? Math.max(pendingBoundary ?? 0, existingSeenUpToSeq) : undefined,
+          );
 
           const consume = consumeEffect(plan.effects);
           assert.equal(consume.boundarySeq, knownBoundary >= (pendingBoundary ?? 0) ? pendingBoundary : undefined);
@@ -829,6 +857,33 @@ test("freshness hold deduplicates repeated pending messages so heldMessages and 
   const decision = recordedDecision(plan.effects);
   assert.equal(decision.pendingCount, 2);
   assert.equal(decision.heldMessageCount, 2);
+});
+
+// Mira's Z3 audit (#raft-airwing-1:#48): an id-only and a seq-only entry
+// of one message, then the entry with both keys. One pass merged only the
+// first match and left two; the hold then counted one omitted message.
+test("freshness hold dedup merges id-only and seq-only entries of one message joined by a later full entry", () => {
+  const idOnly = message(0, { message_id: "msg-71", sender_id: "human-1", content: "hi" });
+  delete idOnly.seq;
+  const seqOnly = message(71, { sender_id: "human-1", content: "hi" });
+  delete seqOnly.message_id;
+  delete seqOnly.id;
+  const full = message(71, { message_id: "msg-71", sender_id: "human-1", content: "hi" });
+  const plan = planAgentInboxSideEffect({
+    agentId: "agent-1",
+    action: "send",
+    target: "#general",
+    continueAnyway: false,
+    pendingMessages: [idOnly, seqOnly, full],
+    recentMessages: [],
+  });
+  assert.equal(plan.outcome, "held");
+  assert.equal(plan.localResponse?.newMessageCount, 1);
+  assert.equal(plan.localResponse?.omittedMessageCount, 0);
+  assert.deepEqual(
+    plan.localResponse?.heldMessages?.map((item) => ({ id: item.message_id, seq: item.seq })),
+    [{ id: "msg-71", seq: 71 }],
+  );
 });
 
 test("freshness hold dedup preserves seq and message_id regardless of duplicate order (#triage:#487 / #6344)", () => {

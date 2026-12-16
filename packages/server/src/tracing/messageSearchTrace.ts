@@ -1,6 +1,7 @@
 import type { TraceAttributes } from "@botiverse/raft-shared";
 import { sanitizeRouteErrorMessage } from "./routeFailure";
 import { errorClassOf } from "./semanticTrace";
+import { traceIdentityHash } from "./traceIdentity";
 
 export const MESSAGE_SEARCH_TRACE_KIND = "message_search";
 
@@ -27,6 +28,9 @@ export function messageSearchParamTraceAttrs(params: {
       ? {}
       : { query_term_count_bucket: queryTermCountBucket(params.queryTokenCount) }),
     channel_filter_present: Boolean(params.channelId),
+    // The filtered channel as a keyed hash (traceIdentity.ts), never the id:
+    // groups slow searches by channel (#proj-o11y:#72).
+    ...channelIdHashAttrs(params.channelId),
     sender_filter_present: Boolean(params.senderId),
     sender_type_filter: params.senderType ?? "any",
     mention_target_filter: params.mentionTarget ?? "none",
@@ -36,6 +40,11 @@ export function messageSearchParamTraceAttrs(params: {
     limit: params.limit,
     offset_present: params.offset > 0,
   };
+}
+
+function channelIdHashAttrs(channelId: string | undefined): { conversation_id_hash?: string } {
+  const hash = traceIdentityHash("conversation_id_hash", channelId);
+  return hash ? { conversation_id_hash: hash } : {};
 }
 
 export function messageSearchErrorTraceAttrs(error: unknown, context: { query?: string } = {}): TraceAttributes {

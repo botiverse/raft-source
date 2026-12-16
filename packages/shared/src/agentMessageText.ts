@@ -8,6 +8,7 @@
 // the SDK exposes them as `message.text`. Behaviour is pinned by
 // `packages/cli/src/commands/message/_format.test.ts`.
 
+import { AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText } from "./oneLinePreview";
 import { formatAgentReplyAffordanceSuffix } from "./agentInbox";
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "./agentOps/hint";
 import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, type RaftTargetString } from "./raftRefs";
@@ -35,6 +36,7 @@ import { renderThirdPartyEventPayload } from "./thirdPartyInertRenderer";
 import { formatUtcTimestamp } from "./utcTimestamp";
 import { externalProviderCapabilities } from "./externalProviderCapabilities";
 import type { AgentMessageCardMarker } from "./messageCard";
+import type { AgentMessageUiMarker } from "./messageUi";
 import type { AgentApiMessageReaction } from "./agentApiMessageContract";
 import type { AgentInboxItemPushedRow } from "./agentInboxItemRow";
 
@@ -83,12 +85,7 @@ export function agentRaftLineText(line: string): string | null {
   const text = line.slice(AGENT_RAFT_LINE_PREFIX.length);
   return text.length > 0 && !raftLineTextIsUnsafe(text) ? text : null;
 }
-// Every separator a universal-newline reader (Python `str.splitlines()`, etc.)
-// breaks on, not just `\n`: a body could otherwise start an unprefixed line
-// with a lone `\r`, NEL or U+2028. `\r\n` is matched first as one separator.
-// Exported without the `g` flag so callers' `.test()` / `.exec()` carry no
-// `lastIndex` state; global uses build their own from `.source`.
-export const AGENT_BODY_LINE_SEPARATOR = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
+export { AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText };
 const AGENT_BODY_LINE_SEPARATOR_GLOBAL = new RegExp(AGENT_BODY_LINE_SEPARATOR.source, "g");
 export function indentAgentBodyContinuationLines(text: string): string {
   // The separator itself is kept, so removing the prefix restores the exact body.
@@ -131,9 +128,6 @@ export function quoteAgentBodyLines(text: string): string {
   return `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(text)}`;
 }
 
-// `\s` misses some of the separators above (\x1c–\x1e, \x85), so a fold on
-// `\s+` alone leaves a break a universal-newline reader still splits on.
-const AGENT_ONE_LINE_FOLD = new RegExp(`(?:${AGENT_BODY_LINE_SEPARATOR.source}|\\s)+`, "g");
 /**
  * Input normalization for free text agents will read: every universal line
  * separator becomes `replacement`: `"\n"` for a field that keeps its lines (a
@@ -142,11 +136,6 @@ const AGENT_ONE_LINE_FOLD = new RegExp(`(?:${AGENT_BODY_LINE_SEPARATOR.source}|\
  */
 export function replaceAgentLineBreaks(text: string, replacement: "\n" | " "): string {
   return text.replace(AGENT_BODY_LINE_SEPARATOR_GLOBAL, replacement);
-}
-
-/** Free text kept to one line (a title in a list, a preview): every run of whitespace and line separators becomes one space. */
-export function foldAgentOneLineText(text: string): string {
-  return text.replace(AGENT_ONE_LINE_FOLD, " ").trim();
 }
 
 /**
@@ -295,6 +284,8 @@ export interface AgentMessageLike {
   posted_by?: string | null;
   /** RFC 082: a card message's revision, when it last changed, and the card's text (markdown); the body is its fallback text. */
   message_card?: AgentMessageCardMarker | null;
+  /** #proj-chat:#74: the message carries a generated view; rendered as a `[raft ui …]` frame under the body, never its source. */
+  message_ui?: AgentMessageUiMarker | null;
   /** When the author last edited the message (ISO); rendered `edited=<UTC>`. Absent or null when it was not edited. */
   edited_at?: string | null;
   /** When the message was deleted (ISO); rendered `deleted=<UTC>`, and `content` is the Server's placeholder sentence. Absent or null otherwise. */
@@ -732,6 +723,18 @@ export function formatAgentMessageCardBlock(card: AgentMessageCardMarker | null 
   return `\ncard:\n${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(text)}`;
 }
 
+/**
+ * `\n  · view: an interactive view, shown on the web` under a message with a
+ * generated view (messageUi.ts), in the writing from before the frames; `
+ * (yours)` when the reader sent it. Raft's own words: nothing of the view
+ * (its source least of all) is printed, and the line never starts at column
+ * 0. Nothing for any other message.
+ */
+export function formatAgentMessageUiLine(ui: AgentMessageUiMarker | null | undefined): string {
+  if (!ui || typeof ui !== "object") return "";
+  return `\n  · view: an interactive view, shown on the web${ui.own === true ? " (yours)" : ""}`;
+}
+
 /** At most this many emoji are named on a message's reactions line; the rest are counted (`· +2 more`). */
 export const AGENT_MESSAGE_REACTION_GROUPS_SHOWN = 3;
 /** At most this many reactors are named per emoji on that line; the rest are counted (`+1`). */
@@ -1023,7 +1026,7 @@ export function agentTaskEditRef(target: string, taskNumber: unknown, sourceTask
 /**
  * What a message prints under its attached frames in the new writing, read
  * from the same fields and by the same rules as today's lines
- * (formatAgentMessageCardBlock, formatAgentMessageActionCardLine,
+ * (formatAgentMessageCardBlock, formatAgentMessageUiLine, formatAgentMessageActionCardLine,
  * formatAgentTaskCurrentProjection, formatWorkerNoteLine,
  * formatAgentMessageReactionsLine), for formatRaftUnderFrames. Every writer
  * of a message or a row goes through here, so each prints the same frames.
@@ -1031,6 +1034,8 @@ export function agentTaskEditRef(target: string, taskNumber: unknown, sourceTask
  */
 export function agentMessageUnderFrames(input: {
   card?: AgentMessageCardMarker | null;
+  /** The message's generated view: a `ui` frame, a header alone. */
+  ui?: AgentMessageUiMarker | null;
   body?: string | null;
   actionCard?: AgentMessageActionCardStatus | null;
   messageId?: string | null;
@@ -1043,6 +1048,7 @@ export function agentMessageUnderFrames(input: {
   const under: RaftUnderFramesInput = { style: input.style };
   const cardText = typeof input.card?.text === "string" ? input.card.text : "";
   if (cardText.trim() && cardText !== input.body) under.card = { text: cardText, revision: input.card?.revision };
+  if (input.ui && typeof input.ui === "object") under.ui = { view: input.ui.view, shown: input.ui.shown, own: input.ui.own === true };
   const status = input.actionCard;
   if (status && typeof status === "object" && typeof status.state === "string" && status.state.trim()) {
     under.cardStatus = {
@@ -1230,8 +1236,8 @@ export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle
   const under = header.framed
     // The new writing: the card's text and state, the edited task's current text, the Worker's note and the reactions are frames too.
     // The non-member notice comes after every frame: View Context ends a message at a `[Raft …]` line, so no frame may follow it.
-    ? `${agentMessageUnderFrames({ card: m.message_card, body: m.content, actionCard: m.action_card, messageId: m.message_id, taskEdit: m.task_current_projection, taskEditRef: taskEdit?.ref, note: m.worker_note, reactions: m.reactions, style }).map((frame) => `\n${frame}`).join("")}${formatAgentReplyAffordanceSuffix(m)}${workerLines}`
-    : `${formatAgentReplyAffordanceSuffix(m)}${formatAgentMessageCardBlock(m.message_card, m.content)}${formatAgentTaskCurrentProjection(m.task_current_projection)}${formatAgentMessageActionCardLine(m.action_card, m.message_id, style)}${formatAgentMessageReactionsLine(m.reactions)}${m.worker_note ? `\n${formatWorkerNoteLine(m.worker_note)}` : ""}${workerLines}`;
+    ? `${agentMessageUnderFrames({ card: m.message_card, ui: m.message_ui, body: m.content, actionCard: m.action_card, messageId: m.message_id, taskEdit: m.task_current_projection, taskEditRef: taskEdit?.ref, note: m.worker_note, reactions: m.reactions, style }).map((frame) => `\n${frame}`).join("")}${formatAgentReplyAffordanceSuffix(m)}${workerLines}`
+    : `${formatAgentReplyAffordanceSuffix(m)}${formatAgentMessageCardBlock(m.message_card, m.content)}${formatAgentMessageUiLine(m.message_ui)}${formatAgentTaskCurrentProjection(m.task_current_projection)}${formatAgentMessageActionCardLine(m.action_card, m.message_id, style)}${formatAgentMessageReactionsLine(m.reactions)}${m.worker_note ? `\n${formatWorkerNoteLine(m.worker_note)}` : ""}${workerLines}`;
   let line: string;
   if (header.framed) {
     // The new writing: nothing of Raft's after the body on its line; the description, attachments, tasks and reply command are frames under it.

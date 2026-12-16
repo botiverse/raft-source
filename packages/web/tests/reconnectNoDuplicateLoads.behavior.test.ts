@@ -172,7 +172,7 @@ test("a full first connect ends with unread and inbox loaded", SERIAL, async () 
   }
 });
 
-test("a reconnect delays the full-list reloads but not unread, inbox or catch-up", SERIAL, async () => {
+test("a reconnect delays the full-list reloads and the inbox, but not unread or catch-up", SERIAL, async () => {
   vi.useFakeTimers();
   const restoreJitter = __setReconnectReloadJitterMsForTests(20_000);
   const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
@@ -195,15 +195,15 @@ test("a reconnect delays the full-list reloads but not unread, inbox or catch-up
     await Promise.resolve();
     assert.ok(socket.emitted.some((e) => e.event === "sync:resume"), "message catch-up must not wait");
     assert.equal(probe.calls.unread, 2, "unread counts must not wait");
-    assert.equal(probe.calls.inbox, 2, "the inbox must not wait");
-    for (const key of ["sidebarOrder", "machines", "agents", "servers", "followedThreads", "channels"]) {
+    // #proj-deploy:#102: the inbox read was a large share of a deploy's reconnect wave.
+    for (const key of ["sidebarOrder", "machines", "agents", "servers", "followedThreads", "channels", "inbox"]) {
       assert.equal(probe.calls[key], 1, `${key} must wait for the jitter`);
     }
 
     vi.advanceTimersByTime(9_999);
     assert.equal(probe.calls.machines, 1, "Math.random 0.5 of 20 s is 10 s");
     vi.advanceTimersByTime(1);
-    for (const key of ["sidebarOrder", "machines", "agents", "servers", "followedThreads", "channels"]) {
+    for (const key of ["sidebarOrder", "machines", "agents", "servers", "followedThreads", "channels", "inbox"]) {
       assert.equal(probe.calls[key], 2, `${key} must load once when the jitter ends`);
     }
   } finally {

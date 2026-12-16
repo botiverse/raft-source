@@ -739,7 +739,6 @@ export function InstalledAppNotifications({
   app,
   service,
   canManage,
-  promptTextConsent = false,
   onError,
   onApprovalUpdated,
   reloadToken,
@@ -752,8 +751,6 @@ export function InstalledAppNotifications({
   /** The app's client id, as agents call it (`--service`). */
   service?: string;
   canManage: boolean;
-  /** app_prompt_text_consent on this Server. Off: exactly the permissions view. */
-  promptTextConsent?: boolean;
   onError: (message: string) => void;
   /** Refresh installed-list notices after a successful approval; `actionEndpoint`: it re-allowed a changed card-button endpoint. */
   onApprovalUpdated?: (approved: { actionEndpoint: boolean }) => Promise<void> | void;
@@ -811,7 +808,7 @@ export function InstalledAppNotifications({
 
   // The text this app adds to agent prompts: what this Server confirmed (agents
   // use it) and the app's current text, which Approve Update also confirms.
-  const promptText = promptTextConsent ? readInstalledAppPromptTextState(state) : null;
+  const promptText = readInstalledAppPromptTextState(state);
   const pendingText = promptText?.confirmationRequired ? promptText.current : null;
   // The text this detail shows as current; every grant binds to it, so a text
   // change that landed after the page loaded is caught even when only the
@@ -901,7 +898,7 @@ export function InstalledAppNotifications({
   );
   // What waits on an admin, for the update's banner and review: the permission change, the text, the address.
   const updateReview = useMemo<AppUpdateReview | null>(() => {
-    const text = promptTextConsent ? readInstalledAppPromptTextState(state) : null;
+    const text = readInstalledAppPromptTextState(state);
     const after = text?.confirmationRequired ? text.current : null;
     if (!state || (!state.approval_required && !after)) return null;
     return {
@@ -909,7 +906,7 @@ export function InstalledAppNotifications({
       promptText: after ? { before: text?.confirmed ?? null, after } : null,
       actionEndpoint: changedActionEndpoint(readAppActionEndpoint(state.action_endpoint)),
     };
-  }, [permissionChange, promptTextConsent, state]);
+  }, [permissionChange, state]);
 
   const reviewOnly = presentation === "review";
   if (loading) return reviewOnly ? null : <div className="text-footnote text-foreground-hint"><Separator className="mb-3" />{formatMessage({ id: "settings.connectedApps.appNotifications.loading" })}</div>;

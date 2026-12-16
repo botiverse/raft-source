@@ -493,6 +493,7 @@ test("agent-api response contracts parse representative envelopes", () => {
       contentType: "text/markdown",
       content: "# Index",
     },
+    uiGuide: { text: "# Views in a message" },
     contextSearch: { ok: true, runtime: "claude", model: null, entryCount: 3, answer: { kind: "search", total: 0, matches: [] } },
     contextRead: { ok: true, runtime: "claude", model: null, entryCount: 3, answer: { kind: "read", found: false } },
     knowledgeSearch: {
@@ -618,6 +619,7 @@ test("agent-api response contracts parse representative envelopes", () => {
       reactions: [],
     },
     messageCardUpdate: { ok: true, messageId: "msg-1", revision: 2, updatedAt: "2026-11-03T12:03:00.000Z", unnotifiedMentionHandles: [], notice: "Updating notifies no one. To tell someone, send a new message." },
+    messageUiSource: { messageId: "msg-1", source: "export default function V() { return <div />; }", sourceHash: "ab12" },
     messageEditRead: { content: "Deploy at 14:00Z", bodyRevision: "1", mutableUntil: "2026-11-27T09:14:00.000Z" },
     messageEdit: { messageId: "msg-1", bodyRevision: "2", editedAt: "2026-11-27T09:12:00.000Z", readBefore: { agents: 2 }, mutationWindowMs: 120000 },
     messageDelete: { messageId: "msg-1", deletedAt: "2026-11-27T09:12:00.000Z", deletedBy: "author", readBefore: { agents: 2 }, mutationWindowMs: 120000 },
@@ -749,6 +751,7 @@ test("agent-api response contracts parse representative envelopes", () => {
       agents: [{ name: "HaoHao", status: "active", role: "admin" }],
       humans: [{ name: "xxchan", role: "owner" }],
     },
+    serverCreateChoices: { tier: "member", runtimes: [{ id: "claude", displayName: "Claude Code", staticModels: [{ id: "sonnet", label: "Claude Sonnet", efforts: ["low", "high"] }] }], computers: null, hosted: null },
     agentStateHistory: { agent: { name: "builder" }, from: "2026-12-03T09:00:00.000Z", to: "2026-12-04T09:00:00.000Z", events: [{ state: "working", at: "2026-12-04T01:00:00.000Z" }], truncated: false },
     userChannels: {
       user: { name: "HaoHao", status: "active", role: "admin" },

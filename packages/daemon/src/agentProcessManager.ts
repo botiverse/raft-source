@@ -34,6 +34,13 @@ import { randomInt, randomUUID } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { daemonFetch } from "./daemonFetch";
+import {
+  describeFetchNetworkFailure,
+  fetchNetworkFailureOf,
+  fetchNetworkFailureTraceAttrs,
+  type FetchNetworkFailure,
+} from "./fetchNetworkFailure";
+import { fetchUsesHttpProxy } from "./proxy";
 import { runtimeEventEndsThinking, trajectoryActivityProjection } from "./activity/agentActivityProducer";
 import { LegacyActivitySink, type ActivityProducerContext, type ActivitySink } from "./activity/activitySink";
 import { TurnActivitySnapshotWriter } from "./activity/turnActivitySnapshot";
@@ -71,6 +78,7 @@ import {
   type RuntimeErrorActivityDiagnostic,
   type ToolStuckActivityDiagnostic,
   type CredentialHoldActivityDiagnostic,
+  type RaftCredentialHoldActivityDiagnostic,
   type DeliveryHoldActivityDiagnostic,
   type AgentDeliveryHoldReleaseCause,
   type RuntimeCompactionInterruption,
@@ -148,7 +156,7 @@ import { reapOrphanProcesses } from "./daemonOrphanReaper";
 import { initializeLaunchWorkspace, withLocalRuntimeContext } from "./agentLaunchWorkspace";
 import { appInboxItemNoticed, appInboxNoticeText, inboxItemsLaunchAtMs } from "./agentAppInboxNotice";
 import { carryHeldRunnerCredential, revokeManagedRunnerCredential } from "./runnerCredentialRevoke";
-import { parseRunnerCredentialMintBody, trackRunnerCredential, type RunnerCredential } from "./runnerCredentialRenewal";
+import { isAgentCredentialRefusedNoticeText, parseRunnerCredentialMintBody, refusedRunnerCredentialHold, refusedRunnerCredentialHoldText, trackRunnerCredential, type RunnerCredential } from "./runnerCredentialRenewal";
 import { AgentStartCoordinator, type AgentStartOutcome, type AgentStartQueueItem, type PendingStartRebind } from "./agentStartCoordinator";
 import type { CapabilityWait, RecoveryGrant, StartRefusalDecision } from "./runtimeOutcomeOutbox";
 import { AgentStartDispatchProjection, type AgentStartAcceptance } from "./agentStartDispatchProjection";
@@ -171,7 +179,6 @@ import {
   providerLimitAppliesToPool,
   providerLimitModelOutputReleasesRecord,
   providerLimitPoolForAgent,
-  providerLimitEvidencePool,
   providerLimitRecordPool,
   providerLimitDeliveryHold,
   ledgerReleaseCause,
@@ -184,10 +191,9 @@ import {
   QUOTA_HOLD_RECHECK_INTERVAL_MS,
   QUOTA_HOLD_RECHECK_ON_DELIVERY_COOLDOWN_MS,
   accountUsageQuotaStatus,
-  claudeModelScopedReading,
   fullWindowsResetAt,
 } from "./runtimeAccountUsage/oarAdapter";
-import { claudeQuotaScopeForHold, rescopeClaudeQuotaToModelWindows } from "./claudeModelQuota";
+import { claudeQuotaScopeForHold } from "./claudeModelQuota";
 import {
   AgentLifecycleRecords,
   buildAgentLifecycleRecords,
@@ -279,6 +285,7 @@ import {
   modelRefusalTraceClassAttrs,
   formatRuntimeBillingExhaustedMessage,
   formatRuntimePlanAccessMessage,
+  isBuiltInOptimisticModelUnsupportedText,
   formatCredentialInvalidHeldNotice,
   isRuntimePlanAccessErrorText,
   credentialInvalidReasonOf,
@@ -369,6 +376,7 @@ import {
   isRuntimeUsageLimitText,
   formatProviderLimitHeldDetail,
   providerLimitBackoffDelayMs,
+  providerLimitExponentialBackoffMaxMs,
   providerLimitReportedResetInMs,
   RUNTIME_ERROR_DELIVERY_BACKOFF_BASE_MS,
   RUNTIME_ERROR_DELIVERY_BACKOFF_MAX_MS,
@@ -684,14 +692,17 @@ export class RunnerCredentialMintError extends Error {
   readonly status?: number;
   /** The Server's `503 primary_unavailable` (R5 1d): wait this long (its Retry-After plus jitter) before the next attempt. */
   readonly retryAfterMs?: number;
+  /** #proj-raft-computer:#210: the mint got no response; where the request stopped (host, layer, code). */
+  readonly networkFailure?: FetchNetworkFailure;
 
-  constructor(message: string, opts: { code: string; retryable?: boolean; status?: number; retryAfterMs?: number }) {
+  constructor(message: string, opts: { code: string; retryable?: boolean; status?: number; retryAfterMs?: number; networkFailure?: FetchNetworkFailure }) {
     super(message);
     this.name = "RunnerCredentialMintError";
     this.code = opts.code;
     this.retryable = opts.retryable ?? false;
     this.status = opts.status;
     if (opts.retryAfterMs !== undefined) this.retryAfterMs = opts.retryAfterMs;
+    if (opts.networkFailure) this.networkFailure = opts.networkFailure;
   }
 }
 
@@ -700,21 +711,51 @@ function isRetryableMintHttpFailure(status: number, code: string | null): boolea
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function runnerCredentialErrorDetail(error: unknown): { message: string; code: string; retryable: boolean; status?: number } {
+type RunnerCredentialErrorDetail = {
+  message: string;
+  code: string;
+  retryable: boolean;
+  status?: number;
+  networkFailure?: FetchNetworkFailure;
+};
+
+/**
+ * A failed mint attempt. Anything but a RunnerCredentialMintError is the
+ * request failing before any response; with the mint URL it names where it
+ * stopped (#proj-raft-computer:#210), from `fetch`'s cause, not its "fetch failed".
+ */
+function runnerCredentialErrorDetail(error: unknown, mintUrl?: URL): RunnerCredentialErrorDetail {
   if (error instanceof RunnerCredentialMintError) {
     return {
       message: error.message,
       code: error.code,
       retryable: error.retryable,
       status: error.status,
+      ...(error.networkFailure ? { networkFailure: error.networkFailure } : {}),
     };
   }
   const message = error instanceof Error ? error.message : String(error);
+  const networkFailure = mintUrl
+    ? fetchNetworkFailureOf(mintUrl, error, fetchUsesHttpProxy(mintUrl.toString(), process.env))
+    : undefined;
   return {
-    message,
+    message: networkFailure ? `${message}: ${describeFetchNetworkFailure(networkFailure)}` : message,
     code: "runner_credential_mint_network_error",
     retryable: true,
+    ...(networkFailure ? { networkFailure } : {}),
   };
+}
+
+/** The exhausted mint's error text: a request that got no response is the network's, not the Server's deploy. */
+function runnerCredentialMintFailedMessage(detail: RunnerCredentialErrorDetail): string {
+  if (detail.networkFailure) {
+    return `runner_credential_mint_failed: ${detail.message}. No response from the server: check this Computer's network or proxy.`;
+  }
+  return `runner_credential_mint_failed: ${detail.message}. Managed runner startup requires /internal/computer credential mint; deploy server first or roll back the daemon binary.`;
+}
+
+function runnerCredentialMintUrl(serverUrl: string, agentId: string): URL {
+  return new URL(`/internal/computer/runners/${encodeURIComponent(agentId)}/credentials`, serverUrl);
 }
 
 /**
@@ -1136,12 +1177,21 @@ interface AgentProcess {
   passiveRenderTakeFailed?: boolean;
   /**
    * RFC 072 context id of the model context this process is in now (glimpse
-   * G0): planned before the spawn, replaced at every `compaction_started` and
-   * when the runtime binds a different session; null when the replacement
-   * could not be published. Under passive AX it scopes the daemon's freshness
-   * evidence exactly as the CLI's (they read the same id).
+   * G0): planned before the spawn, replaced at every `compaction_started`
+   * (default, RFC 072 §7.2.3) or at `compaction_finished` / stale-watchdog
+   * fallback when `driver.session.compactionContextRotation === "on_finish"`
+   * (#proj-chat:#75), and when the runtime binds a different session; null
+   * when the replacement could not be published. Under passive AX it scopes
+   * the daemon's freshness evidence exactly as the CLI's (they read the same id).
    */
   contextId: string | null;
+  /**
+   * #proj-chat:#75: for drivers with `compactionContextRotation === "on_finish"`
+   * (e.g. Kimi SDK speculative background compaction), tracks an unclosed
+   * `compaction_started` independently of `ap.compaction` so concurrent turn
+   * output cannot disarm the conservative `COMPACTION_STALE_MS` rotation fallback.
+   */
+  pendingCompactionContextRotation?: { startedAt: number; watchdog: AgentProcessTimer | null };
   review: AgentProcessReviewState;
   runtimeProgress: RuntimeProgressState;
   /** task #1114: stdin writes since the last runtime consumption signal (observation only). */
@@ -1726,6 +1776,7 @@ function classifyTerminalFailure(ap: AgentProcess): RuntimeErrorDeliveryFailure 
     const lower = text.toLowerCase();
     const inputTooLarge = diagnostics.spanAttrs.runtime_error_class === "InputTooLargeError";
     if (
+      isBuiltInOptimisticModelUnsupportedText(text) ||
       isRuntimeUsageLimitText(text) ||
       lower.includes("modelnotfounderror") ||
       lower.includes("requested entity was not found") ||
@@ -1771,7 +1822,12 @@ function classifyStickyFailure(ap: AgentProcess): StickyFailure | null {
   const terminalFailure = classifyTerminalFailure(ap);
   if (!terminalFailure) return null;
   if (terminalFailure.detail === formatRuntimeInputTooLargeMessage(ap.driver.id)) return { ...terminalFailure, kind: "input_too_large" };
-  if (/\b(?:model\b.*\bnot supported|unsupported\b.*\bmodel)\b/i.test(terminalFailure.detail)) return { ...terminalFailure, kind: "model_unsupported" };
+  if (
+    isBuiltInOptimisticModelUnsupportedText(terminalFailure.detail)
+    || /\b(?:model\b.*\bnot supported|unsupported\b.*\bmodel)\b/i.test(terminalFailure.detail)
+  ) {
+    return { ...terminalFailure, kind: "model_unsupported" };
+  }
   return null;
 }
 
@@ -2463,6 +2519,7 @@ export class AgentProcessManager {
   private sessionReadyDeliveryRetryMs: number;
   private runtimeErrorDeliveryBackoffBaseMs: number;
   private runtimeErrorDeliveryBackoffMaxMs: number;
+  private readonly runtimeErrorDeliveryBackoffHasExplicitMaxMs: boolean;
   private runtimeErrorDeliveryBackoffJitterRatio: number;
   private runtimeErrorDeliveryBackoffJitterRandom: () => number;
   private runtimeErrorDeliveryBackoffFailPointForTesting: ((args: { agentId: string; message: string }) => RuntimeErrorDeliveryBackoffFailPoint | null | undefined) | null;
@@ -2987,6 +3044,7 @@ export class AgentProcessManager {
       0,
       Math.floor(opts.runtimeErrorDeliveryBackoff?.baseMs ?? RUNTIME_ERROR_DELIVERY_BACKOFF_BASE_MS),
     );
+    this.runtimeErrorDeliveryBackoffHasExplicitMaxMs = opts.runtimeErrorDeliveryBackoff?.maxMs !== undefined;
     this.runtimeErrorDeliveryBackoffMaxMs = Math.max(
       this.runtimeErrorDeliveryBackoffBaseMs,
       Math.floor(opts.runtimeErrorDeliveryBackoff?.maxMs ?? RUNTIME_ERROR_DELIVERY_BACKOFF_MAX_MS),
@@ -6226,6 +6284,7 @@ export class AgentProcessManager {
     this.clearRuntimeStartupTimeout(ap);
     if (options.includeCompactionWatchdog ?? true) {
       this.clearCompactionWatchdog(ap);
+      this.clearPendingCompactionContextRotation(ap);
     }
     this.clearReviewWatchdog(ap);
     this.clearStallDeadline(ap);
@@ -6841,10 +6900,6 @@ export class AgentProcessManager {
       this.lastAccountUsageCheckMs.set(dedupeKey, this.clockNow());
     }
     const now = this.clockNow();
-    // #proj-runtime:#102: a whole-sign-in limit that was one model's window is
-    // moved to that model's pool first; then the reading is classified for
-    // this agent's model (the account's windows and its model's own).
-    const rescoped = snapshot ? this.rescopeClaudeQuotaHold(agentId, ap.config, credentialKey, snapshot, readStartedAtMs, now) : 0;
     const current = this.lifecycleRecords.getProviderLimit(credentialKey, now, pool);
     const status = snapshot ? accountUsageQuotaStatus(snapshot, now, claudeQuotaScopeForHold(ap.config, current)) : { kind: "unusable" as const };
     // Causality fence: a newer quota_exhausted hit recorded AFTER this read
@@ -6855,7 +6910,7 @@ export class AgentProcessManager {
       && this.agents.get(agentId) === ap
       && ap.exit.kind === "live"
       && !this.runtimeStopping(ap);
-    let recheckOutcome: "released" | "shortened" | "still_exhausted" | "unusable" | undefined = rescoped > 0 && !current ? "released" : undefined;
+    let recheckOutcome: "released" | "shortened" | "still_exhausted" | "unusable" | undefined;
     const resetsAt = status.kind === "exhausted" ? status.resetsAt : undefined;
     if (stillHeld) {
       if (status.kind === "clear") {
@@ -6911,48 +6966,8 @@ export class AgentProcessManager {
       ...(status.kind === "exhausted" ? { full_window_count: status.fullWindowCount } : status.kind === "clear" ? { full_window_count: 0 } : {}),
       ...(resetsAt ? { resets_at: resetsAt, resets_in_ms_bucket: bucketMs(Math.max(0, Date.parse(resetsAt) - now)) } : {}),
       host: "legacy",
-      ...(rescoped > 0 ? { rescoped_to_model_windows: true } : {}),
       ...(recheckOutcome ? { recheck_outcome: recheckOutcome } : { dropped: "limit_changed" }),
     });
-  }
-
-  /**
-   * #proj-runtime:#102: a Claude reading whose account-level windows have room
-   * while a model's own window is full: the whole-sign-in quota limit on `key`
-   * was that model's (rescopeClaudeQuotaToModelWindows). This host's agents of
-   * that model wait for its pool's limit; the others' waits end. The OAR host
-   * applies the same changes from the ledger. Returns how many whole-sign-in
-   * limits were released.
-   */
-  private rescopeClaudeQuotaHold(
-    agentId: string,
-    config: AgentConfig,
-    key: ProviderLimitCredentialKey,
-    snapshot: AccountUsageSnapshot,
-    readStartedAtMs: number,
-    nowMs: number,
-  ): number {
-    if ((config.runtime || "claude").trim().toLowerCase() !== "claude") return 0;
-    const reading = claudeModelScopedReading(snapshot, nowMs);
-    if (!reading) return 0;
-    const { recorded, released } = rescopeClaudeQuotaToModelWindows(this.lifecycleRecords.providerLimitLedger, key, reading.fullModelWindows, {
-      readStartedAtMs,
-      nowMs,
-      source: { host: "legacy", agentId },
-    });
-    for (const record of recorded) this.shareProviderLimitWithLiveAgents("", key, record);
-    for (const record of released) this.endProviderLimitWaits(key, record, "account_usage_available");
-    if (released.length > 0) {
-      this.recordDaemonEvent("daemon.agent.provider_limit.rescoped_to_model_windows", {
-        agentId,
-        runtime: config.runtime,
-        credential_key_kind: providerLimitCredentialKeyKind(key),
-        model_windows: recorded.map((record) => record.modelWindow ?? "").join(","),
-        released_count: released.length,
-        host: "legacy",
-      });
-    }
-    return released.length;
   }
 
   private recoverableRuntimeDeliveryBackoffReason(
@@ -6977,7 +6992,7 @@ export class AgentProcessManager {
     if (!reason) return false;
 
     const attempts = ap.runtimeErrorDeliveryBackoff.attempts + 1;
-    const exponentialDelayMs = this.computeRuntimeErrorDeliveryBackoffDelayMs(attempts);
+    const exponentialDelayMs = this.computeRuntimeErrorDeliveryBackoffDelayMs(attempts, providerLimit);
     const nowMs = Date.now();
     const delayMs = providerLimitBackoffDelayMs({
       providerLimit,
@@ -7039,12 +7054,6 @@ export class AgentProcessManager {
         ap.runtimeErrorDeliveryBackoff = { ...ap.runtimeErrorDeliveryBackoff, reason: stored.reason, untilMs: stored.untilMs };
       }
       if (credentialKeyKind === "shared") this.shareProviderLimitWithLiveAgents(agentId, credentialKey, stored);
-      // #107: an agent of unknown model hit a window the refusal named: that model's agents wait for it too.
-      const evidencePool = providerLimitEvidencePool(agentId, ap.config, providerLimit);
-      if (evidencePool) {
-        const evidence = this.lifecycleRecords.providerLimitLedger.record(credentialKey, { ...record, modelWindow: providerLimit.modelWindow, pool: evidencePool }, { host: "legacy", agentId });
-        if (credentialKeyKind === "shared") this.shareProviderLimitWithLiveAgents(agentId, credentialKey, evidence);
-      }
       if (
         providerLimit.kind === "quota_exhausted"
         && providerLimitReportedResetInMs(providerLimit, nowMs) === undefined
@@ -7134,8 +7143,6 @@ export class AgentProcessManager {
       this.lastAccountUsageCheckMs.set(dedupeKey, this.clockNow());
     }
     const now = this.clockNow();
-    // #proj-runtime:#102: a hit recorded for the whole sign-in that the reading shows was one model's window moves to that model's pool.
-    if (snapshot) this.rescopeClaudeQuotaHold(agentId, ap.config, credentialKey, snapshot, readStartedAtMs, now);
     const current = this.lifecycleRecords.getProviderLimit(credentialKey, now, pool);
     // A model's own limit ends at its window's reset (with the account's); a whole-sign-in one at the account's.
     const quotaScope = current?.pool ? claudeQuotaScopeForHold(ap.config, current) : {};
@@ -7160,7 +7167,7 @@ export class AgentProcessManager {
     });
     if (!resetsAt || !stillHeld) return;
 
-    const exponentialDelayMs = this.computeRuntimeErrorDeliveryBackoffDelayMs(current.attempts);
+    const exponentialDelayMs = this.computeRuntimeErrorDeliveryBackoffDelayMs(current.attempts, { kind: "quota_exhausted" });
     const delayMs = providerLimitBackoffDelayMs({
       providerLimit: { kind: "quota_exhausted", resetsAt },
       exponentialDelayMs,
@@ -7247,10 +7254,14 @@ export class AgentProcessManager {
     });
   }
 
-  private computeRuntimeErrorDeliveryBackoffDelayMs(attempts: number): number {
+  private computeRuntimeErrorDeliveryBackoffDelayMs(attempts: number, providerLimit?: Pick<RuntimeErrorProviderLimit, "kind">): number {
     return runtimeErrorDeliveryBackoffDelayMs(attempts, {
       baseMs: this.runtimeErrorDeliveryBackoffBaseMs,
-      maxMs: this.runtimeErrorDeliveryBackoffMaxMs,
+      maxMs: providerLimitExponentialBackoffMaxMs(
+        providerLimit,
+        this.runtimeErrorDeliveryBackoffMaxMs,
+        this.runtimeErrorDeliveryBackoffHasExplicitMaxMs,
+      ),
       jitterRatio: this.runtimeErrorDeliveryBackoffJitterRatio,
       jitterUnit: this.runtimeErrorDeliveryBackoffJitterRandom(),
     });
@@ -7862,17 +7873,15 @@ export class AgentProcessManager {
         if (input.source !== "agent_api_send_commit") this.releaseNoticeHoldOnRead(agentId);
       },
       learnConversationId: ({ conversationId, targets, name }) => this.agentVisibleDelivery.learnConversationId(agentId, conversationId, targets, name),
-      recordHeldWriteSpan: (input) => this.agentVisibleDelivery.recordHeldWriteSpan(agentId, {
-        ...input,
-        contextId: this.freshnessContext(agentId)?.contextId,
-      }),
+      // Not scoped to the model context: the rerun passes after a compaction.
+      recordHeldWriteSpan: (input) => this.agentVisibleDelivery.recordHeldWriteSpan(agentId, input),
       recordCutPreviewsShown: (input) => this.agentVisibleDelivery.recordCutPreviewShown(agentId, {
         ...input,
         contextId: this.freshnessContext(agentId)?.contextId,
       }),
       // Read at each held response, so a server:features flip needs no restart.
       heldCutPreviewUnseen: () => this.agents.get(agentId)?.config.heldCutPreviewUnseen === true,
-      getHeldWriteSpan: ({ target, writeKey }) => this.agentVisibleDelivery.getHeldWriteSpan(agentId, this.freshnessContext(agentId), target, writeKey),
+      getHeldWriteSpan: ({ target, writeKey }) => this.agentVisibleDelivery.getHeldWriteSpan(agentId, target, writeKey),
       getThreadTargetOfMessage: ({ parentTarget, messageId }) => this.agentVisibleDelivery.threadTargetOfMessage(agentId, parentTarget, messageId),
       recordTrace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
       recordFreshnessDecisionActivity: (input, producerFactId) => {
@@ -11886,7 +11895,7 @@ export class AgentProcessManager {
   }
 
   private async requestManagedRunnerCredentialOnce(agentId: string, config: AgentConfig): Promise<RunnerCredential> {
-    const url = new URL(`/internal/computer/runners/${encodeURIComponent(agentId)}/credentials`, this.serverUrl);
+    const url = runnerCredentialMintUrl(this.serverUrl, agentId);
     const res = await daemonFetch(url, {
       method: "POST",
       headers: {
@@ -11950,6 +11959,7 @@ export class AgentProcessManager {
       });
     }
 
+    const mintUrl = runnerCredentialMintUrl(this.serverUrl, agentId);
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS; attempt += 1) {
       try {
@@ -11964,7 +11974,7 @@ export class AgentProcessManager {
         };
       } catch (err) {
         lastError = err;
-        const detail = runnerCredentialErrorDetail(err);
+        const detail = runnerCredentialErrorDetail(err, mintUrl);
         this.recordDaemonEvent("daemon.runner_credential_mint.retry", {
           agentId,
           runtime: config.runtime,
@@ -11974,13 +11984,14 @@ export class AgentProcessManager {
           code: detail.code,
           reason: detail.message,
           retryable: detail.retryable,
+          ...fetchNetworkFailureTraceAttrs(detail.networkFailure),
         }, detail.retryable && attempt < RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS ? "ok" : "error", mintTraceparent);
         if (!detail.retryable || attempt >= RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS) break;
         await waitForRunnerCredentialRetry(err);
       }
     }
 
-    const detail = runnerCredentialErrorDetail(lastError);
+    const detail = runnerCredentialErrorDetail(lastError, mintUrl);
     this.recordDaemonEvent("daemon.runner_credential_mint.failed", {
       agentId,
       runtime: config.runtime,
@@ -11989,15 +12000,14 @@ export class AgentProcessManager {
       reason: detail.message,
       retryable: detail.retryable,
       max_attempts: RUNNER_CREDENTIAL_MINT_MAX_ATTEMPTS,
+      ...fetchNetworkFailureTraceAttrs(detail.networkFailure),
     }, "error", mintTraceparent);
-    throw new RunnerCredentialMintError(
-      `runner_credential_mint_failed: ${detail.message}. Managed runner startup requires /internal/computer credential mint; deploy server first or roll back the daemon binary.`,
-      {
-        code: detail.code,
-        retryable: detail.retryable,
-        status: detail.status,
-      },
-    );
+    throw new RunnerCredentialMintError(runnerCredentialMintFailedMessage(detail), {
+      code: detail.code,
+      retryable: detail.retryable,
+      status: detail.status,
+      ...(detail.networkFailure ? { networkFailure: detail.networkFailure } : {}),
+    });
   }
 
   /**
@@ -15047,6 +15057,15 @@ export class AgentProcessManager {
     return true;
   }
 
+  /** #proj-o11y:#47 (AgentLifecycleHost.clearAgentCredentialRefusedNotice). */
+  clearAgentCredentialRefusedNotice(agentId: string, launchId: string | null): void {
+    const ap = this.agents.get(agentId);
+    if (!ap || ap.lastActivityKind !== "online" || ap.lastActivityDetailKind !== "idle") return;
+    if (launchId && ap.launchId && ap.launchId !== launchId) return;
+    if (!isAgentCredentialRefusedNoticeText(ap.lastActivityDetail ?? "")) return;
+    this.broadcastActivity(agentId, "online", "Process idle", [], ap.launchId, "idle");
+  }
+
   /**
    * #wg-rbac:#27: the runner credentials this host holds right now: its
    * processes', and those of the starts it is queueing or spawning (a start
@@ -15482,6 +15501,11 @@ export class AgentProcessManager {
         this.noteCredentialInvalidHeldNoticeShown(agentId, ap, notice, "idle");
       }
     }
+    // #proj-o11y:#47: while the server refuses the agent's Raft credential and
+    // this Computer could not get it a new one, every idle status of the
+    // launch says so (text for an older web, `raftCredentialHold` typed).
+    const raftCredentialHold = ap && !credentialHold ? this.shownRaftCredentialHold(ap, activityKind, detailKind) : undefined;
+    if (raftCredentialHold) detail = refusedRunnerCredentialHoldText(raftCredentialHold);
 
     // Build trajectory: any extra entries (thinking/text/tool_start) + a status entry.
     // Tool starts and thinking progress already convey the activity. Keep their live
@@ -15530,6 +15554,7 @@ export class AgentProcessManager {
       deliveryConsumption,
       toolStuck: ap ? this.currentToolStuck(ap) : undefined,
       credentialHold,
+      raftCredentialHold,
     }, this.activityProducerContext(ap));
     if (!sentDetailKind) return;
 
@@ -15597,6 +15622,7 @@ export class AgentProcessManager {
       providerRequest: ap.providerRequest,
       toolStuck: this.currentToolStuck(ap),
       credentialHold: this.shownCredentialHold(agentId, ap, ap.lastActivityKind, ap.lastActivityDetailKind),
+      raftCredentialHold: this.shownRaftCredentialHold(ap, ap.lastActivityKind, ap.lastActivityDetailKind),
     }, this.activityProducerContext(ap));
   }
 
@@ -15646,6 +15672,7 @@ export class AgentProcessManager {
       providerRequest: ap.providerRequest,
       toolStuck: this.currentToolStuck(ap),
       credentialHold: this.shownCredentialHold(agentId, ap, ap.lastActivityKind, ap.lastActivityDetailKind),
+      raftCredentialHold: this.shownRaftCredentialHold(ap, ap.lastActivityKind, ap.lastActivityDetailKind),
     }, this.activityProducerContext(ap));
   }
 
@@ -15664,6 +15691,20 @@ export class AgentProcessManager {
     if (ap.credentialInvalidVisibility?.kind !== "notice") return undefined;
     const notice = this.credentialInvalidHeldNotice(agentId, ap);
     return notice ? { reason: notice.record.invalidReason } : undefined;
+  }
+
+  /**
+   * #proj-o11y:#47: the refused Raft credential an idle status of this
+   * process carries (runnerCredentialRenewal.refusedRunnerCredentialHold on
+   * the key its launch holds); undefined on any other status.
+   */
+  private shownRaftCredentialHold(
+    ap: AgentProcess,
+    activityKind: AgentActivityKind,
+    detailKind: AgentActivityDetailKind | undefined,
+  ): RaftCredentialHoldActivityDiagnostic | undefined {
+    if (activityKind !== "online" || detailKind !== "idle") return undefined;
+    return refusedRunnerCredentialHold(ap.config.agentCredentialKey) ?? undefined;
   }
 
   /** What the produced-activity trace records about the agent process. */
@@ -15759,6 +15800,7 @@ export class AgentProcessManager {
     const launchId = ap ? ap.launchId || undefined : lastLaunch?.launchId;
     const toolStuck = ap ? this.currentToolStuck(ap) : undefined;
     const credentialHold = ap ? this.shownCredentialHold(agentId, ap, activityKind, detailKind) : undefined;
+    const raftCredentialHold = ap && !credentialHold ? this.shownRaftCredentialHold(ap, activityKind, detailKind) : undefined;
     // Only attach ap.lastActivityObservedAtMs when echoing ap's own transient
     // lastActivityKind. When hasPendingInjectionDebt synthesizes working from
     // ap.inbox while ap.lastActivityKind is stale online/idle, omitting
@@ -15779,6 +15821,7 @@ export class AgentProcessManager {
       ...(observedAtMs !== undefined ? { observedAtMs } : {}),
       ...(toolStuck ? { toolStuck } : {}),
       ...(credentialHold ? { credentialHold } : {}),
+      ...(raftCredentialHold ? { raftCredentialHold } : {}),
       ...(heldLimit ? { runtimeError: heldLimit.runtimeError } : {}),
     }, probeId, this.activityProducerContext(ap));
     if (hasPendingInjectionDebt) {
@@ -16007,6 +16050,47 @@ export class AgentProcessManager {
     // this (task #1362) also owes its session rotation check, as that turn end would
     // have done; a delivery above started a new turn, whose own end checks again.
     if (!this.reconcile(agentId, ap, "turn_end") && options.rotateSessionIfDue) this.rotateRuntimeSessionIfDue(agentId, ap);
+  }
+
+  private rotateCompactionContextId(ap: AgentProcess): void {
+    const contextId = writeContextGeneration(ap.cliTransportDir, {
+      reason: "compaction",
+      runtime: ap.config.runtime,
+      compaction: ap.driver.session.compaction,
+      passiveAx: ap.passiveAx,
+    });
+    ap.contextId = contextId;
+    // A later resume of this session must not get the pre-compaction id;
+    // a failed write forgets the session instead.
+    if (ap.sessionId) rememberSessionContext(ap.cliTransportDir, ap.sessionId, contextId);
+  }
+
+  private armPendingCompactionContextRotation(agentId: string, ap: AgentProcess): void {
+    // Keep an already-armed earlier deadline so repeated starts cannot push
+    // back the conservative watchdog fallback indefinitely.
+    if (ap.pendingCompactionContextRotation) return;
+    const startedAt = Date.now();
+    const watchdog = setTimeout(() => {
+      this.rotateCompactionContextIdOnStale(agentId, startedAt);
+    }, COMPACTION_STALE_MS);
+    ap.pendingCompactionContextRotation = { startedAt, watchdog };
+  }
+
+  private clearPendingCompactionContextRotation(ap: AgentProcess): void {
+    if (ap.pendingCompactionContextRotation?.watchdog) {
+      clearTimeout(ap.pendingCompactionContextRotation.watchdog);
+    }
+    ap.pendingCompactionContextRotation = undefined;
+  }
+
+  private rotateCompactionContextIdOnStale(agentId: string, startedAt: number): void {
+    const ap = this.agents.get(agentId);
+    if (!ap || ap.pendingCompactionContextRotation?.startedAt !== startedAt) return;
+    ap.pendingCompactionContextRotation = undefined;
+    this.rotateCompactionContextId(ap);
+    this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.stale", {
+      context_id_action: "rotated_on_stale",
+    });
   }
 
   private markCompactionStale(agentId: string, startedAt: number) {
@@ -19347,19 +19431,27 @@ export class AgentProcessManager {
         break;
       }
 
-      case "compaction_started":
+      case "compaction_started": {
         this.flushPendingTrajectory(agentId);
-        // RFC 072 §7.2.3: the context may be gone from here on (interrupted or
-        // stale compactions included), so the new context id is issued at
-        // start; finished / interrupted / stale do not issue another.
+        // RFC 072 §7.2.3: by default the context may be gone from here on
+        // (interrupted or stale compactions included), so the new context id is
+        // issued at start. Drivers verified to swap context atomically right
+        // before `compaction_finished` (`compactionContextRotation: "on_finish"`,
+        // #proj-chat:#75) defer rotation until finish with a stale-watchdog fallback.
+        const rotateOnFinish = ap?.driver.session.compactionContextRotation === "on_finish";
         if (ap) {
-          const contextId = writeContextGeneration(ap.cliTransportDir, { reason: "compaction", runtime: ap.config.runtime, compaction: ap.driver.session.compaction, passiveAx: ap.passiveAx });
-          ap.contextId = contextId;
-          // A later resume of this session must not get the pre-compaction id;
-          // a failed write forgets the session instead.
-          if (ap.sessionId) rememberSessionContext(ap.cliTransportDir, ap.sessionId, contextId);
+          if (rotateOnFinish) {
+            this.armPendingCompactionContextRotation(agentId, ap);
+          } else {
+            this.rotateCompactionContextId(ap);
+          }
         }
-        if (ap) this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.started", { compaction_cycle_id_present: event.cycleId !== undefined });
+        if (ap) {
+          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.started", {
+            compaction_cycle_id_present: event.cycleId !== undefined,
+            context_id_action: rotateOnFinish ? "deferred_to_finish" : "rotated_on_start",
+          });
+        }
         // Read before the compaction gate below marks the agent busy.
         if (ap) this.startCompactionWatchdog(agentId, ap, { cycleId: event.cycleId, startedIdle: ap.gatedSteering.isIdle && !ap.gatedSteering.compacting });
         if (ap && event.afterRunEnd === true) {
@@ -19376,6 +19468,7 @@ export class AgentProcessManager {
           this.commitGatedSteeringDecisionState(agentId, ap, reduction.nextState);
         }
         break;
+      }
 
       case "compaction_finished": {
         this.flushPendingTrajectory(agentId);
@@ -19383,26 +19476,52 @@ export class AgentProcessManager {
           ap.turnEndCompaction.inFlight.finishedAtMs = Date.now();
           if (event.contextAfterTokens !== undefined) ap.turnEndCompaction.inFlight.contextAfterTokens = event.contextAfterTokens;
         }
+        const rotateOnFinish = ap?.driver.session.compactionContextRotation === "on_finish";
+        // For `on_finish` drivers, every `compaction_finished` reports an actual
+        // context swap — rotate once up front before any early return (stray,
+        // cycle_mismatch, or repeat afterRunEnd finish) so context id and
+        // `context_id_action` stay exact (#proj-chat:#75).
+        if (ap && rotateOnFinish) {
+          this.clearPendingCompactionContextRotation(ap);
+          this.rotateCompactionContextId(ap);
+        }
+        const finishContextIdAction = rotateOnFinish ? "rotated_on_finish" : "already_rotated_on_start";
         const finishedCycle = ap?.compaction;
         if (ap && finishedCycle?.kind !== "active" && !ap.gatedSteering.compacting && ap.gatedSteering.isIdle) {
           // No compaction is open and the agent is idle: a repeated or late
           // finish. It must not mark the idle agent busy again.
-          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", { stray: true, compaction_cycle_id_present: event.cycleId !== undefined });
+          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", {
+            stray: true,
+            compaction_cycle_id_present: event.cycleId !== undefined,
+            context_id_action: finishContextIdAction,
+          });
           break;
         }
         if (ap && finishedCycle?.kind === "active" && finishedCycle.cycleId !== undefined && event.cycleId !== undefined && event.cycleId !== finishedCycle.cycleId) {
           // Another cycle's (late or repeated) finish must not end the one open now.
-          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", { stray: true, cycle_mismatch: true, compaction_cycle_id_present: true });
+          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", {
+            stray: true,
+            cycle_mismatch: true,
+            compaction_cycle_id_present: true,
+            context_id_action: finishContextIdAction,
+          });
           break;
         }
         if (ap && ap.compactionAfterRunEnd) {
-          if (!this.endCompactionAfterRunEnd(agentId, ap, event.cycleId, "runtime.context_compaction.finished")) break;
+          if (!this.endCompactionAfterRunEnd(agentId, ap, event.cycleId, "runtime.context_compaction.finished", {
+            context_id_action: finishContextIdAction,
+          })) break;
           if (ap.driver.session.compactionFailure === "sticks_to_session") this.compactionFailureLedger.clear(agentId);
           this.broadcastActivity(agentId, "working", "Context compaction finished", [{ kind: "compaction_finished" }], undefined, "compaction_finished");
           if (ap.compactionAfterRunEnd?.turnEnded) this.releaseCompactionAfterRunEnd(agentId, ap, { showQuietStatus: true });
           break;
         }
-        if (ap) this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", { compaction_cycle_id_present: event.cycleId !== undefined });
+        if (ap) {
+          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.finished", {
+            compaction_cycle_id_present: event.cycleId !== undefined,
+            context_id_action: finishContextIdAction,
+          });
+        }
         if (ap && ap.driver.session.compactionFailure === "sticks_to_session") this.compactionFailureLedger.clear(agentId);
         if (ap) this.clearCompactionWatchdog(ap);
         this.broadcastActivity(agentId, "working", "Context compaction finished", [{ kind: "compaction_finished" }], undefined, "compaction_finished");
@@ -19420,6 +19539,7 @@ export class AgentProcessManager {
 
       case "compaction_interrupted": {
         this.flushPendingTrajectory(agentId);
+        const rotateOnFinish = ap?.driver.session.compactionContextRotation === "on_finish";
         const interruptedCycle = ap?.compaction;
         if (ap && interruptedCycle?.kind === "active" && interruptedCycle.cycleId !== undefined && event.cycleId !== undefined && event.cycleId !== interruptedCycle.cycleId) {
           // Another cycle's (late or repeated) interruption must not end the one open now.
@@ -19432,7 +19552,11 @@ export class AgentProcessManager {
           break;
         }
         if (ap && ap.compactionAfterRunEnd) {
-          if (!this.endCompactionAfterRunEnd(agentId, ap, event.cycleId, "runtime.context_compaction.interrupted", projectCompactionInterruptionTraceAttrs(event))) break;
+          if (!this.endCompactionAfterRunEnd(agentId, ap, event.cycleId, "runtime.context_compaction.interrupted", {
+            ...projectCompactionInterruptionTraceAttrs(event),
+            context_id_action: rotateOnFinish ? "preserved_on_cancel" : "already_rotated_on_start",
+          })) break;
+          if (rotateOnFinish) this.clearPendingCompactionContextRotation(ap);
           const heldFacts = projectCompactionInterruption(event);
           this.broadcastActivity(
             agentId,
@@ -19446,11 +19570,22 @@ export class AgentProcessManager {
           if (ap.compactionAfterRunEnd?.turnEnded) this.releaseCompactionAfterRunEnd(agentId, ap, { showQuietStatus: heldFacts.outcome === "aborted" });
           break;
         }
+        if (ap && rotateOnFinish) this.clearPendingCompactionContextRotation(ap);
         this.interruptCompactionIfActive(agentId);
         // Overflow recovery can be exhausted after a successful finish, when
         // there is no active compaction. Its terminal fact must still survive.
         const facts = projectCompactionInterruption(event);
-        if (ap) this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.interrupted", { ...projectCompactionInterruptionTraceAttrs(event), compaction_cycle_id_present: event.cycleId !== undefined });
+        if (ap) {
+          this.recordRuntimeTraceEvent(agentId, ap, "runtime.context_compaction.interrupted", {
+            ...projectCompactionInterruptionTraceAttrs(event),
+            compaction_cycle_id_present: event.cycleId !== undefined,
+            context_id_action: rotateOnFinish ? "preserved_on_cancel" : "already_rotated_on_start",
+          });
+        }
+        if (ap && facts.outcome === "aborted" && interruptedCycle?.kind !== "active" && !ap.gatedSteering.compacting && ap.gatedSteering.isIdle) {
+          // Late background cancellation arriving on an already-idle agent must not flip status back to working.
+          break;
+        }
         this.broadcastActivity(
           agentId,
           facts.outcome === "aborted" ? "working" : "error",

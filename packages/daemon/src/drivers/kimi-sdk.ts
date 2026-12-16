@@ -485,6 +485,9 @@ export function mapKimiSdkEventToParsedEvents(
     case "compaction.completed":
       events.push({ kind: "compaction_finished" });
       return events;
+    case "compaction.cancelled":
+      events.push({ kind: "compaction_interrupted", outcome: "aborted", reason: "unknown" });
+      return events;
     case "error":
       events.push({ kind: "error", message: kimiErrorMessage(event) });
       return events;
@@ -582,9 +585,11 @@ export function mapKimiSdkEventToParsedEvents(
     // Started (after its spawn) and suspended change nothing shown.
     case "subagent.started":
     case "subagent.suspended":
-    // compaction sub-cases
+    // `compaction.blocked` in @botiverse/kimi-code-sdk means the active turn hit
+    // `blockRatio` and paused to await the in-flight background compaction
+    // (`block()` -> `await active.promise`), NOT that compaction was refused or
+    // interrupted. Compaction is still running, so keep dropping it here.
     case "compaction.blocked":
-    case "compaction.cancelled":
     // kimi-code 2.x engine notices: config load warnings, plugin and model
     // capability changes (state-only)
     case "event.config.warning":
@@ -1681,6 +1686,12 @@ export class KimiSdkDriver implements RuntimeDriver {
     recovery: "resume_or_fresh",
     // Emits the compaction events.
     compaction: "reported",
+    // Verified against @botiverse/kimi-code-sdk@2.3.1-botiverse.1 (dist/index.mjs):
+    // `compaction.started` launches a background worker on a snapshot copy without
+    // mutating `this.context`; `compaction.cancelled` exits without calling
+    // `applyCompaction`; only `compaction.completed` follows `context.applyCompaction()`
+    // synchronously with zero awaits in between. Re-verify on every Kimi SDK upgrade.
+    compactionContextRotation: "on_finish",
     compactionFailure: "does_not_stick",
   } as const;
   readonly model = {

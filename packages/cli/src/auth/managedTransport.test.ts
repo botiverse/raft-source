@@ -83,6 +83,40 @@ test("managed transport: forwarding executes the wrapper instead of continuing w
   }
 });
 
+test("managed transport: an error before the wrapper started is this CLI's error; one after it started says nothing, and the wrapper's status follows", async () => {
+  // The wrapper shares this CLI's stdout and stderr and may be running a program whose output is its own
+  // (`raft integration exec`). After the start this CLI writes nothing: a rejection here is what
+  // main.ts renders on stderr, so the handoff must not reject once the wrapper has started.
+  const { root, env } = fixture();
+  const thrown: unknown[] = [];
+  const forward = (events: Array<[string, ...unknown[]]>) => forwardManagedTransportIfNeeded(["integration", "exec", "--service", "x", "--action", "y", "--", "tool"], env, {
+    platform: "linux",
+    spawn: (() => {
+      const child = new EventEmitter();
+      // An `error` nobody listens for is thrown by emit: kept, so the test fails on it instead of ending the worker.
+      queueMicrotask(() => { for (const [name, ...args] of events) { try { child.emit(name, ...args); } catch (error) { thrown.push(error); } } });
+      return child;
+    }) as unknown as typeof spawn,
+  });
+  try {
+    const before = ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal));
+    // Never started: the existing sentence, unchanged.
+    await assert.rejects(forward([["error", new Error("spawn EACCES")]]), (error: unknown) =>
+      error instanceof ManagedTransportError
+      && error.code === "MANAGED_WRAPPER_FORWARD_FAILED"
+      && error.message === "Could not start the current managed Raft wrapper; no local profile was used.");
+    // Started, then an error (a signal that could not be sent), then the exit: no rejection, the wrapper's own status.
+    assert.deepEqual(await forward([["spawn"], ["error", new Error("kill EPERM")], ["exit", 5, null]]), { status: 5, signal: null });
+    assert.deepEqual(await forward([["spawn"], ["error", new Error("kill EPERM")], ["exit", null, "SIGTERM"]]), { status: null, signal: "SIGTERM" });
+    // A second one (the signal sent twice): still nothing. An `error` with no listener would be thrown here.
+    assert.deepEqual(await forward([["spawn"], ["error", new Error("kill EPERM")], ["error", new Error("kill EPERM")], ["exit", 7, null]]), { status: 7, signal: null });
+    assert.deepEqual(thrown, []);
+    assert.deepEqual(["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal)), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("managed transport: arbitrary or symlink transport directories fail closed", () => {
   const { root, env } = fixture();
   try {

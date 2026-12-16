@@ -1,0 +1,90 @@
+diff --git a/dist/bridge/unseen.js b/dist/bridge/unseen.js
+index 01d2f47f83c5538f4c131882f37bd939ced9d23e..96c5f1fafcb26626d8bf221aa99a38240ab4fefd 100644
+--- a/dist/bridge/unseen.js
++++ b/dist/bridge/unseen.js
+@@ -19,7 +19,7 @@ const UNSEEN = /[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u{FE00}-\u{F
+  * not, a joiner there or not), never letters a model would read. Tag characters stay refused:
+  * subdivision flags too.
+  */
+-const EMOJI_PARTS = "(?<=\\p{Extended_Pictographic})[\\uFE0E\\uFE0F]|(?<=[0-9#*])[\\uFE0E\\uFE0F](?=\\u20E3)|(?<=\\p{Extended_Pictographic}[\\uFE0F\\p{Emoji_Modifier}]?)\\u200D(?=\\p{Extended_Pictographic})";
++// EMOJI_PARTS (emojiSelectorAt, emojiJoinerAt below).
+ /**
+  * The scripts whose letters U+200C and U+200D shape (Unicode's notes on the joiners: the cursive
+  * scripts, where they break or make a join, and the Indic ones and Myanmar, where they choose a
+@@ -48,13 +48,44 @@ const SHAPED = `[${SHAPING_SCRIPTS.map((name) => `\\p{scx=${name}}`).join("")}]`
+  * Hindi half form): the shape it chooses is what the person sees. One at a letter boundary, never
+  * doubled, first or last, or beside a letter of another script.
+  */
+-const SHAPING_JOINERS = `(?<=[\\p{L}\\p{M}])(?<=${SHAPED})[\\u200C\\u200D](?=[\\p{L}\\p{M}])(?=${SHAPED})`;
++// SHAPING_JOINERS (shapingJoinerAt below).
++// Raft patch (botiverse/slock #proj-mobile:#624): no regex lookbehind, which Safari / iOS
++// before 16.4 cannot parse (the module, and a page importing it, never runs). EMOJI_PARTS,
++// SHAPING_JOINERS, EMOJI_SELECTORS and LETTER_JOINERS were lookbehind patterns that each
++// drop one code point, decided by the code points around it in the text as given: the
++// functions below decide the same, so the same code points go.
++const PICTOGRAPH = /^\p{Extended_Pictographic}$/u;
++const KEYCAP_BASE = /^[0-9#*]$/u;
++const SELECTOR_OR_SKIN = /^[\uFE0F\p{Emoji_Modifier}]$/u;
++const LETTER_OR_MARK = /^[\p{L}\p{M}]$/u;
++const SHAPED_LETTER = new RegExp(`^${SHAPED}$`, "u");
++const is = (re, codePoint) => codePoint !== undefined && re.test(codePoint);
++const isSelector = (codePoint) => codePoint === "\uFE0E" || codePoint === "\uFE0F";
++const isJoiner = (codePoint) => codePoint === "\u200C" || codePoint === "\u200D";
++/** EMOJI_SELECTORS: a selector after a pictograph, or after a keycap base that U+20E3 follows. */
++const emojiSelectorAt = (c, i) => isSelector(c[i]) && (is(PICTOGRAPH, c[i - 1]) || (is(KEYCAP_BASE, c[i - 1]) && c[i + 1] === "\u20E3"));
++/** The rest of EMOJI_PARTS: U+200D after a pictograph (and a selector or skin tone) and before one. */
++const emojiJoinerAt = (c, i) => c[i] === "\u200D" && (is(PICTOGRAPH, c[i - 1]) || (is(SELECTOR_OR_SKIN, c[i - 1]) && is(PICTOGRAPH, c[i - 2]))) && is(PICTOGRAPH, c[i + 1]);
++const shapedLetterOrMark = (codePoint) => is(LETTER_OR_MARK, codePoint) && is(SHAPED_LETTER, codePoint);
++/** SHAPING_JOINERS. */
++const shapingJoinerAt = (c, i) => isJoiner(c[i]) && shapedLetterOrMark(c[i - 1]) && shapedLetterOrMark(c[i + 1]);
++/** LETTER_JOINERS. */
++const letterJoinerAt = (c, i) => isJoiner(c[i]) && is(LETTER_OR_MARK, c[i - 1]) && is(LETTER_OR_MARK, c[i + 1]);
++/** `text` without each code point `drop` names (by the code points of `text`, as a global replace reads them). */
++const without = (text, drop) => {
++    const codePoints = Array.from(text);
++    return codePoints.filter((_, i) => !drop(codePoints, i)).join("");
++};
++// Raft patch: UNSEEN is read one code point at a time, anchored. Searched across a whole text,
++// WebKit before Safari 16.4 retries a failed `u` search at the second half of a surrogate pair,
++// where \p{Cs} finds it: every emoji would be unseen, and withoutUnseen would cut it in two.
++const UNSEEN_ONE = new RegExp(`^(?:${UNSEEN.source})$`, "u");
++const isUnseen = (codePoint) => UNSEEN_ONE.test(codePoint);
++const holdsUnseen = (text) => Array.from(text).some(isUnseen);
+ /** What may be invisible alone and is allowed where it is seen: one pass, on the text as sent. */
+-const SEEN_IN_PLACE = new RegExp(`${EMOJI_PARTS}|${SHAPING_JOINERS}`, "gu");
++const seenInPlaceAt = (c, i) => emojiSelectorAt(c, i) || emojiJoinerAt(c, i) || shapingJoinerAt(c, i);
+ /** Whether `text` holds what a person can't see, the parts of emoji and shaped letters aside. */
+-export const unseen = (text) => UNSEEN.test(text.replace(SEEN_IN_PLACE, ""));
+-/** Every code point `UNSEEN` names, each on its own. */
+-const UNSEEN_EACH = new RegExp(UNSEEN.source, "gu");
++export const unseen = (text) => holdsUnseen(without(text, seenInPlaceAt));
+ /**
+  * `text` without anything a person can't see (P105), for text Porthole only shows, never matches,
+  * as a wordless element's label is (an `alt`, `aria-label` or `title` the person never sees on the
+@@ -67,17 +98,16 @@ const UNSEEN_EACH = new RegExp(UNSEEN.source, "gu");
+  * refuses is left.
+  */
+ export function withoutUnseen(text) {
+-    return text.replace(UNSEEN_EACH, "");
++    return Array.from(text).filter((codePoint) => !isUnseen(codePoint)).join("");
+ }
+-/** A variation selector where an emoji has one: after a pictograph, or in a keycap. */
+-const EMOJI_SELECTORS = new RegExp("(?<=\\p{Extended_Pictographic})[\\uFE0E\\uFE0F]|(?<=[0-9#*])[\\uFE0E\\uFE0F](?=\\u20E3)", "gu");
++/** A variation selector where an emoji has one: after a pictograph, or in a keycap (emojiSelectorAt). */
+ /**
+  * A joiner or non-joiner with a letter or mark on each side (P109): how Persian separates its
+  * letters (می‌خواهم) and the Indic scripts choose a half form or a conjunct (क्‍ष, എന്‍റെ). Never
+  * first or last, doubled, beside a space, punctuation or a pictograph: there it shapes nothing, and
+  * hides text or makes a blank-looking draft.
+  */
+-const LETTER_JOINERS = /(?<=[\p{L}\p{M}])[\u200C\u200D](?=[\p{L}\p{M}])/gu;
++// (letterJoinerAt)
+ /**
+  * Whether `text` holds what a person can't see, for text a page puts in the person's own words (a
+  * comment's draft, P109): `unseen`'s list, with only a joiner or non-joiner between two letters or
+@@ -85,4 +115,4 @@ const LETTER_JOINERS = /(?<=[\p{L}\p{M}])[\u200C\u200D](?=[\p{L}\p{M}])/gu;
+  * a bit at most), and a variation selector right after a pictograph or in a keycap (❤️, 1️⃣). A
+  * joiner between pictographs (an emoji sequence) is refused: it can join any two.
+  */
+-export const unseenStrict = (text) => UNSEEN.test(text.replace(LETTER_JOINERS, "").replace(EMOJI_SELECTORS, ""));
++export const unseenStrict = (text) => holdsUnseen(without(without(text, letterJoinerAt), emojiSelectorAt));

@@ -18,6 +18,7 @@ export {
   renderFirstPartyAppCommandEntries,
   CONTEXT_COMMANDS_ENTRY,
   PROC_COMMANDS_ENTRY,
+  GEN_UI_COMMANDS_ENTRY,
   type FirstPartyAppGuideEntry,
   type BuildRaftCliGuideSectionsOptions,
   type MentionsIdentity,

@@ -693,10 +693,8 @@ function primeAppDetail(caseId: string, primeShell: () => void) {
     }
     return { data: [] };
   }) as typeof api.get;
-  // The agent-text consent flag reads as off, except for `pending`, whose update changes its agent text.
-  api.post = (async (url: string) => (url === "/feature-flags/evaluate" && state === "pending"
-    ? { data: { evaluations: [{ key: "app_prompt_text_consent", enabled: true }] } }
-    : { data: { enabled: false } })) as typeof api.post;
+  // Every flag reads as off. Agent-text confirmation needs no flag: `pending`'s update changes its agent text.
+  api.post = (async () => ({ data: { enabled: false } })) as typeof api.post;
 }
 
 export function AppDetailCase({ caseId, primeShell }: { caseId: string; primeShell: () => void }) {

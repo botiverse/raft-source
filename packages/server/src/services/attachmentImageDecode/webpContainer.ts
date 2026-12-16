@@ -51,6 +51,31 @@ function parseChunks(bytes: Buffer): Chunk[] | null {
 }
 
 /**
+ * The canvas size a well-formed WebP declares, read from its first chunk's
+ * header (never by decoding): VP8X's canvas fields, a lossless VP8L
+ * bitstream's 14-bit sizes, or a lossy VP8 key frame's 14-bit sizes. Null
+ * when the container is malformed or the header is not one of those.
+ */
+export function webpCanvasSize(bytes: Buffer): { width: number; height: number } | null {
+  const first = parseChunks(bytes)?.[0];
+  if (!first) return null;
+  const data = first.start + 8;
+  const size = bytes.readUInt32LE(first.start + 4);
+  if (first.id === "VP8X") {
+    if (size < 10) return null;
+    return { width: bytes.readUIntLE(data + 4, 3) + 1, height: bytes.readUIntLE(data + 7, 3) + 1 };
+  }
+  if (first.id === "VP8L") {
+    if (size < 5 || bytes[data] !== 0x2f) return null;
+    const bits = bytes.readUInt32LE(data + 1);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  // "VP8 ": a 3-byte frame tag (bit 0 clear on a key frame), the start code 9d 01 2a, then the sizes.
+  if (size < 10 || (bytes[data]! & 1) !== 0 || bytes[data + 3] !== 0x9d || bytes[data + 4] !== 0x01 || bytes[data + 5] !== 0x2a) return null;
+  return { width: bytes.readUInt16LE(data + 6) & 0x3fff, height: bytes.readUInt16LE(data + 8) & 0x3fff };
+}
+
+/**
  * The WebP with only its image chunks (metadata such as EXIF, XMP and ICC
  * dropped, and their VP8X flags cleared), or null when the bytes are not a
  * well-formed WebP container.

@@ -8,16 +8,12 @@ import { UNSAFE_NavigationContext as NavigationContext } from "react-router-dom"
 import { afterFirstScreen } from "../../boot/deferredUi";
 import { requestChannelNavigation } from "../../navigation/channelSwitchGuard";
 import { whenIdle } from "../../utils/whenIdle";
-import type { VoiceDictationFeedbackRequest } from "@botiverse/raft-shared";
 import { useAuthStore } from "../../store/authStore";
 import {
   prefetchServerFeatureFlags,
   readServerFeatureFlag,
   subscribeServerFeatureFlags,
-  useServerFeatureFlag,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
 } from "../../store/serverFeatureFlags";
 import { useServerStore } from "../../store/serverStore";
 import { usePrivacyModeState } from "../../store/usePrivacyModeState";
@@ -33,13 +29,11 @@ import {
 import type { DictionaryLearningStorageLike } from "./voiceDictationDictionaryLearning";
 import { useVoiceDictationDictionaryStore } from "./voiceDictationDictionaryStore";
 import type { VoiceDictationDictionaryAddResult } from "./voiceDictationDictionaryStore";
-import { createVoiceDictationFeedbackCoordinator } from "./voiceDictationFeedbackPolicy";
-import type { VoiceDictationFeedbackDismissReason } from "./voiceDictationFeedbackPolicy";
 import { useVoiceDictationAvailable } from "./voiceDictationGate";
 import type { VoiceDictationGestureMode } from "./voiceDictationGesture";
 import { createLazyVoiceDictationHost } from "./voiceDictationLazyHost";
 import type { VoiceDictationKeyEvent } from "./voiceDictationLazyHost";
-import { getSubmittedDictatedText, submitVoiceDictationFeedback } from "./voiceDictationOutcome";
+import { getSubmittedDictatedText } from "./voiceDictationOutcome";
 import type { VoiceDictationOutcomeReport } from "./voiceDictationOutcome";
 import { isVoiceDictationQuotaExhausted, isVoiceDictationQuotaLow } from "./voiceDictationPresentation";
 import type { VoiceDictationSubmitResult } from "./voiceDictationSubmitFlush";
@@ -53,6 +47,11 @@ import { hasUsedVoiceDictation, markVoiceDictationUsed } from "./voiceDictationU
 import type { VoiceDictationUsageStorageLike } from "./voiceDictationUsageMarker";
 
 export { __setVoiceDictationEngineLoaderForTest } from "./voiceDictationLazyHost";
+
+/** Minimum spacing between focus/window-focus prewarm attempts on one composer (#wg-live:#78). */
+const REUSABLE_INTENT_PREWARM_COOLDOWN_MS = 10_000;
+/** Shorter cooldown after a genuine `hidden -> visible` return, since `hidden` closes warm sockets. */
+const REUSABLE_VISIBILITY_RETURN_COOLDOWN_MS = 2_000;
 
 interface DismissedQuotaWarning {
   readonly serverId: string | null;
@@ -120,7 +119,6 @@ export interface UseComposerVoiceDictationOptions {
   durationWarningThresholdSeconds?: number;
   parallelConnect?: boolean | "auto";
   onOutcomeReport?: (report: VoiceDictationOutcomeReport) => void;
-  onSubmitFeedback?: (serverId: string, payload: VoiceDictationFeedbackRequest) => Promise<void>;
   onAddDictionaryTerm?: (term: string) => Promise<VoiceDictationDictionaryAddResult>;
   onOpenVoiceDictationSettings?: () => void;
   dictionaryLearningStorage?: DictionaryLearningStorageLike | null;
@@ -189,7 +187,6 @@ export function useComposerVoiceDictation({
   durationWarningThresholdSeconds,
   parallelConnect,
   onOutcomeReport,
-  onSubmitFeedback = submitVoiceDictationFeedback,
   onAddDictionaryTerm,
   onOpenVoiceDictationSettings,
   dictionaryLearningStorage,
@@ -198,14 +195,10 @@ export function useComposerVoiceDictation({
   now,
 }: UseComposerVoiceDictationOptions): ComposerVoiceDictationBinding {
   const enabled = useVoiceDictationAvailable({ variant, allowCompact, disabled, ownerWindow });
-  const sampleFeedbackEnabled = useServerFeatureFlag(VOICE_FEEDBACK_SAMPLE_FLAG_KEY).enabled;
-  const dictionaryFlagEnabled = useServerFeatureFlag(VOICE_DICTATION_DICTIONARY_FLAG_KEY).enabled;
   const enabledRef = useRef(enabled);
-  const dictionaryFlagEnabledRef = useRef(dictionaryFlagEnabled);
   useEffect(() => {
     enabledRef.current = enabled;
-    dictionaryFlagEnabledRef.current = dictionaryFlagEnabled;
-  }, [dictionaryFlagEnabled, enabled]);
+  }, [enabled]);
   const privacyMode = usePrivacyModeState();
   const userId = useAuthStore((s) => s.user?.id ?? null);
   const serverId = useServerStore((s) => s.current?.id ?? null);
@@ -256,7 +249,6 @@ export function useComposerVoiceDictation({
     onOutcomeReport,
     getContactHints,
   }));
-  const [feedbackCoordinator] = useState(() => createVoiceDictationFeedbackCoordinator({ now }));
 
   // Keep the imperative runtime's composer bridge pointing at the latest callbacks.
   useEffect(() => {
@@ -309,7 +301,7 @@ export function useComposerVoiceDictation({
   const [autoLearnNoticeRequestedForUserId, setAutoLearnNoticeRequestedForUserId] = useState<string | null>(null);
 
   // Prune >14d expired local learning buckets & >90d expired delete cooldowns
-  // even when the dictionary feature flag or privacy mode is off (#17802).
+  // even when dictation or privacy mode is off (#17802).
   // Skip loading the learning chunk on cold boot when storage has no entries.
   useEffect(() => {
     if (!userId) return;
@@ -331,11 +323,11 @@ export function useComposerVoiceDictation({
   }, [dictionaryLearningStorage, now, userId]);
 
   // Lazily warm the cached personal dictionary settings + term set once per user
-  // session when the feature flag is ON and privacy mode allows local learning.
+  // session when privacy mode allows local learning.
   useEffect(() => {
-    if (!enabled || !dictionaryFlagEnabled || privacyMode !== "off" || !userId) return;
+    if (!enabled || privacyMode !== "off" || !userId) return;
     void useVoiceDictationDictionaryStore.getState().ensureLoaded();
-  }, [dictionaryFlagEnabled, enabled, privacyMode, userId]);
+  }, [enabled, privacyMode, userId]);
 
   const isActive = state.phase === "starting" || state.phase === "listening";
 
@@ -343,9 +335,9 @@ export function useComposerVoiceDictation({
   // begins so candidate recording runs synchronously on message submit while
   // staying completely off the cold startup bundle.
   useEffect(() => {
-    if (!isActive || !dictionaryFlagEnabled) return;
+    if (!isActive) return;
     void loadVoiceDictationDictionaryAutoLearn();
-  }, [dictionaryFlagEnabled, isActive]);
+  }, [isActive]);
   const quota = state.quota;
   const quotaWarning = state.quotaWarning;
   const quotaUnit = quota?.unit ?? "permits";
@@ -368,11 +360,10 @@ export function useComposerVoiceDictation({
     : null;
 
   // Clear first-time auto-learn notice without marking it seen if user switches,
-  // auto-learn/dictionary turns off, privacy mode turns on, or a higher-priority
+  // auto-learn/the dictionary is turned off, privacy mode turns on, or a higher-priority
   // notice (error / fallback / info / lowQuota) suppresses it.
   const shouldClearAutoLearnNotice = autoLearnNoticeRequestedForUserId !== null && (
     autoLearnNoticeRequestedForUserId !== userId
-    || !dictionaryFlagEnabled
     || privacyMode !== "off"
     || dictionaryAutoLearnExplicitlyDisabled
     || state.error !== null
@@ -385,7 +376,7 @@ export function useComposerVoiceDictation({
   }
 
   const maybeTriggerAutoLearnFirstUseNotice = useCallback(() => {
-    if (!enabled || !dictionaryFlagEnabled || privacyMode !== "off" || !userId) return;
+    if (!enabled || privacyMode !== "off" || !userId) return;
     const dictState = useVoiceDictationDictionaryStore.getState();
     if (
       dictState.status === "ready"
@@ -408,7 +399,7 @@ export function useComposerVoiceDictation({
       return;
     }
     setAutoLearnNoticeRequestedForUserId(userId);
-  }, [dictionaryFlagEnabled, dictionaryLearningStorage, enabled, host, privacyMode, userId, visibleLowQuota]);
+  }, [dictionaryLearningStorage, enabled, host, privacyMode, userId, visibleLowQuota]);
 
   const dismissAutoLearnFirstUseNotice = useCallback(() => {
     if (userId) {
@@ -577,7 +568,6 @@ export function useComposerVoiceDictation({
     if (
       !enabled
       || !dictatedText
-      || !dictionaryFlagEnabled
       || privacyMode !== "off"
       || !userId
       || !serverId
@@ -599,7 +589,7 @@ export function useComposerVoiceDictation({
       now,
       dictionaryLearningStorage,
       onAddDictionaryTerm,
-      isStillEnabled: () => enabledRef.current && dictionaryFlagEnabledRef.current,
+      isStillEnabled: () => enabledRef.current,
       onAutoLearnDisabled: (disabledUserId: string) => {
         setAutoLearnNoticeRequestedForUserId((prev) => (prev === disabledUserId ? null : prev));
       },
@@ -611,40 +601,10 @@ export function useComposerVoiceDictation({
         mod.runVoiceDictationDictionaryAutoLearn(autoLearnParams),
       );
     }
-  }, [dictionaryFlagEnabled, dictionaryLearningStorage, enabled, host, now, onAddDictionaryTerm, privacyMode, serverId, userId]);
-
-  const dismissFeedback = useCallback((reason: VoiceDictationFeedbackDismissReason = "manual") => {
-    feedbackCoordinator.dismiss(reason, () => {
-      host.dismissFeedbackTarget();
-    });
-  }, [feedbackCoordinator, host]);
-
-  const submitFeedback = useCallback(async (payload: VoiceDictationFeedbackRequest) => {
-    const target = feedbackCoordinator.getSnapshot();
-    if (!target || target.sessionId !== payload.sessionId) {
-      throw new Error("Voice dictation feedback target is no longer active");
-    }
-    await onSubmitFeedback(target.serverId, payload);
-    feedbackCoordinator.markSubmitted(target.sessionId);
-  }, [feedbackCoordinator, onSubmitFeedback]);
-
-  const subscribeFeedback = useCallback(
-    (listener: () => void) => feedbackCoordinator.subscribe(listener),
-    [feedbackCoordinator],
-  );
-  const getFeedbackSnapshot = useCallback(
-    () => feedbackCoordinator.getSnapshot(),
-    [feedbackCoordinator],
-  );
-  const visibleFeedbackTarget = useSyncExternalStore(
-    subscribeFeedback,
-    getFeedbackSnapshot,
-    getFeedbackSnapshot,
-  );
+  }, [dictionaryLearningStorage, enabled, host, now, onAddDictionaryTerm, privacyMode, serverId, userId]);
 
   const visibleAutoLearnFirstUseNotice = autoLearnNoticeRequestedForUserId !== null
     && autoLearnNoticeRequestedForUserId === userId
-    && dictionaryFlagEnabled
     && privacyMode === "off"
     && dictionaryAutoLearnEligible
     && !state.error
@@ -654,30 +614,77 @@ export function useComposerVoiceDictation({
     && !visibleLowQuota
     && !hasSeenVoiceDictationAutoLearnNotice({ userId, storage: dictionaryLearningStorage });
 
-  const feedbackEligible = privacyMode === "off"
-    && sampleFeedbackEnabled
-    && !state.error
-    && !state.durationWarning
-    && !state.infoNotice
-    && !state.fallbackNotice
-    && !visibleLowQuota
-    && !visibleAutoLearnFirstUseNotice
-    && !isActive
-    && state.phase !== "finishing";
-
-  useEffect(() => {
-    feedbackCoordinator.syncCandidate(
-      state.recentFeedbackTarget,
-      feedbackEligible,
-      () => {
-        host.dismissFeedbackTarget();
-      },
-    );
-  }, [feedbackCoordinator, feedbackEligible, host, state.recentFeedbackTarget]);
-
   const quotaExhausted = isVoiceDictationQuotaExhausted(state.error, quota);
   const quotaResetsAt = (state.error?.code === "quota_exceeded" ? state.error.quota?.resetsAt : undefined)
     ?? quota?.resetsAt;
+
+  // For returning dictation users (`hasUsedVoiceDictation`), re-warm ONLY the
+  // Raft v3 reusable WebSocket (never Soniox — upstream starts only on `start`
+  // when pressed; unused warm WS closes automatically at 50s client / 60s
+  // server without renewing) when the composer field gains focus or Raft
+  // returns to the foreground (#wg-live:#78). Never-used browsers remain at
+  // 0 `/permits` + 0 warm WS (#wg-live:#69).
+  useEffect(() => {
+    if (!enabled || quotaExhausted || !reusablePrewarmTarget || !ownerWindow) return;
+    const ownerDocument = ownerWindow.document;
+    if (!ownerDocument) return;
+
+    let lastIntentPrewarmAt = -Infinity;
+    let wasHidden = ownerDocument.visibilityState === "hidden";
+
+    const maybeWarm = (cooldownMs: number) => {
+      if (!enabledRef.current) return;
+      if (ownerDocument.visibilityState === "hidden") return;
+      if (ownerWindow.navigator?.onLine === false) return;
+      if (host.getSnapshot().state.phase !== "idle") return;
+      if (!hasUsedVoiceDictation(usageStorage)) return;
+      const currentNow = now ? now() : Date.now();
+      if (currentNow - lastIntentPrewarmAt < cooldownMs) return;
+      lastIntentPrewarmAt = currentNow;
+      host.prewarm(false, reusablePrewarmTarget);
+    };
+
+    const onFocusIn = (event: FocusEvent) => {
+      const field = fieldRef.current;
+      if (!field || !field.isEditable()) return;
+      const target = event.target;
+      const isFieldTarget = target === field.element
+        || field.hasFocus()
+        || (target !== null && typeof (target as Node).nodeType === "number" && field.element.contains(target as Node));
+      if (isFieldTarget) {
+        maybeWarm(REUSABLE_INTENT_PREWARM_COOLDOWN_MS);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (ownerDocument.visibilityState === "hidden") {
+        wasHidden = true;
+        return;
+      }
+      if (ownerDocument.visibilityState === "visible" && wasHidden) {
+        wasHidden = false;
+        if (fieldRef.current?.isEditable()) {
+          maybeWarm(REUSABLE_VISIBILITY_RETURN_COOLDOWN_MS);
+        }
+      }
+    };
+
+    const onWindowFocus = () => {
+      if (ownerDocument.visibilityState === "hidden") return;
+      if (fieldRef.current?.isEditable()) {
+        maybeWarm(REUSABLE_INTENT_PREWARM_COOLDOWN_MS);
+      }
+    };
+
+    ownerDocument.addEventListener("focusin", onFocusIn);
+    ownerDocument.addEventListener("visibilitychange", onVisibilityChange);
+    ownerWindow.addEventListener("focus", onWindowFocus);
+    return () => {
+      ownerDocument.removeEventListener("focusin", onFocusIn);
+      ownerDocument.removeEventListener("visibilitychange", onVisibilityChange);
+      ownerWindow.removeEventListener("focus", onWindowFocus);
+    };
+  }, [enabled, fieldRef, host, now, ownerWindow, quotaExhausted, reusablePrewarmTarget, usageStorage]);
 
   const handleKeyDown = useCallback((e: VoiceDictationKeyEvent): boolean => {
     const prevPhase = host.getSnapshot().state.phase;
@@ -733,10 +740,7 @@ export function useComposerVoiceDictation({
     autoLearnFirstUseNotice: visibleAutoLearnFirstUseNotice,
     onDismissAutoLearnFirstUseNotice: dismissAutoLearnFirstUseNotice,
     onOpenAutoLearnSettings: openAutoLearnSettings,
-    feedbackTarget: visibleFeedbackTarget,
-    onDismissFeedback: dismissFeedback,
-    onSubmitFeedback: submitFeedback,
-  }), [discardFallback, dismissAutoLearnFirstUseNotice, dismissError, dismissFeedback, dismissInfoNotice, dismissLowQuota, openAutoLearnSettings, retryFallback, state.durationWarning, state.error, state.fallbackNotice, state.infoNotice, submitFeedback, visibleAutoLearnFirstUseNotice, visibleFeedbackTarget, visibleLowQuota]);
+  }), [discardFallback, dismissAutoLearnFirstUseNotice, dismissError, dismissInfoNotice, dismissLowQuota, openAutoLearnSettings, retryFallback, state.durationWarning, state.error, state.fallbackNotice, state.infoNotice, visibleAutoLearnFirstUseNotice, visibleLowQuota]);
 
   return {
     enabled,

@@ -27,7 +27,7 @@ import { currentTimeMs } from "@botiverse/raft-shared";
 import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { noteAbsentRereadSkipped } from "./inboxInPlaceUnread";
-import type { LiveRowReceipt } from "./inboxInPlaceUnread";
+import type { LiveRowReceipt } from "./inboxLiveRowReceipt";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
 import { ROW_INSERT_RETRIES, requestRowInsert } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxListSettled, requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
@@ -37,6 +37,7 @@ import { useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
 import { registerServerReset } from "./serverResetRegistry";
 import { useServerStore } from "./serverStore";
+import { isRememberedFollowedThread } from "./rememberedFollowedThreads";
 import { useThreadStore } from "./threadStore";
 import type { FollowedThread } from "./threadStore";
 
@@ -152,7 +153,9 @@ export function knownThreadFollow(
   if (override !== undefined) return override ? "followed" : "unfollowed_here";
   if (state.followedThreads.some((thread) => thread.threadChannelId === threadChannelId || thread.parentMessageId === parentMessageId)) return "followed";
   const served = state.summaries[parentMessageId]?.followed;
-  return served === undefined ? "unknown" : served ? "followed" : "not_followed";
+  if (served !== undefined) return served ? "followed" : "not_followed";
+  if (state === useThreadStore.getState() && isRememberedFollowedThread(parentMessageId, threadChannelId)) return "followed";
+  return "unknown";
 }
 
 // Skipped threads (thread channel -> its server, until when) the followed-thread list may still name.

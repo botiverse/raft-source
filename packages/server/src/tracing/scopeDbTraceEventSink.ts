@@ -282,25 +282,29 @@ export class ScopeDbTraceEventSink implements TraceSink {
     } catch (err) {
       this.lastFlushFailed = true;
       this.observer?.recordFlush("error", currentTimeMs());
+      const committed = committedRowsFromStreamError(err, rows.length);
+      if (committed > 0) this.observer?.recordRowsExported(committed);
+      const uncommitted = committed > 0 ? rows.slice(committed) : rows;
       const failure = classifyScopeDbAppendFailure(err);
       if (failure.retryable && !this.closing) {
         // 429/503 (or a temporary rejection) without a client timeout: the
-        // server refused and nothing committed. The stream does not replay
-        // a plain-body 429/503 (it reports outcome "ambiguous"), so the sink
-        // re-queues the batch and backs off instead of dropping it. Timeouts
-        // and other unknown outcomes are still dropped, never replayed.
+        // server refused and nothing committed in the failing sub-batch. The
+        // stream does not replay a plain-body 429/503 (it reports outcome
+        // "ambiguous"), so the sink re-queues the uncommitted rows and backs
+        // off instead of dropping them. Timeouts and other unknown outcomes
+        // are still dropped, never replayed.
         this.throttledAttempts += 1;
         // One warning per backoff episode, not per attempt.
         if (this.throttledAttempts === 1) this.onError(err instanceof Error ? err : new Error(String(err)));
-        this.requeue(rows);
+        if (uncommitted.length > 0) this.requeue(uncommitted);
         backoffMs = this.requeueBackoffMs(failure.retryAfterMs);
         this.backoffUntilMs = Date.now() + backoffMs;
       } else {
         this.onError(err instanceof Error ? err : new Error(String(err)));
         this.throttledAttempts = 0;
         this.backoffUntilMs = 0;
-        this.droppedCount += rows.length;
-        this.observer?.recordRowsDropped("export_error", rows.length);
+        this.droppedCount += uncommitted.length;
+        if (uncommitted.length > 0) this.observer?.recordRowsDropped("export_error", uncommitted.length);
       }
     } finally {
       this.flushing = false;
@@ -412,10 +416,12 @@ export class ScopeDbTraceEventSink implements TraceSink {
     // and drops anything else as export_error. One batch in flight keeps the
     // 0.2 ingest stream's sequential requests; the SDK defaults to four per
     // stream, which multiplies 429 pressure across replicas. Unknown outcomes
-    // are not replayed (SDK default; retryAmbiguous stays off). The attempt,
-    // retry and elapsed bounds keep one flush (and shutdown) to ~30 s.
+    // are not replayed (SDK default; retryAmbiguous stays off). The sink owns
+    // periodic flush timing and explicitly flushes each batch in exportRecords,
+    // so floor the inner stream deadline at STREAM_MAX_ELAPSED_MS to prevent
+    // an inner timer from splitting one sink flush mid-send loop.
     return builder
-      .flushIntervalMs(this.flushIntervalMs)
+      .flushIntervalMs(Math.max(this.flushIntervalMs, STREAM_MAX_ELAPSED_MS))
       .channelCapacity(this.batchSize)
       .maxConcurrentBatches(1)
       .attemptTimeoutMs(STREAM_ATTEMPT_TIMEOUT_MS)
@@ -452,4 +458,16 @@ export function jitteredFlushDelayMs(flushIntervalMs: number, flushJitterMs: num
   const interval = Math.max(1, flushIntervalMs);
   const jitter = Math.max(0, flushJitterMs);
   return interval + Math.floor(random() * jitter);
+}
+
+function committedRowsFromStreamError(err: unknown, maxRows: number): number {
+  const contextFn = (err as { context?: unknown } | null)?.context;
+  if (typeof contextFn !== "function") return 0;
+  const ctx = contextFn.call(err);
+  if (!(ctx instanceof Map)) return 0;
+  const committedBatches = Number(ctx.get("committed_batches") ?? 0);
+  const inserted = Number(ctx.get("num_rows_inserted") ?? 0);
+  if (!Number.isInteger(committedBatches) || committedBatches <= 0) return 0;
+  if (!Number.isInteger(inserted) || inserted <= 0) return 0;
+  return Math.min(inserted, maxRows);
 }

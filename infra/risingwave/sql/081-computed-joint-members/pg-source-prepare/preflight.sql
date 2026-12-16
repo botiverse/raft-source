@@ -26,7 +26,11 @@ WITH expected(table_name, column_name) AS (VALUES
     ('joint_membership_removals', 'id'),
     ('joint_membership_removals', 'departure_id'),
     ('joint_membership_removals', 'user_id'),
-    ('joint_membership_removals', 'remove_membership')
+    ('joint_membership_removals', 'remove_membership'),
+    -- #raft-architecture:#76 (09-10): messages' unread kind columns.
+    ('messages', 'counts_unread'),
+    ('messages', 'agent_only'),
+    ('messages', 'quiet_for_people')
 )
 SELECT e.table_name, e.column_name,
        a.attname IS NOT NULL AS column_exists,
@@ -51,7 +55,8 @@ SELECT t.tablename, t.attnames AS published_columns, t.rowfilter
 FROM pg_publication_tables t
 WHERE t.pubname=:'publication' AND t.schemaname='public'
   AND t.tablename IN ('joint_channel_members','joint_channel_admissions',
-                     'joint_membership_departures','joint_membership_removals')
+                     'joint_membership_departures','joint_membership_removals',
+                     'messages')
 ORDER BY t.tablename;
 -- All replica-key columns must be in the reviewed publication column lists.
 SELECT c.relname AS table_name, c.relreplident AS replica_identity,
@@ -62,6 +67,7 @@ JOIN pg_namespace n ON n.oid=c.relnamespace
 JOIN pg_index i ON i.indrelid=c.oid
 WHERE n.nspname='public' AND (i.indisprimary OR i.indisreplident)
   AND c.relname IN ('joint_channel_members','joint_channel_admissions',
-                   'joint_membership_departures','joint_membership_removals')
+                   'joint_membership_departures','joint_membership_removals',
+                   'messages')
 ORDER BY c.relname, i.indexrelid;
 COMMIT;

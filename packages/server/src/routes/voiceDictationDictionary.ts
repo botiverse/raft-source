@@ -3,12 +3,9 @@
 // (no `requireServer`), before `/api/voice`, so users can view, export, manage,
 // and delete their personal vocabulary from global Account Settings.
 //
-// Feature-flag policy (`voice_dictation_dictionary_v0`):
-// - `GET`, `DELETE /:entryId`, and `DELETE /` stay available even when the flag
-//   is off so users always retain view, export, and deletion rights.
-// - `POST` and `PATCH /settings` require `voice_dictation_dictionary_v0` to be
-//   enabled (returning 404 `voice_dictation_dictionary_disabled` when off).
-// - No separate guest restriction beyond authentication and the feature flag.
+// - Every route is available to any authenticated, verified user (no feature
+//   flag and no separate guest restriction); the user's own `enabled` /
+//   `autoLearnEnabled` settings decide injection and automatic learning.
 // - Dictionary term text is never logged or echoed in error responses.
 import { Router, type Router as RouterType } from "express";
 import {
@@ -23,8 +20,6 @@ import {
   clearVoiceDictationDictionary,
   deleteVoiceDictationDictionaryEntry,
   getVoiceDictationDictionary,
-  isVoiceDictationDictionaryEnabled,
-  resolveVerifiedOptionalDictionaryServerId,
   updateVoiceDictationDictionarySettings,
   upsertVoiceDictationDictionaryEntry,
 } from "../services/voiceDictationDictionaryService";
@@ -61,22 +56,6 @@ voiceDictationDictionaryRouter.get("/", async (req, res) => {
 voiceDictationDictionaryRouter.post("/", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   try {
-    const serverId = await resolveVerifiedOptionalDictionaryServerId(
-      req.userId!,
-      req.header("X-Server-Id") ?? undefined,
-    );
-    const enabled = await isVoiceDictationDictionaryEnabled({
-      userId: req.userId!,
-      serverId,
-    });
-    if (!enabled) {
-      refuse(res, 404, {
-        code: "voice_dictation_dictionary_disabled",
-        error: "Personal voice dictation dictionary is not enabled.",
-      });
-      return;
-    }
-
     const parsed = voiceDictationDictionaryUpsertRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       refuse(res, 400, {
@@ -128,22 +107,6 @@ voiceDictationDictionaryRouter.post("/", async (req, res) => {
 voiceDictationDictionaryRouter.patch("/settings", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   try {
-    const serverId = await resolveVerifiedOptionalDictionaryServerId(
-      req.userId!,
-      req.header("X-Server-Id") ?? undefined,
-    );
-    const enabled = await isVoiceDictationDictionaryEnabled({
-      userId: req.userId!,
-      serverId,
-    });
-    if (!enabled) {
-      refuse(res, 404, {
-        code: "voice_dictation_dictionary_disabled",
-        error: "Personal voice dictation dictionary is not enabled.",
-      });
-      return;
-    }
-
     const parsed = voiceDictationDictionarySettingsPatchRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       refuse(res, 400, {

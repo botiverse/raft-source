@@ -8,10 +8,10 @@ import { KIMI_SDK_FORM_DEFINITION_REF, type RuntimeConfig } from "@botiverse/raf
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { actionCards, agents, machines, users } from "../db/schema";
+import { actionCards, agents, machines, messages, servers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { createChannel } from "../services/channelService";
+import { addHuman, createChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import {
   ActionCardConfirmationRequiredError,
@@ -72,7 +72,6 @@ test("a frozen, reconfirm-required or stale card refuses the create with its 409
     { label: "frozen", freezeState: "frozen", body: {}, code: "action_card_conversion_frozen" },
     { label: "reconfirm", freezeState: "reconfirm_required", body: {}, code: "action_card_reconfirmation_required" },
     { label: "stale version", freezeState: undefined, body: { actionCardConfirmationVersion: 2 }, code: "CONFIRMATION_VERSION_MISMATCH" },
-    { label: "missing card", freezeState: undefined, body: { actionCardMessageId: randomUUID() }, code: "action_card_conversion_frozen" },
   ];
   for (const c of cases) {
     await getDb().update(actionCards).set({ freezeState: c.freezeState ?? "ready" }).where(eq(actionCards.messageId, f.messageId));
@@ -87,6 +86,10 @@ test("a frozen, reconfirm-required or stale card refuses the create with its 409
     assert.equal(body.code, c.code, c.label);
     assert.ok(body.error && body.error !== "Failed to create agent", c.label);
   }
+  // A card that doesn't exist is the card routes' 404 (assertActionCardUsableByUser).
+  const missing = await postCreate(app.baseUrl, f.headers, { name: "card-missing", runtime: "codex", actionCardMessageId: randomUUID() });
+  assert.equal(missing.status, 404, missing.text);
+  assert.equal((JSON.parse(missing.text) as { code?: string }).code, "NOT_FOUND");
   const created = await getDb().select({ id: agents.id }).from(agents).where(eq(agents.serverId, f.server.id));
   assert.equal(created.length, 1, "only the requester exists");
 });
@@ -95,7 +98,7 @@ test("another server's card is refused exactly like a missing card, whatever its
   const a = await seed("card-scope-a");
   const b = await seed("card-scope-b");
   const missing = await postCreate(app.baseUrl, a.headers, { name: "scope-missing", runtime: "codex", actionCardMessageId: randomUUID() });
-  assert.equal(missing.status, 409, missing.text);
+  assert.equal(missing.status, 404, missing.text);
   // A writable card of server B must not pass, and a reconfirm-required or
   // version-gated one must not reveal its state through a distinct code.
   for (const [label, freezeState, extra] of [
@@ -181,4 +184,72 @@ test("a missing or non-string name or a malformed card id is a 400, not a TypeEr
     const res = await postCreate(app.baseUrl, f.headers, body);
     assert.equal(res.status, 400, `${label}: ${res.text}`);
   }
+});
+
+const FORTY_DAYS_MS = 40 * 24 * 60 * 60 * 1000;
+
+/** The card as a prepared card's message stores it, so a 409 can carry it to redraw from. */
+async function storeCardMetadata(messageId: string) {
+  await getDb().update(messages).set({
+    actionMetadata: { kind: "action-card", state: "prepared", confirmationVersion: 1, action: { type: "agent:create", name: "from-card" } },
+  }).where(eq(messages.id, messageId));
+}
+
+async function cardState(messageId: string) {
+  const [row] = await getDb().select({ state: actionCards.state }).from(actionCards).where(eq(actionCards.messageId, messageId));
+  return row?.state;
+}
+
+async function agentCount(serverId: string) {
+  return (await getDb().select({ id: agents.id }).from(agents).where(eq(agents.serverId, serverId))).length;
+}
+
+test("a card behind the Free plan's history window refuses the create 404 history_limited, whatever its version", async ({ app }) => {
+  const f = await seed("card-window");
+  await storeCardMetadata(f.messageId);
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, f.server.id));
+
+  // Inside the window a stale version is still the 409 with the card to redraw from.
+  const inside = await postCreate(app.baseUrl, f.headers, { name: "window-inside", runtime: "codex", actionCardMessageId: f.messageId, actionCardConfirmationVersion: 2 });
+  assert.equal(inside.status, 409, inside.text);
+  const insideBody = JSON.parse(inside.text) as { code?: string; metadata?: { kind?: string; confirmationVersion?: number } };
+  assert.equal(insideBody.code, "CONFIRMATION_VERSION_MISMATCH");
+  assert.deepEqual([insideBody.metadata?.kind, insideBody.metadata?.confirmationVersion], ["action-card", 1], "the current card to redraw from");
+
+  await getDb().update(messages).set({ createdAt: new Date(Date.now() - FORTY_DAYS_MS) }).where(eq(messages.id, f.messageId));
+  for (const [label, version] of [["current version", 1], ["stale version", 2]] as const) {
+    const res = await postCreate(app.baseUrl, f.headers, { name: `window-${version}`, runtime: "codex", actionCardMessageId: f.messageId, actionCardConfirmationVersion: version });
+    assert.equal(res.status, 404, `${label}: ${res.text}`);
+    const body = JSON.parse(res.text) as { code?: string; errorCode?: string; error?: string; metadata?: unknown };
+    assert.equal(body.code, "history_limited", label);
+    assert.equal(body.errorCode, "history_limited", label);
+    assert.match(body.error ?? "", /older than the 30-day history/, label);
+    assert.equal(body.metadata, undefined, `${label}: no card behind the window`);
+  }
+  assert.equal(await agentCount(f.server.id), 1, "only the requester exists");
+  assert.equal(await cardState(f.messageId), "prepared");
+});
+
+test("a card in a channel this person can't see refuses the create 404 NOT_FOUND", async ({ app }) => {
+  const f = await seed("card-hidden");
+  const [requester] = await getDb().select({ id: agents.id }).from(agents).where(eq(agents.serverId, f.server.id));
+  const hidden = await createChannel(f.server.id, "card-secret", undefined, "private");
+  const message = await createMessage(hidden.id, "agent", requester!.id, "agent:create card");
+  await getDb().insert(actionCards).values({
+    serverId: f.server.id,
+    messageId: message.id,
+    requesterAgentId: requester!.id,
+    actionType: "agent:create",
+    payload: { type: "agent:create", name: "from-card" },
+  });
+  const res = await postCreate(app.baseUrl, f.headers, { name: "hidden-card", runtime: "codex", actionCardMessageId: message.id });
+  assert.equal(res.status, 404, res.text);
+  assert.equal((JSON.parse(res.text) as { code?: string }).code, "NOT_FOUND");
+  assert.equal(await agentCount(f.server.id), 1, "only the requester exists");
+  assert.equal(await cardState(message.id), "prepared");
+  // Control: once they can see it, the card passes its checks.
+  await addHuman(hidden.id, f.owner.id);
+  const seen = await postCreate(app.baseUrl, f.headers, { name: "hidden-card", runtime: "codex", actionCardMessageId: message.id, actionCardConfirmationVersion: 2 });
+  assert.equal(seen.status, 409, seen.text);
+  assert.equal((JSON.parse(seen.text) as { code?: string }).code, "CONFIRMATION_VERSION_MISMATCH");
 });

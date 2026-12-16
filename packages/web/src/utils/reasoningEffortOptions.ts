@@ -1,9 +1,13 @@
 import {
+  PASSTHROUGH_REASONING_EFFORT_RUNTIMES,
   REASONING_EFFORTS,
   REASONING_EFFORT_RUNTIMES,
+  declaredOrderReasoningEfforts,
   defaultReasoningEffortsForRuntime,
   isReasoningEffortOfferedOnRuntime,
+  passthroughReasoningEfforts,
   runtimeOffersUndeclaredReasoningEfforts,
+  sanitizeRuntimeReasoningEffortDetails,
 } from "@botiverse/raft-shared";
 import { RUNTIME_MODELS } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type {
@@ -61,6 +65,7 @@ export const REASONING_EFFORT_LABEL_ID: Record<ReasoningEffort, MessageId> = {
   xhigh: "agent.reasoningEffort.xhigh",
   max: "agent.reasoningEffort.max",
   ultra: "agent.reasoningEffort.ultra",
+  persistent: "agent.reasoningEffort.persistent",
 };
 
 export const REASONING_EFFORT_DESCRIPTION_ID: Partial<Record<ReasoningEffort, MessageId>> = {
@@ -72,13 +77,16 @@ export const REASONING_EFFORT_DESCRIPTION_ID: Partial<Record<ReasoningEffort, Me
   xhigh: "agent.reasoningEffort.xhighDescription",
   max: "agent.reasoningEffort.maxDescription",
   ultra: "agent.reasoningEffort.ultraDescription",
+  persistent: "agent.reasoningEffort.persistentDescription",
 };
 
-export interface ReasoningEffortOption {
-  value: ReasoningEffort;
-  labelId: MessageId;
-  descriptionId?: MessageId;
-}
+export type ReasoningEffortOption =
+  | { value: ReasoningEffort; labelId: MessageId; descriptionId?: MessageId }
+  /**
+   * A level the Computer declares that Raft has no copy for (#oar-raft:#117):
+   * shown under the runtime's own name for it, else its id.
+   */
+  | { value: string; label: string; labelId?: undefined; descriptionId?: undefined };
 
 /**
  * Resolve a model's declared reasoning metadata, preferring a live
@@ -102,13 +110,29 @@ function resolveModelInfo(
 /**
  * Ordered reasoning options for a model. When the model declares
  * `supportedReasoningEfforts`, the catalog is filtered to that set (order and
- * labels preserved); otherwise the full catalog is returned.
+ * labels preserved); otherwise the base set. A live entry on a pass-through
+ * runtime (Codex) keeps its declared order instead (bundled Codex lists are in
+ * catalog order already).
  */
 export function reasoningEffortOptionsForModel(
   runtime: string,
   modelId: string,
   liveModels?: readonly RuntimeModelInfo[],
 ): ReasoningEffortOption[] {
+  // A pass-through runtime's live list (#oar-raft:#117): its declared order,
+  // known levels with Raft's copy, the others under the runtime's own name.
+  const live = liveModels?.find((m) => m.id === modelId);
+  if (live && Array.isArray(live.supportedReasoningEfforts) && PASSTHROUGH_REASONING_EFFORT_RUNTIMES.has(runtime)) {
+    const ordered = declaredOrderReasoningEfforts(runtime, live.supportedReasoningEfforts);
+    const names = new Map((sanitizeRuntimeReasoningEffortDetails(live.reasoningEffortDetails, ordered) ?? [])
+      .map((detail) => [detail.id, detail.label]));
+    return ordered.map((value): ReasoningEffortOption => {
+      const known = REASONING_EFFORTS.find((effort) => effort.id === value);
+      return known
+        ? { value: known.id, labelId: REASONING_EFFORT_LABEL_ID[known.id], descriptionId: REASONING_EFFORT_DESCRIPTION_ID[known.id] }
+        : { value, label: names.get(value) ?? value };
+    });
+  }
   const supported = resolveModelInfo(runtime, modelId, liveModels)?.supportedReasoningEfforts;
   // Never fall back to the full catalog: models without a declared set get the
   // BASE efforts only, so max/ultra can't leak to e.g. Claude (task #496), or
@@ -119,11 +143,17 @@ export function reasoningEffortOptionsForModel(
     : runtimeOffersUndeclaredReasoningEfforts(runtime)
       ? REASONING_EFFORTS.filter((effort) => defaultReasoningEffortsForRuntime(runtime).includes(effort.id))
       : [];
-  return allowed.map((effort) => ({
-    value: effort.id,
-    labelId: REASONING_EFFORT_LABEL_ID[effort.id],
-    descriptionId: REASONING_EFFORT_DESCRIPTION_ID[effort.id],
-  }));
+  return [
+    ...allowed.map((effort): ReasoningEffortOption => ({
+      value: effort.id,
+      labelId: REASONING_EFFORT_LABEL_ID[effort.id],
+      descriptionId: REASONING_EFFORT_DESCRIPTION_ID[effort.id],
+    })),
+    // Levels the Computer declares that Raft has no copy for, under their own
+    // ids; the bundled catalog lists known levels only (#oar-raft:#117).
+    ...(Array.isArray(supported) ? passthroughReasoningEfforts(runtime, supported) : [])
+      .map((value): ReasoningEffortOption => ({ value, label: value })),
+  ];
 }
 
 /**

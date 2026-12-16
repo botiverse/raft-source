@@ -7,11 +7,18 @@ import { applyThreadUnreadProjectionToSummaries, isReopenedTaskUnread, isReopene
 import api from "../api/client";
 import { getRwRead } from "../api/overloadRetry";
 import { markRwAnswered } from "./rwFreshness";
+import {
+  forgetRememberedFollowedThread,
+  isRememberedFollowedThread,
+  rememberedFollowedParent,
+  syncRememberedFollowedThreads,
+} from "./rememberedFollowedThreads";
 import { saveLastCounts } from "./lastCounts";
 import { useServerStore } from "./serverStore";
 import { getCurrentPrincipalId } from "./principalRuntime";
 import { captureReadAllReceiver } from "./receiverPrivateIngress";
 import { postReadAllCoalesced } from "./transport/inboxTransport";
+import { clearMarkedUnreadForRead } from "./markedUnreadStore";
 import { registerServerReset } from "./serverResetRegistry";
 import { registerMessagesSyncCoreReset } from "./messageSyncCoreReset";
 import {
@@ -389,13 +396,12 @@ export interface ThreadState {
     threadChannelId: string,
     receiverOverride?: { kind: "agent"; id: string } | null,
     /**
-     * #5690: when the caller already owns an awaited, generation-fenced
-     * authoritative refresh (Activity's markDone), suppressing the persisted
-     * notification avoids a second, unawaited background refresh that is not
-     * bound to the Done generation. Read-all persistence and the local unread
-     * clear are unaffected — only the notification is scoped out.
+     * `readOnServer`: the caller's own write has read the thread on the
+     * server already (Activity's Done, #triage:#823): clear here only, with
+     * no read-all and no persisted notification (#5690: that caller owns an
+     * awaited, generation-fenced refresh).
      */
-    options?: { suppressPersistedNotification?: boolean },
+    options?: { readOnServer?: boolean },
   ) => void;
   /** Seed a thread scope's inline preview from the initial snapshot (task #47). */
   hydrateReplyScope: (parentMessageId: string, replies: ThreadReplyPreview[], replyCount: number) => void;
@@ -442,6 +448,7 @@ async function fetchFollowedThreads(reason?: ListFetchReason, trigger?: InboxRef
 
 /** A summary without `followed` (live frame, older server) keeps the one already known. */
 function keepKnownFollowed(next: ThreadSummary, previous: ThreadSummary | undefined): ThreadSummary {
+  if (next.followed === false) forgetRememberedFollowedThread(next.threadChannelId);
   if (next.followed !== undefined || previous?.followed === undefined) return next;
   return { ...next, followed: previous.followed };
 }
@@ -480,8 +487,8 @@ function notifyThreadUnfollowed(threadChannelId: string): void {
 
 /**
  * Whether the user follows the thread under `parentMessageId`: a follow or
- * unfollow done in this session, else the summary's `followed`, else (older
- * server, no summary yet) whether it is in the followed-thread list.
+ * unfollow done in this session, else the summary's `followed`, else whether
+ * it is (or was, before being marked read) in this session's followed-thread list.
  */
 export function isThreadFollowed(
   state: Pick<ThreadState, "followOverrides" | "summaries" | "followedThreads">,
@@ -491,7 +498,8 @@ export function isThreadFollowed(
   if (override !== undefined) return override;
   const followed = state.summaries[parentMessageId]?.followed;
   if (followed !== undefined) return followed;
-  return state.followedThreads.some((thread) => thread.parentMessageId === parentMessageId);
+  if (state.followedThreads.some((thread) => thread.parentMessageId === parentMessageId)) return true;
+  return state === useThreadStore.getState() && isRememberedFollowedThread(parentMessageId);
 }
 
 /**
@@ -1273,20 +1281,19 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     notifyChannelReadLocally(threadChannelId);
     forgetSkippedSeenRead(threadChannelId);
     get().clearThreadUnreadLocally(threadChannelId);
+    if (options?.readOnServer) {
+      clearMarkedUnreadForRead(threadChannelId); // the server's Done clears the mark too (as postReadAllCoalesced does here)
+      return;
+    }
     // Persist to backend so it survives page refresh. A direct thread deep-link
     // starts with an empty Activity store, so its first hydration can race this
     // request and miss the optimistic notification above. Publish the captured
     // identity on success so Activity can reconcile canonically; never perform
     // another blind channel-wide clear because a newer reply may have arrived
     // beyond this read boundary while the request was in flight.
-    // #5690: read-all is ALWAYS persisted; only the persisted notification is
-    // scoped out when the caller owns an awaited, generation-fenced refresh.
-    // Failure still publishes nothing, so no path can produce a second GET.
+    // #5690: failure publishes nothing, so no path can produce a second GET.
     postReadAllCoalesced(threadChannelId, readContext).then(
-      () => {
-        if (options?.suppressPersistedNotification) return;
-        notifyChannelReadPersistedLocally(readContext);
-      },
+      () => notifyChannelReadPersistedLocally(readContext),
       () => {},
     );
   },
@@ -1310,9 +1317,12 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
   unfollowThread: async (threadChannelId) => {
     try {
       await api.post("/channels/threads/unfollow", { threadChannelId });
+      const rememberedParentId = rememberedFollowedParent(threadChannelId);
+      forgetRememberedFollowedThread(threadChannelId);
       set((state) => {
         const parentMessageId = state.followedThreads.find((t) => t.threadChannelId === threadChannelId)?.parentMessageId
-          ?? Object.entries(state.summaries).find(([, summary]) => summary.threadChannelId === threadChannelId)?.[0];
+          ?? Object.entries(state.summaries).find(([, summary]) => summary.threadChannelId === threadChannelId)?.[0]
+          ?? rememberedParentId;
         return {
           followedThreads: state.followedThreads.filter((t) => t.threadChannelId !== threadChannelId),
           ...(parentMessageId ? { followOverrides: { ...state.followOverrides, [parentMessageId]: false } } : {}),
@@ -1380,6 +1390,8 @@ registerReadStateProjectionListener((_serverId, scopeId, projection) => {
   useThreadStore.getState().applyReadStateProjection(scopeId, projection);
 });
 // Stryker restore all
+
+useThreadStore.subscribe(syncRememberedFollowedThreads);
 
 // Reset all server-scoped state when the user switches servers.
 registerServerReset(() =>

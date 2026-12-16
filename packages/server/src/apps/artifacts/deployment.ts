@@ -14,7 +14,7 @@
 //
 // One function says "configured", for the app's gate and for what a push
 // answers without storage (publish.ts): they can't disagree.
-import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { answerAppFlagFromDeployment } from "../../platform/flags";
 import { artifactR2Store } from "./blobStore";
 import { contentFrameConfigured } from "./contentWorker";
@@ -33,3 +33,8 @@ export function artifactsConfigured(env: NodeJS.ProcessEnv = process.env): boole
 }
 
 answerAppFlagFromDeployment(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, () => artifactsConfigured());
+// Channel announcements (#proj-chat:#29) are Artifacts: their rollout flag
+// `channel_announcement_v0` is retired and core reads only this app's flag
+// (services/channelAnnouncements.ts). Old App builds still ask the key by
+// name, so it answers the same: on wherever Artifacts run.
+answerAppFlagFromDeployment(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, () => artifactsConfigured());

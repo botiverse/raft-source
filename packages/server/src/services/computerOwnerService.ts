@@ -27,11 +27,14 @@
  * `computers` row for the same machine, computerAdoptionService.ts) keeps it.
  * Leaving the server (removeMemberInTransaction) and deleting one's account
  * (accountDeletion/cleanup.ts `clear_computer_ownership`) make the owner's
- * Computers Public. Every change is audited (`computer.owner_changed`); a new
- * owner other than the actor gets a `system_notice`.
+ * Computers Public. Every change is audited (`computer.owner_changed`). A
+ * change made through the route above also sends a `system_notice`: to a new
+ * owner other than the actor, and to the previous owner and the connector
+ * (notifyComputerOwnerChanged), because the owner decides whether an App's
+ * private network access reaches the Computer (appPrivateNetworkGrants.ts).
  */
 import { createHash } from "node:crypto";
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { currentDate, type ServerRole } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { machines, serverMembers, users } from "../db/schema";
@@ -39,7 +42,7 @@ import { actorRoleHasServerCapability } from "../lib/actorPermissions";
 import { computerControllerUserId, computerRoleAllows } from "./computerControlAuthorization";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata, type ServerAuditContext } from "./integrationAuditService";
-import { enqueueNotificationRows } from "./notifications/enqueue";
+import { enqueueNotificationRows, type NotificationEnqueueRow } from "./notifications/enqueue";
 import { afterAmbientCommit } from "../db/ambientTransaction";
 import { notifyServerFeatureFlagsChanged } from "./featureFlagChangeNotifier";
 import { forgetCachedFlags, onCachedFlagForgotten } from "./featureFlagReadCache";
@@ -60,7 +63,11 @@ export interface ComputerOwnerSummary {
 export type ComputerOwnerChangeReason = "transfer" | "claim" | "made_public" | "owner_left_server" | "owner_account_deleted" | "handover";
 
 export type SetComputerOwnerResult =
-  | { ok: true; changed: boolean; machineId: string; machineName: string; previousOwnerUserId: string | null; ownerUserId: string | null }
+  | {
+    ok: true; changed: boolean; machineId: string; machineName: string; previousOwnerUserId: string | null; ownerUserId: string | null;
+    /** The connector (computerControllerUserId) when the owner changed. */
+    connectorUserId: string | null;
+  }
   | { ok: false; status: 403 | 404 | 400; code: "machine_not_found" | "computer_owner_forbidden" | "computer_owner_ineligible" };
 
 /** Each owned machine's owner on this server, resolved only while they are still a member (else it is Public on read). */
@@ -210,8 +217,8 @@ export async function setComputerOwner(input: {
     // The role half of the one Computer check only: the connector may claim it, not assign it to someone else.
     const isManager = computerRoleAllows(actorRole, "edit");
     const isOwner = previousOwnerUserId === actorUserId;
-    const claimsPublic = previousOwnerUserId === null && ownerUserId === actorUserId
-      && (await computerControllerUserId(tx, serverId, machine)) === actorUserId;
+    const connectorUserId = await computerControllerUserId(tx, serverId, machine);
+    const claimsPublic = previousOwnerUserId === null && ownerUserId === actorUserId && connectorUserId === actorUserId;
     if (!isManager && !isOwner && !claimsPublic) return { ok: false, status: 403, code: "computer_owner_forbidden" };
 
     if (ownerUserId !== null) {
@@ -222,7 +229,7 @@ export async function setComputerOwner(input: {
     }
 
     if (previousOwnerUserId === ownerUserId) {
-      return { ok: true, changed: false, machineId, machineName: machine.name, previousOwnerUserId, ownerUserId };
+      return { ok: true, changed: false, machineId, machineName: machine.name, previousOwnerUserId, ownerUserId, connectorUserId };
     }
     await tx.update(machines).set({ ownerUserId }).where(eq(machines.id, machineId));
     const reason: ComputerOwnerChangeReason = ownerUserId === null
@@ -237,7 +244,7 @@ export async function setComputerOwner(input: {
       actorUserId,
       audit: { actorRole },
     });
-    return { ok: true, changed: true, machineId, machineName: machine.name, previousOwnerUserId, ownerUserId };
+    return { ok: true, changed: true, machineId, machineName: machine.name, previousOwnerUserId, ownerUserId, connectorUserId };
   });
 }
 
@@ -353,12 +360,8 @@ export async function clearComputerOwnershipOf(tx: DatabaseExecutor, input: {
 }
 
 /**
- * Tell the new owner, when someone else made them the owner. One
- * `system_notice` outbox row: every device, their server level, quiet hours
- * and preview setting apply. Plain English title and body with no copy key
- * (as the two-step recovery notice): a new key would reach mobile apps whose
- * string tables do not have it. Tapping opens Activity. Best effort, after
- * commit: never throws.
+ * Tell the new owner, when someone else made them the owner. Best effort,
+ * after commit: never throws.
  */
 export async function notifyNewComputerOwner(input: {
   serverId: string;
@@ -369,29 +372,113 @@ export async function notifyNewComputerOwner(input: {
 }): Promise<void> {
   if (input.ownerUserId === input.actorUserId) return;
   try {
-    const payload: NotificationNoticePayload = {
+    const now = currentDate();
+    await enqueueNotificationRows([ownerNoticeRow({
+      serverId: input.serverId,
+      receiverId: input.ownerUserId,
+      eventKey: `computer_owner:${input.machineId}:${input.ownerUserId}:${now.getTime()}`,
+      now,
       title: "You’re now a Computer’s owner",
       body: `Raft now records you as the owner of ${input.machineName}. Its sign-ins and credentials stay those of whoever is signed in on it.`,
-      kind: "mention",
-      event: "system_notice",
-      route: { type: "channel", serverId: input.serverId, channelId: "", messageId: null },
-      opensActivity: true,
-    };
-    const now = currentDate();
-    await enqueueNotificationRows([{
-      receiverId: input.ownerUserId,
-      serverId: input.serverId,
-      kind: null,
-      sourceChannelId: null,
-      messageId: null,
-      messageSeq: null,
-      activityAt: now,
-      personalMention: true,
-      eventKey: `computer_owner:${input.machineId}:${input.ownerUserId}:${now.getTime()}`,
-      category: "system_notice",
-      payload: payload as unknown as Record<string, unknown>,
-    }]);
+    })]);
   } catch (err) {
     console.error(`[computer-owner] notice to ${input.ownerUserId} failed:`, serializeErrorForLog(err));
   }
+}
+
+/**
+ * Tell the people whose Computer it was that its owner changed (#proj-apps:#173):
+ * the previous owner and the connector, once each, while they are members of
+ * the server and not Guests. Not the actor, and not the new owner, whom
+ * notifyNewComputerOwner tells. It names the Computer, who changed it and the
+ * new owner, nothing else. Best effort, after commit: never throws, the audit
+ * row is the record.
+ */
+export async function notifyComputerOwnerChanged(input: {
+  serverId: string;
+  machineId: string;
+  machineName: string;
+  previousOwnerUserId: string | null;
+  connectorUserId: string | null;
+  ownerUserId: string | null;
+  actorUserId: string;
+}): Promise<void> {
+  const candidates = [...new Set([input.previousOwnerUserId, input.connectorUserId])]
+    .filter((id): id is string => id !== null && id !== input.actorUserId && id !== input.ownerUserId);
+  if (candidates.length === 0) return;
+  try {
+    const receivers = await getDb()
+      .select({ id: serverMembers.userId })
+      .from(serverMembers)
+      .innerJoin(users, eq(users.id, serverMembers.userId))
+      .where(and(
+        eq(serverMembers.serverId, input.serverId),
+        inArray(serverMembers.userId, candidates),
+        ne(serverMembers.role, "guest"),
+        isNull(users.retiredAt),
+      ));
+    if (receivers.length === 0) return;
+    const people = await getDb()
+      .select({ id: users.id, name: users.name, displayName: users.displayName })
+      .from(users)
+      .where(inArray(users.id, [input.actorUserId, ...(input.ownerUserId ? [input.ownerUserId] : [])]));
+    const nameOf = (id: string) => {
+      const person = people.find((row) => row.id === id);
+      return person?.displayName || person?.name || "Someone";
+    };
+    const actor = nameOf(input.actorUserId);
+    const body = input.ownerUserId === null
+      ? `${actor} made ${input.machineName} Public. It has no owner now.`
+      : input.ownerUserId === input.actorUserId
+        ? `${actor} made themselves the owner of ${input.machineName}.`
+        : `${actor} made ${nameOf(input.ownerUserId)} the owner of ${input.machineName}.`;
+    const now = currentDate();
+    await enqueueNotificationRows(receivers.map(({ id }) => ownerNoticeRow({
+      serverId: input.serverId,
+      receiverId: id,
+      eventKey: `computer_owner_changed:${input.machineId}:${id}:${now.getTime()}`,
+      now,
+      title: "A Computer’s owner changed",
+      body,
+    })));
+  } catch (err) {
+    console.error(`[computer-owner] change notice for ${input.machineId} failed:`, serializeErrorForLog(err));
+  }
+}
+
+/**
+ * One `system_notice` outbox row: every device, their server level, quiet
+ * hours and preview setting apply. Plain English title and body with no copy
+ * key (as the two-step recovery notice): a new key would reach mobile apps
+ * whose string tables do not have it. Tapping opens Activity.
+ */
+function ownerNoticeRow(input: {
+  serverId: string;
+  receiverId: string;
+  eventKey: string;
+  now: Date;
+  title: string;
+  body: string;
+}): NotificationEnqueueRow {
+  const payload: NotificationNoticePayload = {
+    title: input.title,
+    body: input.body,
+    kind: "mention",
+    event: "system_notice",
+    route: { type: "channel", serverId: input.serverId, channelId: "", messageId: null },
+    opensActivity: true,
+  };
+  return {
+    receiverId: input.receiverId,
+    serverId: input.serverId,
+    kind: null,
+    sourceChannelId: null,
+    messageId: null,
+    messageSeq: null,
+    activityAt: input.now,
+    personalMention: true,
+    eventKey: input.eventKey,
+    category: "system_notice",
+    payload: payload as unknown as Record<string, unknown>,
+  };
 }

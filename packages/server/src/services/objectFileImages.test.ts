@@ -15,6 +15,8 @@ import {
   testPng,
   testWebp,
 } from "../test/objectFileTestImages";
+import { ImageDecodeBusyError } from "../lib/imageDecodeBusy";
+import { setImageDecodeSlotWaitForTests, withImageDecodeSlot } from "../lib/imageDecodeLimit";
 import { imageHeaderSize, ImageRefusedError, keptImage, OBJECT_FILE_MAX_PIXELS, pngWithoutMetadata } from "./objectFileImages";
 
 const refusedWith = (reason: ImageRefusedError["reason"]) => (error: unknown) => error instanceof ImageRefusedError && error.reason === reason;
@@ -115,4 +117,20 @@ test("a GIF is kept as it is", async () => {
   const kept = await keptImage(gif, "image/gif");
   assert.deepEqual(kept.bytes, gif);
   assert.deepEqual([kept.width, kept.height], [5, 3]);
+});
+
+test("v1.64.0 audit L4: no decode slot in time is the server's busy (503, retry), not the image refused", async () => {
+  const jpeg = await testJpeg("busy", { width: 4, height: 4 });
+  const releases: Array<() => void> = [];
+  const holders = [0, 1].map(() => withImageDecodeSlot(() => new Promise<void>((resolve) => { releases.push(resolve); })));
+  while (releases.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+  setImageDecodeSlotWaitForTests(50);
+  try {
+    await assert.rejects(keptImage(jpeg, "image/jpeg"), ImageDecodeBusyError);
+  } finally {
+    for (const release of releases) release();
+    await Promise.all(holders);
+    setImageDecodeSlotWaitForTests(null);
+  }
+  assert.ok((await keptImage(jpeg, "image/jpeg")).bytes.length > 0, "the next image is kept once a slot is free");
 });

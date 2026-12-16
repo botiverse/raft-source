@@ -4,16 +4,16 @@ import { useIntl } from "react-intl";
 import type { MessageId } from "../i18n/messages/en";
 import type { DesktopDownloadId, DesktopDownloadState, DesktopDownloadsBridge } from "@botiverse/raft-shared";
 import { getDesktopBridge } from "../utils/desktopBridge";
-import { desktopDownloads, noteDesktopDownloadState } from "../utils/desktopDownloads";
+import { desktopDownloads, noteDesktopDownloadState, revealDownload } from "../utils/desktopDownloads";
 import { closeToast, isOtherToastShowing, showToast, updateToast } from "./toastBridge";
-import { downloadsPanelAvailable, openDownloadsPanel } from "../features/downloads/downloadsPanelStore";
 
 // How Raft Desktop says what happens to a download it saves itself.
 //
 // The app's own (Kirby's design, #proj-desktop:#55): no toast while it runs (the button that started it shows its
 // loading state, the Dock its progress). Done: "Downloaded {file}" with one action, Show in Finder (Show in folder
-// elsewhere), and the file's name opens it. Failed: "Couldn't download {file}" with Try again when the web started it.
-// Cancelled: nothing.
+// elsewhere), and the file's name opens it. No link to the Downloads panel (Jasper, #proj-desktop:85a18100: a DS toast
+// carries one action); the panel is reached by ⌘⇧J and the Desktop menu (hostCommands). Failed: "Couldn't download
+// {file}" with Try again when the web started it. Cancelled: nothing.
 //
 // A built-in browser page's (`source: "browser"`, #proj-desktop:#58, Kirby's and Tenny's review): no Raft button
 // started it, and a site may stream a file of any size, so its toast shows while it runs and never times out then:
@@ -58,7 +58,7 @@ export function desktopDownloadToast(
     formatMessage: IntlShape["formatMessage"];
     /** For the running size, in the app's locale. */
     formatNumber: IntlShape["formatNumber"];
-    downloads: Pick<DesktopDownloadsBridge, "open" | "showInFolder" | "cancel" | "openInBrowser">;
+    downloads: Pick<DesktopDownloadsBridge, "open" | "showInFolder" | "reveal" | "cancel" | "openInBrowser">;
     retry: (() => void) | null;
     /** Closes this toast (its action or its file link was pressed). */
     close: () => void;
@@ -94,23 +94,15 @@ export function desktopDownloadToast(
       close();
       void downloads.open(state.id);
     } : undefined;
-    // The Downloads panel (#triage:#786), where every download is: a link under the text, on a desktop that has it.
-    const moreLink = downloadsPanelAvailable() ? {
-      label: formatMessage({ id: "desktop.download.viewAll" }),
-      onClick: () => {
-        close();
-        openDownloadsPanel();
-      },
-    } : undefined;
     return {
       type: "success",
       title: formatMessage({ id: "desktop.download.done" }, { file }),
-      data: { fileTitle: { messageId: "desktop.download.done", file, ...(open ? { open } : {}) }, ...(moreLink ? { moreLink } : {}) },
+      data: { fileTitle: { messageId: "desktop.download.done", file, ...(open ? { open } : {}) } },
       actionProps: {
         children: formatMessage({ id: showInFolderMessageId(options.platform) }),
         onClick: () => {
           close();
-          downloads.showInFolder(state.id);
+          void revealDownload(downloads, state.id);
         },
       },
     };
@@ -163,7 +155,7 @@ export function createDesktopDownloadToaster(options: {
   platform: string | undefined;
   formatMessage: IntlShape["formatMessage"];
   formatNumber: IntlShape["formatNumber"];
-  downloads: Pick<DesktopDownloadsBridge, "open" | "showInFolder" | "cancel" | "openInBrowser">;
+  downloads: Pick<DesktopDownloadsBridge, "open" | "showInFolder" | "reveal" | "cancel" | "openInBrowser">;
 }): (state: DesktopDownloadState) => void {
   const shown = new Map<DesktopDownloadId, DownloadToast>();
   /** Results waiting for a running download's toast to go, oldest first (each with its own toast's entry). */

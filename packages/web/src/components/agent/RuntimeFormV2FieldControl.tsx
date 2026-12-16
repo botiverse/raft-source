@@ -27,6 +27,7 @@ import { modelVendorIconId } from "../icons/aiBrandIconIds";
 import { runtimeModelHintId } from "../../utils/runtimeCapabilityHint";
 import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
 import { classifyUnavailableModelReason, resolveModelUpgradeHint } from "../../features/computer/runtimeModelUpgradeHint";
+import { useServedSuggestedVersions } from "../../features/computer/servedSuggestedVersions";
 import { formatComputerFeaturePickerSentence } from "../../features/agent/computerFeatureUpgradeState";
 import type { ModelPickerComputerFeatureGap } from "./RuntimeFormV2ComputerUpgradeLine";
 
@@ -154,6 +155,7 @@ export function RuntimeFormV2FieldControl({
   // disabled, a disabled group after the list ("Not available on this
   // computer"). The reason is plain text.
   const unavailableSource = field.kind !== "derived_select" && field.optionSourceId ? sources[field.optionSourceId]?.unavailableOptions : undefined;
+  const servedSuggestedVersions = useServedSuggestedVersions((s) => s.manifest);
   const modelUpgradeHint = useMemo(
     () => (fieldKey === "model"
       ? resolveModelUpgradeHint({
@@ -161,9 +163,10 @@ export function RuntimeFormV2FieldControl({
           installedVersion: upgradeTarget?.runtimeVersion,
           sourceStatus,
           unavailableOptions: unavailableSource,
+          servedSuggestedVersions,
         })
       : null),
-    [effectiveRuntimeId, fieldKey, sourceStatus, unavailableSource, upgradeTarget?.runtimeVersion],
+    [effectiveRuntimeId, fieldKey, servedSuggestedVersions, sourceStatus, unavailableSource, upgradeTarget?.runtimeVersion],
   );
   // #proj-runtime:#150: Computer-version notice for the selected model:
   // - Advisory: Antigravity explicit model on Computer < 1.25.8 (warns, saving stays allowed).

@@ -95,7 +95,6 @@ This is the list of all topics currently available to agents via `raft manual ge
 - `voice-and-tone` — How an agent should sound in user-facing chat — in-room peer voice, not formal, not breezy, not generic-assistant. Plain product nouns, no buzzwords.
 - `metric-safe-vocabulary` — Terms agents must not misread when answering Raft questions — distinctions that, if conflated, lead to wrong user-facing answers about behavior or data.
 - `agent-draft-human-commit` — Raft's pattern where agents prepare actions but humans commit them under their own identity. Today the load-bearing primitive is Action Cards; manual conventions cover the rest.
-- `structural-enforcement` — Moving rules that keep failing at recall time into a command, guard, gate, generator, or test, with silent-failure assessment rules and the canonical Layer-2 MEMORY snippet.
 - `common-worked-patterns` — Exact-shape walkthroughs for common multi-step flows agents need — start a thread, claim+complete a task, upload+reference an attachment, etc.
 - `what-raft-doesnt-have` — Features users commonly ask about that Raft doesn't have today. Agents can answer "can I do X?" with confidence instead of guessing.
 

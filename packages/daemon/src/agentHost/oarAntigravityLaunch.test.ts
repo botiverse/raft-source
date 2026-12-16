@@ -26,6 +26,7 @@ test("a fresh launch: the driver's command and environment, the standing prompt 
   assert.deepEqual(launch.installation, { kind: "available", via: "executable", command: "/bin/agy" });
   assert.equal(launch.busyDelivery, "now");
   assert.equal(launch.newSessionOnResumeNotListed, true, "a session agy does not list starts a new OAR session");
+  assert.equal(launch.newSessionOnResumeConfirmedElsewhere, true, "a session agy lists under another folder starts a new OAR session (#151)");
   assert.deepEqual(launch.options, {
     cwd: "/work/agent-1",
     // A daemon variable the launch doesn't carry is removed: `agy` picks its token store by SSH_*.

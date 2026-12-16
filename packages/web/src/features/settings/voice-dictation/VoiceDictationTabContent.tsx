@@ -1,6 +1,6 @@
 // Settings › Voice dictation (#wg-live:#48 Part A, #wg-live:#47 Phase 3):
 // follows Notifications' card layout: Card 1 ("This device") + Card 2
-// ("Personal dictionary", hidden when flag is off and no saved terms exist).
+// ("Personal dictionary").
 import { PersonalDictionaryVoiceDictationCard } from "./PersonalDictionaryVoiceDictationCard";
 import type { PersonalDictionaryVoiceDictationCardProps } from "./PersonalDictionaryVoiceDictationCard";
 import { ThisDeviceVoiceDictationCard } from "./ThisDeviceVoiceDictationCard";

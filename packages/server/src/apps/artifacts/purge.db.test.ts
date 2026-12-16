@@ -182,6 +182,8 @@ test("the purge itself keeps the server's Artifacts in the storage channels of t
   const createdProjection = await projection(serverId);
   await db.insert(jointChannelServers).values({ jointChannelId: createdJoint!.id, serverId, localChannelId: createdProjection, role: "host" });
   const other = await seed.server({ owner });
+  // A live server still in the joint it created keeps it (closedServerKeptChannels jointKeptAliveSql); alone in it, its purge would delete it.
+  await db.insert(jointChannelServers).values({ jointChannelId: createdJoint!.id, serverId: other.id, localChannelId: await projection(other.id) });
   const notIn = await storageChannel();
   const [otherJoint] = await db.insert(jointChannels).values({ canonicalChannelId: notIn, createdByServerId: other.id }).returning();
   await db.insert(jointChannelServers).values({ jointChannelId: otherJoint!.id, serverId: other.id, localChannelId: await projection(other.id) });

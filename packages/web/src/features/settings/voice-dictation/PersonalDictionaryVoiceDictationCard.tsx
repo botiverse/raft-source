@@ -1,7 +1,6 @@
 // Settings › Voice dictation › Personal dictionary (#wg-live:#47):
 // Account-scoped vocabulary synced across devices, with local-only edit-learning
-// opt-in, wrapping chips in a raft-ui ScrollArea, and flag-off read-only cleanup
-// so users always retain deletion rights over saved terms.
+// opt-in and wrapping chips in a raft-ui ScrollArea.
 import { useCallback, useEffect, useState } from "react";
 import type { ChangeEvent, FormEvent, MouseEvent } from "react";
 import { useIntl } from "react-intl";
@@ -31,30 +30,21 @@ import Banner from "../../../components/ui/Banner";
 import SectionHeader from "../../../components/ui/SectionHeader";
 import { useAuthStore } from "../../../store/authStore";
 import {
-  useServerFeatureFlag,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-} from "../../../store/serverFeatureFlags";
-import {
   formatVoiceDictationDictionaryApiError,
   formatVoiceDictationDictionaryInvalidTermReason,
   useVoiceDictationDictionaryStore,
 } from "../../composer/voiceDictationDictionaryStore";
 
 export interface PersonalDictionaryVoiceDictationCardProps {
-  /** Optional DI seam for tests and visual proofs. */
-  flagEnabled?: boolean;
   /** Optional DI seam to skip automatic mount fetch when store is pre-seeded. */
   skipAutoLoad?: boolean;
 }
 
 export function PersonalDictionaryVoiceDictationCard({
-  flagEnabled: flagEnabledOverride,
   skipAutoLoad = false,
 }: PersonalDictionaryVoiceDictationCardProps = {}) {
   const intl = useIntl();
   const { formatMessage } = intl;
-  const serverFlag = useServerFeatureFlag(VOICE_DICTATION_DICTIONARY_FLAG_KEY);
-  const flagEnabled = flagEnabledOverride ?? serverFlag.enabled;
   const userId = useAuthStore((s) => s.user?.id ?? null);
 
   const status = useVoiceDictationDictionaryStore((s) => s.status);
@@ -122,7 +112,7 @@ export function PersonalDictionaryVoiceDictationCard({
 
   const handleAddSubmit = useCallback(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (adding || !flagEnabled) return;
+    if (adding) return;
     setActionError(null);
 
     const validated = validateVoiceDictationDictionaryTerm(draftTerm);
@@ -152,7 +142,7 @@ export function PersonalDictionaryVoiceDictationCard({
       return;
     }
     setDraftTerm("");
-  }, [addTerm, adding, draftTerm, entries, flagEnabled, formatMessage, intl, limits]);
+  }, [addTerm, adding, draftTerm, entries, formatMessage, intl, limits]);
 
   const handleRemoveEntry = useCallback(async (entryId: string) => {
     setActionError(null);
@@ -198,15 +188,9 @@ export function PersonalDictionaryVoiceDictationCard({
     setActionError(null);
   }, [clearAll, formatMessage]);
 
-  // Flag-off privacy fallback: stay completely hidden when there are no saved terms.
-  if (!flagEnabled && entries.length === 0) {
-    return null;
-  }
-
-  const loadingInitial = flagEnabled
-    && (status === "loading" || (status === "idle" && !skipAutoLoad && Boolean(userId)))
+  const loadingInitial = (status === "loading" || (status === "idle" && !skipAutoLoad && Boolean(userId)))
     && entries.length === 0;
-  const loadFailed = flagEnabled && status === "error" && entries.length === 0;
+  const loadFailed = status === "error" && entries.length === 0;
 
   return (
     <div id="voice-dictation-personal-dictionary" data-testid="voice-dictation-dictionary-section">
@@ -220,62 +204,54 @@ export function PersonalDictionaryVoiceDictationCard({
         className="mb-3"
         data-testid="voice-dictation-dictionary-description"
       >
-        {formatMessage({
-          id: flagEnabled
-            ? "settings.voiceDictation.dictionary.description"
-            : "settings.voiceDictation.dictionary.disabledDescription",
-        })}
+        {formatMessage({ id: "settings.voiceDictation.dictionary.description" })}
       </Text.Sans>
 
       <ListRowGroup className="@container" data-testid="voice-dictation-dictionary-card">
-        {flagEnabled ? (
-          <>
-            <ListRow variant="plain" interactive={false}>
-              <ListRowBody>
-                <ListRowTitle id="voice-dictation-dictionary-enabled-label">
-                  {formatMessage({ id: "settings.voiceDictation.dictionary.enabledTitle" })}
-                </ListRowTitle>
-                <ImmediateSaveStatus
-                  id="voice-dictation-dictionary-enabled-status"
-                  feedback={enabledSave.feedback}
-                  testId="voice-dictation-dictionary-enabled-status"
-                />
-              </ListRowBody>
-              <Switch
-                checked={settings.enabled}
-                disabled={loadingInitial || enabledSave.saving}
-                onCheckedChange={handleToggleEnabled}
-                aria-labelledby="voice-dictation-dictionary-enabled-label"
-                aria-describedby="voice-dictation-dictionary-enabled-status"
-                data-testid="voice-dictation-dictionary-enabled-switch"
-              />
-            </ListRow>
+        <ListRow variant="plain" interactive={false}>
+          <ListRowBody>
+            <ListRowTitle id="voice-dictation-dictionary-enabled-label">
+              {formatMessage({ id: "settings.voiceDictation.dictionary.enabledTitle" })}
+            </ListRowTitle>
+            <ImmediateSaveStatus
+              id="voice-dictation-dictionary-enabled-status"
+              feedback={enabledSave.feedback}
+              testId="voice-dictation-dictionary-enabled-status"
+            />
+          </ListRowBody>
+          <Switch
+            checked={settings.enabled}
+            disabled={loadingInitial || enabledSave.saving}
+            onCheckedChange={handleToggleEnabled}
+            aria-labelledby="voice-dictation-dictionary-enabled-label"
+            aria-describedby="voice-dictation-dictionary-enabled-status"
+            data-testid="voice-dictation-dictionary-enabled-switch"
+          />
+        </ListRow>
 
-            <ListRow variant="plain" interactive={false}>
-              <ListRowBody>
-                <ListRowTitle id="voice-dictation-dictionary-autolearn-label">
-                  {formatMessage({ id: "settings.voiceDictation.dictionary.autoLearnTitle" })}
-                </ListRowTitle>
-                <ListRowDescription id="voice-dictation-dictionary-autolearn-description" wrap>
-                  {formatMessage({ id: "settings.voiceDictation.dictionary.autoLearnDescription" })}
-                </ListRowDescription>
-                <ImmediateSaveStatus
-                  id="voice-dictation-dictionary-autolearn-status"
-                  feedback={autoLearnSave.feedback}
-                  testId="voice-dictation-dictionary-autolearn-status"
-                />
-              </ListRowBody>
-              <Switch
-                checked={settings.autoLearnEnabled}
-                disabled={loadingInitial || autoLearnSave.saving}
-                onCheckedChange={handleToggleAutoLearn}
-                aria-labelledby="voice-dictation-dictionary-autolearn-label"
-                aria-describedby="voice-dictation-dictionary-autolearn-description voice-dictation-dictionary-autolearn-status"
-                data-testid="voice-dictation-dictionary-autolearn-switch"
-              />
-            </ListRow>
-          </>
-        ) : null}
+        <ListRow variant="plain" interactive={false}>
+          <ListRowBody>
+            <ListRowTitle id="voice-dictation-dictionary-autolearn-label">
+              {formatMessage({ id: "settings.voiceDictation.dictionary.autoLearnTitle" })}
+            </ListRowTitle>
+            <ListRowDescription id="voice-dictation-dictionary-autolearn-description" wrap>
+              {formatMessage({ id: "settings.voiceDictation.dictionary.autoLearnDescription" })}
+            </ListRowDescription>
+            <ImmediateSaveStatus
+              id="voice-dictation-dictionary-autolearn-status"
+              feedback={autoLearnSave.feedback}
+              testId="voice-dictation-dictionary-autolearn-status"
+            />
+          </ListRowBody>
+          <Switch
+            checked={settings.autoLearnEnabled}
+            disabled={loadingInitial || autoLearnSave.saving}
+            onCheckedChange={handleToggleAutoLearn}
+            aria-labelledby="voice-dictation-dictionary-autolearn-label"
+            aria-describedby="voice-dictation-dictionary-autolearn-description voice-dictation-dictionary-autolearn-status"
+            data-testid="voice-dictation-dictionary-autolearn-switch"
+          />
+        </ListRow>
 
         <ListRow variant="plain" interactive={false}>
           <ListRowBody render={<div />} className="min-w-0">
@@ -309,46 +285,44 @@ export function PersonalDictionaryVoiceDictationCard({
               ) : null}
             </div>
 
-            {flagEnabled ? (
-              <form onSubmit={handleAddSubmit} className="mt-3" noValidate>
-                <div className="flex items-center gap-2">
-                  <Input
-                    value={draftTerm}
-                    onChange={handleDraftChange}
-                    placeholder={formatMessage({ id: "settings.voiceDictation.dictionary.inputPlaceholder" })}
-                    aria-label={formatMessage({ id: "settings.voiceDictation.dictionary.inputLabel" })}
-                    aria-invalid={addError ? true : undefined}
-                    aria-describedby={addError ? "voice-dictation-dictionary-add-error" : undefined}
-                    disabled={adding}
-                    className="min-w-0 flex-1"
-                    data-testid="voice-dictation-dictionary-input"
-                  />
-                  <Button
-                    type="submit"
-                    variant="outline"
-                    size="md"
-                    disabled={adding || draftTerm.trim().length === 0}
-                    aria-busy={adding || undefined}
-                    data-testid="voice-dictation-dictionary-add-button"
-                  >
-                    {adding ? <Spinner size="xs" role="presentation" aria-hidden="true" /> : null}
-                    {formatMessage({ id: "settings.voiceDictation.dictionary.addAction" })}
-                  </Button>
-                </div>
-                {addError ? (
-                  <Text.Sans
-                    id="voice-dictation-dictionary-add-error"
-                    size="small"
-                    variant="danger"
-                    role="alert"
-                    className="mt-1.5"
-                    data-testid="voice-dictation-dictionary-add-error"
-                  >
-                    {addError}
-                  </Text.Sans>
-                ) : null}
-              </form>
-            ) : null}
+            <form onSubmit={handleAddSubmit} className="mt-3" noValidate>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={draftTerm}
+                  onChange={handleDraftChange}
+                  placeholder={formatMessage({ id: "settings.voiceDictation.dictionary.inputPlaceholder" })}
+                  aria-label={formatMessage({ id: "settings.voiceDictation.dictionary.inputLabel" })}
+                  aria-invalid={addError ? true : undefined}
+                  aria-describedby={addError ? "voice-dictation-dictionary-add-error" : undefined}
+                  disabled={adding}
+                  className="min-w-0 flex-1"
+                  data-testid="voice-dictation-dictionary-input"
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="md"
+                  disabled={adding || draftTerm.trim().length === 0}
+                  aria-busy={adding || undefined}
+                  data-testid="voice-dictation-dictionary-add-button"
+                >
+                  {adding ? <Spinner size="xs" role="presentation" aria-hidden="true" /> : null}
+                  {formatMessage({ id: "settings.voiceDictation.dictionary.addAction" })}
+                </Button>
+              </div>
+              {addError ? (
+                <Text.Sans
+                  id="voice-dictation-dictionary-add-error"
+                  size="small"
+                  variant="danger"
+                  role="alert"
+                  className="mt-1.5"
+                  data-testid="voice-dictation-dictionary-add-error"
+                >
+                  {addError}
+                </Text.Sans>
+              ) : null}
+            </form>
 
             {actionError ? (
               <Text.Sans

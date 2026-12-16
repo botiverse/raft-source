@@ -1,4 +1,4 @@
-// Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code and Devin CLI on OAR (RFC 060): the runtimes with
+// Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code, Devin CLI and MiniMax Code on OAR (RFC 060): the runtimes with
 // no legacy driver (drivers/oarOnly.ts). OAR drives Qwen and Qoder through
 // their native stream-json control protocol, DSH through a private bridge
 // plugin in its own `dsh --profile acp` process, Bottega through `bottega

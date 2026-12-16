@@ -296,7 +296,8 @@ export function useAttachmentPreviewChrome({
       ) : null}
       {panelComments ? (
         /* Mobile 2-state bottom sheet (task #26, cindyz simplification):
-           collapsed (h-14, the panel's 56px PanelHeader) keeps the panel's
+           collapsed (the panel's PanelHeader height: 56px, 48px on a short
+           phone, raft-ui `short-head:`) keeps the panel's
            header visible as the sheet header — that row is the mobile entry; half (45dvh) is the working
            state with the artifact still visible above. No full state, no
            separate handle bar. Height transitions keep it one continuous
@@ -304,7 +305,7 @@ export function useAttachmentPreviewChrome({
         <div
           data-message-affordance="attachment-comments-sheet"
           className={`pointer-events-auto fixed inset-x-0 bottom-0 z-control flex flex-col border-t border-line-seam bg-layer-canvas transition-[height] duration-300 ease-in-out sm:hidden ${
-            sheetState === "half" ? "h-[45dvh]" : "h-14"
+            sheetState === "half" ? "h-[45dvh]" : "h-(--header-height) short-head:h-(--header-height-short)"
           }`}
           onClick={(e) => e.stopPropagation()}
         >

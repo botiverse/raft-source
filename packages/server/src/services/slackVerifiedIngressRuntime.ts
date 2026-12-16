@@ -5,22 +5,27 @@ import { SlackIngressRolloutUnavailable } from "./slackVerifiedIngressRolloutCon
 import type { Database, DatabaseTransaction } from "../db/index";
 import type { ExternalInboundRuntimeAuthority } from "./externalInboundWorkerService";
 import type { SlackBotProfileHint } from "./slackBotProfileRefresh";
-import { serializeSlackVerifiedEvent, SLACK_VERIFIED_INGRESS_MAX_BYTES,
-  type SlackVerifiedIngressAad, type SlackVerifiedIngressPayloadCrypto } from "./slackVerifiedIngressContracts";
+import { openVerifiedSlackEnvelope, type SlackVerifiedIngressAad,
+  type SlackVerifiedIngressPayloadCrypto } from "./slackVerifiedIngressContracts";
 import { proveSlackVerifiedIngressDiscard } from "./slackVerifiedIngressPairProof";
 import { compactTerminalSlackIngress, expireQuarantinedSlackIngress, expireSlackIngressDedupe, expireSlackAuthorWakeSignals } from "./slackVerifiedIngressRetention";
 import { claimSlackVerifiedIngressHead, claimSlackVerifiedIngressHeads, deferSlackVerifiedIngressClaim, discardSlackVerifiedIngressClaim, discardClassifiedSlackIngressClaim,
   materializeSlackVerifiedIngressClaim, deferUnrecognizedSlackIngressClaim, requeueDueSlackActor,
+  wasSlackIngressShapeQuarantined, type SlackClassifiedDiscardReason, type SlackPairDiscardReason,
   type SlackUnrecognizedEventReason } from "./slackVerifiedIngressWorker";
+import { describeSlackIngressOutcome, type SlackIngressRule } from "./slackIngressOutcomeDetail";
+import { classifyQuarantinedSlackEchoes } from "./slackBroadcastEchoRecovery";
+
+const ECHO_CLASSIFICATION_BATCH = 16;
 
 export type PreparedVerifiedSlackEvent =
   | { kind: "wait"; reason: string }
   | { kind: "author_grace"; holdUntil: Date; pendingAuthor: { installId: string; workspaceId: string; bindingId: string; actorId: string };
       validatePendingAuthor: (tx: DatabaseTransaction, at: Date) => Promise<boolean> }
-  | { kind: "discard"; reason: "no_recoverable_pair" | "destination_deleted" }
-  | { kind: "skip"; reason: "provider_loop_suppressed" | "provider_self_echo" | "provider_bot_sync_disabled" | "unsupported_message_subtype" | "unsupported_event" | "reaction_author_unavailable" | "edit_author_unavailable";
+  | { kind: "discard"; reason: SlackPairDiscardReason }
+  | { kind: "skip"; reason: SlackClassifiedDiscardReason; rule?: SlackIngressRule;
       validate?: (tx: DatabaseTransaction, receivedAt: Date, at: Date) => Promise<boolean> }
-  | { kind: "unrecognized"; reason: SlackUnrecognizedEventReason; immediate?: boolean;
+  | { kind: "unrecognized"; reason: SlackUnrecognizedEventReason; rule?: SlackIngressRule; immediate?: boolean;
       pendingAuthor?: { installId: string; workspaceId: string; bindingId: string; actorId: string };
       validatePendingAuthor?: (tx: DatabaseTransaction, at: Date) => Promise<boolean> }
   | { kind: "materialize"; authority: ExternalInboundRuntimeAuthority; normalizedPayloadDigest: string;
@@ -73,7 +78,8 @@ export async function processVerifiedSlackIngressOnce(input: {
   if (partition.partitionKind === "authority") {
     const discarded = await discardClassifiedSlackIngressClaim({ db: input.db, partitionId: partition.id,
       eventId: event.id, rawDigest: event.rawDigest, leaseOwner: input.leaseOwner,
-      leaseGeneration: event.leaseGeneration, now: input.now, reason: "unsupported_event" });
+      leaseGeneration: event.leaseGeneration, now: input.now, reason: "unsupported_event",
+      outcomeDetail: describeSlackIngressOutcome(undefined, "authority_partition") });
     return { kind: discarded ? "discarded" : "lease_lost" };
   }
   const aad: SlackVerifiedIngressAad = { purpose: "slack-verified-ingress", version: 1,
@@ -88,30 +94,13 @@ export async function processVerifiedSlackIngressOnce(input: {
       leaseOwner: input.leaseOwner, leaseGeneration: event.leaseGeneration, now: input.now, retryAt, reason });
   };
   if (!event.encryptedPayload || !event.envelopeKeyId) return { kind: await defer("payload_unavailable") ? "deferred" : "lease_lost" };
-  let bytes: Buffer | undefined;
-  try {
-    bytes = await input.crypto.open({ encryptedPayload: event.encryptedPayload, envelopeKeyId: event.envelopeKeyId, aad });
-  } catch {
-    // A key service outage is not evidence that this individual event is bad.
-    return { kind: await defer("verified_event_processing_failed") ? "deferred" : "lease_lost" };
-  }
-  let verifiedEnvelope: unknown;
-  try {
-    if (!Buffer.isBuffer(bytes)) { bytes = undefined; throw new Error("Invalid persisted Slack event bytes"); }
-    if (bytes.length === 0 || bytes.length > SLACK_VERIFIED_INGRESS_MAX_BYTES) throw new Error("Invalid persisted Slack event bytes");
-    const envelope: unknown = JSON.parse(bytes.toString("utf8"));
-    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) || "token" in envelope) {
-      throw new Error("Invalid persisted Slack event");
-    }
-    const verified = serializeSlackVerifiedEvent(envelope, aad);
-    verified.fill(0);
-    verifiedEnvelope = envelope;
-  } catch {
-    // Authenticated plaintext that cannot be parsed or does not match its
-    // custody identity is isolated after bounded retries, with ciphertext kept.
-  } finally {
-    bytes?.fill(0);
-  }
+  const opened = await openVerifiedSlackEnvelope(input.crypto,
+    { encryptedPayload: event.encryptedPayload, envelopeKeyId: event.envelopeKeyId, aad });
+  // A key service outage is not evidence that this individual event is bad.
+  if (opened.kind === "unavailable") return { kind: await defer("verified_event_processing_failed") ? "deferred" : "lease_lost" };
+  // Authenticated plaintext that cannot be parsed or does not match its
+  // custody identity is isolated after bounded retries, with ciphertext kept.
+  const verifiedEnvelope = opened.kind === "verified" ? opened.envelope : undefined;
   if (!verifiedEnvelope) {
     // A malformed receipt for a provably never-paired conversation has no
     // recoverable destination. The proof is repeated under the pair lock;
@@ -123,7 +112,8 @@ export async function processVerifiedSlackIngressOnce(input: {
     })) return { kind: "discarded" };
     const result = await deferUnrecognizedSlackIngressClaim({ db: input.db, partitionId: partition.id,
       eventId: event.id, leaseOwner: input.leaseOwner, leaseGeneration: event.leaseGeneration,
-      now: input.now, retryAt: new Date(input.now().getTime() + 1_000), reason: "verified_payload_invalid" });
+      now: input.now, retryAt: new Date(input.now().getTime() + 1_000), reason: "verified_payload_invalid",
+      outcomeDetail: describeSlackIngressOutcome(undefined, "payload_unreadable") });
     return { kind: result === "retry" ? "deferred" : result };
   }
   // In particular, don't turn database/authority failures into a successful
@@ -153,7 +143,8 @@ export async function processVerifiedSlackIngressOnce(input: {
     const result = await deferUnrecognizedSlackIngressClaim({ db: input.db, partitionId: partition.id,
       eventId: event.id, leaseOwner: input.leaseOwner, leaseGeneration: event.leaseGeneration,
       now: input.now, retryAt: new Date(input.now().getTime() + 60_000), reason: "actor_identity_pending", immediate: true,
-      authorHoldUntil: prepared.holdUntil, pendingAuthor: prepared.pendingAuthor, validatePendingAuthor: prepared.validatePendingAuthor });
+      authorHoldUntil: prepared.holdUntil, pendingAuthor: prepared.pendingAuthor, validatePendingAuthor: prepared.validatePendingAuthor,
+      outcomeDetail: describeSlackIngressOutcome(verifiedEnvelope, "author_grace") });
     return { kind: result === "retry" ? "deferred" : result };
   }
   if (prepared.kind === "unrecognized") {
@@ -161,7 +152,21 @@ export async function processVerifiedSlackIngressOnce(input: {
     const result = await deferUnrecognizedSlackIngressClaim({ db: input.db, partitionId: partition.id,
       eventId: event.id, leaseOwner: input.leaseOwner, leaseGeneration: event.leaseGeneration,
       now: input.now, retryAt, reason: prepared.reason, immediate: prepared.immediate,
-      pendingAuthor: prepared.pendingAuthor, validatePendingAuthor: prepared.validatePendingAuthor });
+      pendingAuthor: prepared.pendingAuthor, validatePendingAuthor: prepared.validatePendingAuthor,
+      outcomeDetail: describeSlackIngressOutcome(verifiedEnvelope, prepared.rule ?? prepared.reason) });
+    return { kind: result === "retry" ? "deferred" : result };
+  }
+  // A receipt once quarantined as invalid_event_shape may be the only copy of
+  // what it carried (#93: echoes of broadcast replies whose broadcast was
+  // discarded). Rules have changed since; an operator replay that would now
+  // discard it sends it back to quarantine with the branch that would have
+  // discarded it, keeping the payload. Live receipts were never quarantined.
+  if ((prepared.kind === "skip" || prepared.kind === "discard") && await wasSlackIngressShapeQuarantined(input.db, event)) {
+    const result = await deferUnrecognizedSlackIngressClaim({ db: input.db, partitionId: partition.id,
+      eventId: event.id, leaseOwner: input.leaseOwner, leaseGeneration: event.leaseGeneration,
+      now: input.now, retryAt: new Date(input.now().getTime() + 1_000), reason: "invalid_event_shape", immediate: true,
+      outcomeDetail: { ...describeSlackIngressOutcome(verifiedEnvelope,
+        prepared.kind === "skip" ? prepared.rule ?? prepared.reason : prepared.reason), retainedDiscard: prepared.reason } });
     return { kind: result === "retry" ? "deferred" : result };
   }
   if (prepared.kind === "skip") {
@@ -169,7 +174,8 @@ export async function processVerifiedSlackIngressOnce(input: {
       eventId: event.id, rawDigest: event.rawDigest, leaseOwner: input.leaseOwner,
       leaseGeneration: event.leaseGeneration, now: input.now, reason: prepared.reason, validate: prepared.validate,
       excludedOriginal: excludedSlackOriginal(verifiedEnvelope && typeof verifiedEnvelope === "object" && "event" in verifiedEnvelope
-        ? verifiedEnvelope.event : undefined, prepared.reason) });
+        ? verifiedEnvelope.event : undefined, prepared.reason),
+      outcomeDetail: describeSlackIngressOutcome(verifiedEnvelope, prepared.rule ?? prepared.reason) });
     return { kind: discarded ? "discarded" : await defer("discard_evidence_unavailable") ? "deferred" : "lease_lost" };
   }
   if (prepared.kind === "discard") {
@@ -223,6 +229,9 @@ export function createSlackVerifiedIngressWorkerRuntime(input: {
   let nextRetentionAt = 0;
   let nextExcludedOriginCleanupAt = 0;
   let nextActorRetryAt = 0;
+  let nextEchoClassificationAt = 0;
+  // Receipts whose key read failed in this pass; retried on the next hourly pass.
+  const echoKeyUnavailable = new Set<string>();
   function reportError(error: unknown) {
     try { input.onError(error); }
     catch (reportingError) { console.error("Slack verified ingress error reporter failed", reportingError); }
@@ -271,6 +280,23 @@ export function createSlackVerifiedIngressWorkerRuntime(input: {
           registrationId: input.scope.registrationId, environment: input.scope.environment });
         const expiredSignals = await expireSlackAuthorWakeSignals({ db: input.db, now: at, registrationId: input.scope.registrationId });
         nextRetentionAt = at.getTime() + (count === 50 || erased === 50 || expiredDedupe === 50 || expiredSignals === 50 ? 1_000 : 60 * 60_000);
+      }
+      if (at.getTime() >= nextEchoClassificationAt) {
+        // #93 stage 1: describe pre-v1.64.0 shape quarantines, deliver nothing.
+        // A closed set, so after its first pass this is one empty indexed read an hour.
+        try {
+          const batch = await classifyQuarantinedSlackEchoes({ db: input.db, crypto: input.crypto,
+            registrationId: input.scope.registrationId, environment: input.scope.environment, now: at,
+            limit: ECHO_CLASSIFICATION_BATCH, excludeIds: [...echoKeyUnavailable] });
+          for (const id of batch.unavailable) echoKeyUnavailable.add(id);
+          const more = batch.selected === ECHO_CLASSIFICATION_BATCH;
+          if (!more) echoKeyUnavailable.clear();
+          nextEchoClassificationAt = at.getTime() + (more ? 1_000 : 60 * 60_000);
+        } catch (error) {
+          // Classification is bookkeeping; its failure never holds up ingress.
+          nextEchoClassificationAt = at.getTime() + 60_000;
+          reportError(error);
+        }
       }
       if (errors.length) throw new AggregateError(errors, "Slack verified ingress batch failed");
     })().then(() => undefined, (error: unknown) => {

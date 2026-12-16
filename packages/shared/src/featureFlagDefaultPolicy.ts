@@ -61,6 +61,7 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   agent_api_read_budgets_enforce_v0: "restrict: on answers 429 to agent API reads past their per-route budget; off only traces them (#triage:#707)",
   search_text_match_count_gate_v0: "restrict: on answers relevance searches over the counted match cap newest first and cuts every search's deadline on the server to 18 s; off only traces the count (one capped count per ranked search, up to 2 s) (#raft-architecture:#73)",
   sync_inbox_staging_held_v0: "restrict, staging testing aid: on holds every inbox_row of a capable sync pull, then resets held_too_long",
+  risingwave_read_alternate_v0: "needs what staging may not have: on moves every main RisingWave read to RISINGWAVE_ALTERNATE_DATABASE_URL (#proj-deploy:#93); a human flips it in production",
   // Destructive, or can lock people out.
   closed_server_purge: "destructive: purges closed servers' data",
   runner_credential_reconcile: "destructive: revokes runner credentials on every daemon reconnect",
@@ -68,7 +69,7 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   account_deletion_v0: "destructive: lets people schedule deleting their account",
   server_sso_required_v1: "lockout: requires SSO sign-in for a server's members",
   auth_second_factor_v1: "lockout: enrols and enforces a second sign-in factor",
-  joint_source_exit_v1: "operator-only: turned on only by activate-joint-source-exit.ts after its guarded checks",
+  joint_source_exit_v1: "operator-only: turned on only by activate-joint-source-exit.ts after its guarded checks (first server rule, then defaultEnabled for all servers via apply-default-on); never flip the default in the admin, it skips the no-live-source check",
   // Billing or paid calls.
   pro_seat_add: "billing: adds paid Pro seats",
   llm_translation_v0: "billing: paid LLM translation calls",
@@ -94,11 +95,13 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   reminder_app: "data: staging has no Reminder app, so on makes the built-in reminder commands refuse; lift once staging registers its own Reminder app",
   public_visitor_id_v0: "legal: cookie banner and visitor id only once the privacy policy and banner copy are published",
   mcp_account_model: "data: the MCP account model reads managed_mcp_app_accounts/exclusions, so only after its backfill ran and the diff counts 0 unexplained (#wg-apps-ux:#61); turned on per server by rule",
+  // Activity's "To answer" list (#triage:#654) is on for every Server and the server and web no longer read this key;
+  // the entry keeps the App's reading of it unchanged on staging until the record is deleted.
+  to_answer_list: "kept only for mobile App versions that still read it; code checks removed, #raft-feature-flag:#122",
   // Under staged acceptance: stays off until its acceptance is read.
   agent_migration_bundle_encryption: "security review: bundle encryption's server half (#wg-agent-migration:#35 part 2); on per server only after the review and the internal end-to-end move",
   agent_migration_precopy_v0: "rollout: the two-pass move ships in parts (#wg-agent-migration:#32 PLAN-twopass) and needs bundle encryption's server half; on per server only after the internal end-to-end move",
   composer_live_markdown_v0: "acceptance: the expanded composer's live Markdown editor; on only after the real-device input method and dictation tests pass, a human's call (#triage:#671)",
-  to_answer_list: "acceptance: Activity's \"To answer\" list (#triage:#654); on per server only when a human turns it on after trying it on staging",
   // Both halves exist (Computers advertise agent:focus-v1) and the focused-body size limits are in the code
   // (16 KB a message, 32 KB a write, set from production message sizes; docs/contracts/agent-focus.md, "Size limits").
   // Stays off for every production server, our own included, until the scripted staging test passes on both agent
@@ -113,6 +116,8 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   task_lines_quiet_for_people_v0: "data: do not enable on any server until the RisingWave people views read messages.quiet_for_people (Ray's rebuild readback); then a person turns it on per server through allow rules",
   // Kirby's rule on thread, channel and DM rows (#proj-raft-ui:#321): a read-side flag whose peers are not ready.
   people_activity_rows_v0: "needs a peer that is not ready: the RisingWave people views carry the full-rule latest/preview/Done variants only after Ray's pass after RW081, and web's live path follows it only after Kirby's change; then on per server through allow rules",
+  // Activity stage 3 (#raft-architecture:#67 §6): stated to inbox_row.v2 clients as inboxRows.streamOnly.
+  activity_stream_only_v0: "needs a peer that is not ready: on tells inbox_row.v2 clients to drop their Activity list re-reads, and no client follows the stream-only cases yet; remove once web and the app pass them, then on per server through allow rules",
   app_notification_wake_rules_v0: "rollout: on only through allow rules, first /raft, /botiverse and /open-agent-runtime, widened from the shadow wake data (RFC 081 §15.9)",
   desktop_server_views_v0: "rollout: Raft Desktop one page per server, per person through allow rules, internal accounts first; default-on waits for the desktop.memory numbers (Tenny, #proj-desktop:#56)",
   agent_focus_v0: "acceptance: off for every production server, our own included, until the scripted staging test passes on both agent hosts and the size-limit telemetry is confirmed arriving from staging (docs/contracts/agent-focus.md, Not done)",
@@ -130,15 +135,15 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   external_invite_card_v0: "security: an agent prepares an invite of people outside the server; on per server after Tenny/Warden review and a real staging invite (#wg-rbac:#123)",
   agent_create_external_card_v0: "security: an agent proposes an external agent and gets its login; on per server after Warden's review and the staging walk-through (#raft-architecture:#64)",
   data_export_v0: "security: copies personal and server data out of Raft; under Tenny/Warden review; on only through allow rules",
+  message_gen_ui_v0: "security: under security review: agent-written JSX runs in Sprout's sandbox inside the message list, and Sprout is days old; on per server only through allow rules (#proj-chat:#74)",
   // Rolled out per server: a new agent-facing notice whose text is under AX review (#proj-apps:#110).
   app_access_notices_v0: "rollout: agent-facing App access notices; on per server through allow rules once their text is reviewed (#proj-apps:#110)",
   app_release_notes_v0: "security: App-written text shown to people and agents of other servers; on per server through allow rules once App Admin review (PR 2) ships and Tenny/Warden reviewed it (#proj-apps:#111)",
   app_admin_review_digest_v0: "external: emails Botiverse's owners and admins about App Admin's review queues; on through an allow rule for Botiverse once Tenny/Warden reviewed it (#proj-apps:#111)",
   full_session_access_token_ttl_v0: "security: extends full-session access token lifetime beyond 15m; stays off until the attachment query-token channel is closed and human approval is recorded (#proj-desktop:#54)",
-  voice_feedback_sample_v0: "privacy: lets internal servers attach explicit opt-in raw/refined/sent bad-case dictation samples (7-day TTL) on negative feedback; on per server through allow rules only (#wg-call:#6)",
   codex_realtime_voice_v0: "security: experimental Codex Realtime WebRTC voice calls attached directly to a live Codex session (#oar-raft:#97); stays off until Warden security review and real-machine active-turn + background-handoff verification pass, then enabled per server by rule",
+  pi_google_ai_ultra_v0: "pilot: external Pi Google AI Ultra sign-in (#proj-runtime:#163, pilot ends 2027-01-09); stays off until real personal Ultra subscription sign-in and inference are verified, then enabled per server by rule",
   // Protocol or worker-version gates: on before the other side is ready breaks old peers.
-  interactive_link_cards: "protocol: on sends link-preview v2 with no v1 fallback; only for servers whose Apps answer v2",
   sidebar_mark_all_read_v0: "protocol: only after every read worker supports the mark-all-read mutation",
   agent_activity_kernel_arbitration_v0: "protocol: default-dark gate for kernel-arbitrated agent activity serving-map writes",
   apple_web_login_v0: "protocol: gated by a required platform rule that a default-on would bypass",

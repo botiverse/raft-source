@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { RAIL_PLACE_APPS_CHANGED_EVENT, type ListChangedEvent } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { oauthClientInstalls, oauthClients } from "../db/schema";
@@ -12,6 +13,7 @@ import {
   uninstallMarketplaceOAuthClient,
   updateOAuthClient,
 } from "../services/oauthService";
+import { currentAppPermissions } from "../test/integration/appPermissions";
 
 // rail_places:apps_changed (shared listChangedEvents.ts; #proj-mobile:#456): the Apps a member may put in their
 // places on a server (railPlacesService.ts railPlaceApps) may have changed. `{ serverId }` only, to the server's room,
@@ -55,8 +57,8 @@ test("rail_places:apps_changed: an install, an uninstall, a new server-local App
     returnUrl: `https://pinged-${suffix}.example.test/callback`,
     allowedScopes: BASE,
   }).returning();
-  const install = () => installMarketplaceOAuthClient({
-    serverId: server.id, clientId: market!.id, installedByUserId: owner.id, expected: { scopes: BASE, groups: [] },
+  const install = async () => installMarketplaceOAuthClient({
+    serverId: server.id, clientId: market!.id, installedByUserId: owner.id, expected: { scopes: BASE, groups: [], textRevisionId: (await currentAppPermissions(market!.id)).textRevisionId },
   });
   const pings = captureAppsChanged(app);
   try {
@@ -75,7 +77,10 @@ test("rail_places:apps_changed: an install, an uninstall, a new server-local App
     const everywhere = [ping(publisher.id), ping(server.id), ping(elsewhere.id)].sort();
     assert.ok(await updateOAuthClient({ serverId: publisher.id, clientId: market!.id, homepageUrl: `https://moved-${suffix}.example.test/` }));
     assert.deepEqual(pings.take(), everywhere, "a homepage changed");
+    // A published App's name waits for marketplace review (prompt text); one outside review (a private share) changes at once.
+    await getDb().update(oauthClients).set({ publishStatus: "private" }).where(eq(oauthClients.id, market!.id));
     assert.ok(await updateOAuthClient({ serverId: publisher.id, clientId: market!.id, name: "Pinged Again" }));
+    await getDb().update(oauthClients).set({ publishStatus: "published" }).where(eq(oauthClients.id, market!.id));
     assert.deepEqual(pings.take(), everywhere, "a name changed");
     // Not its place's (and not prompt text, whose change pings permission updates, which bring this along).
     assert.ok(await updateOAuthClient({ serverId: publisher.id, clientId: market!.id, name: "Pinged Again", privacyPolicyUrl: `https://privacy-${suffix}.example.test/` }));

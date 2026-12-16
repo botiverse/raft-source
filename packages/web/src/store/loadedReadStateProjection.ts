@@ -97,6 +97,7 @@ export function projectReadStateFromMessages(
   let hasMention = false;
   let firstUnreadMessageId: string | null = null;
   let firstMentionMessageId: string | null = null;
+  let newestCounted: Message | null = null;
   // Stryker disable next-line ArrayDeclaration: complete=true is unreachable without a concrete message array; fallback is a totality guard for direct callers.
   const readThrough = opts.markedUnread ? maxReadSeq : Math.max(maxReadSeq, ownSendReadSeq(messages ?? [], currentUserId));
   for (const message of messages ?? []) {
@@ -105,6 +106,7 @@ export function projectReadStateFromMessages(
     if (loadedMessageCountsUnread(message, currentUserId)) {
       unreadCount += 1;
       firstUnreadMessageId ??= message.id;
+      if (!newestCounted || seq > (newestCounted.seq ?? 0)) newestCounted = message;
     }
     if (mentionsCurrentUser(message, currentUserId)) {
       hasMention = true;
@@ -118,5 +120,6 @@ export function projectReadStateFromMessages(
     firstUnreadMessageId,
     firstMentionMessageId,
     complete: true, ...projectionCoverage(messages ?? [], maxReadSeq),
+    ...(newestCounted ? { newestCountedMessage: { id: newestCounted.id, seq: newestCounted.seq ?? null, createdAt: newestCounted.createdAt ?? null } } : {}),
   };
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { __embedTestInternals, __setEmbedModeForTests, hostBarDrawsApps, hostConversationId, hostHeadHeight, hostOpenInBrowserShown, hostOpensApps, hostOpensMessages, markHostOpenInBrowserShown, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, withEmbedParams } from "../src/embed";
+import { __embedTestInternals, __setEmbedModeForTests, hostBarDrawsApps, hostConversationId, hostHeadHeight, hostOpenInBrowserShown, hostOpensApps, hostOpensMessages, hostOpensPeople, markHostOpenInBrowserShown, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, readHostExpanded, withEmbedParams } from "../src/embed";
 
 const { parseEmbedMode } = __embedTestInternals;
 
@@ -204,12 +204,56 @@ test("hostOpen=message,app: the keeper puts both back in one value, so one write
   }
 });
 
+test("hostOpen=person with the host shell: gated on person in hostOpen, independent of message (#proj-workspace:#524)", () => {
+  // Declared alone or alongside message/app.
+  const onlyPerson = parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=person");
+  assert.deepEqual([onlyPerson.hostOpensMessages, onlyPerson.hostOpensPeople], [undefined, true]);
+  const messageAndPerson = parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=message,person");
+  assert.deepEqual([messageAndPerson.hostOpensMessages, messageAndPerson.hostOpensPeople], [true, true]);
+  const reversed = parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=person,message");
+  assert.deepEqual([reversed.hostOpensMessages, reversed.hostOpensPeople], [true, true]);
+  // Shipped 1.39.1/1.40.0 App (`hostOpen=message` only): person is NOT enabled, message stays enabled.
+  const messageOnly = parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=message");
+  assert.deepEqual([messageOnly.hostOpensMessages, messageOnly.hostOpensPeople], [true, undefined]);
+  // Unknown values, web shell, or not embedded: nothing.
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=people").hostOpensPeople, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostOpen=message,person").hostOpensPeople, undefined);
+  assert.equal(parseEmbedMode("?hostOpen=message,person").embedded, false);
+
+  __embedTestInternals.reset();
+  const restoreBoth = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensMessages: true, hostOpensPeople: true });
+  try {
+    assert.equal(hostOpensMessages(), true);
+    assert.equal(hostOpensPeople(), true);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=message,person"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=person,message"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=message"), true);
+    const repaired = withEmbedParams(new URLSearchParams("embed=raft-settings-v1&shell=host&hostOpen=message"));
+    assert.equal(repaired.get("hostOpen"), "message,person");
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false);
+  } finally {
+    restoreBoth();
+    __embedTestInternals.reset();
+  }
+
+  const restoreMsgOnly = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensMessages: true });
+  try {
+    assert.equal(hostOpensMessages(), true);
+    assert.equal(hostOpensPeople(), false, "message alone must never enable person");
+    assert.equal(withEmbedParams(new URLSearchParams("")).get("hostOpen"), "message");
+  } finally {
+    restoreMsgOnly();
+    __embedTestInternals.reset();
+  }
+});
+
 test("hostMenu with the host shell: the App's own items for the page's ⋯, known names only, in its order (mobile #4635)", () => {
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser").hostMenu, ["desktop-mode", "open-in-browser"]);
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=open-in-browser,desktop-mode").hostMenu, ["open-in-browser", "desktop-mode"], "the App's order");
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=print,desktop-mode,desktop-mode").hostMenu, ["desktop-mode"], "an unknown name dropped, a repeat once");
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser,copy-link").hostMenu, ["desktop-mode", "open-in-browser", "copy-link"], "copy-link: the App copies the link");
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,float-window").hostMenu, ["desktop-mode", "copy-link", "share-link", "float-window"], "float-window: the App floats the Artifact");
+  assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,row-expand").hostMenu, ["desktop-mode", "copy-link", "share-link", "row-expand"], "row-expand: the App expands the split-pane Artifact column");
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=print").hostMenu, undefined, "none known: none");
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=").hostMenu, undefined);
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostMenu=desktop-mode").hostMenu, undefined, "only with the host shell");
@@ -321,6 +365,7 @@ test("without hostMenu the page never says it draws the only bar", () => {
     assert.equal(markHostToolbarDrawn(), false);
     assert.equal(withEmbedParams(new URLSearchParams("?embed=raft-settings-v1&shell=host")).has("hostToolbar"), false);
     assert.equal(readHostDesktop("?hostDesktop=on"), null, "no desktop-mode item: no Desktop mode");
+    assert.equal(readHostExpanded("?hostExpanded=on"), null, "no row-expand item: no row expand state");
   } finally {
     restore();
     __embedTestInternals.reset();
@@ -412,6 +457,44 @@ test("lang is latched on both host and web shells and preserved by the keeper ac
     assert.equal(withEmbedParams(new URLSearchParams("")).has("lang"), false);
   } finally {
     plain();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostExpanded=on|off is read only with row-expand in hostMenu and preserved across SPA navigations without overwriting newer host values (#proj-mobile:#636)", () => {
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostMenu: ["desktop-mode", "row-expand"] });
+  try {
+    const entry = "?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,row-expand&hostExpanded=off";
+    assert.equal(readHostExpanded(entry), false);
+    assert.equal(needsEmbedRepair(entry), false);
+
+    // App expands the column in place.
+    const expanded = entry.replace("hostExpanded=off", "hostExpanded=on");
+    assert.equal(readHostExpanded(expanded), true);
+
+    // An SPA navigation drops the query string: keeper puts back the last seen hostExpanded=on.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,row-expand"), true);
+    const repaired = withEmbedParams(new URLSearchParams("tab=1"));
+    assert.equal(repaired.get("hostExpanded"), "on");
+    assert.equal(repaired.get("hostMenu"), "desktop-mode,row-expand");
+    assert.equal(repaired.get("tab"), "1");
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false);
+
+    // App restores to off (e.g. Back key): explicit newer value in the query is never overwritten.
+    assert.equal(withEmbedParams(new URLSearchParams("hostExpanded=off")).get("hostExpanded"), "off");
+
+    // App removes hostExpanded from the embedded URL (no sibling column left): clears cached state and never re-injects it.
+    const unavailable = "?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,row-expand";
+    assert.equal(readHostExpanded(unavailable), null);
+    assert.equal(needsEmbedRepair(unavailable), false);
+    assert.equal(withEmbedParams(new URLSearchParams("tab=2")).has("hostExpanded"), false);
+
+    // Sibling column returns: App sets hostExpanded=off again.
+    assert.equal(readHostExpanded(`${unavailable}&hostExpanded=off`), false);
+    assert.equal(withEmbedParams(new URLSearchParams("tab=3")).get("hostExpanded"), "off");
+  } finally {
+    restore();
     __embedTestInternals.reset();
   }
 });

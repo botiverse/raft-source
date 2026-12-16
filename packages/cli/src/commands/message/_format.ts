@@ -599,6 +599,24 @@ export const formatMessageCardNotStored = axSurface(
   },
 );
 
+// --- A generated view in a message (#proj-chat:#74): `message send --ui` ---
+
+export const formatMessageUiAttached = axSurface(
+  "After `message send --ui` is sent and the receipt says its view was stored (`messageUi`): where the view is seen, and that everything else reads the text.",
+  (): string => "View attached. People see it on the web; other surfaces and agents read your text.",
+  {
+    examples: [{ args: [] }],
+  },
+);
+
+export const formatMessageUiNotStored = axSurface(
+  "After `message send --ui` is sent but the receipt has no `messageUi`: the text was sent and no view was stored (a Server that ignores the view). Part of the success output, not an error.",
+  (): string => "Sent as text only: this Server stored no view.",
+  {
+    examples: [{ args: [] }],
+  },
+);
+
 export const formatCardStdinDeadlineDiagnostic = axSurface(
   "`message send --card` / `message update-card` stderr diagnostic: no text arrived on stdin in time, so Raft derives the card's text.",
   (action: "sent" | "updated", observationWindowMs: number = SEND_DRAFT_STDIN_OBSERVATION_MS): string =>

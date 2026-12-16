@@ -136,6 +136,8 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   historyRead: { allow: "history" },
   knowledgeGet: { allow: "always", why: "raft manual get" },
   knowledgeSearch: { allow: "always", why: "raft manual search" },
+  // #proj-chat:#74: the guide is the Server's text; it carries no conversation.
+  uiGuide: { allow: "always", why: "raft ui guide" },
   contextSearch: { deny: "read" },
   contextRead: { deny: "read" },
   managedMcpTools: { deny: "read" },
@@ -148,6 +150,8 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   messageReactionAdd: { allow: "react" },
   messageReactionRemove: { allow: "react" },
   messageCardUpdate: { deny: "post" },
+  // #proj-chat:#74: not a Worker's. Its credential is its parent's, so a rule here must hold it to views it sent in its object.
+  messageUiSource: { deny: "read" },
   // #proj-chat:#56: not a Worker's yet. Its credential is its parent's, so a rule here must hold it to messages it sent in its object.
   messageEditRead: { deny: "read" },
   messageEdit: { deny: "post" },
@@ -181,6 +185,7 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   serverInfo: { deny: "read" },
   userChannels: { deny: "read" },
   agentStateHistory: { deny: "read" },
+  serverCreateChoices: { deny: "read" },
   serverUpdate: { deny: "post" },
   serverLabs: { deny: "read" },
   serverLabsAccess: { deny: "post" },

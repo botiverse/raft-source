@@ -22,6 +22,13 @@ import { encryptTotpSecret, TOTP_SECRET_KEY_ENV } from "../services/secondFactor
 import { createSession } from "../services/sessionService";
 import { proofForDeviceLogin } from "../services/sessionIssueGate";
 import { signInForTest } from "../test/integration/credentials";
+import { afterEach, beforeEach } from "vitest";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+// These tests sign in through the legacy grantless device login, which the
+// rollout switch (device_login_grant_required_v0) can turn back on.
+beforeEach(() => __setGrantlessDeviceLoginRefusedForTests(false));
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 // PR 2 of passkeys + two-step verification (design v8): the management API
 // (its auth_second_factor_v1 flag is retired, #raft-architecture:#32). The

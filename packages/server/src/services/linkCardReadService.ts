@@ -31,10 +31,10 @@ import { linkCardObjectKeySha256, recordLinkCardReaders } from "./linkCardReader
 // link of one visible message (at most ten) in one request, each with its own
 // credential and its own App call. It writes no Postgres row and no proof
 // recheck (that writes last_checked_at; the sweep worker rechecks instead).
-// Tickets and handles are signed, not stored. Its one write: where
-// `link_card_changed_hints` is on, a shown card whose App named its object
-// (`object_ref`) records this viewer as a recent reader of it, in Redis, in
-// the background (linkCardReaders.ts), never failing or delaying the read.
+// Tickets and handles are signed, not stored. Its one write: a shown card whose
+// App named its object (`object_ref`) records this viewer as a recent reader
+// of it, in Redis, in the background (linkCardReaders.ts), never failing or
+// delaying the read.
 //
 // A client without card.v2, or an App that did not declare 2 in
 // preview_versions: the version 1 callback, exactly as the GET sends it, and

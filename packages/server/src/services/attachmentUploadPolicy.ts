@@ -1,5 +1,14 @@
 import { getSingleFileUploadLimitBytes, type ServerPlan } from "@botiverse/raft-shared";
 
+/**
+ * The largest original a thumbnail is made from (and so read whole into
+ * memory): by the background thumbnail worker, and inline on a multipart
+ * upload. A larger image is stored without one. A leaf constant: both the
+ * upload writer and the worker import it, and they import each other's
+ * neighbours.
+ */
+export const ATTACHMENT_THUMBNAIL_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
+
 const DEFAULT_DIRECT_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024;
 const LEGACY_ATTACHMENT_SAFE_LIMIT_BYTES = 90 * 1024 * 1024;
 

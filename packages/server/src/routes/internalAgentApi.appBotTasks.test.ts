@@ -246,6 +246,47 @@ test("with bot_tasks the Bot changes only tasks it created: a person's or anothe
   }
 });
 
+// The gate reads the one field each handler acts on (S-12, Warden 09c7c2d2):
+// a body naming the Bot's own task in one field and someone else's in
+// another gets the same 403 on every change route, and the other task stays
+// as it was.
+test("with bot_tasks a change request naming tasks in more than one field is refused on every change route, and neither task changes", async ({ app, db, seed }) => {
+  const world = await seedWorld(db, seed, { declare: ["bot_tasks"], approve: ["bot_tasks"] });
+  const channel = `#${world.joined.name}`;
+  const notOwnBody = refusalBody({ code: "app_bot_task_not_own", error: "An App's Bot changes only tasks it created itself: name one of those, or reply on this task instead." });
+  const { tasks: [personTask] } = await taskService.createTasks(world.joined.id, "user", world.owner.id, [{ title: "the owner's task" }]);
+  assert.ok(personTask);
+  const own = await botCreatesTask(app.baseUrl, world.botKey, channel, "the Bot's own");
+  assert.equal(own.status, 200, own.text);
+  const [ownTask] = (own.json() as { tasks: Array<{ taskNumber: number }> }).tasks;
+  const mine = ownTask!.taskNumber, theirs = personTask.taskNumber;
+  const before = await db.select().from(tasks).where(eq(tasks.channelId, world.joined.id));
+
+  for (const [path, body] of [
+    ["/tasks/amend", { channel, task_number: theirs, task_numbers: [mine], title: "rewritten" }],
+    ["/tasks/assign", { channel, task_number: theirs, task_numbers: [mine], assignee: `@${world.member.name}` }],
+    ["/tasks/assign", { channel, task_number: theirs, task_numbers: [mine], assignee: null }],
+    ["/tasks/update-status", { channel, task_number: theirs, task_numbers: [mine], status: "done" }],
+    ["/tasks/unclaim", { channel, task_number: theirs, task_numbers: [mine] }],
+    // The same shape the other way round, and with the Bot's own task in both fields.
+    ["/tasks/claim", { channel, task_numbers: [mine], task_number: theirs }],
+    ["/tasks/claim", { channel, task_numbers: [mine], task_number: mine }],
+    ["/tasks/update-status", { channel, task_number: mine, task_numbers: [mine], status: "done" }],
+    ["/tasks/amend", { channel, task_number: mine, message_ids: [randomUUID()], title: "rewritten" }],
+  ] as const) {
+    const res = await call(app.baseUrl, world.botKey, "POST", path, body);
+    assert.equal(res.status, 403, `${path} ${JSON.stringify(body)}: ${res.text}`);
+    assert.deepEqual(res.json(), notOwnBody, `${path} ${JSON.stringify(body)}`);
+  }
+  const after = await db.select().from(tasks).where(eq(tasks.channelId, world.joined.id));
+  const byId = (rows: typeof before) => [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  assert.deepEqual(byId(after), byId(before), "no task changed");
+
+  // A field that names no task (null, an empty list) beside the route's own is still fine.
+  const amended = await call(app.baseUrl, world.botKey, "POST", "/tasks/amend", { channel, task_number: mine, task_numbers: [], message_ids: null, title: "the Bot's own, renamed" });
+  assert.equal(amended.status, 200, amended.text);
+});
+
 // Warden 7ee03d65: the gate checks the channel the handler acts on. Both go
 // through resolveAgentApiTaskChannel once per request, so a ref whose
 // resolution is not a plain `#name` (a Joint Channel's face on this Server, a

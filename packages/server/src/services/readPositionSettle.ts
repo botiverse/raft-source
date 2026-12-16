@@ -67,7 +67,7 @@ export interface DeferredReadAdvance {
 }
 
 // replica-local: best-effort; lost on restart → falls back to advancing on next read.
-const pendingAdvances = new Map<string, { timer: ReturnType<typeof setTimeout>; cancel: () => void }>();
+const pendingAdvances = new Map<string, { run: () => Promise<void>; cancel: () => void }>();
 
 /**
  * After a read left its newest rows unread (too recent to settle), look again
@@ -102,7 +102,7 @@ export function scheduleDeferredReadAdvance(input: DeferredReadAdvance): void {
   const timer = setTimeout(() => { run().catch(() => {}); }, readPositionSettleMs());
   timer.unref?.();
   pendingAdvances.set(key, {
-    timer,
+    run: async () => { clearTimeout(timer); await run(); },
     cancel: () => {
       if (done) return;
       done = true;
@@ -111,6 +111,17 @@ export function scheduleDeferredReadAdvance(input: DeferredReadAdvance): void {
       input.record("skipped_newer_read", { from_seq: input.fromSeq, to_seq: toSeq });
     },
   });
+}
+
+/**
+ * Test seam: run the pending check for (agent, conversation) now instead of
+ * when its timer fires, and wait for it. False when none is pending.
+ */
+export async function runPendingDeferredReadAdvanceForTests(agentId: string, channelId: string): Promise<boolean> {
+  const pending = pendingAdvances.get(`${agentId}:${channelId}`);
+  if (!pending) return false;
+  await pending.run();
+  return true;
 }
 
 /** Test seam: how many deferred checks are pending. */

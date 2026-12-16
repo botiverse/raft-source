@@ -13,6 +13,7 @@ import { pureWebBarrelsWithoutSideEffectsPlugin, startupCodeSplittingGroups } fr
 import { registeredVarFallbacksPlugin } from "./scripts/registeredVarFallbacks";
 import { resolveWebProxyTarget } from "./scripts/webProxyTarget";
 import { applyWorkerApiOrigin, workerApiOrigin } from "./scripts/workerApiOrigin";
+import { WEB_CSS_BUILD_TARGET, WEB_JS_BUILD_TARGET } from "./scripts/browserTargets";
 import { webVersionFilePlugin } from "./scripts/webVersionFile";
 import {
   createDesktopManifestContractAdapter,
@@ -214,6 +215,9 @@ export default defineConfig({
   build: {
     outDir: "dist",
     manifest: true,
+    // Safari / iOS 15 (scripts/browserTargets.ts).
+    target: WEB_JS_BUILD_TARGET,
+    cssTarget: WEB_CSS_BUILD_TARGET,
     // Keep the standalone @holtjs/live/dictation-worklet asset as a real same-origin
     // JS file (never a data: URL) so strict script-src 'self' CSP always passes.
     assetsInlineLimit: (filePath) => (/[\\/]dictation[\\/]worklet\.js$/i.test(filePath) ? false : undefined),

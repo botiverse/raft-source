@@ -43,6 +43,7 @@ import {
   buildLaunchPlan,
   builtInModelSuccessor,
   errorClassOf,
+  safeParseBuiltInModelHint,
   RUNTIME_ERROR_CLASSES,
   BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS,
   BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS,
@@ -62,6 +63,7 @@ import {
   runtimeModelSourceOutcomeFromSet,
   type ActiveSpan,
   type AgentConfig,
+  type BuiltInModelHint,
   type BuiltInRuntimeProviderId,
   type RuntimeModelConfig,
   type RuntimeModelInfo,
@@ -80,7 +82,14 @@ import {
   normalizeRuntimeCompactionReason,
   type RuntimeCompactionReason,
 } from "../runtimeCompactionProjection";
-import { buildRuntimeErrorActivityDiagnostic } from "../runtimeErrorDiagnostics";
+import {
+  BUILTIN_OPTIMISTIC_MODEL_UNSUPPORTED_PATTERN,
+  buildRuntimeErrorActivityDiagnostic,
+  credentialInvalidReasonOf,
+  isBuiltInOptimisticModelUnsupportedText,
+  isRuntimeBillingErrorText,
+  isRuntimePlanAccessErrorText,
+} from "../runtimeErrorDiagnostics";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
 import { formatBuiltInDefaultModelLimitsNote, withSystemPromptSection } from "./piModelLimitsNote";
 import {
@@ -187,6 +196,10 @@ export class PiSdkSessionHandle {
     readonly reopen: () => Promise<PiSdkSessionHandle>,
     /** task #1357 item 1: the limits registered for the session's model (`configureBuiltInGatewayCustomModel`); null when none were. */
     readonly modelLimits: ModelLimits | null = null,
+    /** #proj-runtime:#165: true when running a synthetic model without local pricing (omit cost attrs so usage shows unknown, not $0). */
+    readonly modelCostUnknown: boolean = false,
+    /** #proj-runtime:#165: provider + bare model ID ONLY when running a synthetic optimistic preset model (used to rewrite upstream model-not-found errors). */
+    readonly optimisticModelIdentity: { providerId: string; modelId: string } | null = null,
   ) {}
 }
 
@@ -241,6 +254,10 @@ export interface PiSdkEventMappingState {
   announcedTextIndexes: Set<number>;
   /** Agent typing line: `raft message send` targets in streaming bash arguments (created on first use). */
   sendIntentScanner?: SendIntentArgumentScanner;
+  /** #proj-runtime:#165: omit cost attributes on usage telemetry when running a synthetic unpriced model. */
+  modelCostUnknown?: boolean;
+  /** #proj-runtime:#165: active provider + bare model ID ONLY when running a synthetic optimistic preset model. */
+  optimisticModelIdentity?: { providerId: string; modelId: string } | null;
 }
 
 export function createPiSdkEventMappingState(sessionId: string | null = null): PiSdkEventMappingState {
@@ -862,6 +879,8 @@ export interface BuiltInGatewayRegistration {
    * was registered (other runtimes, providers or model kinds).
    */
   modelLimits: ModelLimits | null;
+  /** True when the registered model has no known SDK pricing (`cost` is placeholder zeros). */
+  modelCostUnknown?: boolean;
 }
 
 /**
@@ -1065,7 +1084,7 @@ export function configureBuiltInPresetCustomModel(
   // from the host this registration's model calls go to.
   reportedLimits: GatewayModelLimits | null = null,
   reportedFromBaseUrl: string | null = null,
-): { modelLimits: ModelLimits | null } {
+): { modelLimits: ModelLimits | null; modelCostUnknown?: boolean } {
   const presetCustom = resolveBuiltInPresetCustomModel(runtimeConfig);
   if (!presetCustom) return { modelLimits: null };
   const { providerId, modelId, model } = presetCustom;
@@ -1118,7 +1137,163 @@ export function configureBuiltInPresetCustomModel(
   });
   return {
     modelLimits: effectiveModelLimits(modelLimits, loadedModelOverride(modelRegistry, providerId, modelId), modelRegistry.find(providerId, modelId)),
+    modelCostUnknown: !exact,
   };
+}
+
+function providerFallbackContextWindow(catalog: readonly Model<Api>[]): number | undefined {
+  const values = catalog
+    .map((m) => m.contextWindow)
+    .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+    .sort((a, b) => a - b);
+  return values.length > 0 ? values[Math.floor(values.length / 2)] : undefined;
+}
+
+function providerFallbackMaxTokens(catalog: readonly Model<Api>[]): number | undefined {
+  let largest: number | undefined;
+  for (const model of catalog) {
+    if (typeof model.maxTokens === "number" && Number.isSafeInteger(model.maxTokens) && model.maxTokens > 0) {
+      if (largest === undefined || model.maxTokens > largest) largest = model.maxTokens;
+    }
+  }
+  return largest;
+}
+
+function sharedInputModalities(catalog: readonly Model<Api>[]): ("text" | "image")[] {
+  if (catalog.length > 0 && catalog.every((model) => Array.isArray(model.input) && model.input.includes("image"))) {
+    return ["text", "image"];
+  }
+  return ["text"];
+}
+
+/**
+ * #proj-runtime:#165: optimistic pass-through for a Built-in preset model
+ * (`<provider>/<bareId>`) that is not yet in this Computer's local `pi-ai`
+ * registry (and has no retired-model successor).
+ *
+ * Transport (`api`, `baseUrl`, `headers`, `apiKeyEnv`, `sharedCompat`) always
+ * stays 100% local from the Computer's own `modelRegistry` (`assertModelTransport`
+ * enforces this at launch and per request). Non-transport metadata prefers the
+ * Server's `builtinModelHint` (`contextWindow`, `maxTokens`, `reasoning`,
+ * `input`), falling back to the provider's known local models (median context
+ * window, largest output cap so reasoning models aren't cut off) before any
+ * hard-coded number. Cost is marked unknown (`modelCostUnknown: true`) so
+ * usage telemetry never reports a synthetic model as `$0`.
+ */
+export function configureBuiltInOptimisticPresetModel(
+  modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "registerProvider">,
+  runtimeConfig: RuntimeConfig,
+  hint: BuiltInModelHint | null = null,
+): { registered: boolean; modelLimits: ModelLimits | null; modelCostUnknown: boolean } {
+  if (runtimeConfig.runtime !== "builtin" || runtimeConfig.provider.kind !== "preset" || runtimeConfig.model.kind !== "preset") {
+    return { registered: false, modelLimits: null, modelCostUnknown: false };
+  }
+  const providerId = runtimeConfig.provider.providerId;
+  if (!isBuiltInRuntimeCustomModelPresetProviderId(providerId)) {
+    return { registered: false, modelLimits: null, modelCostUnknown: false };
+  }
+  const prefix = `${providerId}/`;
+  if (!runtimeConfig.model.id.startsWith(prefix)) {
+    return { registered: false, modelLimits: null, modelCostUnknown: false };
+  }
+  const bareModelId = runtimeConfig.model.id.slice(prefix.length);
+  if (!bareModelId) return { registered: false, modelLimits: null, modelCostUnknown: false };
+  if (modelRegistry.find(providerId, bareModelId)) {
+    return { registered: false, modelLimits: null, modelCostUnknown: false };
+  }
+  const catalog = modelRegistry.getAll().filter((candidate) => candidate.provider === providerId);
+  const template = catalog[0];
+  if (!template) return { registered: false, modelLimits: null, modelCostUnknown: false };
+
+  const asBefore = providerId === PRESET_CUSTOM_MODEL_PROVIDER_BEFORE_SHARED_TRANSPORT;
+  const compat = asBefore ? template.compat : sharedCompat(catalog);
+  const apiKeyEnv = BUILTIN_RUNTIME_PROVIDER_ENV_KEYS[providerId as BuiltInRuntimeProviderId];
+  if (!apiKeyEnv) return { registered: false, modelLimits: null, modelCostUnknown: false };
+
+  const fallbackContext = providerFallbackContextWindow(catalog) ?? 200_000;
+  const contextWindow: ModelLimitValue = hint?.contextWindow
+    ? { value: hint.contextWindow, source: "catalog" }
+    : { value: fallbackContext, source: "raft_default" };
+  const rawMaxTokens = hint?.maxTokens ?? providerFallbackMaxTokens(catalog) ?? 16_384;
+  const clampedMaxTokens = Math.min(rawMaxTokens, contextWindow.value);
+  const maxTokens: ModelLimitValue = hint?.maxTokens && hint.maxTokens <= contextWindow.value
+    ? { value: clampedMaxTokens, source: "catalog" }
+    : { value: clampedMaxTokens, source: "raft_default" };
+  const modelLimits: ModelLimits = { contextWindow, maxTokens };
+  const input: ("text" | "image")[] = hint?.input && hint.input.length > 0
+    ? [...hint.input]
+    : sharedInputModalities(catalog);
+
+  modelRegistry.registerProvider(providerId, {
+    name: getRuntimeProviderDisplayName(providerId),
+    baseUrl: template.baseUrl,
+    apiKey: "$" + apiKeyEnv,
+    api: template.api,
+    ...(template.headers ? { headers: template.headers } : {}),
+    models: [{
+      id: bareModelId,
+      name: bareModelId,
+      reasoning: typeof hint?.reasoning === "boolean" ? hint.reasoning : builtInPresetTypedModelReasons(providerId),
+      input,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: contextWindow.value,
+      maxTokens: maxTokens.value,
+      ...(compat ? { compat } : {}),
+    }],
+  });
+  return {
+    registered: true,
+    modelLimits: effectiveModelLimits(modelLimits, loadedModelOverride(modelRegistry, providerId, bareModelId), modelRegistry.find(providerId, bareModelId)),
+    modelCostUnknown: true,
+  };
+}
+
+const UPSTREAM_MODEL_NOT_FOUND_PATTERNS: readonly RegExp[] = [
+  /\bmodel_not_found\b/i,
+  /\bmodel\s+not\s+found\b/i,
+  /\bmodel\s+not\s+exist\b/i,
+  /\bmodel_not_exist\b/i,
+  /\bunknown\s+model\b/i,
+  /\binvalid\s+model(?:\s+id|\s+name)?\b/i,
+  /\bnot\s+a\s+valid\s+model\s+id\b/i,
+  /\bno\s+endpoints\s+found\s+for\b/i,
+  /\bmodel\s+deprecated\b/i,
+  /\brequested\s+entity\s+was\s+not\s+found\b/i,
+  /\b(?:the\s+)?model\s+(?:['"`]?[a-z0-9._:/-]+['"`]?\s+)?(?:does\s+not\s+exist|was\s+not\s+found|is\s+not\s+found|is\s+not\s+supported)\b/i,
+  /\bunsupported\s+model\b/i,
+  /"type"\s*:\s*"not_found_error"[^}]*\bmodel\b/i,
+];
+
+export { BUILTIN_OPTIMISTIC_MODEL_UNSUPPORTED_PATTERN, isBuiltInOptimisticModelUnsupportedText };
+
+/**
+ * True when an upstream provider error indicates that the requested model does
+ * not exist or is unsupported (distinct from auth, billing, or plan-access errors).
+ */
+export function isUpstreamModelNotFoundErrorText(text: string): boolean {
+  if (!text) return false;
+  if (isRuntimePlanAccessErrorText(text) || isRuntimeBillingErrorText(text)) return false;
+  if (credentialInvalidReasonOf(text)) return false;
+  return UPSTREAM_MODEL_NOT_FOUND_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Formats an upstream model-not-found error clearly naming both provider and
+ * model so the daemon hands it back as `model_unsupported` without retrying
+ * (#proj-runtime:#165). Only applied for synthetic optimistic preset models;
+ * returns null when `optimisticModelIdentity` is absent or `rawError` is not a
+ * model-not-found error.
+ */
+export function formatUpstreamModelNotFoundError(
+  rawError: string,
+  optimisticModelIdentity: { providerId: string; modelId: string } | null | undefined,
+): string | null {
+  if (!optimisticModelIdentity?.providerId || !optimisticModelIdentity?.modelId) return null;
+  if (!isUpstreamModelNotFoundErrorText(rawError)) return null;
+  if (rawError.startsWith(`Model "${optimisticModelIdentity.modelId}" is not supported or was not found by provider "${optimisticModelIdentity.providerId}":`)) {
+    return rawError;
+  }
+  return `Model "${optimisticModelIdentity.modelId}" is not supported or was not found by provider "${optimisticModelIdentity.providerId}": ${rawError}`;
 }
 
 /** The preset provider that took a typed model id before the shared-transport rule (task #10). */
@@ -1238,6 +1413,7 @@ export function configureBuiltInGatewayCustomModel(
       loadedModelOverride(modelRegistry, provider.id, runtimeConfig.model.name),
       modelRegistry.find(provider.id, runtimeConfig.model.name),
     ),
+    modelCostUnknown: !matchingModel,
   };
 }
 
@@ -1878,7 +2054,9 @@ function mapPiMessageEndEvent(
   // actually present (mark-absent, never zero-fill). See piEventNormalizer.ts.
   // sessionId is left undefined; agentProcessManager resolves it from the live
   // driver session when recording the telemetry span.
-  const usageEvent = buildPiTokenUsageEvent(message, null);
+  const usageEvent = buildPiTokenUsageEvent(message, null, {
+    omitCost: state.modelCostUnknown === true,
+  });
   if (usageEvent) events.push(usageEvent);
 
   if (message?.role === "assistant" && message.stopReason === "error") {
@@ -1892,9 +2070,10 @@ function mapPiMessageEndEvent(
       return events;
     }
     state.providerErrorOwnedByCompaction = false;
-    state.pendingProviderError = typeof message.errorMessage === "string" && message.errorMessage.trim()
+    const rawError = typeof message.errorMessage === "string" && message.errorMessage.trim()
       ? message.errorMessage.trim()
       : "Pi SDK assistant turn ended with an unknown provider error";
+    state.pendingProviderError = formatUpstreamModelNotFoundError(rawError, state.optimisticModelIdentity) ?? rawError;
   }
 
   return events;
@@ -1968,14 +2147,15 @@ export function mapPiSdkEventToParsedEvents(
           state.providerErrorOwnedByCompaction = false;
           return events;
         }
+        const rawFinalError = event.finalError?.trim()
+          || state.pendingProviderError
+          || "Pi SDK assistant turn ended with an unknown provider error";
         events.push({
           kind: "error",
           // A missing message_end is malformed SDK sequencing. Preserve the
           // terminal boundary by using the SDK's final error when available,
           // otherwise emit the same bounded fallback as message_end.
-          message: event.finalError?.trim()
-            || state.pendingProviderError
-            || "Pi SDK assistant turn ended with an unknown provider error",
+          message: formatUpstreamModelNotFoundError(rawFinalError, state.optimisticModelIdentity) ?? rawFinalError,
         });
         state.pendingProviderError = null;
       } else if (event.success) {
@@ -2471,8 +2651,31 @@ export async function openPiAgentSessionForContext(
     // recorded successor (piBuiltinModels.removals.json), not a failed start.
     const savedModelId = launchRuntimeFields.model;
     const successorModelId = !savedModel && builtIn && savedModelId ? builtInModelSuccessor(savedModelId) : null;
+    const successorModel = successorModelId ? resolvePiModelFromRegistry(successorModelId, modelRegistry, runtimeConfig) : undefined;
+    // #proj-runtime:#165: if a Built-in preset model is neither in local pi-ai
+    // nor a retired model with a successor, register it optimistically on the
+    // Computer's own local provider transport and let the upstream provider decide.
+    const optimisticPresetRegistration = !savedModel && !successorModel && builtIn
+      ? configureBuiltInOptimisticPresetModel(
+          modelRegistry,
+          runtimeConfig,
+          safeParseBuiltInModelHint(ctx.config.builtinModelHint),
+        )
+      : { registered: false, modelLimits: null, modelCostUnknown: false };
     const model = savedModel
-      ?? (successorModelId ? resolvePiModelFromRegistry(successorModelId, modelRegistry, runtimeConfig) : undefined);
+      ?? successorModel
+      ?? (optimisticPresetRegistration.registered
+        ? resolvePiModelFromRegistry(launchRuntimeFields.model, modelRegistry, runtimeConfig)
+        : undefined);
+    const effectiveRegisteredModelLimits = registeredModelLimits ?? optimisticPresetRegistration.modelLimits;
+    const modelCostUnknown = optimisticPresetRegistration.modelCostUnknown
+      || presetCustomRegistration.modelCostUnknown === true
+      || gatewayRegistration.modelCostUnknown === true;
+    // Rewrite upstream model-not-found errors ONLY for synthetic optimistic preset
+    // models; listed models keep their existing error path (#proj-runtime:#165).
+    const optimisticModelIdentity = optimisticPresetRegistration.registered && model
+      ? { providerId: model.provider, modelId: model.id }
+      : null;
     if (successorModelId && model) {
       console.warn("[%s] create_session retired_model requested=%s successor=%s", logPrefix, requestedModel, successorModelId);
       traceSpan?.addEvent(`${traceEventPrefix}.retired_model_successor`, {
@@ -2685,7 +2888,7 @@ export async function openPiAgentSessionForContext(
           console.warn("[%s] reopen: disposing the old session failed: %s", logPrefix, piErrorMessage(error));
         }
         return next;
-      }, registeredModelLimits);
+      }, effectiveRegisteredModelLimits, modelCostUnknown, optimisticModelIdentity);
     };
 
     const opened = await openSdkSession(ctx.config.sessionId ? newestPiSessionFile(sessionDir, ctx.config.sessionId) : null);
@@ -2943,6 +3146,8 @@ export class PiSdkRuntimeSession implements RuntimeSession {
     this.mappingState.responseObservation = null;
     this.mappingState.endedResponses = new WeakSet();
     this.mappingState.responseCancelled = false;
+    this.mappingState.modelCostUnknown = this.sessionHandle?.modelCostUnknown === true;
+    this.mappingState.optimisticModelIdentity = this.sessionHandle?.optimisticModelIdentity ?? null;
     this.mappingState.sessionId = session.sessionId;
     this.setCurrentSessionId(session.sessionId);
     this.toolExecutionObserver?.setRuntimeSessionId(session.sessionId);

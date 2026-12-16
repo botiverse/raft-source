@@ -18,6 +18,7 @@ import type { SearchHitAnchor } from "../../store/searchHitMarkStore";
 import { useThreadStore } from "../../store/threadStore";
 import { directTaskConversationChannelId } from "../../utils/taskConversation";
 import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
+import { openMessagePlace, savedTaskMessagePlace } from "../../utils/messagePlace";
 import type { AppSearchHit } from "./AppSearchGroupSection";
 import type { SearchEntityResult as SearchEntityRecord } from "./searchEntities";
 import { fullPageSearchHopState, SEARCH_PRESENTATION_PAGE, SEARCH_PRESENTATION_PARAM } from "./searchOverlayLocation";
@@ -170,9 +171,10 @@ export function useSearchResultActions({
   }, [keepRestoredResultsInViewRef, searchSurfaceRef, selectedIndexHintRef, setSelectedResultIdentity]);
 
   // Task v2: a hit in a task's own conversation opens its task, focused on the
-  // hit: in col 3 from the page (openResult), the dialog from the ⌘K overlay
-  // (openResultInChat). The hit names its task; its channel is the
-  // conversation as stored (canonical), which is also the local one outside a
+  // hit: in col 3 from the page (openResult), the dialog over the page from a
+  // double click or a conversation's own search (openResultInChat; the ⌘K
+  // overlay goes to the task's channel instead). The hit names its task; its
+  // channel is the conversation as stored (canonical), which is also the local one outside a
   // joint channel (the dialog resolves a joint task's local conversation).
   const openTaskConversationHit = useCallback((result: MessageSearchResult) => {
     if (!result.taskId) return;
@@ -339,6 +341,26 @@ export function useSearchResultActions({
     syncSelectedKey(`message:${result.id}`);
     closeSearchContent();
     if (result.channelType === "task") {
+      // The ⌘K overlay goes to the task's channel with its dialog open there,
+      // as a link to a task message does (openMessagePlace). Opened in place,
+      // the dialog would sit under the overlay (raft-ui layer 0 under its
+      // layer 1), and closing the overlay would close it too: the right-panel
+      // URL sync is held while the overlay is up, and the background URL it
+      // goes back to has no `task=`. It replaces the overlay's entry, as
+      // "View all results" does: Back must not bring the overlay back over
+      // the open task.
+      const place = activateResultsInChat ? savedTaskMessagePlace({
+        messageId: result.id,
+        channelId: result.channelId,
+        channelType: result.channelType,
+        parentChannelId: result.parentChannelId,
+        parentChannelType: result.parentChannelType,
+        taskId: result.taskId ?? undefined,
+      }) : null;
+      if (place) {
+        openMessagePlace(place, nav, { replace: true });
+        return;
+      }
       openTaskConversationHit(result);
       return;
     }
@@ -371,7 +393,7 @@ export function useSearchResultActions({
     }
     nav.toMessage(result.channelId, result.id, { sidebarFocus: "center", via: "search" });
     rememberOpenedChannel(result.channelId, "channel");
-  }, [closeSearchContent, closeThread, markOpenedSearchHit, nav, openResult, openTaskConversationHit, rememberMessageResultsSearchQuery, rememberOpenedChannel, slug, syncSelectedKey]);
+  }, [activateResultsInChat, closeSearchContent, closeThread, markOpenedSearchHit, nav, openResult, openTaskConversationHit, rememberMessageResultsSearchQuery, rememberOpenedChannel, slug, syncSelectedKey]);
 
   const openEntityResultInChat = useCallback(async (result: SearchEntityRecord) => {
     if (!slug) return;

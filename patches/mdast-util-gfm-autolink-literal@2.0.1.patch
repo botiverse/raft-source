@@ -1,0 +1,41 @@
+diff --git a/lib/index.js b/lib/index.js
+index c5ca771c24dd914e342f791716a822431ee32b3a..aced8ef379e6508a2b4c8493b2f501a6b8a8527d 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -126,13 +126,35 @@ function exitLiteralAutolink(token) {
+   this.exit(token)
+ }
+ 
++// Raft patch (botiverse/slock #proj-mobile:#624): the email pattern was a regex
++// literal with a lookbehind, which Safari / iOS before 16.4 cannot parse (the
++// module, and the page importing it, never runs). The lookbehind only narrows
++// the candidates `findEmail` checks with `previous(match, true)`, which asks
++// for the same: the start of the text, or a whitespace or punctuation
++// character before it. Without it the same emails link. It is kept where the
++// engine compiles it: without it each start inside a long word is retried.
++const emailLookbehindSource =
++  '(?<=^|\\s|\\p{P}|\\p{S})([-.\\w+]+)@([-\\w]+(?:\\.[-\\w]+)+)'
++const emailLookbehindSupported = (function () {
++  try {
++    return new RegExp(emailLookbehindSource, 'u').test('a@b.co')
++  } catch {
++    return false
++  }
++})()
++
+ /** @type {FromMarkdownTransform} */
+ function transformGfmAutolinkLiterals(tree) {
+   findAndReplace(
+     tree,
+     [
+       [/(https?:\/\/|www(?=\.))([-.\w]+)([^ \t\r\n]*)/gi, findUrl],
+-      [/(?<=^|\s|\p{P}|\p{S})([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu, findEmail]
++      [
++        emailLookbehindSupported
++          ? new RegExp(emailLookbehindSource, 'gu')
++          : /([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu,
++        findEmail
++      ]
+     ],
+     {ignore: ['link', 'linkReference']}
+   )

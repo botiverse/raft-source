@@ -2,6 +2,7 @@ import { raftbenchFindingsQuerySchema, raftbenchFindingsResponseSchema, type Raf
 import { raftbenchContextQuerySchema, raftbenchContextResponseSchema, raftbenchReportSchema, raftbenchSubmitResponseSchema, type RaftbenchContextQuery, type RaftbenchContextResponse, type RaftbenchReport, type RaftbenchSubmitResponse } from "./raftbenchContract";
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { agentApiCreateChoicesQuerySchema, agentApiCreateChoicesReadResponseSchema, type AgentApiCreateChoicesQuery, type AgentApiCreateChoicesResponse } from "./agentCreateChoices";
 import { agentApiAgentStateHistoryParamsSchema, agentApiAgentStateHistoryQuerySchema, agentApiAgentStateHistoryResponseSchema, type AgentApiAgentStateHistoryParams, type AgentApiAgentStateHistoryQuery, type AgentApiAgentStateHistoryResponse } from "./agentStateHistory";
 import type { RaftHint } from "./agentOps/hint";
 import { AGENT_TOKEN_SIGNING_ALGS } from "./agentTokenSigningAlg";
@@ -478,7 +479,7 @@ export const agentApiMessageSearchQuerySchema = lazySchema("agentApiMessageSearc
   after: optionalStringSchema,
   limit: optionalStringSchema,
   offset: optionalStringSchema,
-  /** A previous page's nextCursor, unchanged (recent-sort text search only). */
+  /** A previous page's nextCursor, unchanged (a recent-sort text search, or a text-free search in a channel). */
   cursor: optionalStringSchema,
 }));
 
@@ -501,6 +502,23 @@ export const agentApiMessageResolveQuerySchema = lazySchema("agentApiMessageReso
    * Not with `forwarded`.
    */
   from: z.string().trim().regex(/^(0|[1-9][0-9]{0,9})$/, "must be a byte offset a resolve gave").optional(),
+}));
+
+/** The guide for views in a message (#proj-chat:#74): text the Server wrote for the agent, Markdown. */
+export const agentApiUiGuideResponseSchema = lazySchema("agentApiUiGuideResponseSchema", () => passthroughObject({
+  text: z.string(),
+}));
+
+/** The message whose view's source is read: a full id or an 8-character short id. */
+export const agentApiMessageUiSourceParamsSchema = lazySchema("agentApiMessageUiSourceParamsSchema", () => passthroughObject({
+  messageId: z.string().trim().min(1).transform(asMessageId),
+}));
+
+/** A view's source as its author sent it, and the sha256 of it (hex). */
+export const agentApiMessageUiSourceResponseSchema = lazySchema("agentApiMessageUiSourceResponseSchema", () => passthroughObject({
+  messageId: z.string(),
+  source: z.string(),
+  sourceHash: z.string(),
 }));
 
 export const agentApiMessageReactionParamsSchema = lazySchema("agentApiMessageReactionParamsSchema", () => passthroughObject({
@@ -546,7 +564,7 @@ export const agentApiChannelUpdateBodySchema = lazySchema("agentApiChannelUpdate
   description: z.string().max(500).optional(),
   visibility: agentApiChannelVisibilitySchema.optional(),
   /**
-   * Channel announcements (`channel_announcement_v0`): the id (`pt_…`) of an
+   * Channel announcements: the id (`pt_…`) of an
    * Artifact homed in this channel to make its announcement, replacing any
    * other; null removes it. Needs editChannelMetadata, like the name. Older
    * Servers ignore it.
@@ -607,7 +625,7 @@ export const agentApiChannelRowResponseSchema = lazySchema("agentApiChannelRowRe
   description: z.string().nullable().optional(),
   /** For a DM announcement update, the agent-facing target (`dm:@peer`). */
   target: z.string().optional(),
-  /** The channel's or DM's announcement after the update, null for none; only while `channel_announcement_v0` is on (absent otherwise and from older Servers). */
+  /** The channel's or DM's announcement after the update, null for none; only while announcements are on (the Server has Artifacts; absent otherwise and from older Servers). */
   announcement: channelAnnouncementSchema.nullable().optional(),
 }));
 
@@ -815,7 +833,7 @@ export const agentApiInboxListQuerySchema = lazySchema("agentApiInboxListQuerySc
    * RFC 081: `true` adds `rows`, `preLaunch` and `omitted` to the response
    * (inbox items: conversations, app items, reminders). Without it the
    * response is the conversation-only list older CLIs read. A server where
-   * the inbox items flag is off ignores it (no `rows`).
+   * inbox items are off (no launch time) ignores it (no `rows`).
    */
   items: z.literal("true").optional(),
 }));
@@ -897,7 +915,7 @@ export const AGENT_INBOX_ERROR_CODES = [
   "INVALID_BEFORE",
   "BEFORE_TOO_RECENT",
   "INVALID_ARG",
-  /** The server has inbox items switched off (the per-server flag): read with `raft message read`. */
+  /** The server has inbox items switched off (no launch time on its deployment): read with `raft message read`. */
   "INBOX_ITEMS_DISABLED",
 ] as const;
 export type AgentInboxErrorCode = (typeof AGENT_INBOX_ERROR_CODES)[number];
@@ -1803,6 +1821,14 @@ export const agentApiAgentContextResponseSchema = lazySchema("agentApiAgentConte
      * reminderApp / vaultApp). Absent on older Servers.
      */
     enabledApps: z.array(z.string()).optional(),
+    /**
+     * `message_gen_ui_v0` (#proj-chat:#74): this Server takes a generated
+     * view on a send (`raft message send --ui`). Present (true) only while
+     * on; absent otherwise and on older Servers. The CLI reads it before a
+     * `--ui` send, so a Server that would ignore or refuse the view is never
+     * sent the message.
+     */
+    genUi: z.boolean().optional(),
   }).optional(),
 }));
 
@@ -1819,7 +1845,7 @@ export const agentApiServerInfoChannelSchema = lazySchema("agentApiServerInfoCha
   lastPostAt: z.string().nullable().optional(),
   /**
    * The channel's announcement (an Artifact homed in it), null for none.
-   * Only while `channel_announcement_v0` is on for the Server: absent when
+   * Only while announcements are on (the Server has Artifacts): absent when
    * off and from older Servers.
    */
   announcement: channelAnnouncementSchema.nullable().optional(),
@@ -1941,7 +1967,17 @@ const agentApiUserChannelsPageFields = {
  * user's `serverInfo` agents / humans entry, unchanged.
  */
 export const agentApiUserChannelsResponseSchema = lazySchema("agentApiUserChannelsResponseSchema", () => z.discriminatedUnion("kind", [
-  passthroughObject({ user: agentApiServerInfoAgentSchema, kind: z.literal("agent"), ...agentApiUserChannelsPageFields }),
+  passthroughObject({
+    user: agentApiServerInfoAgentSchema.extend({
+      // The agent's public runtime id and model id, as the web hover card shows
+      // them to same-server members. Sent for an agent of the caller's
+      // own server only; absent from older Servers.
+      runtime: z.string().optional(),
+      model: z.string().optional(),
+    }),
+    kind: z.literal("agent"),
+    ...agentApiUserChannelsPageFields,
+  }),
   passthroughObject({ user: agentApiServerInfoHumanSchema, kind: z.literal("human"), ...agentApiUserChannelsPageFields }),
 ]));
 
@@ -2068,6 +2104,23 @@ const agentApiIntegrationServiceSchema = lazySchema("agentApiIntegrationServiceS
   returnUrls: z.array(z.string()).optional(),
   agentManifestUrl: nullableStringSchema,
   agentManifestUrlSource: z.enum(["explicit", "well_known"]).nullable().optional(),
+  /**
+   * #proj-apps:#169: a server owner or admin lets this App's manifest origin (exactly
+   * `https://host[:port]`) resolve to private addresses inside `addressRanges` (private-use
+   * CIDRs). Sent only to an agent on one of the Server's self-hosted Computers whose Owner is
+   * an owner or admin of the Server, and only while the grant is in force; absent otherwise. A CLI that does not know it keeps refusing such a host.
+   */
+  privateNetworkAccess: passthroughObject({
+    origin: z.string(),
+    addressRanges: z.array(z.string()).min(1),
+  }).optional(),
+  /**
+   * #proj-apps:#170: `true` when this agent may reach a local demo of this App (its manifest or
+   * return URL on localhost or a loopback IP): sent only to an agent on one of the Server's
+   * self-hosted Computers, only for an App made on this Server and never published; absent otherwise. Without it
+   * the CLI allows no local demo.
+   */
+  localDemoAllowed: z.literal(true).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   official: z.boolean().default(false),
@@ -4286,6 +4339,16 @@ const coreAgentApiRoutes = {
     request: { query: agentApiKnowledgeSearchQuerySchema },
     response: { body: agentApiKnowledgeSearchResponseSchema },
   }),
+  uiGuide: route({
+    key: "uiGuide",
+    method: "GET",
+    path: "/ui/guide",
+    client: { resource: "ui", method: "guide" },
+    capability: "knowledge",
+    description: "Read the guide for views in a message, where the Server offers them.",
+    request: {},
+    response: { body: agentApiUiGuideResponseSchema },
+  }),
   contextSearch: route({
     key: "contextSearch",
     method: "POST",
@@ -4406,6 +4469,16 @@ const coreAgentApiRoutes = {
     request: { params: agentApiMessageCardUpdateParamsSchema, body: agentApiMessageCardUpdateBodySchema },
     response: { body: agentApiMessageCardUpdateResponseSchema },
   }),
+  messageUiSource: route({
+    key: "messageUiSource",
+    method: "GET",
+    path: "/messages/:messageId/ui-source",
+    client: { resource: "messages", method: "uiSource" },
+    capability: "read",
+    description: "Read back the source of a view the bound agent sent with a message, where the Server offers views.",
+    request: { params: agentApiMessageUiSourceParamsSchema },
+    response: { body: agentApiMessageUiSourceResponseSchema },
+  }),
   messageEditRead: route({
     key: "messageEditRead",
     method: "GET",
@@ -4512,7 +4585,7 @@ const coreAgentApiRoutes = {
     path: "/channels/:channelId",
     client: { resource: "channels", method: "update" },
     capability: "channels",
-    description: "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it; channel_announcement_v0), when the bound agent's role allows it.",
+    description: "Rename a channel, change its description, change its visibility, or set or remove its announcement (an Artifact homed in it), when the bound agent's role allows it.",
     request: { params: agentApiChannelMembershipParamsSchema, body: agentApiChannelUpdateBodySchema },
     response: { body: agentApiChannelRowResponseSchema },
   }),
@@ -4720,6 +4793,16 @@ const coreAgentApiRoutes = {
     description: "Another agent's state history on this server: each state (online, thinking, working, error, offline) and its time, oldest first, for a window of at most 24 hours (default the last 24). Only for a reader agent whose own server role is admin; a member agent reads none. Every read is logged for the target's creator and the server's owners and admins. 404 agent_not_found for a member reader, the same as for an unknown agent.",
     request: { params: agentApiAgentStateHistoryParamsSchema, query: agentApiAgentStateHistoryQuerySchema },
     response: { body: agentApiAgentStateHistoryResponseSchema },
+  }),
+  serverCreateChoices: route({
+    key: "serverCreateChoices",
+    method: "GET",
+    path: "/server/create-choices",
+    client: { resource: "server", method: "createChoices" },
+    capability: "read",
+    description: "What the Create Agent dialog would offer, read-only, by the bound agent's own server role (runtime switches evaluated server-wide). Every role that may see Computers: the runtimes this server offers for new agents, each with the model and effort list compiled into Raft when its catalog is static; no Computer at all. A role with editMachines: also each Computer (name, description, online) with its runtimes and the models and efforts the dialog lists there, read from the Server's last answer only; with `computer` and `runtime` both given, that Computer is asked now (rate-limited per agent and per Computer). With createAgents: the hosted models. Never ids, hostnames, versions, paths, owners, accounts or usage. 404 computer_not_found for a Computer the agent may not see, the same as for one that does not exist; 409 computer_name_ambiguous (editMachines only) when the name matches more than one Computer, with nothing asked or listed; 403 create_choices_forbidden for a role that may not see Computers.",
+    request: { query: agentApiCreateChoicesQuerySchema },
+    response: { body: agentApiCreateChoicesReadResponseSchema },
   }),
   userChannels: route({
     key: "userChannels",
@@ -5597,6 +5680,9 @@ export type AgentApiManagedMcpCallResponse = z.infer<typeof agentApiManagedMcpCa
 export type AgentApiMessageSearchQuery = z.infer<typeof agentApiMessageSearchQuerySchema>;
 export type AgentApiMessageResolveParams = z.infer<typeof agentApiMessageResolveParamsSchema>;
 export type AgentApiMessageResolveQuery = z.infer<typeof agentApiMessageResolveQuerySchema>;
+export type AgentApiUiGuideResponse = z.infer<typeof agentApiUiGuideResponseSchema>;
+export type AgentApiMessageUiSourceParams = z.infer<typeof agentApiMessageUiSourceParamsSchema>;
+export type AgentApiMessageUiSourceResponse = z.infer<typeof agentApiMessageUiSourceResponseSchema>;
 export type AgentApiMessageReactionParams = z.infer<typeof agentApiMessageReactionParamsSchema>;
 export type AgentApiMessageReactionBody = z.infer<typeof agentApiMessageReactionBodySchema>;
 export type AgentApiMessageCardUpdateParams = z.infer<typeof agentApiMessageCardUpdateParamsSchema>;
@@ -6083,6 +6169,7 @@ type CoreAgentApiRequestParamsByRoute = {
   contextSearch: never;
   contextRead: never;
   knowledgeSearch: never;
+  uiGuide: never;
   managedMcpTools: never;
   managedMcpCall: never;
   messageSend: never;
@@ -6093,6 +6180,7 @@ type CoreAgentApiRequestParamsByRoute = {
   messageReactionAdd: AgentApiMessageReactionParams;
   messageReactionRemove: AgentApiMessageReactionParams;
   messageCardUpdate: AgentApiMessageCardUpdateParams;
+  messageUiSource: AgentApiMessageUiSourceParams;
   messageEditRead: AgentApiMessageMutationParams;
   messageEdit: AgentApiMessageMutationParams;
   messageDelete: AgentApiMessageMutationParams;
@@ -6127,6 +6215,7 @@ type CoreAgentApiRequestParamsByRoute = {
   agentContext: never;
   serverInfo: never;
   agentStateHistory: AgentApiAgentStateHistoryParams;
+  serverCreateChoices: never;
   userChannels: AgentApiUserChannelsParams;
   serverUpdate: never;
   serverLabs: never;
@@ -6218,6 +6307,7 @@ type CoreAgentApiRequestQueryByRoute = {
   contextSearch: never;
   contextRead: never;
   knowledgeSearch: AgentApiKnowledgeSearchQuery;
+  uiGuide: never;
   managedMcpTools: never;
   managedMcpCall: never;
   messageSend: never;
@@ -6228,6 +6318,7 @@ type CoreAgentApiRequestQueryByRoute = {
   messageReactionAdd: never;
   messageReactionRemove: never;
   messageCardUpdate: never;
+  messageUiSource: never;
   messageEditRead: never;
   messageEdit: never;
   messageDelete: never;
@@ -6262,6 +6353,7 @@ type CoreAgentApiRequestQueryByRoute = {
   agentContext: never;
   serverInfo: AgentApiServerInfoQuery;
   agentStateHistory: AgentApiAgentStateHistoryQuery;
+  serverCreateChoices: AgentApiCreateChoicesQuery;
   userChannels: AgentApiUserChannelsQuery;
   serverUpdate: never;
   serverLabs: never;
@@ -6353,6 +6445,7 @@ type CoreAgentApiRequestBodyByRoute = {
   contextSearch: AgentApiContextSearchBody;
   contextRead: AgentApiContextReadBody;
   knowledgeSearch: never;
+  uiGuide: never;
   managedMcpTools: never;
   managedMcpCall: AgentApiManagedMcpCallBody;
   messageSend: AgentApiSendBody;
@@ -6363,6 +6456,7 @@ type CoreAgentApiRequestBodyByRoute = {
   messageReactionAdd: AgentApiMessageReactionBody;
   messageReactionRemove: AgentApiMessageReactionBody;
   messageCardUpdate: AgentApiMessageCardUpdateBody;
+  messageUiSource: never;
   messageEditRead: never;
   messageEdit: AgentApiMessageEditBody;
   messageDelete: never;
@@ -6397,6 +6491,7 @@ type CoreAgentApiRequestBodyByRoute = {
   agentContext: never;
   serverInfo: never;
   agentStateHistory: never;
+  serverCreateChoices: never;
   userChannels: never;
   serverUpdate: AgentApiServerUpdateBody;
   serverLabs: never;
@@ -6488,6 +6583,7 @@ type CoreAgentApiResponseByRoute = {
   contextSearch: AgentApiContextQueryResponse;
   contextRead: AgentApiContextQueryResponse;
   knowledgeSearch: AgentApiKnowledgeSearchResponse;
+  uiGuide: AgentApiUiGuideResponse;
   managedMcpTools: AgentApiManagedMcpToolsResponse;
   managedMcpCall: AgentApiManagedMcpCallResponse;
   messageSend: AgentApiSendResponse;
@@ -6498,6 +6594,7 @@ type CoreAgentApiResponseByRoute = {
   messageReactionAdd: AgentApiMessageEnvelope;
   messageReactionRemove: AgentApiMessageEnvelope;
   messageCardUpdate: AgentApiMessageCardUpdateResponse;
+  messageUiSource: AgentApiMessageUiSourceResponse;
   messageEditRead: AgentApiMessageEditReadResponse;
   messageEdit: AgentApiMessageEditResponse;
   messageDelete: AgentApiMessageDeleteResponse;
@@ -6532,6 +6629,7 @@ type CoreAgentApiResponseByRoute = {
   agentContext: AgentApiAgentContextResponse;
   serverInfo: AgentApiServerInfoResponse;
   agentStateHistory: AgentApiAgentStateHistoryResponse;
+  serverCreateChoices: AgentApiCreateChoicesResponse;
   userChannels: AgentApiUserChannelsResponse;
   serverUpdate: AgentApiServerUpdateResponse;
   serverLabs: AgentApiServerLabsResponse;

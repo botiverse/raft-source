@@ -40,6 +40,8 @@ const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
     "这台电脑上 Muse Code 登录（或 META_API_KEY）可用的模型。也可以直接填写模型 ID。",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "这台电脑上 Devin 登录（devin auth login 或 WINDSURF_API_KEY）可用的模型。也可以直接填写模型 ID。",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "使用这台电脑上 MiniMax Code 自己设置里的模型，也可以直接填写模型 ID。MiniMax Code 以完全权限运行：它会直接执行命令和修改文件，不会先询问，凡是这台电脑的账户能访问的地方都可以。",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "这台电脑上 DeepSeek Harness 可用的模型，格式为 provider/model。也可以直接填写。DeepSeek API 密钥在这台电脑上 dsh 自己的设置里配置，或在环境变量里设置 DEEPSEEK_API_KEY。",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -110,6 +112,7 @@ const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
   "Extra high reasoning depth for complex problems": "针对复杂问题提供极高推理深度",
   "Maximum reasoning depth for the hardest problems": "针对最难的问题提供最大推理深度",
   "Maximum reasoning with automatic task delegation": "最大推理，并自动进行任务委派",
+  "Keeps working on long tasks; consumes usage limits faster": "长任务持续工作，额度消耗更快",
   "Lower latency": "更低延迟",
   // Generic option labels (model and provider names are never translated)
   "Auto": "自动",
@@ -144,6 +147,8 @@ const JA: Readonly<Record<string, string>> = Object.freeze({
     "このコンピューターの Muse Code ログイン（または META_API_KEY）で使えるモデルです。モデル ID を直接入力することもできます。",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "このコンピューターの Devin ログイン（devin auth login または WINDSURF_API_KEY）で使えるモデルです。モデル ID を直接入力することもできます。",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "このコンピューターの MiniMax Code 自身の設定にあるモデルです。モデル ID を直接入力することもできます。MiniMax Code はフルアクセスで動作します。確認せずにコマンドを実行しファイルを編集し、このコンピューターのアカウントが届く範囲すべてが対象です。",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "このコンピューターの DeepSeek Harness で使えるモデルです（provider/model 形式）。直接入力することもできます。DeepSeek API キーは、このコンピューター上の dsh 自身の設定で設定するか、環境変数の DEEPSEEK_API_KEY で設定してください。",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -213,6 +218,7 @@ const JA: Readonly<Record<string, string>> = Object.freeze({
   "Extra high reasoning depth for complex problems": "複雑な問題に向けて非常に深く推論",
   "Maximum reasoning depth for the hardest problems": "最も難しい問題に向けて最大限の深さで推論",
   "Maximum reasoning with automatic task delegation": "最大限の推論とタスクの自動委任",
+  "Keeps working on long tasks; consumes usage limits faster": "長いタスクを粘り強く続けます。利用上限を早く消費します",
   "Lower latency": "低レイテンシー",
   // Generic option labels (model and provider names are never translated)
   "Auto": "自動",
@@ -247,6 +253,8 @@ const ES: Readonly<Record<string, string>> = Object.freeze({
     "Modelos disponibles para el inicio de sesión de Muse Code en este equipo (o META_API_KEY). También puedes escribir un ID de modelo.",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "Modelos disponibles para el inicio de sesión de Devin en este equipo (devin auth login o WINDSURF_API_KEY). También puedes escribir un ID de modelo.",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "El modelo configurado en los ajustes de MiniMax Code en este equipo, o escribe un ID de modelo. MiniMax Code se ejecuta con acceso total: ejecuta comandos y edita archivos sin preguntar, en cualquier lugar al que llegue la cuenta de este equipo.",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "Modelos que DeepSeek Harness puede usar en este equipo, como proveedor/modelo. También puedes escribir uno. Configura su clave de API de DeepSeek en los ajustes de dsh en el equipo o como DEEPSEEK_API_KEY en Variables de entorno.",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -325,6 +333,7 @@ const ES: Readonly<Record<string, string>> = Object.freeze({
   "Maximum reasoning depth for the hardest problems":
     "Máxima profundidad de razonamiento para los problemas más difíciles",
   "Maximum reasoning with automatic task delegation": "Razonamiento máximo con delegación automática de tareas",
+  "Keeps working on long tasks; consumes usage limits faster": "Sigue trabajando en tareas largas; consume los límites de uso más rápido",
   "Lower latency": "Menor latencia",
   // Generic option labels (model and provider names are never translated)
   "Auto": "Automático",
@@ -359,6 +368,8 @@ const PT_BR: Readonly<Record<string, string>> = Object.freeze({
     "Modelos disponíveis para o login do Muse Code neste computador (ou META_API_KEY). Você também pode digitar um ID de modelo.",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "Modelos disponíveis para o login do Devin neste computador (devin auth login ou WINDSURF_API_KEY). Você também pode digitar um ID de modelo.",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "O modelo definido nas configurações do próprio MiniMax Code neste computador, ou digite um ID de modelo. O MiniMax Code roda com acesso total: executa comandos e edita arquivos sem perguntar, em qualquer lugar que a conta deste computador alcance.",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "Modelos que o DeepSeek Harness pode usar neste computador, como provedor/modelo. Você também pode digitar um. Configure a chave de API da DeepSeek nas configurações do próprio dsh no computador ou como DEEPSEEK_API_KEY em Variáveis de ambiente.",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -438,6 +449,7 @@ const PT_BR: Readonly<Record<string, string>> = Object.freeze({
   "Maximum reasoning depth for the hardest problems":
     "Profundidade máxima de raciocínio para os problemas mais difíceis",
   "Maximum reasoning with automatic task delegation": "Raciocínio máximo com delegação automática de tarefas",
+  "Keeps working on long tasks; consumes usage limits faster": "Continua trabalhando em tarefas longas; consome os limites de uso mais rápido",
   "Lower latency": "Menor latência",
   // Generic option labels (model and provider names are never translated)
   "Auto": "Automático",
@@ -472,6 +484,8 @@ const RU: Readonly<Record<string, string>> = Object.freeze({
     "Модели, доступные для входа Muse Code на этом компьютере (или через META_API_KEY). Можно также ввести ID модели.",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "Модели, доступные для входа Devin на этом компьютере (devin auth login или WINDSURF_API_KEY). Можно также ввести ID модели.",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "Модель из собственных настроек MiniMax Code на этом компьютере, или введите ID модели. MiniMax Code работает с полным доступом: выполняет команды и изменяет файлы без запроса, везде, куда есть доступ у учётной записи этого компьютера.",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "Модели, которые DeepSeek Harness может использовать на этом компьютере, в формате провайдер/модель. Можно также ввести свою. Задайте ключ API DeepSeek в настройках самого dsh на компьютере или через DEEPSEEK_API_KEY в разделе «Переменные окружения».",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -550,6 +564,7 @@ const RU: Readonly<Record<string, string>> = Object.freeze({
   "Maximum reasoning depth for the hardest problems":
     "Максимально глубокие рассуждения для самых трудных задач",
   "Maximum reasoning with automatic task delegation": "Максимальная глубина рассуждений и автоматическое делегирование задач",
+  "Keeps working on long tasks; consumes usage limits faster": "Продолжает работу над длинными задачами; быстрее расходует лимиты использования",
   "Lower latency": "Меньшая задержка",
   // Generic option labels (model and provider names are never translated)
   "Auto": "Авто",
@@ -584,6 +599,8 @@ const KO: Readonly<Record<string, string>> = Object.freeze({
     "이 컴퓨터의 Muse Code 로그인(또는 META_API_KEY)으로 사용할 수 있는 모델입니다. 모델 ID를 직접 입력할 수도 있습니다.",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "이 컴퓨터의 Devin 로그인(devin auth login 또는 WINDSURF_API_KEY)으로 사용할 수 있는 모델입니다. 모델 ID를 직접 입력할 수도 있습니다.",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "이 컴퓨터의 MiniMax Code 자체 설정에 있는 모델입니다. 모델 ID를 직접 입력할 수도 있습니다. MiniMax Code는 전체 권한으로 실행됩니다. 묻지 않고 명령을 실행하고 파일을 수정하며, 이 컴퓨터 계정이 접근할 수 있는 모든 곳이 대상입니다.",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "이 컴퓨터의 DeepSeek Harness가 사용할 수 있는 모델입니다(provider/model 형식). 직접 입력할 수도 있습니다. DeepSeek API 키는 컴퓨터에서 dsh 자체 설정에 저장하거나 환경 변수의 DEEPSEEK_API_KEY로 설정하세요.",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -653,6 +670,7 @@ const KO: Readonly<Record<string, string>> = Object.freeze({
   "Extra high reasoning depth for complex problems": "복잡한 문제를 훨씬 더 깊이 추론해요",
   "Maximum reasoning depth for the hardest problems": "가장 어려운 문제를 최대한 깊이 추론해요",
   "Maximum reasoning with automatic task delegation": "최대 수준으로 추론하고 작업을 자동으로 위임해요",
+  "Keeps working on long tasks; consumes usage limits faster": "긴 작업을 계속 이어서 해요. 사용 한도를 더 빨리 소모해요",
   "Lower latency": "더 낮은 지연 시간",
   // Generic option labels (model and provider names are never translated)
   "Auto": "자동",
@@ -687,6 +705,8 @@ const ZH_TW: Readonly<Record<string, string>> = Object.freeze({
     "這台電腦上 Muse Code 登入（或 META_API_KEY）可用的模型。也可以直接填寫模型 ID。",
   "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.":
     "這台電腦上 Devin 登入（devin auth login 或 WINDSURF_API_KEY）可用的模型。也可以直接填寫模型 ID。",
+  "The model set in MiniMax Code's own settings on this computer, or type a model ID. MiniMax Code runs with full access: it runs commands and edits files without asking, wherever this computer's account can.":
+    "使用這台電腦上 MiniMax Code 自己設定裡的模型，也可以直接填寫模型 ID。MiniMax Code 以完整權限執行：它會直接執行命令和修改檔案，不會先詢問，凡是這台電腦的帳戶能存取的地方都可以。",
   "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.":
     "這台電腦上 DeepSeek Harness 可用的模型，格式為 provider/model。也可以直接填寫。DeepSeek API 金鑰在這台電腦上 dsh 自己的設定裡設定，或在環境變數裡設定 DEEPSEEK_API_KEY。",
   "Models available to this computer's Antigravity login; the one Antigravity starts on is preselected. You can also type a model ID.":
@@ -756,6 +776,7 @@ const ZH_TW: Readonly<Record<string, string>> = Object.freeze({
   "Extra high reasoning depth for complex problems": "為複雜問題提供極深入的推理",
   "Maximum reasoning depth for the hardest problems": "為最困難的問題提供最高推理深度",
   "Maximum reasoning with automatic task delegation": "最高推理深度，並自動委派任務",
+  "Keeps working on long tasks; consumes usage limits faster": "長任務持續工作，額度消耗更快",
   "Lower latency": "延遲更低",
   // Generic option labels (model and provider names are never translated)
   "Auto": "自動",

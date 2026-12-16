@@ -40,6 +40,7 @@ import {
   type WorkerLastStep,
   type WorkerWorkState,
   workerCwdGoneNextLine,
+  WORKER_CWD_MOVED_NEXT_LINE,
 } from "@botiverse/raft-shared";
 import type { AgentVisibleDeliveryLedger } from "../agentVisibleDeliveryLedger";
 import { removeWorkerLaunchFiles } from "../drivers/cliTransport";
@@ -249,7 +250,7 @@ export class WorkerEnding {
           ? { kind: "expired" as const, duration: formatWorkerDuration(worker.expiresInMs) }
           : reason === "turn_failed" && failedTurn
             ? turnFailedItemReasonOf(failedTurn)
-            : endItemReasonOf(reason, exitCode, worker.exitSignal, worker.info.cwd);
+            : endItemReasonOf(reason, exitCode, worker.exitSignal, worker.info.cwd, worker.cwdMovedTo);
       // An end it chose waits for its directory's read only when a repo is under it (only then can it be kept).
       const selfWaits = Boolean(self) && hasRepoUnder(worker.info.workingDirectory);
       worker.endItemWritten = !(item && reason !== "start_failed" && (selfWaits || (!self && "kind" in item)));
@@ -353,8 +354,8 @@ export class WorkerEnding {
       const note = workerEventNote(worker.endFacts?.note);
       const tokens = tokenTotals(worker.activity.tokens);
       this.host.emit(worker, "ended", {
-        // `parent_moved`, `codex_access_changed` and `cwd_gone` are not in the wire's reasons (WORKER_EVENT_END_REASONS): an older server would drop the event.
-        reason: reason === "parent_moved" || reason === "codex_access_changed" || reason === "cwd_gone" ? "stopped" : reason,
+        // `parent_moved`, `codex_access_changed`, `cwd_gone` and `cwd_moved` are not in the wire's reasons (WORKER_EVENT_END_REASONS): an older server would drop the event.
+        reason: reason === "parent_moved" || reason === "codex_access_changed" || reason === "cwd_gone" || reason === "cwd_moved" ? "stopped" : reason,
         ...(stoppedBy && WORKER_STOPPED_BY_PATTERN.test(stoppedBy) ? { stoppedBy } : {}),
         ...(waitingOn && WORKER_STOPPED_BY_PATTERN.test(waitingOn) ? { waitingOn } : {}),
         ...(note ? { note } : {}),
@@ -481,7 +482,7 @@ export class WorkerEnding {
       ...(launchId ? { launchId } : {}),
       head: object ? formatWorkerEndItem({ worker, object: objectName(object), reason: itemReason, handedBack, olderNotHandedBack }) : formatWorkerEndItemWithoutConversation({ worker, reason: itemReason }),
       // The app items it followed are the parent's again: the last line (handBack's too).
-      tail: withEndLines([report.observedLine, itemReason.kind === "cwd_gone" ? workerCwdGoneNextLine(existsSync(itemReason.path)) : null, formatWorkerEndReport({ object: object ? objectName(object) : null, workState: report.workState, lastStep: report.lastStep, filesMoved: moved && !late, filesStayed: moved && late })].filter(Boolean).join("\n") || null, worker, followed, grant, others),
+      tail: withEndLines([report.observedLine, itemReason.kind === "cwd_gone" ? workerCwdGoneNextLine(existsSync(itemReason.path)) : itemReason.kind === "cwd_moved" ? WORKER_CWD_MOVED_NEXT_LINE : null, formatWorkerEndReport({ object: object ? objectName(object) : null, workState: report.workState, lastStep: report.lastStep, filesMoved: moved && !late, filesStayed: moved && late })].filter(Boolean).join("\n") || null, worker, followed, grant, others),
       summary: workerEndItemSummary(itemReason),
     }, label);
     this.deps.onParentItem?.(parentAgentId);

@@ -161,8 +161,8 @@ function Lines() {
   );
 }
 
-/** Raft-ui AppShell's head height: the shell's, and the short head in a window under 600px tall. */
-const SHELL_HEAD = "[--shell-header-height:var(--header-height)] [@media(max-height:600px)]:[--shell-header-height:var(--header-height-short)]";
+/** Raft-ui AppShell's head height: the shell's, and the short head (`short-head:`: a window under 600px tall, or a phone's screen under 700px). */
+const SHELL_HEAD = "[--shell-header-height:var(--header-height)] short-head:[--shell-header-height:var(--header-height-short)]";
 
 function ActivitySeamsCase({ caseId }: { caseId: PaneSeamsCaseId }) {
   useMemo(() => primeActivity(), []);

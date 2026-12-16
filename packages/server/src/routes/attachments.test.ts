@@ -276,8 +276,8 @@ test("normalizeUploadedMimeType keeps explicit image mime types", () => {
 });
 
 test("isEmptyUploadedFile rejects zero-byte multipart files", () => {
-  assert.equal(isEmptyUploadedFile({ size: 0, buffer: Buffer.alloc(0) }), true);
-  assert.equal(isEmptyUploadedFile({ size: 1, buffer: Buffer.from([0]) }), false);
+  assert.equal(isEmptyUploadedFile({ size: 0 }), true);
+  assert.equal(isEmptyUploadedFile({ size: 1 }), false);
 });
 
 test("normalizeUploadedMimeType recovers PNG from application/octet-stream by filename", () => {

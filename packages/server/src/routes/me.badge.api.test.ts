@@ -48,7 +48,9 @@ async function seed() {
 function installLoader(f: Awaited<ReturnType<typeof seed>>) {
   loads = [];
   // Distinct numbers per (person, server), so a body can only be its own person's.
-  __setNotificationBadgeLoaderForTests(async (userId, serverIds) => {
+  __setNotificationBadgeLoaderForTests(async (userId, serverIds, _trigger, observeProgress) => {
+    assert.ok(observeProgress);
+    observeProgress(27030857);
     loads.push(userId);
     return new Map(serverIds.map((serverId) => [serverId, {
       count: (userId === f.owner.id ? 10 : 20) + (serverId === f.home.id ? 1 : 2),

@@ -12,6 +12,11 @@ import { integrationLoginCommand } from "./login";
 import { loadVerifiedIntegrationSession } from "./_session";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import type { RegisteredIntegrationService } from "./_format";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
+
+// Every request to an App's host is checked and pinned: the test hosts resolve to a public address.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 const agentId = "11111111-1111-4111-8111-111111111111";
 const serverId = "22222222-2222-4222-8222-222222222222";

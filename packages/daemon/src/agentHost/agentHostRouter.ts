@@ -49,11 +49,12 @@ import { clampAgentDrainDeadlineMs, type AgentDrainOptions, type AgentDrainProgr
 import type { AgentStartOutcome } from "../agentStartCoordinator";
 import type { AgentStartAcceptance } from "../agentStartDispatchProjection";
 import { logger } from "../logger";
+import { runtimeNotAllowedReason } from "../allowedRuntimes";
 import { isOarOnlyRuntimeId, OAR_ONLY_RUNTIMES, tryGetDriver } from "../drivers/index";
 import type { RecoveryGrant } from "../runtimeOutcomeOutbox";
 import { RUNTIME_OUTCOME_STORAGE_BLOCKED_TEXT } from "../runtimeOutcomeOutbox";
 import { classifyRuntimeStartupConfigFailure } from "../spawnFailureClassification";
-import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError, installationSetupUserMessage, spawnFailureCodeOf } from "../spawnFailureErrors";
+import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeNotAllowedStartError, RuntimeInstallationSetupError, installationSetupUserMessage, spawnFailureCodeOf } from "../spawnFailureErrors";
 import type {
   AgentDeliveryContext,
   AgentFailedTurnRetryOutcome,
@@ -166,6 +167,9 @@ export class AgentHostRouter implements AgentLifecycleHost {
       ...(openTasks ? { openTasks } : {}),
       ...(activeWorkbench ? { activeWorkbench } : {}),
     };
+    // RAFT_DAEMON_ALLOWED_RUNTIMES: a runtime this Computer leaves out runs on neither host.
+    const notAllowed = runtimeNotAllowedReason(config.runtime || "claude");
+    if (notAllowed) this.failNotAllowed(request, notAllowed);
     const oarOnly = tryGetDriver(config.runtime || "claude")?.oarOnly === true;
     const requested = config.runtimeHost === "oar" || oarOnly ? "oar" : "legacy";
     // A start on either host ends a legacy handback (a start moved to OAR never reaches the legacy host).
@@ -236,6 +240,19 @@ export class AgentHostRouter implements AgentLifecycleHost {
     const legacyStart = this.startOnLegacy(outcome.request, beforeLegacyRun);
     for (const held of outcome.held) held.settle(this.legacy.deliverMessage(agentId, held.message, held.context));
     return legacyStart;
+  }
+
+  /**
+   * A start of a runtime `RAFT_DAEMON_ALLOWED_RUNTIMES` leaves out: refused
+   * before either host, settling the wake and releasing the runner credential
+   * as an OAR-only refusal does.
+   */
+  private failNotAllowed(request: AgentStartRequest, reason: string): never {
+    this.deps.serverWakes?.take(request.agentId);
+    const requested = request.config.runtimeHost === "oar" ? "oar" : "legacy";
+    this.traceSelection(request, requested, "none", "runtime_not_allowed", "runtime_not_allowed");
+    this.releaseCredential(request);
+    throw new RuntimeNotAllowedStartError({ runtimeId: request.config.runtime || "claude", reason });
   }
 
   /**
@@ -472,7 +489,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
     requested: "oar" | "legacy",
     host: "oar" | "legacy" | "none",
     fallbackReason?: string,
-    stage: "start" | "oar_fallback" | "oar_prelaunch_route" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" | "oar_installation_setup" = "start",
+    stage: "start" | "oar_fallback" | "oar_prelaunch_route" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" | "oar_installation_setup" | "runtime_not_allowed" = "start",
   ): void {
     logger.info(`[Agent ${request.agentId}] Host ${host} (requested ${requested}${fallbackReason ? `, fallback ${fallbackReason}` : ""})`);
     this.deps.recordEvent("daemon.agent.host.selected", {
@@ -658,6 +675,10 @@ export class AgentHostRouter implements AgentLifecycleHost {
 
   showAgentCredentialRefusedNotice(agentId: string, launchId: string | null, text: string): boolean {
     return this.hostFor(agentId).showAgentCredentialRefusedNotice?.(agentId, launchId, text) ?? false;
+  }
+
+  clearAgentCredentialRefusedNotice(agentId: string, launchId: string | null): void {
+    this.hostFor(agentId).clearAgentCredentialRefusedNotice?.(agentId, launchId);
   }
 
   /** Both hosts', and those of the starts waiting here for an OAR unwind. */

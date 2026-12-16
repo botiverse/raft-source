@@ -7,7 +7,7 @@
   "status": "agreed",
   "sources": {
     "web": [
-      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/syncConversationApply.ts (applySyncConversation)",
       "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
     ],
     "app": [

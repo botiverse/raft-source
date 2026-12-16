@@ -1,12 +1,9 @@
 import { useState } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
-import type { VoiceDictationFeedbackRequest } from "@botiverse/raft-shared";
 import { Button, Spinner, helperText } from "@botiverse/raft-ui";
 import Banner from "../../components/ui/Banner";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import type { VoiceDictationFeedbackTarget } from "./voiceDictationController";
-import type { VoiceDictationFeedbackDismissReason } from "./voiceDictationFeedbackPolicy";
 import type {
   VoiceDictationDurationWarning,
   VoiceDictationError,
@@ -35,9 +32,6 @@ export interface ComposerVoiceDictationNoticeProps {
   autoLearnFirstUseNotice?: boolean;
   onDismissAutoLearnFirstUseNotice?: () => void;
   onOpenAutoLearnSettings?: () => void;
-  feedbackTarget?: VoiceDictationFeedbackTarget | null;
-  onDismissFeedback?: (reason?: VoiceDictationFeedbackDismissReason) => void;
-  onSubmitFeedback?: (payload: VoiceDictationFeedbackRequest) => Promise<void>;
 }
 
 /** Preserve composer focus when clicking buttons on a dictation notice. */
@@ -88,8 +82,7 @@ function useDurationWarningAnnouncement(
 /**
  * Synchronous lightweight banner host for dictation errors (including offline
  * engine-chunk load failures), weak-network fallback, final-60s countdown,
- * low quota, and first-time auto-learn notice. Keeps the heavy floating
- * feedback popover out of cold boot.
+ * low quota, and first-time auto-learn notice.
  */
 export function ComposerVoiceDictationBanner({
   error,

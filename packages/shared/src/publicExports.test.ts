@@ -344,6 +344,10 @@ const expectedExports = {
     types: "./src/apps/reminder/protocol.ts",
     default: "./src/apps/reminder/protocol.ts",
   },
+  "./src/attachmentPresentation": {
+    types: "./src/attachmentPresentation.ts",
+    default: "./src/attachmentPresentation.ts",
+  },
   "./src/attachmentUploadContract": {
     types: "./src/attachmentUploadContract.ts",
     default: "./src/attachmentUploadContract.ts",
@@ -377,6 +381,10 @@ const expectedExports = {
   "./src/publicNetworkAddress": {
     types: "./src/publicNetworkAddress.ts",
     default: "./src/publicNetworkAddress.ts",
+  },
+  "./src/privateNetworkGrant": {
+    types: "./src/privateNetworkGrant.ts",
+    default: "./src/privateNetworkGrant.ts",
   },
   "./src/agentLeftovers": {
     types: "./src/agentLeftovers.ts",

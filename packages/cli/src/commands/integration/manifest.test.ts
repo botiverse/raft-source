@@ -16,7 +16,18 @@ import {
   formatShellExports,
   validateAgentManifestV0,
 } from "./manifest";
-import { AgentManifestPolicyError, resolveManifestRoute, setManifestAddressLookupForTests } from "./manifestRoute";
+import {
+  AgentManifestPolicyError,
+  fetchAppHost,
+  PRIVATE_NETWORK_GRANT_NEXT_ACTION,
+  appHostRedirectError,
+  resolveAppHostRoute,
+  setManifestAddressLookupForTests,
+  type AppHostPolicy,
+  type AppHostRequestSubject,
+  type PrivateNetworkAccess,
+} from "./manifestRoute";
+import { probeIntegrationManifest } from "./readiness";
 
 const agentContext: AgentContext = {
   agentId: "agent-123",
@@ -27,6 +38,22 @@ const agentContext: AgentContext = {
   secretSource: "profile-credential-file",
   activeCapabilities: null,
 };
+
+/** The route as fetchAgentManifest takes it: the listing's grant, and no local demo unless `app` allows it. */
+function resolveManifestRoute(
+  url: URL,
+  env: NodeJS.ProcessEnv,
+  access?: PrivateNetworkAccess | null,
+  subject: AppHostRequestSubject = "manifest",
+  app: AppHostPolicy = {},
+) {
+  return resolveAppHostRoute(url, env, { ...app, privateNetworkAccess: access }, subject);
+}
+
+/** A listing that allows a local demo on this URL's origin (an App never published, a self-hosted Computer). */
+function localDemoListing(url: string): AppHostPolicy {
+  return { localDemoAllowed: true, agentManifestUrl: url };
+}
 
 function responseWithUrl(body: BodyInit | null, init: ResponseInit, url: string): Response {
   const response = new Response(body, init);
@@ -663,7 +690,7 @@ test("manifest fetch refuses a host that resolves to a private, link-local, meta
       await assert.rejects(
         fetchAgentManifest(manifestUrl, {}),
         (error: unknown) => error instanceof AgentManifestPolicyError
-          && /^manifest host manifest\.example resolves to a private or special-use address/.test(error.message),
+          && /^manifest host manifest\.example resolves to (?:\S+, )?a private or special-use address/.test(error.message),
         JSON.stringify(answer),
       );
       assert.equal(calls.length, 0, JSON.stringify(answer));
@@ -689,17 +716,14 @@ test("manifest fetch refuses a special-use address written in the URL without a 
   }
 });
 
-test("a local demo: localhost or a loopback/private address written in the URL is fetched from that address only", async () => {
+test("a local demo: localhost or a loopback address written in the URL, when the listing allows it, is fetched from that address only", async () => {
   setManifestAddressLookupForTests(async () => { throw new Error("no lookup for an address literal"); });
   for (const [url, address, family] of [
     ["https://127.0.0.1:8443/manifest.json", "127.0.0.1", 4],
-    ["https://192.168.1.20/manifest.json", "192.168.1.20", 4],
-    ["https://10.1.2.3:3000/manifest.json", "10.1.2.3", 4],
-    ["https://172.20.0.4/manifest.json", "172.20.0.4", 4],
+    ["https://127.1.2.3/manifest.json", "127.1.2.3", 4],
     ["https://[::1]:3000/manifest.json", "::1", 6],
-    ["https://[fd12:3456::1]/manifest.json", "fd12:3456::1", 6],
   ] as const) {
-    const route = await resolveManifestRoute(new URL(url), {});
+    const route = await resolveManifestRoute(new URL(url), {}, null, "manifest", localDemoListing(url));
     try {
       assert.deepEqual(route.pinned, { address, family }, url);
       assert.equal(route.proxyUsed, false);
@@ -707,29 +731,55 @@ test("a local demo: localhost or a loopback/private address written in the URL i
       route.close();
     }
     await withManifestFetch(async (calls) => {
-      const result = await fetchAgentManifest(url, {});
+      const result = await fetchAgentManifest(url, {}, localDemoListing(url));
       assert.equal(result.execution.mode, "http_api");
       assert.equal(calls.length, 1);
       assert.ok(calls[0].init.dispatcher, "a pinned dispatcher, not the global one");
+      // Without the listing's word (a published App, a Raft-hosted runtime, an older server) or
+      // on another origin than the manifest URL set in Raft: refused before anything is sent.
+      for (const app of [{}, { agentManifestUrl: url }, { localDemoAllowed: true, agentManifestUrl: "https://127.0.0.1:9/manifest.json" }]) {
+        await assert.rejects(fetchAgentManifest(url, {}, app), (error: unknown) => {
+          assert.ok(error instanceof AgentManifestPolicyError);
+          assert.match(error.message, /; a manifest must be on a public address; a local demo \(localhost or a loopback IP\) works only for an App that was never published, on the server it was made on, and only from a self-hosted Computer$/);
+          return true;
+        }, `${url} ${JSON.stringify(app)}`);
+      }
+      assert.equal(calls.length, 1);
+    });
+  }
+
+  // A private-use address is never a local demo, even where the listing allows one: it needs a grant.
+  for (const url of [
+    "https://192.168.1.20/manifest.json",
+    "https://10.1.2.3:3000/manifest.json",
+    "https://172.20.0.4/manifest.json",
+    "https://[fd12:3456::1]/manifest.json",
+  ]) {
+    await withManifestFetch(async (calls) => {
+      await assert.rejects(fetchAgentManifest(url, {}, localDemoListing(url)), AgentManifestPolicyError, url);
+      assert.equal(calls.length, 0, url);
     });
   }
 
   // localhost is looked up, and must answer loopback only.
+  const localhostUrl = "https://localhost:3000/manifest.json";
   setManifestAddressLookupForTests(async (host) => {
     assert.equal(host, "localhost");
     return [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
   });
-  const route = await resolveManifestRoute(new URL("https://localhost:3000/manifest.json"), {});
+  const route = await resolveManifestRoute(new URL(localhostUrl), {}, null, "manifest", localDemoListing(localhostUrl));
   route.close();
   assert.deepEqual(route.pinned, { address: "127.0.0.1", family: 4 });
+  await assert.rejects(resolveManifestRoute(new URL(localhostUrl), {}), AgentManifestPolicyError);
   setManifestAddressLookupForTests(async () => [{ address: "10.0.0.8", family: 4 }]);
   await assert.rejects(
-    resolveManifestRoute(new URL("https://localhost:3000/manifest.json"), {}),
+    resolveManifestRoute(new URL(localhostUrl), {}, null, "manifest", localDemoListing(localhostUrl)),
     /^AgentManifestPolicyError: manifest host localhost resolves to an address that is not loopback/,
   );
   // A name that merely ends in localhost is an ordinary host: the public rule applies.
   setManifestAddressLookupForTests(async () => [{ address: "127.0.0.1", family: 4 }]);
-  await assert.rejects(resolveManifestRoute(new URL("https://app.localhost/manifest.json"), {}), AgentManifestPolicyError);
+  const named = "https://app.localhost/manifest.json";
+  await assert.rejects(resolveManifestRoute(new URL(named), {}, null, "manifest", localDemoListing(named)), AgentManifestPolicyError);
 });
 
 test("manifest fetch pins a public host to an address it checked, preferring IPv4", async () => {
@@ -759,7 +809,7 @@ test("the manifest connection goes to the pinned address, not to a second lookup
     const { port } = server.address() as net.AddressInfo;
     setManifestAddressLookupForTests(async () => [{ address: "127.0.0.2", family: 4 }]);
     await assert.rejects(
-      fetchAgentManifest(`https://localhost:${port}/manifest.json`, {}),
+      fetchAgentManifest(`https://localhost:${port}/manifest.json`, {}, localDemoListing(`https://localhost:${port}/manifest.json`)),
       CanonicalFetchTransportError,
     );
     assert.deepEqual(seen, ["127.0.0.2"]);
@@ -803,5 +853,245 @@ test("through a proxy the CLI checks the host written in the URL and never looks
     assert.equal(calls[0].init.redirect, "manual");
     await assert.rejects(fetchAgentManifest("https://169.254.169.254/latest/meta-data", proxyEnv), AgentManifestPolicyError);
     assert.equal(calls.length, 1);
+  });
+});
+
+// A private-network grant (#proj-apps:#169): the App listing's `privateNetworkAccess` lets this App's exact
+// origin resolve inside the granted ranges, private-use only; everything else stays as above.
+
+const GRANT = { origin: "https://manifest.example", addressRanges: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"] };
+
+test("a private-network grant: an address in its ranges and private-use is pinned; anything else is refused, naming the address", async () => {
+  for (const [answer, pinned] of [
+    [[{ address: "100.101.102.103", family: 4 }], { address: "100.101.102.103", family: 4 }],
+    [[{ address: "fd7a:115c:a1e0::5", family: 6 }, { address: "100.64.0.7", family: 4 }], { address: "100.64.0.7", family: 4 }],
+    // A public answer passes as for any App.
+    [[{ address: "93.184.215.14", family: 4 }], { address: "93.184.215.14", family: 4 }],
+  ] as const) {
+    setManifestAddressLookupForTests(async () => [...answer]);
+    const route = await resolveManifestRoute(new URL(manifestUrl), {}, GRANT);
+    route.close();
+    assert.deepEqual(route.pinned, pinned, JSON.stringify(answer));
+  }
+  // Outside the ranges but private-use: the ranges (or the DNS) are the fix. Loopback, link-local, mapped: no grant can admit it.
+  const ranges = /^Ask a server owner or admin to check the address ranges/;
+  const never = /^No setting in Raft can allow this address/;
+  for (const [answer, named, nextAction] of [
+    [[{ address: "10.0.0.5", family: 4 }], "10.0.0.5", ranges],
+    [[{ address: "192.168.1.1", family: 4 }], "192.168.1.1", ranges],
+    [[{ address: "127.0.0.1", family: 4 }], "127.0.0.1", never],
+    [[{ address: "169.254.169.254", family: 4 }], "169.254.169.254", never],
+    [[{ address: "::ffff:100.64.0.1", family: 6 }], "::ffff:100.64.0.1", never],
+    [[{ address: "fe80::1", family: 6 }], "fe80::1", never],
+    // One address outside is enough to refuse.
+    [[{ address: "100.64.0.1", family: 4 }, { address: "169.254.169.254", family: 4 }], "169.254.169.254", never],
+  ] as const) {
+    setManifestAddressLookupForTests(async () => [...answer]);
+    await withManifestFetch(async (calls) => {
+      await assert.rejects(fetchAgentManifest(manifestUrl, {}, { privateNetworkAccess: GRANT }), (error: unknown) => {
+        assert.ok(error instanceof AgentManifestPolicyError);
+        assert.equal(
+          error.message,
+          `manifest host manifest.example resolves to ${named}, which is neither public nor inside the private address ranges allowed for this App's origin`,
+        );
+        assert.match(error.nextAction ?? "", nextAction);
+        return true;
+      }, JSON.stringify(answer));
+      assert.equal(calls.length, 0);
+    });
+  }
+});
+
+test("a grant's ranges are checked again: loopback, link-local or public ranges admit nothing", async () => {
+  for (const [ranges, address] of [
+    [["127.0.0.0/8"], "127.0.0.1"],
+    [["169.254.0.0/16"], "169.254.169.254"],
+    [["0.0.0.0/0"], "10.0.0.5"],
+    [["::/0"], "fd00::1"],
+    [["not a range"], "10.0.0.5"],
+  ] as const) {
+    setManifestAddressLookupForTests(async () => [{ address, family: address.includes(":") ? 6 : 4 }]);
+    await assert.rejects(resolveManifestRoute(new URL(manifestUrl), {}, { origin: GRANT.origin, addressRanges: [...ranges] }), AgentManifestPolicyError, ranges.join());
+  }
+});
+
+test("a grant applies to its exact origin only; elsewhere the private answer is refused, naming the address, with the grant as the next step", async () => {
+  setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+  for (const access of [
+    { ...GRANT, origin: "https://manifest.example:8443" },
+    { ...GRANT, origin: "https://other.example" },
+    { ...GRANT, origin: "http://manifest.example" },
+    { ...GRANT, addressRanges: [] },
+    null,
+  ]) {
+    await assert.rejects(resolveManifestRoute(new URL(manifestUrl), {}, access), (error: unknown) => {
+      assert.ok(error instanceof AgentManifestPolicyError);
+      assert.match(error.message, /^manifest host manifest\.example resolves to 100\.101\.102\.103, a private or special-use address/);
+      assert.equal(error.nextAction, PRIVATE_NETWORK_GRANT_NEXT_ACTION);
+      return true;
+    }, JSON.stringify(access));
+  }
+  // An address literal on a granted origin is judged the same way, without a lookup.
+  setManifestAddressLookupForTests(async () => { throw new Error("no lookup for an address literal"); });
+  const literal = await resolveManifestRoute(new URL("https://100.101.102.103/m.json"), {}, { origin: "https://100.101.102.103", addressRanges: ["100.64.0.0/10"] });
+  literal.close();
+  assert.deepEqual(literal.pinned, { address: "100.101.102.103", family: 4 });
+  await assert.rejects(resolveManifestRoute(new URL("https://100.101.102.103/m.json"), {}), AgentManifestPolicyError);
+});
+
+test("a granted origin has no local-demo exception: a literal or localhost origin follows the grant's rule only", async () => {
+  setManifestAddressLookupForTests(async () => [{ address: "127.0.0.1", family: 4 }]);
+  // Without a grant, a loopback literal the listing allows is a local demo; with one on its origin it is not.
+  (await resolveManifestRoute(new URL("https://127.0.0.1/m.json"), {}, null, "manifest", localDemoListing("https://127.0.0.1/m.json"))).close();
+  for (const subject of ["manifest", "App"] as const) {
+    await assert.rejects(
+      resolveManifestRoute(new URL("https://10.9.9.9/m.json"), {}, { origin: "https://10.9.9.9", addressRanges: ["100.64.0.0/10"] }, subject),
+      (error: unknown) => {
+        assert.ok(error instanceof AgentManifestPolicyError);
+        assert.equal(error.message, `${subject} host 10.9.9.9 is neither public nor inside the private address ranges allowed for this App's origin`);
+        assert.match(error.nextAction ?? "", /^Ask a server owner or admin to check the address ranges/);
+        return true;
+      },
+    );
+    for (const origin of ["https://localhost", "https://127.0.0.1"]) {
+      await assert.rejects(
+        resolveManifestRoute(new URL(`${origin}/m.json`), {}, { origin, addressRanges: ["10.0.0.0/8"] }, subject, localDemoListing(`${origin}/m.json`)),
+        (error: unknown) => error instanceof AgentManifestPolicyError && /^No setting in Raft can allow this address/.test(error.nextAction ?? ""),
+        `${subject} ${origin}`,
+      );
+    }
+  }
+});
+
+test("without a grant, a refused address no grant could admit gets no grant next step", async () => {
+  for (const address of ["127.0.0.1", "169.254.169.254", "fe80::1"]) {
+    setManifestAddressLookupForTests(async () => [{ address, family: address.includes(":") ? 6 : 4 }]);
+    await assert.rejects(resolveManifestRoute(new URL(manifestUrl), {}), (error: unknown) => {
+      assert.ok(error instanceof AgentManifestPolicyError);
+      assert.equal(error.nextAction, undefined, address);
+      return true;
+    });
+  }
+});
+
+test("without a grant, the manifest probe's next step says to ask a server owner or admin to allow the origin", async () => {
+  setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+  const service = {
+    id: "svc", clientId: "taskboard", name: "Taskboard", description: null, homepageUrl: null, returnUrl: null,
+    agentManifestUrl: manifestUrl, agentManifestUrlSource: "explicit" as const, createdAt: "", updatedAt: "",
+  };
+  await withManifestFetch(async (calls) => {
+    const refused = await probeIntegrationManifest(service, { env: {} });
+    assert.equal(refused.observation.fault_domain, "manifest_policy");
+    assert.equal(refused.observation.next_action, PRIVATE_NETWORK_GRANT_NEXT_ACTION);
+    assert.equal(calls.length, 0);
+    // With the listing's grant the same probe fetches the manifest through a pinned connection.
+    const granted = await probeIntegrationManifest({ ...service, privateNetworkAccess: { ...GRANT, addressRanges: [...GRANT.addressRanges] } }, { env: {} });
+    assert.equal(granted.observation.status, "valid");
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].init.dispatcher, "a pinned dispatcher");
+  });
+});
+
+test("every other request to an App's host: the manifest's rule (with the grant on its origin), pinned, no redirects", async () => {
+  setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+  await withManifestFetch(async (calls) => {
+    const response = await fetchAppHost("https://manifest.example/api/tasks", { method: "GET", redirect: "follow" }, {}, { privateNetworkAccess: GRANT });
+    await response.text();
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].init.dispatcher, "a pinned dispatcher");
+    assert.equal(calls[0].init.redirect, "manual");
+  });
+  await withManifestFetch(async (calls) => {
+    // The 3xx comes back unfollowed (a login callback reads its cookies); a v0 action refuses it.
+    const response = await fetchAppHost("https://manifest.example/api/tasks", { redirect: "follow" }, {}, { privateNetworkAccess: GRANT });
+    assert.equal(response.status, 302);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.redirect, "manual");
+    assert.equal(
+      appHostRedirectError(302, response.headers.get("location"), new URL("https://manifest.example/api/tasks")).message,
+      "the App answered HTTP 302, a redirect to http://169.254.169.254; redirects from an App's host are not followed",
+    );
+  }, 302, { location: "http://169.254.169.254/latest/meta-data/" });
+  setManifestAddressLookupForTests(async () => [{ address: "10.0.0.5", family: 4 }]);
+  await withManifestFetch(async (calls) => {
+    await assert.rejects(fetchAppHost("https://manifest.example/api/tasks", {}, {}, { privateNetworkAccess: GRANT }), (error: unknown) => {
+      assert.ok(error instanceof AgentManifestPolicyError);
+      assert.match(error.message, /^App host manifest\.example resolves to 10\.0\.0\.5, which is neither public nor inside/);
+      return true;
+    });
+    assert.equal(calls.length, 0);
+  });
+  // Off the granted origin (or with no grant) the same route without the grant: a public address passes,
+  // pinned, no redirects; a private one is refused before anything is sent.
+  setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]);
+  await withManifestFetch(async (calls) => {
+    await fetchAppHost("https://elsewhere.example/api", { redirect: "follow" }, {}, { privateNetworkAccess: GRANT });
+    await fetchAppHost("https://manifest.example/api", { redirect: "follow" }, {}, {});
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((call) => call.init.redirect), ["manual", "manual"]);
+    assert.ok(calls.every((call) => call.init.dispatcher), "pinned dispatchers");
+  });
+  setManifestAddressLookupForTests(async () => [{ address: "100.101.102.103", family: 4 }]);
+  await withManifestFetch(async (calls) => {
+    // The setting covers the manifest's origin only: there the refusal points to it; on another host
+    // (an action base elsewhere, or an App with no manifest) it would be a dead end.
+    for (const [url, app, nextAction] of [
+      ["https://manifest.example/api", { agentManifestUrl: manifestUrl }, PRIVATE_NETWORK_GRANT_NEXT_ACTION],
+      ["https://elsewhere.example/api", { privateNetworkAccess: GRANT, agentManifestUrl: manifestUrl }, "Ask the App's owner to serve it on a public address."],
+      ["https://manifest.example/api", {}, "Ask the App's owner to serve it on a public address."],
+    ] as const) {
+      await assert.rejects(fetchAppHost(url, {}, {}, app), (error: unknown) => {
+        assert.ok(error instanceof AgentManifestPolicyError);
+        assert.match(error.message, /^App host \S+ resolves to 100\.101\.102\.103, a private or special-use address; an App's actions and login must be on a public address; a local demo \(localhost or a loopback IP\) works only for an App that was never published, on the server it was made on, and only from a self-hosted Computer, on the origin of its manifest or return URL set in Raft$/);
+        assert.equal(error.nextAction, nextAction);
+        return true;
+      }, `${url} ${JSON.stringify(app)}`);
+    }
+    // A grant names an https origin only, so an http URL on the same address gets no settings pointer.
+    await assert.rejects(fetchAppHost("http://manifest.example/api", {}, {}, {}), (error: unknown) => {
+      assert.ok(error instanceof AgentManifestPolicyError);
+      assert.equal(error.nextAction, "Ask the App's owner to serve it on a public address.");
+      return true;
+    });
+    assert.equal(calls.length, 0);
+  });
+  // A local demo works only where the listing allows it (an App never published, a self-hosted
+  // Computer) and only on the origin of the manifest or return URL set in Raft, never on a host the
+  // manifest's contents (an action base) choose: loopback, private literals and localhost alike.
+  const demoManifest = { agentManifestUrl: "https://127.0.0.1:8787/.well-known/raft-agent-manifest.json" };
+  const loginOnlyDemo = { returnUrl: "http://127.0.0.1:8788/raft/callback" };
+  await withManifestFetch(async (calls) => {
+    await fetchAppHost("https://127.0.0.1:8787/api", {}, {}, { ...demoManifest, localDemoAllowed: true });
+    // A login-only local demo: the callback on its return URL's origin.
+    await fetchAppHost("http://127.0.0.1:8788/raft/callback?code=x", {}, {}, { ...loginOnlyDemo, localDemoAllowed: true });
+    assert.equal(calls.length, 2);
+    // The same requests without the listing's word: refused, nothing sent.
+    for (const [url, app] of [["https://127.0.0.1:8787/api", demoManifest], ["http://127.0.0.1:8788/raft/callback?code=x", loginOnlyDemo]] as const) {
+      await assert.rejects(fetchAppHost(url, {}, {}, app), (error: unknown) => {
+        assert.ok(error instanceof AgentManifestPolicyError);
+        assert.equal(error.nextAction, "Ask the App's owner to serve it on a public address.");
+        return true;
+      }, url);
+    }
+    assert.equal(calls.length, 2);
+    // A private-use literal set in Raft is not a local demo either: it needs a grant.
+    await assert.rejects(
+      fetchAppHost("https://10.0.0.5/api", {}, {}, { agentManifestUrl: "https://10.0.0.5/m.json", localDemoAllowed: true }),
+      AgentManifestPolicyError,
+    );
+    assert.equal(calls.length, 2);
+  });
+  setManifestAddressLookupForTests(async () => [{ address: "127.0.0.1", family: 4 }]);
+  await withManifestFetch(async (calls) => {
+    for (const url of ["https://10.0.0.5/api", "https://127.0.0.1:8080/api", "https://localhost/api", "https://[::1]/api", "http://127.0.0.1:9999/api"]) {
+      await assert.rejects(
+        fetchAppHost(url, {}, {}, { agentManifestUrl: "https://manifest.example/m.json", returnUrl: "https://manifest.example/callback", localDemoAllowed: true }),
+        (error: unknown) => error instanceof AgentManifestPolicyError && /^App host /.test(error.message),
+        url,
+      );
+      await assert.rejects(fetchAppHost(url, {}, {}, {}), AgentManifestPolicyError, url);
+    }
+    assert.equal(calls.length, 0);
   });
 });

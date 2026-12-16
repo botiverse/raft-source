@@ -5,7 +5,7 @@ import { codexInstalledExecutableCandidates } from "@botiverse/oar/runtimes/code
 import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CODEX_NON_FAST_SERVICE_TIERS, CODEX_PRIMARY_FAST_SERVICE_TIER, RAFT_ENABLED_APPS_ENV, hydrateRuntimeConfig, isRuntimeServiceTierId, runtimeServiceTierText, runtimeConfigToLaunchFields, type RuntimeServiceTierChoice, runtimeModelSourceOutcomeFromSet, type AgentConfig, type RuntimeModelInfo, type RuntimeModelSet, type RuntimeModelSourceOutcome, type AxSurfaceText } from "@botiverse/raft-shared";
+import { CODEX_NON_FAST_SERVICE_TIERS, CODEX_PRIMARY_FAST_SERVICE_TIER, RAFT_ENABLED_APPS_ENV, hydrateRuntimeConfig, isRuntimeServiceTierId, runtimeServiceTierText, runtimeConfigToLaunchFields, sanitizeRuntimeReasoningEffortDetails, type RuntimeReasoningEffortDetail, type RuntimeServiceTierChoice, runtimeModelSourceOutcomeFromSet, type AgentConfig, type RuntimeModelInfo, type RuntimeModelSet, type RuntimeModelSourceOutcome, type AxSurfaceText } from "@botiverse/raft-shared";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent, RuntimeProbeResult, RuntimeProbeUnavailableReason } from "./types";
 import { buildCliTransportSystemPrompt, prepareCliTransport, RAFT_CURRENT_RUNTIME_ENV, SLOCK_AGENT_LAUNCH_DIR_ENV, SLOCK_CLI_TRANSPORT_DIR_ENV } from "./cliTransport";
 import { SLOCK_HOME_ENV } from "../raftHome";
@@ -29,6 +29,7 @@ import { isWindowsBatchFile, resolveWindowsDirectLaunch, resolveWindowsDirectLau
 import { parseCodexJsonRpcLine, type JsonRpcId, type JsonRpcMessage } from "./codexEventNormalizer";
 import { prepareManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { launchSessionCwd } from "../launchSessionCwd";
+import { scrubRuntimeErrorDiagnosticText } from "../runtimeErrorDiagnostics";
 
 export { codexBlankFinalAnswerDiagnostic, codexMcpToolName, codexNotificationDiagnostics, parseCodexJsonRpcLine } from "./codexEventNormalizer";
 export { parseCodexTelemetryEvent } from "./codexTelemetrySidecar";
@@ -1395,6 +1396,24 @@ function codexReasoningEfforts(value: unknown): string[] {
   });
 }
 
+/**
+ * Codex's own copy for the levels it lists (`supportedReasoningEfforts`
+ * objects carry `{ reasoningEffort, description }`, no name), for the levels
+ * kept in `efforts`. Runtime text everyone who opens the form reads: scrubbed
+ * like a start failure, then bounded (#oar-raft:#117).
+ */
+function codexReasoningEffortDetails(value: unknown, efforts: readonly string[]): RuntimeReasoningEffortDetail[] | undefined {
+  if (!Array.isArray(value) || efforts.length === 0) return undefined;
+  return sanitizeRuntimeReasoningEffortDetails(value.map((entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const object = entry as { reasoningEffort?: unknown; id?: unknown; description?: unknown };
+    return {
+      id: asNonEmptyString(object.reasoningEffort) ?? asNonEmptyString(object.id),
+      description: typeof object.description === "string" ? scrubRuntimeErrorDiagnosticText(object.description) : undefined,
+    };
+  }), efforts);
+}
+
 function codexServiceTierIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return stringArray(value, (entry) => {
@@ -1446,6 +1465,9 @@ function codexModelInfoFromAppServer(entry: unknown): RuntimeModelInfo | null {
   // entries parse is malformed, not empty: it stays unreported, as an absent one does.
   const reasoningEffortsDeclared = Array.isArray(object.supportedReasoningEfforts)
     && (object.supportedReasoningEfforts.length === 0 || supportedReasoningEfforts.length > 0);
+  const reasoningEffortDetails = reasoningEffortsDeclared
+    ? codexReasoningEffortDetails(object.supportedReasoningEfforts, supportedReasoningEfforts)
+    : undefined;
   const serviceTiers = codexServiceTierIds(object.serviceTiers);
   const additionalSpeedTiers = codexServiceTierIds(object.additionalSpeedTiers);
   const runtimeServiceTiers = serviceTiers.length > 0 ? serviceTiers : additionalSpeedTiers;
@@ -1468,6 +1490,7 @@ function codexModelInfoFromAppServer(entry: unknown): RuntimeModelInfo | null {
     label,
     verified: "launchable",
     ...(reasoningEffortsDeclared ? { supportedReasoningEfforts } : {}),
+    ...(reasoningEffortDetails ? { reasoningEffortDetails } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     ...(runtimeServiceTiers.length > 0 ? { serviceTiers: runtimeServiceTiers } : {}),
     ...(serviceTiersDeclared ? { serviceTierChoices } : {}),

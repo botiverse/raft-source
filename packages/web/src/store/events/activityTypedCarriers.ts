@@ -1,5 +1,5 @@
 import { isRuntimeErrorCode, sameDeliveryHold } from "@botiverse/raft-shared";
-import type { AgentActivityDetailKind, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, DeliveryHoldActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
+import type { AgentActivityDetailKind, CredentialHoldActivityDiagnostic, RaftCredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, DeliveryHoldActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 
 import type { AgentActivityState } from "./agentActivityEvents";
 
@@ -26,20 +26,32 @@ export interface RunningWorkersCarrier {
   runningWorkers?: number;
 }
 
+/**
+ * #proj-o11y:#47: the server refuses the agent's Raft credential and its
+ * Computer could not get it a new one. Present only while detailKind ===
+ * "idle"; the daemon states it on every idle frame while it lasts, so a later
+ * frame without it means it ended. An older daemon never sends it. Clients get
+ * the reason only (the server strips the refusal code).
+ */
+export interface RaftCredentialHoldCarrier {
+  raftCredentialHold?: RaftCredentialHoldActivityDiagnostic;
+}
+
 /** A positive whole count, or nothing. */
 export function runningWorkersOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
 /** Whether two states hold the same delivery hold, live service tier, and live reasoning effort (absent equals absent). */
-export function sameDeliveryHoldCarrier(a: DeliveryHoldCarrier | undefined, b: DeliveryHoldCarrier | undefined): boolean {
+export function sameDeliveryHoldCarrier(a: DeliveryHoldCarrier & RaftCredentialHoldCarrier | undefined, b: DeliveryHoldCarrier & RaftCredentialHoldCarrier | undefined): boolean {
   return sameDeliveryHold(a?.deliveryHold, b?.deliveryHold)
+    && a?.raftCredentialHold?.reason === b?.raftCredentialHold?.reason
     && a?.serviceTier === b?.serviceTier
     && a?.appliedReasoningEffort === b?.appliedReasoningEffort;
 }
 
 /** The typed carriers an activity snapshot (socket push or REST read) may bring. */
-export interface ActivityTypedCarriers extends DeliveryHoldCarrier, RunningWorkersCarrier {
+export interface ActivityTypedCarriers extends DeliveryHoldCarrier, RunningWorkersCarrier, RaftCredentialHoldCarrier {
   deliveryConsumption?: DeliveryConsumptionActivityDiagnostic;
   wakeCrashLoop?: WakeCrashLoopActivityDiagnostic;
   spawnFailure?: SpawnFailureActivityDiagnostic;
@@ -79,7 +91,11 @@ export function withTypedCarriers(state: AgentActivityState, carriers: ActivityT
   }
   // Reconciler step 4b: the held notice's typed reason rides idle.
   if (state.detailKind === "idle" && carriers.credentialHold) {
-    return { ...state, credentialHold: carriers.credentialHold };
+    state = { ...state, credentialHold: carriers.credentialHold };
+  }
+  // #proj-o11y:#47: so does the refused Raft credential.
+  if (state.detailKind === "idle" && carriers.raftCredentialHold) {
+    state = { ...state, raftCredentialHold: carriers.raftCredentialHold };
   }
   return state;
 }
@@ -126,5 +142,9 @@ export function attachSocketTypedCarriers(nextActivity: AgentActivityState, deta
   // Reconciler step 4b: the held notice's reason rides only an idle frame.
   if (detailKind === "idle" && event.credentialHold) {
     nextActivity.credentialHold = event.credentialHold;
+  }
+  // #proj-o11y:#47: so does the refused Raft credential.
+  if (detailKind === "idle" && event.raftCredentialHold) {
+    nextActivity.raftCredentialHold = event.raftCredentialHold;
   }
 }

@@ -15,7 +15,7 @@ import api from "../../../api/client";
 import { useAuthStore } from "../../../store/authStore";
 import { RUNTIME_API_ORIGIN } from "../../../runtimeEndpoints";
 import { getDesktopBridge } from "../../../utils/desktopBridge";
-import { attachedHereByOtherAccount, classifyHostError, deriveControls } from "./localComputerLogic";
+import { attachedHereByOtherAccount, classifyHostError, deriveAttachmentHere, deriveControls } from "./localComputerLogic";
 import type { HostErrorCode } from "./localComputerLogic";
 import { getLocalComputerBridge, refreshLocalComputerHost, rereadLocalComputer, setLocalComputerEnabling, setLocalComputerLastError, useLocalComputerMachineId, useLocalComputerSnapshot } from "./localComputerStore";
 import { deriveThisDeviceState } from "./thisDeviceLogic";
@@ -148,13 +148,16 @@ export function useLocalComputerHost(): LocalComputerHost | null {
   const servers = status?.servers;
   // Attached here: one of this server's machines, or an attachment naming this
   // server, unless that attachment is another Raft account's (then it is not
-  // connected here for this account, and Add connects it).
+  // connected here for this account: Add says so and offers to disconnect it).
   const otherAccountHere = useMachineStore((s) => attachedHereByOtherAccount(servers, serverSlug, s.machines));
-  const attachmentHere = serverSlug !== null && !otherAccountHere && (servers ?? []).some((row) => row.serverSlug === serverSlug);
-  const attachedHere = machineId !== null || attachmentHere;
-  // Added here, but the server's computers do not list it yet (once they have loaded).
   const machinesLoaded = useMachineStore((s) => !s.loading && s.loadStatus === "loaded");
-  const awaitingListing = attachmentHere && machineId === null && machinesLoaded;
+  const { attachedHere, awaitingListing } = deriveAttachmentHere({
+    servers,
+    serverSlug,
+    otherAccountHere,
+    machineId,
+    machinesLoaded,
+  });
   const updateAvailable = getComputerVersionFact({ computerVersion: version, computerBroadcastPolicy: null }, latestComputerVersion).kind === "outdated";
   const platform = getDesktopBridge()?.platform;
   const state = useMemo(() => deriveThisDeviceState({
@@ -165,10 +168,11 @@ export function useLocalComputerHost(): LocalComputerHost | null {
     running,
     attachedHere,
     awaitingListing,
+    otherAccountHere,
     updateAvailable,
     lastErrorCode: lastError?.code ?? null,
     hostReadFailed,
-  }), [ready, host, status, enabling, running, attachedHere, awaitingListing, updateAvailable, lastError, hostReadFailed]);
+  }), [ready, host, status, enabling, running, attachedHere, awaitingListing, otherAccountHere, updateAvailable, lastError, hostReadFailed]);
 
   return useMemo<LocalComputerHost | null>(() => {
     if (!bridge) return null;

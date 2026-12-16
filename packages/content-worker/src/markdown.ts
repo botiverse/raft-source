@@ -705,6 +705,103 @@ const CODE_COPY_SCRIPT = `
  * backdrop closes it. An image inside a link stays the link's. While picking something to comment on, Porthole takes
  * the click first, so the pick wins.
  */
+/**
+ * Shared overlay back-intercept bridge for Markdown fullscreen overlays (image
+ * viewer and table viewer). Emitted only when the rendered HTML contains an
+ * `<img>` or `<table>`. Reports idempotent open state (`raft:overlay-state`) so
+ * the native mobile host keeps native gestures untouched during normal reading
+ * and only intercepts Back / iOS edge swipe-back while an overlay is open, then
+ * replies with `raft:host-back-result` (`{ id, handled }`).
+ */
+const OVERLAY_BACK_SCRIPT = `
+<script>
+(function () {
+  "use strict";
+  var inFrame = window.parent && window.parent !== window;
+  var hostOrigin = null;
+  var backInterceptSupported = false;
+  var stack = [];
+
+  function isOpen() {
+    return stack.length > 0;
+  }
+
+  function postState(open) {
+    if (!inFrame || !backInterceptSupported || !hostOrigin) return;
+    window.parent.postMessage({ type: "raft:overlay-state", open: Boolean(open) }, hostOrigin);
+  }
+
+  function openOverlay(id, closeFn) {
+    var wasOpen = isOpen();
+    for (var i = 0; i < stack.length; i += 1) {
+      if (stack[i].id === id) {
+        stack.splice(i, 1);
+        break;
+      }
+    }
+    stack.push({ id: id, close: closeFn });
+    if (!wasOpen) postState(true);
+  }
+
+  function closeOverlay(id) {
+    var removed = false;
+    for (var i = stack.length - 1; i >= 0; i -= 1) {
+      if (stack[i].id === id) {
+        stack.splice(i, 1);
+        removed = true;
+        break;
+      }
+    }
+    if (removed && !isOpen()) postState(false);
+  }
+
+  function handleHostBack(backId) {
+    var top = stack.length > 0 ? stack[stack.length - 1] : null;
+    var handled = false;
+    if (top) {
+      try {
+        top.close();
+        handled = true;
+      } catch (_) {
+        closeOverlay(top.id);
+      }
+    }
+    if (inFrame && backInterceptSupported && hostOrigin && typeof backId === "string" && backId.length > 0) {
+      window.parent.postMessage({ type: "raft:host-back-result", id: backId, handled: handled }, hostOrigin);
+    }
+  }
+
+  if (inFrame) {
+    window.addEventListener("message", function (event) {
+      if (event.source !== window.parent) return;
+      var data = event.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "raft:host-back" || data.type === "raft:table-viewer-close") {
+        if (!hostOrigin || event.origin !== hostOrigin) return;
+        handleHostBack(data.id);
+        return;
+      }
+      if (data.type === "raft:orientation-capability") {
+        backInterceptSupported = Boolean(data.backIntercept);
+        hostOrigin = event.origin && event.origin !== "null" ? event.origin : null;
+        if (backInterceptSupported && hostOrigin && isOpen()) {
+          postState(true);
+        }
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      if (isOpen()) postState(false);
+    });
+    window.parent.postMessage({ type: "raft:orientation-query" }, "*");
+  }
+
+  window.__raftOverlayBack = {
+    open: openOverlay,
+    close: closeOverlay,
+  };
+}());
+</script>`;
+
 const IMAGE_VIEWER_SCRIPT = `
 <script>
 (function () {
@@ -800,6 +897,7 @@ const IMAGE_VIEWER_SCRIPT = `
     natural = { w: img.naturalWidth || img.width || 1, h: img.naturalHeight || img.height || 1 };
     viewer.hidden = false;
     document.body.classList.add("image-viewer-open");
+    if (window.__raftOverlayBack) window.__raftOverlayBack.open("image", shut);
     fitView();
     close.focus();
   }
@@ -807,6 +905,7 @@ const IMAGE_VIEWER_SCRIPT = `
     if (viewer.hidden) return;
     viewer.hidden = true;
     document.body.classList.remove("image-viewer-open");
+    if (window.__raftOverlayBack) window.__raftOverlayBack.close("image");
     if (opener) opener.focus();
     opener = null;
   }
@@ -990,6 +1089,7 @@ const TABLE_VIEWER_SCRIPT = `
   // or standalone coarse-pointer browser supporting Fullscreen + ScreenOrientation.lock.
   var inFrame = window.parent && window.parent !== window;
   var hostOrientationSupported = false;
+  var hostBackInterceptSupported = false;
   var hostOrigin = null;
   var standaloneOrientationSupported = !inFrame
     && Boolean(document.fullscreenEnabled)
@@ -1106,6 +1206,7 @@ const TABLE_VIEWER_SCRIPT = `
       var data = event.data;
       if (!data || typeof data !== "object" || data.type !== "raft:orientation-capability") return;
       hostOrientationSupported = Boolean(data.supported);
+      hostBackInterceptSupported = Boolean(data.backIntercept);
       hostOrigin = event.origin && event.origin !== "null" ? event.origin : null;
       if (hostOrientationSupported && hostOrigin && landscapeLocked) {
         window.parent.postMessage({ type: "raft:viewport-orientation", orientation: "landscape" }, hostOrigin);
@@ -1114,7 +1215,6 @@ const TABLE_VIEWER_SCRIPT = `
       }
       syncRotateButton();
     });
-    window.parent.postMessage({ type: "raft:orientation-query" }, "*");
   }
 
   document.addEventListener("fullscreenchange", function () {
@@ -1141,12 +1241,11 @@ const TABLE_VIEWER_SCRIPT = `
       return false;
     }
   }
-  // Only push a viewer history entry inside mobile App shells advertising
-  // viewport:orientation (single-pane phone viewer where system Back should
-  // close the table first). Desktop web split-view panes must not touch joint
-  // session history so closing via < / Esc never navigates the host channel.
+  // Fallback for older mobile shells (viewport:orientation without
+  // navigation:back-intercept). Hosts advertising navigation:back-intercept
+  // handle Back via the explicit host bridge instead of subframe history.
   function pushViewerHistory() {
-    if (!inFrame || !hostOrientationSupported || activeHistoryToken !== 0) return;
+    if (!inFrame || !hostOrientationSupported || hostBackInterceptSupported || activeHistoryToken !== 0) return;
     try {
       if (window.history && typeof window.history.pushState === "function") {
         var nextToken = ++historyToken;
@@ -1175,11 +1274,16 @@ const TABLE_VIEWER_SCRIPT = `
     viewer.hidden = false;
     document.body.classList.add("table-viewer-open");
     if (wasHidden) {
-      if (pendingBackToken !== 0 && !hasViewerHistoryState(pendingBackToken)) {
-        pendingBackToken = 0;
+      if (window.__raftOverlayBack) {
+        window.__raftOverlayBack.open("table", function () { closeViewer(false); });
       }
-      if (pendingBackToken === 0) {
-        pushViewerHistory();
+      if (!hostBackInterceptSupported) {
+        if (pendingBackToken !== 0 && !hasViewerHistoryState(pendingBackToken)) {
+          pendingBackToken = 0;
+        }
+        if (pendingBackToken === 0) {
+          pushViewerHistory();
+        }
       }
     }
     syncRotateButton();
@@ -1194,6 +1298,7 @@ const TABLE_VIEWER_SCRIPT = `
     viewer.hidden = true;
     document.body.classList.remove("table-viewer-open");
     body.textContent = "";
+    if (window.__raftOverlayBack) window.__raftOverlayBack.close("table");
     if (opener) opener.focus();
     opener = null;
     if (!fromPopstate && token !== 0 && hasViewerHistoryState(token)) {
@@ -1510,7 +1615,7 @@ ${FONT_VARIABLES}
   }
 </style>
 </head>
-<body><div class="page"><div class="layout">${outlineNav}<div class="doc">${html}</div></div></div>${SURFACE_SCRIPT}${hasMermaid(markdown) ? MERMAID_SCRIPTS : ""}${CODE_COPY_SCRIPT}${/<img\b/i.test(html) ? IMAGE_VIEWER_SCRIPT : ""}${/<table\b/i.test(html) ? TABLE_VIEWER_SCRIPT : ""}</body>
+<body><div class="page"><div class="layout">${outlineNav}<div class="doc">${html}</div></div></div>${SURFACE_SCRIPT}${hasMermaid(markdown) ? MERMAID_SCRIPTS : ""}${CODE_COPY_SCRIPT}${/<img\b|<table\b/i.test(html) ? OVERLAY_BACK_SCRIPT : ""}${/<img\b/i.test(html) ? IMAGE_VIEWER_SCRIPT : ""}${/<table\b/i.test(html) ? TABLE_VIEWER_SCRIPT : ""}</body>
 </html>`;
 }
 

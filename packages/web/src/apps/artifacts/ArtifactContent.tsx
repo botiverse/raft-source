@@ -9,7 +9,6 @@ import type { ComponentProps, ComponentType, ReactNode } from "react";
 import { prefetchAfterFirstScreen } from "../../boot/appChunkLoading";
 import EmptyState from "../../components/ui/EmptyState";
 import { trackArtifactViewerAction } from "./artifactAnalytics";
-import { artifactUrl } from "./artifactLinks";
 import { ArtifactBacklinksBlock } from "./ArtifactBacklinks";
 import { ArtifactChunkBoundary, useRetryableLazy } from "./artifactLazyChunk";
 import type { LazyChunkSlot } from "./artifactLazyChunk";
@@ -22,7 +21,7 @@ import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
 import { isArtifactDrawnKind, opensInFrame } from "./artifactDrawnKind";
 import type { ArtifactDrawnKind } from "./artifactDrawnKind";
 import { readsInOwnServer } from "./artifactOwnServer";
-import { artifactFileUrl, useShownFile } from "./artifactShownFile";
+import { useShownFile } from "./artifactShownFile";
 import { artifactSource, useArtifactFileText } from "./artifactSource";
 import { useArtifactImageSrc } from "./artifactImageSrc";
 import type { ArtifactFileTarget } from "./artifactSource";
@@ -145,7 +144,6 @@ export default function ArtifactContent({ data, onOpenFile }: {
           version={card.version}
           kind={shown.file.kind}
           title={shown.file.path}
-          pageUrl={artifactFileUrl(card.id, card.pinned ? card.version : null, shown.file.path)}
           onDownload={download}
           locate={locatePage}
           files={data.files}
@@ -168,7 +166,6 @@ export default function ArtifactContent({ data, onOpenFile }: {
         version={card.version}
         kind={card.kind}
         title={card.title}
-        pageUrl={artifactUrl(card.id, card.pinned ? card.version : null)}
         onDownload={download}
         files={data.files}
         onOpenFile={onOpenFile}

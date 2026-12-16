@@ -44,14 +44,12 @@
 }
 
 /* Every column head shares the shell height (raft-ui `header-height`: 44 with
-   a mouse, 56 on a touch screen; `header-height-short` under 600 tall), so the rail, sidebar and panel seams line up. */
+   a mouse, 56 on a touch screen), so the rail, sidebar and panel seams line up.
+   raft-ui's AppShellRoot sets `--shell-header-height` itself, the short head
+   included (`short-head:`: a window under 600 tall, or a phone's screen under
+   700 tall), so slock keeps no copy of that rule. */
 @utility h-panel-header {
   height: var(--shell-header-height, var(--header-height));
-}
-@media (max-height: 600px) {
-  [data-slot="app-shell-root"] {
-    --shell-header-height: var(--header-height-short);
-  }
 }
 
 /* Header icon-container utility — 36px square. Used for the icon slots
@@ -93,6 +91,20 @@
   ::placeholder {
     -webkit-user-select: none;
     user-select: none;
+  }
+
+  /* A drag that starts in the message list stays out of the composer below it
+     (customer report cs88): without this, Chromium ends the selection inside
+     the composer card and paints a stray highlight in the empty field. The
+     fields themselves stay selectable, so a selection started in what the user
+     typed works as before. */
+  [data-slot="composer"] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  [data-slot="composer"] :is(textarea, [contenteditable="true"]) {
+    -webkit-user-select: text;
+    user-select: text;
   }
 
 
@@ -1358,23 +1370,16 @@
   color: var(--shiki-dark-color, inherit);
 }
 
+/* raft-ui's CodeBlock shows its actions (hover or focus with a mouse, always
+   on touch); the icon itself is quiet until its own hover. */
 .r-code-copy {
   color: var(--color-code-foreground);
-  opacity: 0;
-}
-
-.group:hover .r-code-copy,
-.r-code-copy:focus-visible {
   opacity: 0.55;
 }
 
 .r-code-copy:hover,
 .r-code-copy.r-code-copy--copied {
   opacity: 1;
-}
-
-@media (hover: none) {
-  .r-code-copy { opacity: 0.55; }
 }
 
 /* Touch: a long-press anywhere on a message opens the message menu, so the

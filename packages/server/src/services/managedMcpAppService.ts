@@ -67,6 +67,8 @@ import { MCP_SUGGESTED_TEXT_MAX_CHARS, publicMcpServerInfo, type McpServerSugges
 import { mcpPersonalAccountsEnabled } from "./managedMcpPersonalAccounts";
 import { findActiveMcpAppTemplate, findMcpAppTemplate, mcpAppTemplatePublisherNames } from "./mcpAppTemplates";
 import { normalizeAppDescription, normalizeWhenToUse, storeIntegrationLogo } from "./oauthService";
+import { renderIntegrationLogo } from "./integrationIconImage";
+import { imageDecodeKey } from "./attachmentImageDecode/decodeScheduler";
 import { getCdnStorage, getStorage } from "./storageService";
 import { purgePublicCdnAssetKeyBestEffort } from "./cloudflareCachePurge";
 import { clientLogoUrl } from "../config/privacyMode";
@@ -978,7 +980,9 @@ function removeStoredLogo(storageKey: string): void {
  */
 export async function updateMcpAppLogo(input: { serverId: string; userId: string; appId: string; fileBuffer: Buffer }): Promise<McpAppView> {
   await loadApp(input.serverId, input.appId);
-  const nextLogo = await storeIntegrationLogo(input.appId, input.fileBuffer);
+  // Rendered before the row is locked (#proj-apps:#164).
+  const decodeKey = imageDecodeKey({ uploaderType: "user", uploaderId: input.userId });
+  const nextLogo = await storeIntegrationLogo(input.appId, await renderIntegrationLogo(input.fileBuffer, { decodeKey }));
   const previous = await getDb().transaction(async (tx) => {
     const [locked] = await tx.select({ logoStorageKey: managedMcpServers.logoStorageKey }).from(managedMcpServers)
       .where(and(eq(managedMcpServers.id, input.appId), eq(managedMcpServers.serverId, input.serverId)))
@@ -1008,7 +1012,8 @@ export async function applyMcpAppServerIcon(
   const app = await loadApp(input.serverId, input.appId);
   const iconUrl = app.serverInfo?.suggested?.iconUrl;
   if (!iconUrl) throw new ManagedMcpServiceError("This MCP server suggested no icon", "managed_mcp_server_icon_unavailable");
-  const icon = await (deps.fetchIcon ?? fetchMcpServerIcon)(iconUrl);
+  const decodeKey = imageDecodeKey({ uploaderType: "user", uploaderId: input.userId });
+  const icon = await (deps.fetchIcon ?? ((url: string) => fetchMcpServerIcon(url, { decodeKey })))(iconUrl);
   return updateMcpAppLogo({ ...input, fileBuffer: icon });
 }
 

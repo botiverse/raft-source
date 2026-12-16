@@ -181,7 +181,8 @@ const EXTERNAL_AGENT_SETUP_QUESTION =
   "Where do people stop when setting up an external agent: in the dialog, at copying the prompt or the credential, or waiting for the first sign-in, and does it differ by method?";
 const EXTERNAL_AGENT_SETUP_REQUESTED_BY = "Grace (2026-11-15, dm:@Grace:739ded2c)";
 
-// Bulk "Change model" on the Computer page (flag bulk_change_model_web_v0).
+// Bulk "Change model" on the Computer page (its flag bulk_change_model_web_v0
+// is retired, always on; the question below keeps its original wording).
 // Contract agreed with John in #raft-botiverse-user-analytics (2026-10-14).
 // One random operation_id per dialog open links the four events. Apply is a
 // series of ordinary agent updates, so agent PATCH counts are not usage.

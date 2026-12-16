@@ -12,7 +12,7 @@ import { logInboxRowChanged } from "../services/messageChangeLog";
 import * as taskService from "../services/taskService";
 import { createTaskConversationsInTransaction } from "../services/taskConversationService";
 import { createMessage } from "../services/messageService";
-import { SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { parseSyncChangesCursor } from "../services/syncChanges";
 import {
   __setSyncInboxCapsForTests, __setSyncInboxSourceStatesForTests, __setSyncInboxTargetLatestForTests, SYNC_INBOX_HELD_RETRY_MS, SYNC_INBOX_HOLD_MS, SYNC_INBOX_ROWS_PER_PULL, SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS,
@@ -54,15 +54,6 @@ async function inboxRow(client: Client, id: string): Promise<InboxItem | undefin
   return (await res.json() as { items: InboxItem[] }).items[0];
 }
 
-async function flagOn(db: Database) {
-  await db.insert(featureFlags).values({ key: SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: true, randomizationUnit: "server", salt: "sync-inbox-rows" })
-    .onConflictDoUpdate({ target: featureFlags.key, set: { enabled: true } });
-}
-
-async function flagOff(db: Database) {
-  await db.update(featureFlags).set({ enabled: false }).where(eq(featureFlags.key, SYNC_INBOX_ROWS_FEATURE_FLAG_KEY));
-}
-
 const inboxRows = (body: Body) => body.changes.filter((change): change is SyncInboxRowChange & SyncChange => change.entity === "inbox_row");
 const rowsOf = (body: Body, id: string) => inboxRows(body).filter((change) => change.id === id);
 const messagePosition = (cursor: string) => parseSyncChangesCursor(cursor)?.messages ?? null;
@@ -72,21 +63,15 @@ async function setReadCursor(db: Database, userId: string, channelId: string, la
     .onConflictDoUpdate({ target: [userChannelReadCursors.userId, userChannelReadCursors.channelId], set: { lastReadSeq } });
 }
 
-test("flag off or no capability: byte-identical to today; capable: a no-since cursor carries m, an old cursor gets inboxReset init", async ({ seed, db, http }) => {
+test("no capability: byte-identical to today; capable: a no-since cursor carries m, an old cursor gets inboxReset init", async ({ seed, db, http }) => {
   const owner = await seed.human();
   const peer = await seed.human();
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
 
-  // Flag absent: the capability changes nothing.
-  const off = await sync(client);
-  assert.match(off.cursor, PLAIN_CURSOR);
-  assert.equal("inboxReset" in off, false);
-
-  await flagOn(db);
   const plain = await sync(client, undefined, false);
-  assert.match(plain.cursor, PLAIN_CURSOR, "flag on, not capable: no message position");
+  assert.match(plain.cursor, PLAIN_CURSOR, "not capable: no message position");
   assert.equal("inboxReset" in plain, false);
 
   const first = await sync(client);
@@ -100,16 +85,9 @@ test("flag off or no capability: byte-identical to today; capable: a no-since cu
   assert.match(upgraded.cursor, M_CURSOR);
   assert.equal(inboxRows(upgraded).filter((change) => change.op === "upsert" && change.source === "message").length, 0, "init sends no message rows");
 
-  // A capable cursor read without the capability (or with the flag off): m is parsed and dropped.
+  // A capable cursor read without the capability: m is parsed and dropped.
   const dropped = await sync(client, upgraded.cursor, false);
   assert.match(dropped.cursor, PLAIN_CURSOR);
-  await seed.message({ channel, author: peer, content: "after" });
-  await setReadCursor(db, owner.id, channel.id, 1);
-  await flagOff(db);
-  const withM = await sync(client, upgraded.cursor);
-  const withoutM = await sync(client, upgraded.cursor.replace(/\.m[0-9]+\.[0-9]+/, ""), false);
-  assert.deepEqual(withM, withoutM, "flag off: the same response with or without m and the capability");
-  assert.equal(inboxRows(withM).length, 0);
 });
 
 test("sync_own_message_m_advances: the viewer's own message is a message-arm upsert (the ?ids= row) at the cursor seq; m passes it", async ({ seed, db, http }) => {
@@ -118,7 +96,6 @@ test("sync_own_message_m_advances: the viewer's own message is a message-arm ups
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
 
   const own = await createMessage(channel.id, "user", owner.id, "my own message");
@@ -145,7 +122,6 @@ test("sync_held_row_not_sent_m_stops: a row whose read model is behind is held; 
   const channel = await seed.channel({ server, members: [owner, peer] });
   const other = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const behind = (latest: ReadonlyMap<string, string>) => new Map([...latest].filter(([id]) => id !== channel.id));
 
@@ -197,7 +173,6 @@ test("a message that commits after the pull passed its seq (late) is delivered b
   const slow = await seed.channel({ server, members: [owner, peer] });
   const fast = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
 
   const lateSeq = await reserveSeq(db);
@@ -224,7 +199,6 @@ test("too_many: past the cap of conversations with news, inboxReset too_many wit
   const a = await seed.channel({ server, members: [owner, peer] });
   const b = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   await seed.message({ channel: a, author: peer, content: "a" });
   const last = await seed.message({ channel: b, author: peer, content: "b" });
@@ -250,7 +224,6 @@ test("joint channels are not in the message arm", async ({ seed, db, http }) => 
   const projection = joint.projections[0]!;
   await addHuman(projection.id, owner.id);
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   await createMessage(joint.canonical.id, "user", peer.id, "in the joint");
   await seed.message({ channel: plain, author: peer, content: "control" });
@@ -268,7 +241,6 @@ test("log arm: a read is an upsert after its conversation change; Done a delete 
   const latest = await seed.message({ channel, author: peer, content: "hello" });
   await seed.message({ channel: room, author: peer, content: "in the room" });
   const client = http.as(owner, server);
-  await flagOn(db);
   let cursor = (await sync(client)).cursor;
 
   // A read move: the conversation change as today, and right after it the row.
@@ -314,7 +286,6 @@ test("rollback: a cursor whose m part an older server could not parse is 400 inv
   const owner = await seed.human();
   const server = await seed.server({ owner });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const plain = start.cursor.replace(/\.m[0-9]+\.[0-9]+/, "");
   for (const bad of [`${plain}.mX.Y`, `${plain}.m1`, `${plain}.m01.2`, `${plain}.k.m1.2`]) {
@@ -337,7 +308,6 @@ test("a late-committed mention of the viewer in a channel they have not joined i
   const open = await seed.channel({ server, members: [owner] });
   const mine = await seed.channel({ server, members: [owner, viewer] });
   const client = http.as(viewer, server);
-  await flagOn(db);
   const start = await sync(client);
   const lateSeq = await reserveSeq(db);
   await seed.message({ channel: mine, author: owner, content: "moves m past the late seq" });
@@ -379,7 +349,6 @@ test("a held row from the late rows keeps mh, so the late row is read again", as
   const slow = await seed.channel({ server, members: [owner, peer] });
   const fast = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const lateSeq = await reserveSeq(db);
   await seed.message({ channel: fast, author: peer, content: "b" });
@@ -408,7 +377,6 @@ test("the 51st conversation pages: 50 rows and hasMore, m before the 51st; then 
   const rooms = [];
   for (let i = 0; i <= SYNC_INBOX_ROWS_PER_PULL; i += 1) rooms.push(await seed.channel({ server, members: [owner, peer] }));
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const posted = [];
   for (const room of rooms) posted.push(await seed.message({ channel: room, author: peer, content: "news" }));
@@ -433,7 +401,6 @@ test("the walk pages at its cap; messages behind the plan's history window are n
   const a = await seed.channel({ server, members: [owner, peer] });
   const b = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const behind = await seed.message({ channel: old, author: peer, content: "behind the window" });
   await db.execute(sql`UPDATE messages SET created_at = now() - interval '40 days' WHERE id = ${behind.id}::uuid`);
@@ -468,7 +435,6 @@ test("Done before the read model applied it: the stale row is a delete, and the 
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const latest = await seed.message({ channel, author: peer, content: "news, then Done" });
   const stale = await inboxRow(client, channel.id);
@@ -487,7 +453,6 @@ test("a failed row read holds the whole cursor: a Done logged meanwhile is deliv
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const latest = await seed.message({ channel, author: peer, content: "news, then Done" });
   await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId: channel.id, doneAt: new Date() });
@@ -512,7 +477,6 @@ test("a failed row read holding back no log change: the cursor is held, with a s
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   await seed.message({ channel, author: peer, content: "news, nothing logged" });
   // Only the message arm has work: no log change after the cursor.
@@ -539,7 +503,6 @@ test("a row read failing past the hold: inboxReset rows_unavailable, the log goe
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   await seed.message({ channel, author: peer, content: "news" });
   await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId: channel.id, doneAt: new Date() });
@@ -565,7 +528,6 @@ test("too_many counts the walk's messages of this server only, not other servers
   const here = await seed.channel({ server, members: [owner, peer] });
   const there = await seed.channel({ server: elsewhere, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   await seed.message({ channel: here, author: peer, content: "one here" });
   for (let i = 0; i < 3; i += 1) await seed.message({ channel: there, author: peer, content: `elsewhere ${i}` });
@@ -592,7 +554,6 @@ test("a late window past its cap is too_many before the late scan, with a fresh 
   const slow = await seed.channel({ server, members: [owner, peer] });
   const fast = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const lateSeq = await reserveSeq(db);
   const b = await seed.message({ channel: fast, author: peer, content: "b" });
@@ -619,7 +580,6 @@ test("a held conversation at the position with a full walk does not page: hasMor
   const first = await seed.channel({ server, members: [owner, peer] });
   const second = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const heldMessage = await seed.message({ channel: first, author: peer, content: "held" });
   await seed.message({ channel: second, author: peer, content: "not walked yet" });
@@ -664,7 +624,7 @@ async function expectListedUpsert(client: Client, body: Body, id: string, messag
   return listed;
 }
 
-test("a Done watermark without a Done marker (a mention Done, a Done under newer activity) is a conversation change and its row; not capable or flag off: nothing, the cursor unmoved", async ({ seed, db, http }) => {
+test("a Done watermark without a Done marker (a mention Done, a Done under newer activity) is a conversation change and its row; not capable: nothing, the cursor unmoved", async ({ seed, db, http }) => {
   const owner = await seed.human();
   const peer = await seed.human();
   const server = await seed.server({ owner, members: [peer] });
@@ -672,7 +632,6 @@ test("a Done watermark without a Done marker (a mention Done, a Done under newer
   const first = await seed.message({ channel, author: peer, content: "first" });
   await seed.message({ channel, author: peer, content: "newer than the Done" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const plain = await sync(client, undefined, false);
 
@@ -690,12 +649,6 @@ test("a Done watermark without a Done marker (a mention Done, a Done under newer
   const listed = await expectListedUpsert(client, round, channel.id, "newer activity keeps the row: an upsert of what ?ids= answers");
   assert.ok(listed, "control: the row stays (a message past the watermark)");
   assert.equal(round.changes[round.changes.indexOf(conversation) + 1], rowsOf(round, channel.id)[0], "right after its conversation change");
-
-  await flagOff(db);
-  const off = await sync(client, start.cursor);
-  const offPlain = await sync(client, start.cursor.replace(/\.m[0-9]+\.[0-9]+/, ""), false);
-  assert.deepEqual(off, offPlain, "flag off: as not capable");
-  assert.equal(conversationOf(off, channel.id), undefined);
 });
 
 test("a Done watermark at the row's latest message: a done delete at the watermark when the row is gone or the read model still shows it", async ({ seed, db, http }) => {
@@ -705,7 +658,6 @@ test("a Done watermark at the row's latest message: a done delete at the waterma
   const channel = await seed.channel({ server, members: [owner, peer] });
   const latest = await seed.message({ channel, author: peer, content: "mention me" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const stale = await inboxRow(client, channel.id);
   assert.ok(stale && stale.latestActivitySeq === String(latest.seq), "control: the row before the Done");
@@ -738,7 +690,6 @@ test("mention Done through POST /inbox/done on a mention-only row of a channel t
     messageId: mention.id, messageSeq: Number(mention.seq), serverId: server.id, channelId: open.id, targetType: "user", targetId: viewer.id, handleAtSendTime: "viewer", notifiedAt: new Date(),
   }).onConflictDoNothing();
   const client = http.as(viewer, server);
-  await flagOn(db);
   const start = await sync(client);
 
   const done = await client.request("/api/channels/inbox/done", {
@@ -764,7 +715,6 @@ test("mute and unmute (PATCH notification-settings): logged before the response;
   const channel = await seed.channel({ server, members: [owner, peer] });
   await seed.message({ channel, author: peer, content: "before the mute" });
   const client = http.as(owner, server);
-  await flagOn(db);
   let cursor = (await sync(client)).cursor;
   const plain = await sync(client, undefined, false);
   const setMuted = async (activityMuted: boolean) => {
@@ -798,7 +748,6 @@ test("a retracted message (logInboxRowChanged in its channel's scope): every cap
   const channel = await seed.channel({ server, members: [owner, peer] });
   const message = await seed.message({ channel, author: peer, content: "soon retracted" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const plain = await sync(client, undefined, false);
 
@@ -819,7 +768,6 @@ test("a channel renamed is its row's upsert (new name); archived, a left delete 
   const channel = await seed.channel({ server, members: [owner, peer] });
   await seed.message({ channel, author: peer, content: "hello" });
   const client = http.as(owner, server);
-  await flagOn(db);
   let cursor = (await sync(client)).cursor;
 
   await updateChannel(channel.id, { name: `renamed-${randomUUID().slice(0, 6)}` });
@@ -844,7 +792,6 @@ test("archived in the same pull as the viewer's own change of that row (a read; 
   const latest = await seed.message({ channel: read, author: peer, content: "read, then archived" });
   await seed.message({ channel: back, author: peer, content: "left, re-added, then archived" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const cursor = (await sync(client)).cursor;
 
   await setReadCursor(db, owner.id, read.id, Number(latest.seq));
@@ -873,7 +820,6 @@ test("a task's status change reads its conversation's row (the ?ids= row, if any
   const conversationId = created.get(task.id)?.canonicalChannelId ?? (await db.execute(sql`SELECT id::text AS id FROM channels WHERE task_id = ${task.id}::uuid AND type = 'task'`)).rows.map((row) => (row as { id: string }).id)[0];
   assert.ok(conversationId, "control: the task has a conversation");
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
 
   await db.update(tasks).set({ status: "in_progress" }).where(eq(tasks.id, task.id));
@@ -896,7 +842,6 @@ test("staging testing aid: the staging-held flag holds every message row of the 
   const otherChannel = await seed.channel({ server: other, members: [owner] });
   const client = http.as(owner, server);
   const otherClient = http.as(owner, other);
-  await flagOn(db);
   // On for `server` only (a server rule naming it), as FFA sets it on staging.
   await db.insert(featureFlags).values({ key: SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "sync-inbox-staging-held" }).onConflictDoNothing();
   await db.insert(featureFlagRules).values({ id: randomUUID(), flagKey: SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id] });
@@ -955,7 +900,6 @@ test("a mute the read model has not ingested is held: the log stops before it (l
   await seed.message({ channel, author: peer, content: "before the mute" });
   const later = await seed.message({ channel: other, author: peer, content: "read after the mute" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
   const setMuted = async (activityMuted: boolean) => {
     const res = await client.request(`/api/channels/${channel.id}/notification-settings`, {
@@ -1012,7 +956,6 @@ test("a Done watermark the read model has not ingested is held, not sent as the 
   const channel = await seed.channel({ server, members: [owner, peer] });
   const latest = await seed.message({ channel, author: peer, content: "mention me" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
 
   __setSyncInboxSourceStatesForTests(notIngested(channel.id));
@@ -1040,7 +983,6 @@ test("a hold is aged from the row's newest inbox_row change: an old Done plus a 
   const first = await seed.message({ channel, author: peer, content: "first" });
   await seed.message({ channel, author: peer, content: "newer than the Done" });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client);
 
   // Entry A: a Done watermark from 5 minutes ago, long applied by the read model.

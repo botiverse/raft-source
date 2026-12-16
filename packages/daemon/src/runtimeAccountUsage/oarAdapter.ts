@@ -16,7 +16,7 @@ import {
   type RuntimeAccountUsageSnapshot,
   type RuntimeAccountUsageWindowScope,
 } from "@botiverse/raft-shared";
-import { claudeModelQuotaPool, claudeStructuredWindowName, claudeWindowAppliesToModel, type ClaudeFullModelWindow } from "../claudeModelQuota";
+import { claudeWindowAppliesToModel } from "../claudeModelQuota";
 import { providerLimitReportedResetInMs } from "../runtimeErrorDeliveryPolicy";
 
 export type OarAccountUsageSnapshot = AccountUsageSnapshot;
@@ -102,39 +102,6 @@ export function accountUsageQuotaStatus(snapshot: AccountUsageSnapshot, nowMs: n
   const nonAccountFull = snapshot.windows.some((window) => window.scope && window.scope.kind !== "account" && window.usedRatio >= 1);
   if (nonAccountFull && scope.modelWindow === undefined) return { kind: "unusable" };
   return { kind: "clear" };
-}
-
-/**
- * A Claude usage reading whose account-level windows have room (usable, not
- * `rateLimited`, at least one account-level window, none at 100%, every
- * ratio readable), with the per-model windows that are full (#proj-runtime:#102).
- * Undefined when the reading cannot say the account has room, or a full
- * window is not one Claude model's: then nothing is re-scoped.
- */
-export function claudeModelScopedReading(snapshot: AccountUsageSnapshot, nowMs: number): { fullModelWindows: ClaudeFullModelWindow[] } | undefined {
-  if (snapshot.kind !== "available" || snapshot.rateLimited === true) return undefined;
-  for (const window of snapshot.windows) {
-    if (typeof window.usedRatio !== "number" || !Number.isFinite(window.usedRatio) || window.usedRatio < 0) return undefined;
-  }
-  const accountWindows = snapshot.windows.filter((window) => !window.scope || window.scope.kind === "account");
-  if (accountWindows.length === 0 || accountWindows.some((window) => window.usedRatio >= 1)) return undefined;
-  const byPool = new Map<string, ClaudeFullModelWindow>();
-  for (const window of snapshot.windows) {
-    if (!window.scope || window.scope.kind === "account" || window.usedRatio < 1) continue;
-    // A full window this daemon cannot tie to one model (a group, an unknown name): nothing is re-scoped.
-    // The window's own name, as given (#proj-runtime:#102: no family table, a new model is scoped too).
-    const name = window.scope.kind === "model" ? claudeStructuredWindowName(window.scope.name) : undefined;
-    if (!name) return undefined;
-    const pool = claudeModelQuotaPool(name);
-    const resetsAt = window.resetsAt && providerLimitReportedResetInMs({ kind: "quota_exhausted", resetsAt: window.resetsAt }, nowMs) !== undefined
-      ? new Date(Date.parse(window.resetsAt)).toISOString()
-      : undefined;
-    const previous = byPool.get(pool);
-    // Two windows for one model: the later reset holds it.
-    if (previous && (!resetsAt || (previous.resetsAt !== undefined && Date.parse(previous.resetsAt) >= Date.parse(resetsAt)))) continue;
-    byPool.set(pool, { name, pool, ...(resetsAt ? { resetsAt } : {}) });
-  }
-  return { fullModelWindows: [...byPool.values()] };
 }
 
 /**

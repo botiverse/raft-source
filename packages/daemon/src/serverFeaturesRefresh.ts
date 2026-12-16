@@ -268,7 +268,9 @@ export function changedAgentServerFeatureKeys(before: AgentServerFeatures, after
  * tool, fixed for a launch with its token); `agentFocus` only how a later
  * delivery is shown; `inboxNoticeServerRows` only how the daemon builds the
  * next wake-up notice; `heldCutPreviewUnseen` only what the daemon books from
- * a held response; `openToolCap` only what both hosts decide of a
+ * a held response; `oarTaskWriteFreshness` only what the OAR host proxy attests
+ * and books on task writes and visible reads; `oarAntigravityListTimeoutTrial`
+ * only what the next Antigravity open passes; `openToolCap` only what both hosts decide of a
  * turn's silent open tool; `workerV1` only whether the next Worker of the agent may
  * start; `workerRuntimes` only what the next Worker may run on; and `taskConversations`, `subagentDelegation`, `piSessionRotation`,
  * `wakeRecycleOar` and `wakeRecycleTierGate` nothing (retired, kept for older Computers). A key
@@ -309,6 +311,10 @@ export function serverFeatureChangeNeedsRestart(
     if (key === "inboxNoticeServerRows") return false;
     // Read at each held response, never by the session.
     if (key === "heldCutPreviewUnseen") return false;
+    // Read on each OAR host proxy task write / visible response, never by the session (#proj-raft-computer:#206).
+    if (key === "oarTaskWriteFreshness") return false;
+    // Read by the OAR host when an Antigravity session opens, never by a running session (#proj-raft-computer:#151).
+    if (key === "oarAntigravityListTimeoutTrial") return false;
     // Read by both hosts at each health check (the open tool cap), never by the session.
     if (key === "openToolCap") return false;
     // Read at each screen send (agentHost/oarBottegaScreen.ts), never by the session.
@@ -374,6 +380,13 @@ const NAMED_BOOLEAN_FEATURES: readonly {
     key: "dmReplyPlacement",
     on: "your instructions now cover where to confirm and report work asked for in a DM with one person",
     off: "your instructions no longer cover where to confirm and report work asked for in a DM with one person",
+  },
+  // The Inline views entry of the command list (shared raftCliGuide.ts
+  // GEN_UI_COMMANDS_ENTRY, #proj-chat:#74): only the instructions change.
+  {
+    key: "genUi",
+    on: "your instructions now cover attaching an interactive view to a message (`raft message send --ui`)",
+    off: "your instructions no longer cover attaching an interactive view to a message (`raft message send --ui` is refused)",
   },
 ];
 

@@ -11,6 +11,7 @@
 // "zod/v4" too, not "zod".
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { STICKER_LIMITS, STICKER_REFUSAL_CODES } from "./attachmentPresentation";
 
 export const ATTACHMENT_UPLOAD_MAX_SIZE_BYTES = 200 * 1024 * 1024;
 
@@ -84,11 +85,34 @@ export const attachmentMonthlyUploadSchema = lazySchema("attachmentMonthlyUpload
 }).meta({ id: "AttachmentMonthlyUpload" }));
 
 /**
+ * What this server takes as a sticker (#proj-mobile:#667). Its presence is how
+ * a client tells a server that understands `attachmentPresentations` and
+ * `POST /api/attachments/{attachmentId}/reuse`: an older server's
+ * capabilities have no `stickers` key.
+ */
+export const attachmentStickerCapabilitySchema = lazySchema("attachmentStickerCapabilitySchema", () => z.strictObject({
+  maxBytes: z.int().positive(),
+  maxEdgePx: z.int().positive(),
+  mimeTypes: z.array(z.string().min(1)).min(1),
+}).meta({ id: "AttachmentStickerCapability" }));
+
+/** The sticker capability this server answers with. */
+export function stickerCapability(): z.infer<typeof attachmentStickerCapabilitySchema> {
+  return {
+    maxBytes: STICKER_LIMITS.maxBytes,
+    maxEdgePx: STICKER_LIMITS.maxEdgePx,
+    mimeTypes: [...STICKER_LIMITS.mimeTypes],
+  };
+}
+
+/**
  * The web's capabilities: the agent API's (which the CLI parses strictly, so
- * it never grows) plus the monthly quota, null where none applies (Pro).
+ * it never grows) plus the monthly quota, null where none applies (Pro), and
+ * the sticker limits (absent on servers older than stickers).
  */
 export const webAttachmentUploadCapabilitiesSchema = lazySchema("webAttachmentUploadCapabilitiesSchema", () => attachmentUploadCapabilitiesSchema.extend({
   monthlyUpload: attachmentMonthlyUploadSchema.nullable(),
+  stickers: attachmentStickerCapabilitySchema.optional(),
 }).meta({ id: "WebAttachmentUploadCapabilities" }));
 
 export const createAttachmentUploadSessionRequestSchema = lazySchema("createAttachmentUploadSessionRequestSchema", () => z.strictObject({
@@ -130,6 +154,25 @@ export const completeAttachmentUploadSessionResponseSchema = lazySchema("complet
 export const attachmentUploadPathParamsSchema = lazySchema("attachmentUploadPathParamsSchema", () => z.strictObject({
   uploadId: attachmentUploadIdSchema,
 }));
+
+export const reuseAttachmentPathParamsSchema = lazySchema("reuseAttachmentPathParamsSchema", () => z.strictObject({
+  attachmentId: attachmentIdSchema,
+}));
+
+/**
+ * Send an already-stored file again without uploading it (#proj-mobile:#667):
+ * a new pending attachment in `channelId` on the same stored bytes. Sent like
+ * any upload's attachment ID. v1 takes only files that pass the sticker rules.
+ * `clientRequestId` makes a retry answer with the same attachment.
+ */
+export const reuseAttachmentRequestSchema = lazySchema("reuseAttachmentRequestSchema", () => z.strictObject({
+  channelId: z.uuid(),
+  clientRequestId: z.uuid(),
+}).meta({ id: "ReuseAttachmentRequest" }));
+
+export const reuseAttachmentResponseSchema = lazySchema("reuseAttachmentResponseSchema", () => z.strictObject({
+  attachment: attachmentSchema,
+}).meta({ id: "ReuseAttachmentResponse" }));
 
 const flatError = <Code extends string, Retryable extends boolean>(
   id: string,
@@ -210,6 +253,19 @@ export const attachmentAlreadyConsumedErrorSchema = flatError(
   "ATTACHMENT_ALREADY_CONSUMED",
   false,
 );
+
+/** The source attachment is not one the caller can read now (never says why). */
+export const attachmentReuseSourceNotFoundErrorSchema = flatError(
+  "AttachmentReuseSourceNotFoundError",
+  "ATTACHMENT_NOT_FOUND",
+  false,
+);
+/** The stored file is not a sticker; the codes are the send's sticker refusal codes. */
+export const attachmentStickerRefusedErrorSchema = lazySchema("attachmentStickerRefusedErrorSchema", () => z.strictObject({
+  code: z.enum(STICKER_REFUSAL_CODES),
+  message: z.string().min(1),
+  retryable: z.literal(false),
+}).meta({ id: "AttachmentStickerRefusedError" }));
 
 type ResponseDefinition = Readonly<{
   description: string;
@@ -306,6 +362,22 @@ export const attachmentUploadContract = {
       200: { description: "Current upload session", schema: attachmentUploadSessionSchema },
       403: { description: "Upload is forbidden", schema: attachmentUploadForbiddenErrorSchema },
       404: { description: "Upload session does not exist", schema: attachmentUploadSessionNotFoundErrorSchema },
+    },
+  }),
+  reuse: defineOperation({
+    method: "post",
+    path: "/api/attachments/{attachmentId}/reuse",
+    operationId: "reuseAttachment",
+    summary: "Create a new pending attachment on an already-stored sticker",
+    requestParams: reuseAttachmentPathParamsSchema,
+    requestBody: reuseAttachmentRequestSchema,
+    responses: {
+      201: { description: "Pending attachment created (or the earlier one, for the same clientRequestId)", schema: reuseAttachmentResponseSchema },
+      400: { description: "Invalid request", schema: invalidUploadRequestErrorSchema },
+      403: { description: "The member cannot post files in the target channel", schema: attachmentUploadForbiddenErrorSchema },
+      404: { description: "The source attachment is not readable by the member", schema: attachmentReuseSourceNotFoundErrorSchema },
+      409: { description: "clientRequestId was used for a different source or channel", schema: attachmentUploadIdempotencyConflictErrorSchema },
+      422: { description: "The stored file is not a sticker", schema: attachmentStickerRefusedErrorSchema },
     },
   }),
 } as const;

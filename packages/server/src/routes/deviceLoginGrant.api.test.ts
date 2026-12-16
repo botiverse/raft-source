@@ -23,6 +23,10 @@ import { signInForTest } from "../test/integration/credentials";
 import { changePassword, resetPassword, retireStagingSelfAccount } from "../services/userService";
 import { revokeWhatRevokedSessionsApproved } from "../services/approverSessionGrants";
 import { __setAgentCredentialMintRateLimitsForTests, AGENT_LIVE_HUMAN_CREDENTIALS_MAX } from "../services/agentCredentialMintLimits";
+import { afterEach } from "vitest";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -152,9 +156,10 @@ async function addMember(serverId: string, userId: string, role: "admin" | "memb
 
 const ATTACH = { kind: "computer_attach", machineName: "Maria's laptop", hostname: "maria-mbp", os: "macOS" };
 
-test("a login without grant is still a device session, and records no grant", async () => {
+test("with the rollout switch off, a login without grant is still a device session, and records no grant", async () => {
   await withApp(async (app) => {
     const { bearer } = await seedUser();
+    __setGrantlessDeviceLoginRefusedForTests(false); // the legacy grantless login, as the rollout switch can turn it back on
     const login = await startGrant(app, undefined);
     const described = await describeCode(app, bearer, login.userCode);
     assert.equal("grant" in described, false);
@@ -1043,6 +1048,7 @@ test("a device login's \"this wasn't me\" link revokes what that session approve
     const server = await createServer("Alpha Co", `alpha-${randomUUID()}`, userId);
     const own = await webSession(userId);
     // A device login, approved on the web, mails a "this wasn't me" link.
+    __setGrantlessDeviceLoginRefusedForTests(false); // the legacy grantless login, as the rollout switch can turn it back on
     const login = await startGrant(app, undefined);
     assert.equal((await approve(app, own.bearer, login.userCode)).status, 200);
     await mailCount(mailbox, 1);

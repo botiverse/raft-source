@@ -1,8 +1,11 @@
 import { gzipSync } from "node:zlib";
 import sharp from "sharp";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { ImageDecodeBusyError } from "../lib/imageDecodeBusy";
+import { setImageDecodeSlotWaitForTests, setImageRenderDeadlineForTests, withImageDecodeSlot } from "../lib/imageDecodeLimit";
 import { RefusalError } from "../lib/refusal";
 import {
+  APP_IMAGE_RENDER_TIMEOUT_MESSAGE,
   APP_IMAGE_UNREADABLE_MESSAGE,
   INTEGRATION_LOGO_SIZE,
   MONOCHROME_ICON_BAD_FORMAT_MESSAGE,
@@ -103,5 +106,58 @@ describe("renderMonochromeIcon", () => {
       const error = await refusal(renderMonochromeIcon(bytes));
       expect(error.refusal).toMatchObject({ code: "APP_MONOCHROME_ICON_BAD_FORMAT", error: MONOCHROME_ICON_BAD_FORMAT_MESSAGE });
     }
+  });
+});
+
+/**
+ * An SVG librsvg takes seconds to draw and cannot be interrupted while it does:
+ * wide blurs over `shapes` rectangles. The cost grows with the output size (sharp
+ * draws an SVG at the size it is resized to): on an 8-core x86 host 15 shapes
+ * take about 2.5 s as a 256 px logo, 150 about as long as an 80 px icon.
+ */
+function slowSvg(shapes: number): Buffer {
+  const rects = Array.from({ length: shapes }, (_, i) => `<rect x="${i}" y="${i}" width="1200" height="1200" fill="#c00" filter="url(#b)" opacity="0.5"/>`);
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1500"><defs><filter id="b" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="300"/><feMorphology operator="dilate" radius="200"/></filter></defs>${rects.join("")}</svg>`);
+}
+
+describe("no decode slot in time (v1.64.0 audit L4)", () => {
+  // Before the deadline tests: their librsvg renders keep their slots for seconds after they are answered.
+  it("v1.64.0 audit L4: with every decode slot held, a logo is refused busy (503, retry), not as the uploader's bad image", async () => {
+    const releases: Array<() => void> = [];
+    const holders = [0, 1].map(() => withImageDecodeSlot(() => new Promise<void>((resolve) => { releases.push(resolve); })));
+    // Both slots held (a slow render from an earlier test may still have one for a while).
+    while (releases.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    setImageDecodeSlotWaitForTests(50);
+    try {
+      const error = await renderIntegrationLogo(Buffer.from(CIRCLE_SVG)).then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ImageDecodeBusyError);
+      expect((error as ImageDecodeBusyError).status).toBe(503);
+    } finally {
+      for (const release of releases) release();
+      await Promise.all(holders);
+      setImageDecodeSlotWaitForTests(null);
+    }
+  });
+});
+
+describe("the render deadline (#proj-apps:#164)", () => {
+  afterEach(() => setImageRenderDeadlineForTests(null));
+
+  for (const [name, render, shapes] of [["logo", renderIntegrationLogo, 15], ["monochrome icon", renderMonochromeIcon, 150]] as const) {
+    it(`refuses a ${name} still rendering at the deadline, without waiting for librsvg`, async () => {
+      setImageRenderDeadlineForTests(200);
+      const startedAt = performance.now();
+      const error = await refusal(render(slowSvg(shapes)));
+      const elapsedMs = performance.now() - startedAt;
+      expect(error.status).toBe(400);
+      expect(error.refusal).toMatchObject({ code: "APP_IMAGE_RENDER_TIMEOUT", error: APP_IMAGE_RENDER_TIMEOUT_MESSAGE });
+      // Answered at the deadline, not when the render ends (seconds later).
+      expect(elapsedMs).toBeLessThan(1500);
+    });
+  }
+
+  it("leaves real images well inside it", async () => {
+    setImageRenderDeadlineForTests(null);
+    expect((await sharp(await renderIntegrationLogo(Buffer.from(CIRCLE_SVG))).metadata()).width).toBe(INTEGRATION_LOGO_SIZE);
   });
 });

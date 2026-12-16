@@ -235,7 +235,9 @@ export interface VoiceSessionSweepResult {
  * Drop every agent's voice sessions idle past `maxIdleMs` (their transcripts
  * under each of `homeDirs`), and eviction tombstones as old. An agent with a
  * side question running is skipped: the turn may be resuming one of them; the
- * next sweep takes it. A store left empty is removed.
+ * next sweep takes it. A store left empty is removed. With `owns`, only the
+ * agents it accepts are swept (#201: the agents dir is shared by every
+ * server's runner on a Computer; another server's are its runner's to sweep).
  */
 export function sweepIdleVoiceSessions(input: {
   agentsDir: string;
@@ -243,6 +245,8 @@ export function sweepIdleVoiceSessions(input: {
   nowMs: number;
   maxIdleMs?: number;
   busy?: (agentId: string) => boolean;
+  /** The agents this sweep may touch; absent: every agent's (a runner of one server, as in tests). */
+  owns?: (agentId: string) => boolean;
 }): VoiceSessionSweepResult {
   const maxIdleMs = input.maxIdleMs ?? VOICE_SESSION_IDLE_EXPIRY_MS;
   const result: VoiceSessionSweepResult = { expired: 0, agents: 0 };
@@ -262,6 +266,7 @@ export function sweepIdleVoiceSessions(input: {
       continue;
     }
     try {
+      if (input.owns && !input.owns(agentId)) continue;
       if (input.busy?.(agentId)) continue;
       const file = voiceSessionStateFile(input.agentsDir, agentId);
       if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;

@@ -1,4 +1,4 @@
-import { HANDSHAKE_REFUSAL_CODE_HEADER, RAFT_SERVER_CAPABILITIES_HEADER, SERVER_DELETED_HANDSHAKE_CODE } from "@botiverse/raft-shared";
+import { HANDSHAKE_REFUSAL_CODE_HEADER, MACHINE_WS_MAX_PAYLOAD_BYTES, RAFT_SERVER_CAPABILITIES_HEADER, SERVER_DELETED_HANDSHAKE_CODE } from "@botiverse/raft-shared";
 import { serverMachineContextCapabilities } from "../runtimeOutcomeOutboxIngest";
 import { WebSocketServer, type WebSocket } from "ws";
 import type http from "node:http";
@@ -240,10 +240,13 @@ export function machineUpgradeCapabilitiesHeader(capabilities: readonly string[]
 }
 
 export const MACHINE_PRE_UPGRADE_TIMEOUT_MS = 10_000;
+export { MACHINE_WS_MAX_PAYLOAD_BYTES };
 
 export interface CreateMachineWebSocketOptions {
   /** Maximum time to wait for pre-upgrade auth/admission before closing with 503. */
   preUpgradeTimeoutMs?: number;
+  /** Maximum incoming WebSocket frame size in bytes (defaults to `MACHINE_WS_MAX_PAYLOAD_BYTES`). */
+  maxPayloadBytes?: number;
   /** Optional DI override for pre-upgrade credential lookup (used by timeout/router tests). */
   resolveAuth?: (apiKey: string | null, stats?: Argon2VerifyStats) => Promise<UpgradeAuthResult>;
 }
@@ -267,8 +270,9 @@ export function createMachineWebSocketUpgradeHandler(
   options: CreateMachineWebSocketOptions = {},
 ): MachineWebSocketUpgradeHandle {
   const preUpgradeTimeoutMs = Math.max(10, Math.floor(options.preUpgradeTimeoutMs ?? MACHINE_PRE_UPGRADE_TIMEOUT_MS));
+  const maxPayload = Math.max(1024, Math.floor(options.maxPayloadBytes ?? MACHINE_WS_MAX_PAYLOAD_BYTES));
   const resolveAuth = options.resolveAuth ?? resolveUpgradeAuth;
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload });
   // task #1268: the daemon builds its first `ready` before it can read the
   // `machine:context` frame, so the 101 response carries the same capability
   // list as a pre-read (`machine:context` stays authoritative).

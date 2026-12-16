@@ -48,7 +48,8 @@ which name the contract family and fixture format and are not bumped.
 
 Both bindings carry `ACTIVITY_SYNC_CONTRACT` and `ACTIVITY_SYNC_CONTRACT_REVISION`
 from the ledger; `manifest.json` pins `revision` and `revisionsSha256`. Revision 3
-removes the retired HTTP operations. The snapshot/difference response models
+removes the retired HTTP operations. Revision 4 adds the 429 `read_mutation_busy`
+answer of the read-all and Done writes (per-person in-flight cap, #triage:#824). The snapshot/difference response models
 remain library fixtures, not promises of available server endpoints. There is
 no Activity engine enablement or revision-handshake header in the serving API.
 

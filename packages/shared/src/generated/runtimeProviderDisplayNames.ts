@@ -11,6 +11,7 @@ export const RUNTIME_PROVIDER_DISPLAY_NAMES = {
   "fireworks": "Fireworks",
   "fusecode": "FuseCode",
   "google": "Google",
+  "google-ai-ultra": "Google AI Ultra",
   "groq": "Groq",
   "kimi-coding": "Kimi For Coding",
   "meta": "Meta",

@@ -12,11 +12,12 @@ import { createApiTest } from "../test/integration/apiTest";
 import { type Database } from "../db/index";
 import { seedJointChannel } from "../test/integration/jointFixture";
 import { featureFlags, tasks, userChannelReadCursors } from "../db/schema";
-import { addHuman, followThreadChannelForUser, getOrCreateThread, releaseSaveFollow, removeHuman, unfollowThread, type InboxItem } from "../services/channelService";
+import { addHuman, archiveChannel, followThreadChannelForUser, getOrCreateThread, releaseSaveFollow, removeHuman, unarchiveChannel, unfollowThread, updateChannel, type InboxItem } from "../services/channelService";
 import * as taskService from "../services/taskService";
 import { createTaskConversationsInTransaction } from "../services/taskConversationService";
 import { createMessage } from "../services/messageService";
-import { SYNC_INBOX_ROWS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { seedBoundGuest } from "../test/guestFixture";
 import { getHistoryCutoff, getServerPlan } from "../services/planService";
 import { parseSyncChangesCursor } from "../services/syncChanges";
 import { writeReadModelHeartbeat } from "../services/readModelHeartbeat";
@@ -56,13 +57,9 @@ async function inboxRow(client: Client, id: string): Promise<InboxItem | undefin
   return (await res.json() as { items: InboxItem[] }).items[0];
 }
 
-async function flagOn(db: Database) {
-  await db.insert(featureFlags).values({ key: SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: true, randomizationUnit: "server", salt: "sync-inbox-rows" })
-    .onConflictDoUpdate({ target: featureFlags.key, set: { enabled: true } });
-}
-
-async function flagOff(db: Database) {
-  await db.update(featureFlags).set({ enabled: false }).where(eq(featureFlags.key, SYNC_INBOX_ROWS_FEATURE_FLAG_KEY));
+async function streamOnlyFlag(db: Database, enabled: boolean) {
+  await db.insert(featureFlags).values({ key: ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY, enabled, defaultEnabled: true, randomizationUnit: "server", salt: "activity-stream-only" })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { enabled } });
 }
 
 async function setReadCursor(db: Database, userId: string, channelId: string, lastReadSeq: number) {
@@ -121,43 +118,95 @@ async function followedThread(parent: { id: string }, author: { id: string }, vi
   return thread;
 }
 
-test("inboxRows on every v2 answer: off while the flag is off (list mode), ok with excludes and the viewer's historyCutoff; a v1 answer has neither", async ({ seed, db, http }) => {
+test("inboxRows on every v2 answer: off for a guest (list mode), ok with excludes and the viewer's historyCutoff; a v1 answer has neither", async ({ seed, db, http }) => {
   const owner = await seed.human();
   const peer = await seed.human();
-  const server = await seed.server({ owner, members: [peer] });
-  const channel = await seed.channel({ server, members: [owner, peer] });
+  const guest = await seed.human();
+  const server = await seed.server({ owner, members: [peer, guest] });
+  const channel = await seed.channel({ server, members: [owner, peer, guest] });
+  await seedBoundGuest({ serverId: server.id, userId: guest.id, channelId: channel.id }, db);
+  const guestClient = http.as(guest, server);
   const client = http.as(owner, server);
 
-  // Flag absent: off, on the first pull and every later one; the cursor goes on for the other entities.
-  const first = await sync(client, undefined, 2);
+  // A guest's Activity is not served: off, on the first pull and every later one; the cursor goes on for the other entities.
+  const first = await sync(guestClient, undefined, 2);
   expectServedAsCase(first, "pull_state_off_list_mode", 0);
-  assert.deepEqual(first.inboxRows, { version: 2, state: "off" });
+  expectServedAsCase(first, "pull_state_ok_after_off_bootstraps", 0);
+  assert.deepEqual(first.inboxRows, { version: 2, state: "off", streamOnly: false });
   assert.equal("historyCutoff" in first, false, "off: no history window");
   assert.equal(parseSyncChangesCursor(first.cursor)!.messages, null, "off: the non-capable response");
   await seed.message({ channel, author: peer, content: "news" });
-  const later = await sync(client, first.cursor, 2);
+  const later = await sync(guestClient, first.cursor, 2);
   expectServedAsCase(later, "pull_state_off_list_mode", 2);
   assert.deepEqual(inboxRows(later), []);
 
-  // Turned on for the server: ok, with the rows it says nothing about and the history window.
-  await flagOn(db);
-  const on = await sync(client, later.cursor, 2);
+  // A member: ok, with the rows it says nothing about and the history window.
+  const start = await sync(client, undefined, 2);
+  await seed.message({ channel, author: peer, content: "more news" });
+  const on = await sync(client, start.cursor, 2);
   expectServedAsCase(on, "pull_state_ok_after_off_bootstraps", 1);
   expectServedAsCase(on, "pull_excludes_keeps_joint_and_object_rows", 0);
   expectServedAsCase(on, "pull_history_cutoff_drops_older_rows", 0);
   const cutoff = getHistoryCutoff(await getServerPlan(server.id));
   assert.ok(cutoff, "control: the default plan has a history window");
   assert.ok(Math.abs(Date.parse(on.historyCutoff as string) - cutoff.getTime()) < 60_000, "the viewer's plan's cutoff");
-  const fresh = await sync(client, undefined, 2);
-  assert.deepEqual(fresh.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"] }, "a first pull too");
+  assert.deepEqual(start.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"], streamOnly: false }, "a first pull too");
 
   // v1: exactly as before, no statement.
   const v1 = await sync(client, on.cursor, 1);
   assert.equal("inboxRows" in v1, false);
   assert.equal("historyCutoff" in v1, false);
-  await flagOff(db);
-  const v1Off = await sync(client, on.cursor, 1);
-  assert.equal("inboxRows" in v1Off, false);
+});
+
+test("inboxRows.streamOnly on every v2 answer (off, held, ok) from activity_stream_only_v0 for the viewer's server; false while it is off; never on a v1 answer", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const channel = await seed.channel({ server, members: [owner, peer] });
+  const guest = await seed.human();
+  await seedBoundGuest({ serverId: server.id, userId: guest.id, channelId: channel.id }, db);
+  const guestClient = http.as(guest, server);
+  const client = http.as(owner, server);
+
+  // Stream-only absent: off for a guest, ok for a member, streamOnly false on both (an absent flag is off).
+  const absent = await sync(guestClient, undefined, 2);
+  assert.deepEqual(absent.inboxRows, { version: 2, state: "off", streamOnly: false });
+  const start = await sync(client, undefined, 2);
+  assert.deepEqual(start.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"], streamOnly: false });
+
+  // Stream-only on: stated on a guest's off answer too (the client stays in list mode).
+  await streamOnlyFlag(db, true);
+  const offAnswer = await sync(guestClient, absent.cursor, 2);
+  expectServedAsCase(offAnswer, "stream_only_off_state_stays_list_mode", 0);
+  assert.deepEqual(offAnswer.inboxRows, { version: 2, state: "off", streamOnly: true });
+
+  // A member: ok with streamOnly true.
+  const on = await sync(client, start.cursor, 2);
+  expectServedAsCase(on, "stream_only_reconnect_pulls_no_list_read", 1);
+  assert.deepEqual(on.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"], streamOnly: true });
+
+  // Held: still stated.
+  const latest = await seed.message({ channel, author: peer, content: "news" });
+  await setReadCursor(db, owner.id, channel.id, Number(latest.seq) - 1);
+  __setSyncInboxTargetLatestForTests(() => { throw new Error("rw down"); });
+  try {
+    const held = await sync(client, on.cursor, 2);
+    expectServedAsCase(held, "stream_only_held_keeps_rows_and_totals_no_list_read", 0);
+    assert.deepEqual(held.inboxRows, { version: 2, state: "held", streamOnly: true });
+  } finally {
+    __setSyncInboxTargetLatestForTests(null);
+  }
+
+  // v1 with stream-only on: exactly as before, no statement.
+  const v1 = await sync(client, on.cursor, 1);
+  assert.equal("inboxRows" in v1, false);
+
+  // Turned off (the kill switch): the next v2 answer says false.
+  await streamOnlyFlag(db, false);
+  const killed = await sync(client, on.cursor, 2);
+  expectServedAsCase(killed, "stream_only_flag_off_returns_to_list_mode", 0);
+  assert.equal(killed.inboxRows?.state, "ok");
+  assert.equal(killed.inboxRows?.streamOnly, false);
 });
 
 test("held: a rows read that fails answers state held with `since` unchanged; then ok", async ({ seed, db, http }) => {
@@ -166,7 +215,6 @@ test("held: a rows read that fails answers state held with `since` unchanged; th
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client, undefined, 2);
   const latest = await seed.message({ channel, author: peer, content: "news" });
   await setReadCursor(db, owner.id, channel.id, Number(latest.seq) - 1);
@@ -193,7 +241,6 @@ test("not_listed: a follow that ends (unsaved, its one reason) takes the thread 
   const channel = await seed.channel({ server, members: [owner, peer] });
   const thread = await followedThread(channel, peer, owner);
   const client = http.as(owner, server);
-  await flagOn(db);
   assert.ok(await inboxRow(client, thread.id), "control: the followed thread is an Activity row");
   let v2Cursor = (await sync(client, undefined, 2)).cursor;
   const v1Start = await sync(client, undefined, 1);
@@ -234,7 +281,6 @@ test("not_listed: a deleted task's conversation row (its conversation is retired
   assert.equal(await followThreadChannelForUser(owner.id, conversationId), true);
   await createMessage(conversationId, "user", peer.id, "unread on the task");
   const client = http.as(owner, server);
-  await flagOn(db);
   assert.ok(await inboxRow(client, conversationId), "control: the task conversation is an Activity row");
   const v2Start = await sync(client, undefined, 2);
   const v1Start = await sync(client, undefined, 1);
@@ -266,7 +312,6 @@ test("not_listed: a task moved to a channel the viewer cannot read (its delete f
   assert.equal(await followThreadChannelForUser(owner.id, conversationId), true);
   await createMessage(conversationId, "user", peer.id, "unread on the task");
   const client = http.as(owner, server);
-  await flagOn(db);
   assert.ok(await inboxRow(client, conversationId), "control: an Activity row");
   const start = await sync(client, undefined, 2);
   const v1Start = await sync(client, undefined, 1);
@@ -287,7 +332,6 @@ test("not_listed: leaving a private channel re-reads the viewer's thread rows un
   await seed.message({ channel: room, author: peer, content: "in the room" });
   const thread = await followedThread(room, peer, owner);
   const client = http.as(owner, server);
-  await flagOn(db);
   assert.ok(await inboxRow(client, thread.id), "control: the thread is an Activity row");
   const v2Start = await sync(client, undefined, 2);
   const v1Start = await sync(client, undefined, 1);
@@ -318,13 +362,185 @@ test("more rows under a lost channel than one pull re-reads: inboxReset too_many
     const thread = await getOrCreateThread(root.id, peer.id, "user");
     await db.execute(sql`INSERT INTO thread_follows (thread_channel_id, follower_type, follower_id, parent_message_id, reason) VALUES (${thread.id}::uuid, 'user', ${owner.id}::uuid, ${root.id}::uuid, 'manual') ON CONFLICT DO NOTHING`);
   }
-  await flagOn(db);
   const start = await sync(client, undefined, 2);
   await removeHuman(room.id, owner.id, { self: true });
   const round = await sync(client, start.cursor, 2);
   assert.deepEqual(round.inboxReset, { reason: "too_many", snapshots: ["inbox"] });
   assert.equal(inboxRows(round).length, 0);
-  assert.deepEqual(round.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"] });
+  assert.deepEqual(round.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"], streamOnly: false });
+});
+
+/** The one upsert of row `id` in a v2 answer (what the row shows). */
+function upsertOf(body: Body, id: string): InboxItem {
+  const rows = rowsOf(body, id);
+  assert.equal(rows.length, 1, JSON.stringify(body.changes));
+  const [change] = rows;
+  assert.ok(change && change.op === "upsert", JSON.stringify(change));
+  return (change as Extract<SyncInboxRowChange, { op: "upsert" }>).row as InboxItem;
+}
+
+test("#triage:#859 rejoin: re-added to a private channel, the viewer's thread rows under it come back (and the channel's own row is read again); v1 unchanged", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer], visibility: "private" });
+  await seed.message({ channel: room, author: peer, content: "in the room" });
+  const thread = await followedThread(room, peer, owner);
+  const client = http.as(owner, server);
+  await removeHuman(room.id, owner.id, { self: true });
+  assert.equal(await inboxRow(client, thread.id), undefined, "control: gone with the room");
+  const v2Start = await sync(client, undefined, 2);
+  const v1Start = await sync(client, undefined, 1);
+
+  await addHuman(room.id, owner.id);
+  assert.ok(await inboxRow(client, thread.id), "control: listed again once back in the room");
+  const v2 = await sync(client, v2Start.cursor, 2);
+  assert.equal(upsertOf(v2, thread.id).kind, "thread");
+  assert.equal(rowsOf(v2, room.id).length, 1, `the channel's own row is read again: ${JSON.stringify(v2.changes)}`);
+  const v1 = await sync(client, v1Start.cursor, 1);
+  assert.deepEqual(rowsOf(v1, thread.id), [], "v1: as before");
+});
+
+test("#triage:#859 unarchive: the viewer's thread rows under an unarchived channel come back with its change", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  await seed.message({ channel: room, author: peer, content: "in the room" });
+  const thread = await followedThread(room, peer, owner);
+  const client = http.as(owner, server);
+  await archiveChannel(room.id, owner.id);
+  const v2Start = await sync(client, undefined, 2);
+
+  await unarchiveChannel(room.id);
+  assert.ok(await inboxRow(client, thread.id), "control: listed after the unarchive");
+  const v2 = await sync(client, v2Start.cursor, 2);
+  assert.equal(upsertOf(v2, thread.id).kind, "thread");
+});
+
+test("#triage:#859 rename: the viewer's thread rows under a renamed channel are read again (parentChannelName)", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  await seed.message({ channel: room, author: peer, content: "in the room" });
+  const thread = await followedThread(room, peer, owner);
+  const client = http.as(owner, server);
+  const v2Start = await sync(client, undefined, 2);
+
+  await updateChannel(room.id, { name: "renamed-room" });
+  const v2 = await sync(client, v2Start.cursor, 2);
+  const row = upsertOf(v2, thread.id);
+  assert.ok(row.kind === "thread" && row.parentChannelName === "renamed-room", JSON.stringify(row));
+});
+
+test("#triage:#859 rename: more thread rows under a renamed channel than one pull re-reads: inboxReset too_many, never rows left stale", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  const client = http.as(owner, server);
+  for (let i = 0; i < SYNC_INBOX_ROWS_PER_PULL; i += 1) {
+    const root = await seed.message({ channel: room, author: peer, content: `root ${i}` });
+    const thread = await getOrCreateThread(root.id, peer.id, "user");
+    await db.execute(sql`INSERT INTO thread_follows (thread_channel_id, follower_type, follower_id, parent_message_id, reason) VALUES (${thread.id}::uuid, 'user', ${owner.id}::uuid, ${root.id}::uuid, 'manual') ON CONFLICT DO NOTHING`);
+  }
+  const start = await sync(client, undefined, 2);
+  await updateChannel(room.id, { name: "renamed-room" });
+  const round = await sync(client, start.cursor, 2);
+  assert.deepEqual(round.inboxReset, { reason: "too_many", snapshots: ["inbox"] });
+  assert.equal(inboxRows(round).length, 0);
+});
+
+test("#triage:#859 rename: only rows that can be listed are re-read (a Done follow with nothing newer is not): many Done threads under a renamed channel reset nothing", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  const client = http.as(owner, server);
+  for (let i = 0; i < SYNC_INBOX_ROWS_PER_PULL; i += 1) {
+    const root = await seed.message({ channel: room, author: peer, content: `root ${i}` });
+    const thread = await getOrCreateThread(root.id, peer.id, "user");
+    await db.execute(sql`INSERT INTO thread_follows (thread_channel_id, follower_type, follower_id, parent_message_id, reason, done_at) VALUES (${thread.id}::uuid, 'user', ${owner.id}::uuid, ${root.id}::uuid, 'manual', now()) ON CONFLICT DO NOTHING`);
+  }
+  const live = await followedThread(room, peer, owner);
+  const start = await sync(client, undefined, 2);
+  await updateChannel(room.id, { name: "renamed-room" });
+  const round = await sync(client, start.cursor, 2);
+  assert.equal(round.inboxReset ?? null, null, JSON.stringify(round.inboxReset));
+  const row = upsertOf(round, live.id);
+  assert.ok(row.kind === "thread" && row.parentChannelName === "renamed-room", JSON.stringify(row));
+});
+
+test("#triage:#859 rename: a thread row listed for a mention is re-read even under a follow Done (the list's mention arm counts only a mention Done)", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  const root = await seed.message({ channel: room, author: peer, content: "a root" });
+  const thread = await getOrCreateThread(root.id, peer.id, "user");
+  const mention = await createMessage(thread.id, "user", peer.id, "a reply naming the viewer");
+  await db.execute(sql`INSERT INTO message_mentions (id, message_id, message_seq, server_id, channel_id, target_type, target_id, handle_at_send_time, notified_at)
+    VALUES (gen_random_uuid(), ${mention.id}::uuid, ${mention.seq}, ${server.id}::uuid, ${thread.id}::uuid, 'user', ${owner.id}::uuid, 'owner', now()) ON CONFLICT DO NOTHING`);
+  await db.execute(sql`INSERT INTO inbox_suppression_states (receiver_type, receiver_id, server_id, target_kind, target_channel_id, source_channel_id, done_through_seq, write_site)
+    VALUES ('user', ${owner.id}::uuid, ${server.id}::uuid, 'followed_thread', ${thread.id}::uuid, ${thread.id}::uuid, ${mention.seq + 100}, 'test')`);
+  const client = http.as(owner, server);
+  assert.ok(await inboxRow(client, thread.id), "control: listed for the mention");
+  const start = await sync(client, undefined, 2);
+  await updateChannel(room.id, { name: "renamed-room" });
+  const round = await sync(client, start.cursor, 2);
+  const row = upsertOf(round, thread.id);
+  assert.ok(row.kind === "thread" && row.parentChannelName === "renamed-room", JSON.stringify(row));
+});
+
+test("#triage:#859 parent edit: editing a thread's root re-reads the thread's row (parentMessagePreview)", async ({ seed, db, http }) => {
+  await db.insert(featureFlags).values({ key: "message_edit_delete_v0", randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  const thread = await followedThread(room, peer, owner);
+  const client = http.as(owner, server);
+  const v2Start = await sync(client, undefined, 2);
+
+  const rootId = (await inboxRow(client, thread.id) as Extract<InboxItem, { kind: "thread" }>).parentMessageId;
+  const res = await http.as(peer, server).request(`/api/messages/${rootId}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content: "an edited root", expectedRevision: "1", requestId: crypto.randomUUID() }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  const v2 = await sync(client, v2Start.cursor, 2);
+  const row = upsertOf(v2, thread.id);
+  assert.ok(row.kind === "thread" && row.parentMessagePreview.includes("an edited root"), JSON.stringify(row));
+});
+
+test("#triage:#859 hide for me: hiding a message re-reads the viewer's own rows that may show it (the channel's preview, a thread opened on it); nobody else's", async ({ seed, db, http }) => {
+  await db.insert(featureFlags).values({ key: "message_edit_delete_v0", randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const room = await seed.channel({ server, members: [owner, peer] });
+  await seed.message({ channel: room, author: peer, content: "an earlier line" });
+  const thread = await followedThread(room, peer, owner);
+  const rootId = (thread as { parentMessageId?: string | null }).parentMessageId!;
+  const latest = await seed.message({ channel: room, author: peer, content: "the line to hide" });
+  const client = http.as(owner, server);
+  const peerClient = http.as(peer, server);
+  const v2Start = await sync(client, undefined, 2);
+  const peerStart = await sync(peerClient, undefined, 2);
+
+  for (const id of [latest.id, rootId]) {
+    const res = await client.request(`/api/messages/${id}/hidden`, { method: "PUT" });
+    assert.equal(res.status, 200, await res.clone().text());
+  }
+  const v2 = await sync(client, v2Start.cursor, 2);
+  const channelRow = upsertOf(v2, room.id);
+  assert.ok(channelRow.kind === "channel" && !channelRow.lastMessagePreview.includes("the line to hide"), JSON.stringify(channelRow));
+  assert.equal(upsertOf(v2, thread.id).kind, "thread");
+  const peerRound = await sync(peerClient, peerStart.cursor, 2);
+  assert.deepEqual([...rowsOf(peerRound, room.id), ...rowsOf(peerRound, thread.id)], [], "another member's rows: unchanged");
 });
 
 test("excludes joint: a v2 pull names no joint row (a read of a joint channel); v1 still sends its row", async ({ seed, db, http }) => {
@@ -336,7 +552,6 @@ test("excludes joint: a v2 pull names no joint row (a read of a joint channel); 
   await addHuman(projection.id, owner.id);
   const latest = await createMessage(joint.canonical.id, "user", peer.id, "in the joint");
   const client = http.as(owner, server);
-  await flagOn(db);
   const v2Start = await sync(client, undefined, 2);
   const v1Start = await sync(client, undefined, 1);
 
@@ -356,7 +571,6 @@ test("more conversation changes than one pull re-reads: v2 resets too_many (a ro
   const client = http.as(owner, server);
   const rooms = [];
   for (let i = 0; i <= SYNC_INBOX_ROWS_PER_PULL; i += 1) rooms.push(await seed.channel({ server, members: [owner] }));
-  await flagOn(db);
   const v2Start = await sync(client, undefined, 2);
   const v1Start = await sync(client, undefined, 1);
   for (const room of rooms) await setReadCursor(db, owner.id, room.id, 0);
@@ -383,7 +597,6 @@ test("heartbeat gate: a re-read whose change the heartbeat does not cover waits 
   const channel = await seed.channel({ server, members: [owner, peer] });
   const thread = await followedThread(channel, peer, owner);
   const client = http.as(owner, server);
-  await flagOn(db);
   await followThreadChannelForUser(owner.id, thread.id);
   await db.execute(sql`UPDATE thread_follows SET reason = 'saved' WHERE thread_channel_id = ${thread.id}::uuid AND follower_type = 'user' AND follower_id = ${owner.id}::uuid`);
   const start = await sync(client, undefined, 2);
@@ -396,7 +609,7 @@ test("heartbeat gate: a re-read whose change the heartbeat does not cover waits 
   const behind = await sync(client, start.cursor, 2, { heartbeat: false });
   assert.deepEqual(rowsOf(behind, thread.id), [], "no not_listed before the read model has the release");
   assert.equal(behind.retryAfterMs, 2_000);
-  assert.deepEqual(behind.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"] });
+  assert.deepEqual(behind.inboxRows, { version: 2, state: "ok", excludes: ["joint", "object"], streamOnly: false });
   assert.equal(parseSyncChangesCursor(behind.cursor)!.seq, parseSyncChangesCursor(start.cursor)!.seq, "the log part stays before the uncovered row");
 
   const caught = await sync(client, behind.cursor, 2);
@@ -416,7 +629,6 @@ test("heartbeat gate: covered rows before an uncovered one still go; the cut is 
   const first = await seed.channel({ server, members: [owner, peer] });
   const second = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client, undefined, 2);
   await setReadCursor(db, owner.id, first.id, 0);
   await writeReadModelHeartbeat({ minGapMs: 0 });
@@ -441,7 +653,6 @@ test("heartbeat gate: no heartbeat, or one older than 15 s, covers nothing; past
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client, undefined, 2);
   await setReadCursor(db, owner.id, channel.id, 0);
   await writeReadModelHeartbeat({ minGapMs: 0 });
@@ -473,7 +684,6 @@ test("heartbeat gate: a covered change of a row does not vouch for a later, unco
   const channel = await seed.channel({ server, members: [owner, peer] });
   const thread = await followedThread(channel, peer, owner);
   const client = http.as(owner, server);
-  await flagOn(db);
   const start = await sync(client, undefined, 2);
   // Covered: the viewer reads T (a conversation change, T's target).
   await setReadCursor(db, owner.id, thread.id, 0);

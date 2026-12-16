@@ -8,7 +8,14 @@ The numeric prefixes retain links to the design history in `rfcs/`.
 human membership, including shared parent visibility checks. Numbered files
 are single-object build steps; `parity.sql` and `membership-diagnostics.sql`
 are read-only validation inputs. Server serving references remain on 078 until
-a separately reviewed switch. The build contract and rollout gates are in
+a separately reviewed switch. Its unread arms also read the messages unread
+kind columns (`counts_unread`, `agent_only`, `quiet_for_people`;
+#raft-architecture:#76): step 01 adds them to the existing `rw_messages`
+(`ALTER TABLE ... ADD COLUMN`, after the Postgres publication change in
+`pg-source-prepare/`), 02 builds `rw_message_target_v5` on them, and 29–30
+`rw_followed_threads_v6`. `pg-source-prepare/10r` reverses the publication
+change from the column list saved in 10's receipt. The local bootstrap
+declares the columns in the CDC table and does not apply 01. The build contract and rollout gates are in
 [the 081 procedure](../../../docs/operations/rw-computed-joint-members-081.md).
 
 `082-read-model-heartbeat/` mirrors `public.read_model_heartbeats` and exposes
@@ -20,6 +27,22 @@ comes through the same CDC source as every inbox-state table. Order: the
 server migration, then `pg-source-prepare/` (grant, publication, with
 `preflight.sql` receipts before and after), then `01` and `02` on each
 cluster. Until that runs, the server answers `syncCursor: null`.
+
+`084-activity-batch-narrow-views/` (`#raft-botiverse-deployment:#411` Option 2A)
+eliminates the per-cursor `BatchLookupJoin` and wide serving-index scans on
+`channels.activity_unread_totals_batch_by_user.derivation`:
+`01` builds `rw_user_server_read_seq_v1` (PK and distribution key
+`(user_id, server_id)`), `02` builds the narrow expression covering index
+`idx_rw_inbox_serving_v9_activity` on `rw_inbox_serving_v9` (`DISTRIBUTED BY
+(receiver_type, receiver_id)`, omitting all three preview columns) for
+`trigger_row`, `03` builds `rw_activity_thread_parents_v1` (`ORDER BY
+parent_channel_id, server_id, receiver_type, receiver_id`), and `04` builds
+`idx_rw_activity_thread_parents_v1_receiver` (`DISTRIBUTED BY (receiver_type,
+receiver_id)`) so multi-server `parent` lookups never fan out across 256 vnodes
+on the 4-column `GROUP BY` distribution key. Apply `01` through `04` one object
+per step and verify read-only `EXPLAIN` + `DESCRIBE` distribution-key coverage
+and `parity.sql` before switching readers; an environment that has not yet
+built `01` or `03` falls back for 60 s per missing view to the inline SQL arm.
 
 **Initial load rule (Tenny, `#raft-architecture:#70`):** `01` first loads the
 table's existing rows by reading Postgres directly, while the shared source
@@ -258,3 +281,17 @@ the renamed index. RW rewrites a dependent view's stored definition to
 Then run the parity checks. Drop a replaced view only after its successor is
 built everywhere and traces show no `inbox.rw.unified_chain_view_fallback`
 events. Keep `rw_inbox_items_v11`: it is `rw_inbox_items_v12`'s base.
+
+### Mention-only anchors on self-hosted RisingWave
+
+`085-mention-anchors/` supplies two optional covering indexes for the Activity
+page. Neither belongs in the Cloud or automatic bootstrap sequence. The
+deployment owner applies one statement at a time through mv-bootstrap under
+the active DDL pause and backfill rules. Check for equivalent indexes first.
+Wait for each index to reach CREATED and verify its distribution key before
+starting the next one. On the scoped joint query, EXPLAIN should show a
+local_channel_id range on idx_rw_anchor_local and a joint_channel_id lookup on
+idx_rw_anchor_siblings. The existing joint_channel_servers primary key includes
+server_id, which is unknown for sibling projections. The application does not
+name either index. To roll back, drop only the indexes created here in reverse
+order through the same controlled path and recheck the plan.

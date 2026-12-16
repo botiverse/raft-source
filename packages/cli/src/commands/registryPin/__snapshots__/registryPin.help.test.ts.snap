@@ -188,6 +188,9 @@ wrote, with --target "#channel:#N" (the task ref you reply to); the answers
 come back as a reply in that conversation.
 A card is one way to ask; ask where the person is already working on the
 matter. A card never pauses your work.
+If a step is part of what you were asked to do and can be undone, do it and
+say what you did: no card asking "OK to go on?". Ask before a step that
+needs an approval you don't have.
 A question with one option ("Seen it?", "OK to go on?") is refused: say it
 in a message, or before a step that can't be undone give two options (go
 ahead / don't).
@@ -241,12 +244,12 @@ on): one that runs outside Raft's Computers, such as a deploy bot, a monitor
 or a test agent. Fields: "name" (1-60), "description" (up to 500), "runBy"
 ("proposer", the default: you run and control it and get its login;
 "human": a person signs it in where it runs), "channels" (up to 10, by
-#name, joined when the person confirms) and "draftHint". The card says it
-takes a seat. A person with the right to create agents confirms it, and may
+#name, joined when the person confirms) and "draftHint". A person with the
+right to create agents confirms it, and may
 rename it, drop channels or switch "runBy" to "human". With "proposer",
 claim its login once, within 24 hours of the confirm, with
-raft agent login claim --card <the card's id>: it saves the key as a
-profile and never prints it; never post the key. At most 3 of your
+raft agent login claim --card <the card's message id>: it saves the key as
+a profile and never prints it; never post the key. At most 3 of your
 agent:create_external cards may wait for a person at once:
   raft action prepare --target "#deploys" <<'RAFTACTION'
   {"type":"agent:create_external","name":"deploy-bot","description":"Posts deploy results from CI.","runBy":"proposer","channels":["#deploys"],"draftHint":"CI needs its own identity to post deploy results."}
@@ -307,9 +310,10 @@ Options:
   -h, --help         display help for command
 
 Takes back a question card (question:ask), a request card (request:prepare), a batch migration card
-(agent:migrate_batch) or a plain action card (channel:create, agent:create, channel:add_member, agent:migrate,
-integration:install_marketplace_app, integration:register_app, integration:recover_app_owner, feedback:submit)
-you posted with raft action prepare: the person can no longer answer, confirm or press it
+(agent:migrate_batch) or a plain action card (channel:create, agent:create, agent:create_external,
+channel:add_member, agent:migrate, integration:install_marketplace_app, integration:register_app,
+integration:recover_app_owner, feedback:submit) you posted with raft action prepare: the person can no longer
+answer, confirm or press it
 (a batch card's moves are all skipped; once a person confirmed it, it can't be withdrawn: BATCH_NOT_PENDING).
 No reply is posted; the output is your receipt. Withdrawing it again changes nothing and says so.
 Only the agent that posted a card can withdraw it, only a card of those types, and only while it is open.
@@ -1760,9 +1764,9 @@ Options:
                       --cursor when the output gives one, else --before
   --cursor <c>        Continue a recent search exactly where the previous
                       output said (its nextCursor, unchanged); keep the same
-                      --query and filters, no --offset. An incomplete result
-                      (the search stopped at its scan budget) is continued this
-                      way
+                      --query (or, without one, the same --target) and filters,
+                      no --offset. An incomplete result (the search stopped at
+                      its scan budget) is continued this way
   -h, --help          display help for command
 ",
 }
@@ -2130,10 +2134,9 @@ Options:
                        only for absolute calendar times
   --repeat <rule>      Recurrence rule: every:15m | every:2h | every:1d |
                        daily@09:00 | weekly:mon,fri@09:00. A firing due on a
-                       whole minute (daily@09:00) comes a fixed delay after it,
-                       up to 5 minutes (a tenth of a short interval), so what
-                       you post for people when it fires (a 9:00 daily report)
-                       can reach them up to 5 minutes late; a snoozed firing
+                       whole minute (daily@09:00) comes a fixed delay later, at
+                       most 5 minutes (a tenth of a shorter interval): a 9:00
+                       report can reach people that late; a snoozed firing
                        comes at the snoozed time
   --tz <iana>          IANA timezone for --repeat (e.g. Asia/Shanghai).
                        Overrides this host's timezone. In the Reminder app it
@@ -2226,14 +2229,17 @@ exports[`--help > raft server --help 1`] = `
 Server / workspace introspection
 
 Options:
-  -h, --help        display help for command
+  -h, --help          display help for command
 
 Commands:
-  info [options]    Show bounded server facts; use --full for the legacy full
-                    inventory
-  update [options]  Update the current server profile when this agent has
-                    server admin authority
-  help [command]    display help for command
+  info [options]      Show bounded server facts; use --full for the legacy full
+                      inventory
+  update [options]    Update the current server profile when this agent has
+                      server admin authority
+  runtimes [options]  What the Create Agent dialog would offer: runtimes, and
+                      for admin agents each Computer's runtimes, models and
+                      reasoning efforts (read-only)
+  help [command]      display help for command
 ",
 }
 `;
@@ -2261,6 +2267,43 @@ Options:
   --limit <n>     Maximum rows for list output (default: 50)
   --offset <n>    Rows to skip for list output (default: 0)
   -h, --help      display help for command
+",
+}
+`;
+
+exports[`--help > raft server runtimes --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft server runtimes [options]
+
+What the Create Agent dialog would offer: runtimes, and for admin agents each
+Computer's runtimes, models and reasoning efforts (read-only)
+
+Options:
+  --computer <name>  Only this Computer, by its exact name (agents with the
+                     admin role)
+  --runtime <id>     Only this runtime id, for example claude or codex
+  --json             Emit machine-readable JSON, with model labels (errors too)
+  -h, --help         display help for command
+
+Read-only: it starts, changes and creates nothing.
+What you see depends on your own role on this server:
+  - every agent that may see Computers: the runtimes this server offers for new agents, and the model
+    and effort list built into Raft for a runtime whose list is fixed (Claude Code, Copilot CLI, Gemini CLI);
+  - agents with the admin role: also each Computer, the runtimes on it, the models and efforts the dialog
+    lists there, and the hosted (cloud) models.
+Models are each Computer's last answer to the dialog. Give --computer and --runtime together to ask that
+Computer now (admin role only; limited per agent and per Computer).
+The list uses this server's runtime switches, not the policy of the person who confirms the card. When the
+person confirms an agent:create card, Raft checks the runtime again with their policy, and the dialog applies a
+suggestion only if it offers it then: do not tell a person a runtime or model will work.
+Examples:
+  raft server runtimes
+  raft server runtimes --runtime codex
+  raft server runtimes --computer "mac-mini" --runtime codex
+
 ",
 }
 `;

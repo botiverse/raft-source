@@ -1,5 +1,5 @@
 // Runtimes that run only on the OAR host (RFC 060): Qwen Code, Qoder,
-// DeepSeek Harness, Bottega, Muse Code and Devin CLI have no legacy driver, only OAR's runtime. The daemon still asks a driver for the
+// DeepSeek Harness, Bottega, Muse Code, Devin CLI and MiniMax Code have no legacy driver, only OAR's runtime. The daemon still asks a driver for the
 // runtime's detection probe, its model listing and its standing prompt (the
 // OAR host builds the first input from it, agentHost/oarAgentHost.ts), so each
 // gets this driver shell. It never spawns: `oarOnly` tells the router
@@ -163,6 +163,25 @@ export const OAR_ONLY_RUNTIMES: Record<OarOnlyRuntimeId, OarOnlyRuntimeSpec> = {
     // OAR declares `manualCompaction: unsupported` and no compaction events for Devin.
     compaction: "unreported",
   },
+  // #oar-raft:#116 (OAR 0.150 community `createMiniMaxCodeRuntime`, `mcode acp` over stdio).
+  "minimax-code": {
+    id: "minimax-code",
+    displayName: "MiniMax Code",
+    // Detection and launch both take OAR's own lookup (`OAR_MINIMAX_CODE_BIN`,
+    // PATH, then the official installers' `~/.minimax-code/bin/mcode`);
+    // `mcode --version` prints a bare semver.
+    binary: "mcode",
+    detectThroughOar: true,
+    // OAR refuses `systemPrompt` for MiniMax Code: the standing prompt goes as
+    // `appendSystemPrompt` (`mcode acp --append-system-prompt-file`,
+    // oarOnlyLaunch.ts), which a resume applies at once
+    // (`resumedSessionOptions.appendSystemPrompt.provided: "immediate"`).
+    standingPromptRefreshesOnResume: true,
+    // OAR 0.150 has no `listModels` for it, so there is no effort menu to keep.
+    keepReasoningEfforts: false,
+    // OAR declares `manualCompaction: unsupported` and no compaction events.
+    compaction: "unreported",
+  },
 };
 
 /** The launch environment of an OAR-only start: Raft's CLI transport, as a driver's spawn would prepare it. */
@@ -248,7 +267,9 @@ export async function detectOarOnlyModelSource(
 ): Promise<RuntimeModelSourceOutcome> {
   const spec = OAR_ONLY_RUNTIMES[id];
   const runtime = await (deps.loadRuntime ?? loadOarRuntime)(id);
-  if (!runtime.listModels) return { kind: "error", retryable: false, code: "detect_failed" };
+  // No lister at all (MiniMax Code on OAR 0.150): the Computer cannot list this
+  // runtime's models, which the form says as such, not as a failed read.
+  if (!runtime.listModels) return { kind: "unsupported" };
   const installation = await oarOnlyInstallation(runtime);
   if (!installation) return { kind: "error", retryable: true, code: "runtime_not_found" };
   // A setup problem (not the vendor's CLI, a failed readiness check, a host it cannot run on): nothing to list, and no update to suggest.

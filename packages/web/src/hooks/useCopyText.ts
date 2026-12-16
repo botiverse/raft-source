@@ -1,20 +1,15 @@
 import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { useOwnerWindow } from "../utils/ownerDocument";
 
 export const DEFAULT_COPY_FEEDBACK_TIMEOUT_MS = 1_400;
 
-export interface CopyTextDependencies {
+interface CopyTextDependencies {
   copyText(text: string): Promise<void>;
   scheduleReset(callback: () => void, delayMs: number): unknown;
   clearReset(handle: unknown): void;
 }
-
-const defaultDependencies: CopyTextDependencies = {
-  copyText: copyTextToClipboard,
-  scheduleReset: setClockTimeout,
-  clearReset: clearClockTimeout,
-};
 
 export interface CopyTextController {
   copied: boolean;
@@ -36,8 +31,16 @@ export function useCopyText(
     resetKey: unknown;
     timeoutMs?: number;
   },
-  dependencies: CopyTextDependencies = defaultDependencies,
 ): CopyTextController {
+  // Copy through the window this component renders into: in an object window
+  // (a Chat or Artifact window) the main window's clipboard refuses the write,
+  // since that document is not the focused one.
+  const ownerWindow = useOwnerWindow();
+  const dependencies = useMemo<CopyTextDependencies>(() => ({
+    copyText: (text) => copyTextToClipboard(text, undefined, { view: ownerWindow }),
+    scheduleReset: setClockTimeout,
+    clearReset: clearClockTimeout,
+  }), [ownerWindow]);
   const [copied, setCopied] = useState(false);
   const [pending, setPending] = useState(false);
   const committedResetKeyRef = useRef(resetKey);

@@ -28,7 +28,10 @@ export const ARTIFACT_ANCHOR_CONTEXT_LIMITS = { heading: 80, headings: 6, region
 // U+3164, Mongolian's free variation selectors), the variation selectors
 // U+FE00-FE0F and U+E0100-E01EF, and every control but a new line and a tab.
 // Each is deleted, not replaced (an emoji may lose its joiners, as on Porthole's side).
-const UNSEEN = /[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]|[^\P{Cc}\n\t]/gu;
+// One code point at a time, anchored, as Raft's patch of Porthole reads it: searched across a
+// whole text, WebKit before Safari 16.4 retries a failed `u` search at the second half of a
+// surrogate pair, where \p{Cs} finds it and would cut every emoji in two (loneSurrogates.ts).
+const UNSEEN_ONE = /^(?:[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]|[^\P{Cc}\n\t])$/u;
 
 /**
  * A heading or region as shown text, as Porthole cleans an anchor's context
@@ -37,7 +40,8 @@ const UNSEEN = /[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u{FE00}-\u{F
  * nothing visible is left.
  */
 export function cleanArtifactAnchorContextText(text: string): string {
-  return text.replace(UNSEEN, "").replace(/\s+/gu, " ").trim();
+  const seen = Array.from(text).filter((codePoint) => !UNSEEN_ONE.test(codePoint)).join("");
+  return seen.replace(/\s+/gu, " ").trim();
 }
 
 // At most `max` as sent (Porthole checks the length before cleaning), then cleaned.

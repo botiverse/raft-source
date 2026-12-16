@@ -508,3 +508,60 @@ test("the feedback page reads a card's draft under the send's checks, and every 
     assert.equal(requests.length, filed, "reading a sent card never calls Hands");
   });
 });
+
+test("a card behind the Free plan's history window is refused 404 history_limited before Hands, whatever its version", async ({ app }) => {
+  const db = getDb();
+  const { wendy, server, room, apiKey } = await seedWorld();
+  const prepared = await prepare(app.baseUrl, apiKey, `#${room.name}`);
+  assert.equal(prepared.status, 201, await prepared.clone().text());
+  const { messageId } = await prepared.json() as { messageId: string };
+  const [card] = await db.select().from(actionCards).where(eq(actionCards.messageId, messageId));
+  await db.update(servers).set({ plan: "free" }).where(eq(servers.id, server.id));
+  const wendyToken = await tokenForHuman(wendy.email);
+  const current = String(card.confirmationVersion);
+  const stale = String(card.confirmationVersion + 6);
+
+  await withHands(async (requests) => {
+    // Inside the window a stale version is still the 409 with the card to redraw from.
+    const inside = await sendFeedback(app.baseUrl, wendyToken, server.id, { action_card_message_id: messageId, expected_confirmation_version: stale });
+    assert.equal(inside.status, 409, await inside.clone().text());
+    const insideBody = await inside.json() as { code?: string; metadata?: { kind?: string; confirmationVersion?: number } };
+    assert.equal(insideBody.code, "CONFIRMATION_VERSION_MISMATCH");
+    assert.deepEqual([insideBody.metadata?.kind, insideBody.metadata?.confirmationVersion], ["action-card", card.confirmationVersion], "the current card to redraw from");
+
+    await db.update(messages).set({ createdAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000) }).where(eq(messages.id, messageId));
+    for (const [label, version] of [["current version", current], ["stale version", stale]] as const) {
+      const res = await sendFeedback(app.baseUrl, wendyToken, server.id, { action_card_message_id: messageId, expected_confirmation_version: version });
+      assert.equal(res.status, 404, `${label}: ${await res.clone().text()}`);
+      const body = await res.json() as { code?: string; errorCode?: string; error?: string; metadata?: unknown };
+      assert.equal(body.code, "history_limited", label);
+      assert.equal(body.errorCode, "history_limited", label);
+      assert.match(body.error ?? "", /older than the 30-day history/, label);
+      assert.equal(body.metadata, undefined, `${label}: no card behind the window`);
+    }
+    assert.equal(requests.filter((request) => request.url === FEEDBACK_PATH).length, 0, "nothing reached Hands");
+  });
+  const [after] = await db.select().from(actionCards).where(eq(actionCards.messageId, messageId));
+  assert.equal(after.state, "prepared", "the card still waits");
+});
+
+test("a card in a channel the sender can't see is refused 404 NOT_FOUND before Hands", async ({ app }) => {
+  const db = getDb();
+  const { wendy, server, agent } = await seedWorld();
+  const hidden = await channelService.createChannel(server.id, `feedback-secret-${randomUUID().slice(0, 6)}`, undefined, "private");
+  await channelService.addAgent(hidden.id, agent.id);
+  const card = await withHandsFeedbackConfigured(() => prepareActionCard({
+    serverId: server.id,
+    requesterAgentId: agent.id,
+    targetChannelId: hidden.id,
+    action: draftAction as Parameters<typeof prepareActionCard>[0]["action"],
+  }));
+  await withHands(async (requests) => {
+    const res = await sendFeedback(app.baseUrl, await tokenForHuman(wendy.email), server.id, { action_card_message_id: card.messageId, expected_confirmation_version: "1" });
+    assert.equal(res.status, 404, await res.clone().text());
+    assert.equal(await codeOf(res), "NOT_FOUND");
+    assert.equal(requests.filter((request) => request.url === FEEDBACK_PATH).length, 0, "nothing reached Hands");
+  });
+  const [after] = await db.select().from(actionCards).where(eq(actionCards.messageId, card.messageId));
+  assert.equal(after.state, "prepared", "the card still waits");
+});

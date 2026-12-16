@@ -681,8 +681,8 @@ export const appLinkPreviewRegistrationSchema = lazySchema("appLinkPreviewRegist
    * nullable (leave it out instead). Only 1, 2 and 3, no duplicates (stored
    * sorted), and it must include 1: every App must handle version 1, because
    * Raft keeps sending it wherever the reader cannot take a newer one. The
-   * mobile App uses only the version 1 GET, and so do a Server without
-   * interactive_link_cards and a client without card.v2. Declaring 3 needs
+   * mobile App uses only the version 1 GET, and so does a client without
+   * card.v2. Declaring 3 needs
    * 2: a version 3 answer rides on the version 2 request (RFC 076 §14), so an
    * App that declares 3 without 2 would never be asked for it. A version 2
    * request goes only to an App that declared 2.

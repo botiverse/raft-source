@@ -24,6 +24,7 @@ export type TraceFamilyName =
   | "slock.client_error"
   | "slock.media_preview.error"
   | "slock.web.boot_timing"
+  | "slock.web.cached_paint_late"
   | "slock.web.vitals"
   | "slock.web.jank"
   | "slock.web.memory"
@@ -138,8 +139,21 @@ export const TRACE_FAMILY_REGISTRY = [
     entityFilterableDimensions: [],
     consumers: [
       {
-        what: "Web boot timing in the daily app report: p50/p90 of content_ms (and bundle/tables/locale/mounted/auth_sent/auth_answered/auth/servers_answered (with the /auth/me response's connection phases auth_start/auth_connect_start/auth_connect_end/auth_secure_start/auth_request_start/auth_response_start and auth_reused_conn)/servers/layout_render/frame/messages_sent/messages, with the boot's long-task totals max_long_task_ms/long_task_count/total_blocking_ms and the coarse tables_rows_bucket, to place a slow first frame in a step) by landing x boot_entry (full/public/full_handoff) x browser_family x form_factor x platform, split by token_refreshed_first, nav_type, prefetch_used (did the first window take the boot script's read), prefetch_lists (did MainLayout's channel/DM/sidebar-order loads take the boot script's reads), boot_reads_via_main, (on Raft Desktop) the cached first paint's shadow fields cached_paint/cached_paint_ms/cached_age_bucket/cached_diff (#proj-desktop:#72), and (on Raft Desktop) ephemeral per-launch launch_id/window_seq plus launch_after (install/update/same_version) and since_last_launch (lt_1m/lt_1h/lt_1d/ge_1d/none) to split first launches on new files and cold starts (#proj-desktop:#29); before/after for the load-time work (task #3 in #proj-frontend, #proj-desktop:#52, #proj-workspace:#495)",
+        what: "Web boot timing in the daily app report: p50/p90 of content_ms (and bundle/tables/locale/mounted/auth_sent/auth_answered/auth/servers_answered (with the /auth/me response's connection phases auth_start/auth_connect_start/auth_connect_end/auth_secure_start/auth_request_start/auth_response_start and auth_reused_conn)/servers/layout_render/frame/messages_sent/messages, with the boot's long-task totals max_long_task_ms/long_task_count/total_blocking_ms and the coarse tables_rows_bucket, to place a slow first frame in a step) by landing x boot_entry (full/public/full_handoff) x browser_family x form_factor x platform, split by token_refreshed_first, nav_type, prefetch_used (did the first window take the boot script's read), prefetch_lists (did MainLayout's channel/DM/sidebar-order loads take the boot script's reads), boot_reads_via_main, (on Raft Desktop) the cached first paint's shadow fields cached_paint/cached_paint_ms/cached_age_bucket/cached_diff and its read steps cached_start_ms/cached_key_ms/cached_read_ms/cached_decrypt_ms/cached_build_ms/cached_rows (#proj-desktop:#72), and (on Raft Desktop) ephemeral per-launch launch_id/window_seq plus launch_after (install/update/same_version) and since_last_launch (lt_1m/lt_1h/lt_1d/ge_1d/none) to split first launches on new files and cold starts (#proj-desktop:#29); before/after for the load-time work (task #3 in #proj-frontend, #proj-desktop:#52, #proj-workspace:#495)",
         how: "otel.logs query over one event per page load (message = 'slock.web.boot_timing') grouped by landing/boot_entry/browser_family/nav_type/outcome/releaseSha",
+        whoRuns: "AndyLok",
+        runbook: "docs/observability/reading-telemetry.md",
+      },
+    ],
+  },
+  {
+    family: "slock.web.cached_paint_late",
+    privacyTier: "fleet-detection",
+    entityFilterableDimensions: [],
+    consumers: [
+      {
+        what: "Raft Desktop's cached first paint, step 0 (#proj-desktop:#72): a boot read that slock.web.boot_timing reported as cached_paint = shadow_late, once it settled: what it settled to (cached_paint), when (cached_paint_ms) against when boot timing reported (boot_reported_ms), and each step's duration (cached_start_ms, cached_key_ms, cached_read_ms, cached_decrypt_ms, cached_build_ms, cached_rows) to place the lateness in the key, IndexedDB read, decrypt or build step",
+        how: "otel.logs query over events (message = 'slock.web.cached_paint_late') grouped by cached_paint/releaseSha, percentiles of cached_paint_ms - boot_reported_ms and of each step; joined to slock.web.boot_timing on tabId for content_ms",
         whoRuns: "AndyLok",
         runbook: "docs/observability/reading-telemetry.md",
       },
@@ -372,7 +386,7 @@ export const TRACE_FAMILY_REGISTRY = [
     entityFilterableDimensions: [],
     consumers: [
       {
-        what: "Activity rows whose unread state flips without the person acting on them (#proj-o11y:#53): direction, what changed the list (in-place patch, background re-read, list refresh, realtime event, a read elsewhere in this tab, read on open), whether an opened row's read was reverted, row kind, ms since the row was opened, which seqs moved",
+        what: "Activity rows whose unread state flips without the person acting on them (#proj-o11y:#53): direction, what changed the list (in-place patch, background re-read, list refresh, realtime event, a read elsewhere in this tab, read on open), whether an opened row's read was reverted, row kind, ms since the row was opened, which seqs moved, whether the row is a joint conversation's (no row id here: the same flip with its row is slock.state.transition activity:unread_flip)",
         how: "otel.logs query over 'slock.activity.unread_state_flipped' events grouped by direction × source × cause × row_kind × seq_changed, with ms_since_open percentiles; open_read_reverted counted per Activity open; flips_in_change for bursts",
         whoRuns: "AndyLok",
         runbook: "docs/observability/reading-telemetry.md",
@@ -619,8 +633,8 @@ export const TRACE_FAMILY_REGISTRY = [
     entityFilterableDimensions: [],
     consumers: [
       {
-        what: "Raft Desktop update download & patch assembly funnel: patch vs blockmap vs full share, bytes_downloaded vs full_bytes by scenario (routine/cross_version/first_install/electron_upgrade/cache_miss), fallback_reason, verify_outcome, interrupt_reason (why a failed attempt stopped: tls / proxy / connection_reset split out of network) with stall_source (watchdog vs request_idle), http_status_code (the 4xx/5xx a failed attempt got), via_proxy (system proxy in the path), suspended_ms/suspend_count (sleep inside download_ms), reject_cause (why macOS refused a patched update) with reject_detail (its message, redacted: no paths, account name or ids; 200 chars) and patch_zip_bytes, attempt count, and download/assemble/verify duration split (#proj-deskop:#20)",
-        how: "otel.traces query over spans (name = 'desktop.update.download', service.name = 'slock-web', attrs.clientPlatform = 'desktop_app') grouped by update_channel/os/arch/mode/scenario/fallback_reason/verify_outcome/interrupt_reason/http_status_code/via_proxy/reject_cause, filtering attempt = 1 for first-try patch hit rate",
+        what: "Raft Desktop update download & patch assembly funnel: patch vs blockmap vs full share, bytes_downloaded vs full_bytes by scenario (routine/cross_version/first_install/electron_upgrade/cache_miss), fallback_reason, verify_outcome, interrupt_reason (why a failed attempt stopped: tls / proxy / connection_reset split out of network) with stall_source (watchdog vs request_idle), http_status_code (the 4xx/5xx a failed attempt got), via_proxy (system proxy in the path), suspended_ms/suspend_count (sleep inside download_ms), reject_cause (why macOS refused a patched update) with reject_detail (its message, redacted: no paths, account name or ids; 200 chars) and patch_zip_bytes, blockmap_fallback_reason (Windows: why a blockmap differential download fell back to, or was skipped for, the full installer) with blockmap_estimate_bytes, attempt count, and download/assemble/verify duration split (#proj-deskop:#20)",
+        how: "otel.traces query over spans (name = 'desktop.update.download', service.name = 'slock-web', attrs.clientPlatform = 'desktop_app') grouped by update_channel/os/arch/mode/scenario/fallback_reason/blockmap_fallback_reason/verify_outcome/interrupt_reason/http_status_code/via_proxy/reject_cause, filtering attempt = 1 for first-try patch hit rate",
         whoRuns: "AndyLok",
         runbook: "docs/observability/reading-telemetry.md",
       },

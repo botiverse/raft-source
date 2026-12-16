@@ -238,13 +238,14 @@ function resetCardStores() {
   useChannelAuthorityStore.setState({ byChannel: {} });
 }
 
-test("from a card: prefilled, the consent and Computer lines, 1 seat, a channel they can't add to unticked with why; Create sends only that", async () => {
+test("from a card: prefilled, the consent and Computer lines, no seat line, a channel they can't add to unticked with why; Create sends only that", async () => {
   try {
     const { calls, confirmed } = await renderFromCard("proposer");
     assert.equal((screen.getByTestId("external-agent-card-name") as HTMLInputElement).value, "deploy-bot");
     assert.match(screen.getByTestId("external-agent-card-consent").textContent ?? "", /@scout will run and control this agent and will get its login/);
     assert.match(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /saved on the Computer where @scout runs/);
-    assert.match(screen.getByTestId("external-agent-card-seat").textContent ?? "", /Uses 1 seat/);
+    assert.ok(screen.queryByTestId("external-agent-card-seat") === null, "no plan charges an agent a whole seat");
+    assert.doesNotMatch(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /seat/i);
     await waitFor(() => assert.equal(document.querySelector(`[data-channel-id="${CHANNEL_NO}"]`)?.getAttribute("data-state"), "unavailable"));
     assert.match(screen.getByTestId("external-agent-card-channel-reason").textContent ?? "", /can’t add members to this channel/);
     await act(async () => {

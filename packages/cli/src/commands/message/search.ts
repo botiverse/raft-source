@@ -186,10 +186,10 @@ function normalizeSearchOpts(opts: Partial<SearchOpts & { sort?: string }>): Omi
   const offset = parseNonNegativeInt("offset", opts.offset);
   const sort = opts.sort ?? (query ? undefined : "recent");
   const cursor = opts.cursor?.trim();
-  if (opts.cursor !== undefined && (!cursor || !query || sort !== "recent")) {
+  if (opts.cursor !== undefined && (!cursor || (!query && !channel) || sort !== "recent")) {
     throw new CliError({
       code: "INVALID_ARG",
-      message: "--cursor continues a recent search: pass a previous nextCursor with the same --query and --sort recent",
+      message: "--cursor continues a recent search: pass a previous nextCursor with the same --query (or the same --target without one) and --sort recent",
     });
   }
   if (cursor && offset !== undefined) {
@@ -284,7 +284,7 @@ export const messageSearchCommand = defineCommand(
         flags: "--cursor <c>",
         description:
           "Continue a recent search exactly where the previous output said (its nextCursor, unchanged); "
-          + "keep the same --query and filters, no --offset. An incomplete result (the search stopped at "
+          + "keep the same --query (or, without one, the same --target) and filters, no --offset. An incomplete result (the search stopped at "
           + "its scan budget) is continued this way",
       },
     ],

@@ -1,0 +1,29 @@
+{
+  "formatVersion": 1,
+  "id": "live_at_or_below_read_seq_equal",
+  "rule": "position",
+  "title": "A live message whose seq is exactly the read seq is read",
+  "why": "The read from another device covers the message itself (its read cursor is the message's seq), the usual order on a phone reading the message as it arrives there: at or below includes equal, so it neither counts nor lights the @. A repeat of it is still a repeat, and an answer at it keeps it read (#raft-architecture:#67, Tenny 7ff778c3).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: applyLive, readSeq)",
+      "packages/web/src/store/inboxInPlaceUnread.ts (liveUnreadFields: liveMessageReadBefore, the legacy live patch)"
+    ],
+    "app": [
+      "compose/shared/src/commonMain/kotlin/build/raft/app/data/ActivityRowPosition.kt (reduceActivityRow: applyLive, readSeq)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "read", "seq": "101" },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": true },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": true },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": true, "position": "101", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 2, "row": { "unreadCount": 0, "hasMention": false, "position": "101" }, "reread": false },
+    { "afterStep": 3, "row": { "unreadCount": 0, "hasMention": false, "position": "101" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 0, "hasMention": false, "position": "101", "readSeq": "101" }, "reread": false }
+}

@@ -25,6 +25,15 @@
  * (its @ does not follow the read cursor on every server path). A Mark as Unread
  * clears it and keeps the old value as a ceiling: a later read at or below it
  * (a late ack of a read from before the mark) does not raise it again.
+ * A live message at or below `readSeq` (a read from another device arrived
+ * first) is applied as read: it moves the row but neither counts nor lights
+ * the @ (`live_at_or_below_read_seq_*`).
+ * A client's re-count of its loaded messages that would raise a row shown
+ * read is judged by the newest message it COUNTED: at or below `readSeq` it
+ * counted only read messages (the read has not reached the cursor it counted
+ * from), so the row stays read; past it, the row takes the re-count. The
+ * newest loaded message (a quiet line, counted or not) is never compared
+ * (`recount_*`, #raft-architecture:#67).
  * A live message that moves the row's shown position forward notes it
  * (`liveMovedSeq`) until an answer delivers that position: a first-window
  * answer that leaves the row out meanwhile is silent on it (kept, one row
@@ -95,7 +104,13 @@ export type ActivityRowEvent =
   /** The viewer read the conversation up to `seq` (a persisted read or a read change's `refSeq`). */
   | { type: "read"; seq: string }
   /** The viewer marked the conversation unread: the read cursor moved back, so `readSeq` no longer holds. */
-  | { type: "markUnread" };
+  | { type: "markUnread" }
+  /**
+   * The client re-counted the conversation from its loaded messages (web: a
+   * read-state projection) and would raise the row: `unreadCount`, the @, and
+   * `seq`, the newest message it counted (not the newest loaded one).
+   */
+  | { type: "recount"; seq: string; unreadCount: number; hasMention: boolean };
 
 export type ActivityRowRereadReason = "ambiguous_seq" | "inversion" | "null_position" | "unjudged" | "partial_read" | "live_moved";
 
@@ -132,7 +147,21 @@ export function reduceActivityRow(row: ActivityRowState, event: ActivityRowEvent
     case "answer": return mergeAnswer(row, event.row);
     case "read": return applyRead(row, event.seq);
     case "markUnread": return keep(markedUnread(row));
+    case "recount": return applyRecount(row, event);
   }
+}
+
+/**
+ * A re-count raises only a row shown read (a lowering, or a count on an
+ * unread row, is each client's own projection rule), and only when the
+ * newest message it counted is past the read: at or below `readSeq` it counted
+ * only read messages.
+ */
+function applyRecount(row: ActivityRowState, event: Extract<ActivityRowEvent, { type: "recount" }>): ActivityRowResult {
+  if (row.unreadCount > 0 || row.hasMention || event.unreadCount <= 0) return keep(row);
+  if (!isCanonicalActivitySeq(event.seq)) return reread(row, "unjudged");
+  if (row.readSeq !== undefined && compareSeq(event.seq, row.readSeq) <= 0) return keep(row);
+  return keep({ ...row, unreadCount: event.unreadCount, hasMention: event.hasMention, mentionOnly: false });
 }
 
 const CANONICAL_SEQ = /^(0|[1-9][0-9]*)$/;
@@ -184,7 +213,12 @@ function applyLive(row: ActivityRowState, event: Extract<ActivityRowEvent, { typ
   if (event.counts == null) return reread(row, "unjudged");
   const highest = row.applied.length > 0 ? row.applied[row.applied.length - 1]!.seq : row.position;
   const inversion = compareSeq(event.seq, highest) < 0;
-  const entry: ActivityRowAppliedSeq = { seq: event.seq, counts: event.counts, mention: event.mentionsViewer, ...(stays ? { moves: false as const } : {}) };
+  // Already read (#raft-architecture:#67): a read from another device reached this row before
+  // the message did. Recorded (a repeat is still a repeat; it moves the row as any message does),
+  // but it neither counts nor lights the @. After a Mark as Unread `readSeq` is cleared (only
+  // the ceiling is kept), so a message then counts as usual.
+  const read = row.readSeq !== undefined && compareSeq(event.seq, row.readSeq) <= 0;
+  const entry: ActivityRowAppliedSeq = { seq: event.seq, counts: !read && event.counts, mention: !read && event.mentionsViewer, ...(stays ? { moves: false as const } : {}) };
   const applied = [...row.applied, entry].sort((a, b) => compareSeq(a.seq, b.seq));
   const next: ActivityRowState = { ...withVerdict(row, entry), applied, inversionObserved: row.inversionObserved || inversion };
   return keep(stays ? next : withLiveMoved(next));
@@ -271,7 +305,11 @@ function applyRead(original: ActivityRowState, seq: string): ActivityRowResult {
   if (shown == null) return reread(row, "null_position");
   if (!isCanonicalActivitySeq(seq)) return reread(row, "unjudged");
   if (row.mentionOnly || compareSeq(seq, shown) < 0) return reread(row, "partial_read");
-  return keep({ ...row, unreadCount: 0, hasMention: false });
+  // An @ applied past the read (a line that does not move the row, such as a
+  // task's assignment receipt) is still after the cursor: the server keeps it,
+  // and so does the row (#raft-architecture:#67).
+  const mentionAfterRead = row.applied.some((entry) => entry.mention && compareSeq(entry.seq, seq) > 0);
+  return keep({ ...row, unreadCount: 0, hasMention: mentionAfterRead });
 }
 
 /** The applied seqs at or below a read's seq no longer count or light the @ (they stay applied: a repeat is still a repeat). */

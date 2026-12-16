@@ -5,6 +5,14 @@ import { performance } from "node:perf_hooks";
 import { recordExternalSinkInsideTransaction } from "./ambientTransaction";
 import { isPoolAcquireTimeoutError, observeStatement, recordStatementError, statementKindFromText } from "./statementMetrics";
 import { closeRisingWaveShadowPool, maybeScheduleRisingWaveShadowRead } from "./risingwaveShadow";
+import {
+  currentRisingWaveReadTarget,
+  ensureRisingWaveReadTargetRefresh,
+  getRisingWaveAlternateDatabaseUrl,
+  onRisingWaveReadTargetAdopted,
+  stopRisingWaveReadTargetRefresh,
+  type RisingWaveReadTarget,
+} from "./risingwaveReadTarget";
 
 export { isPoolAcquireTimeoutError };
 
@@ -102,12 +110,15 @@ const unifiedChainViewMissingUntil = new Map<string, number>();
 /**
  * "relation does not exist": RisingWave answers SQLSTATE 42704 with "table or
  * source not found: <name>"; Postgres 42P01 with "relation ... does not exist".
+ * Only those exact SQLSTATEs qualify so recovery/internal errors without a
+ * missing-object SQLSTATE whose text happens to mention the view and "not found"
+ * never trigger a 60 s fallback.
  */
 export function isMissingRelationError(error: unknown, relation: string): boolean {
-  const message = error instanceof Error ? error.message : String(error);
   const code = (error as { code?: unknown } | null)?.code;
-  return message.includes(relation)
-    && (code === "42P01" || code === "42704" || /does not exist|not found/i.test(message));
+  if (code !== "42P01" && code !== "42704") return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes(relation);
 }
 
 /**
@@ -200,9 +211,12 @@ export const __testUnifiedChainTransition = {
 export type RisingWaveInboxItemsServingVersion = 2 | 3;
 export type RisingWaveInboxRfc056ServingMode = "off" | "shadow" | "on";
 export const RISINGWAVE_UNREAD_INBOX_SERVING_VERSION: RisingWaveInboxItemsServingVersion = 2;
-const DEFAULT_RISINGWAVE_CONNECTION_TIMEOUT_MS = 1_000;
+export const DEFAULT_RISINGWAVE_CONNECTION_TIMEOUT_MS = 2_500;
 const MIN_RISINGWAVE_CONNECTION_TIMEOUT_MS = 250;
 const MAX_RISINGWAVE_CONNECTION_TIMEOUT_MS = 10_000;
+export const DEFAULT_RISINGWAVE_IDLE_TIMEOUT_MS = 300_000;
+export const DEFAULT_RISINGWAVE_POOL_MIN = 2;
+export const RISINGWAVE_RETIRED_POOL_DRAIN_DELAY_MS = 30_000;
 
 export type RisingWavePoolState = {
   rw_pool_total: number;
@@ -230,8 +244,59 @@ export function getRisingWaveInboxRfc056ServingMode(
   return "off";
 }
 
-let _risingWavePool: pg.Pool | null = null;
-let _risingWaveUrl: string | null = null;
+/**
+ * At most one selectable pool at a time (risingwaveReadTarget.ts). The active
+ * target's pool keeps `min = 2` warm connections with a 5-minute idle timeout
+ * above `min` and a 2,500 ms connect timeout so quiet-minute bursts do not
+ * pay cold TLS/handshake latency on user requests. When the effective target
+ * switches, the inactive target's pool is immediately removed from
+ * `risingWavePools` (so new requests never select it) and scheduled for
+ * `pool.end()` after `RISINGWAVE_RETIRED_POOL_DRAIN_DELAY_MS` (30 s): callers
+ * that already grabbed the old pool reference, requests queued in `pg-pool`'s
+ * wait queue, in-flight handshakes, and checked-out queries all finish without
+ * hitting `Cannot use a pool after calling end`, and after 30 s `pool.end()`
+ * closes any remaining idle connections (including `min = 2` connections that
+ * carry no idle timer). Switching back creates a fresh pool; the 30 s timer
+ * closes only the captured retired pool instance, never the new pool.
+ */
+const risingWavePools = new Map<RisingWaveReadTarget, { pool: pg.Pool; url: string }>();
+const retiredRisingWavePools = new Map<pg.Pool, ReturnType<typeof setTimeout>>();
+const endingRisingWavePools = new Set<Promise<void>>();
+let customPoolClientConstructor: (new (config?: string | pg.ClientConfig) => pg.ClientBase) | undefined;
+
+function startEndingRetiredRisingWavePool(pool: pg.Pool, label: string): Promise<void> {
+  const ending = pool.end().catch((err) => {
+    console.error(`[risingwave] failed to close retired ${label} pool:`, err.message);
+  }).finally(() => {
+    endingRisingWavePools.delete(ending);
+  });
+  endingRisingWavePools.add(ending);
+  return ending;
+}
+
+function retireRisingWavePool(pool: pg.Pool, label: string): void {
+  if (retiredRisingWavePools.has(pool)) return;
+  const timer = setTimeout(() => {
+    retiredRisingWavePools.delete(pool);
+    void startEndingRetiredRisingWavePool(pool, label);
+  }, RISINGWAVE_RETIRED_POOL_DRAIN_DELAY_MS);
+  timer.unref?.();
+  retiredRisingWavePools.set(pool, timer);
+}
+
+function evictInactiveRisingWavePool(activeTarget: RisingWaveReadTarget): void {
+  const inactiveTarget: RisingWaveReadTarget = activeTarget === "env" ? "alternate" : "env";
+  const evicted = risingWavePools.get(inactiveTarget);
+  if (!evicted) return;
+  risingWavePools.delete(inactiveTarget);
+  retireRisingWavePool(evicted.pool, inactiveTarget);
+}
+
+onRisingWaveReadTargetAdopted((adoptedTarget) => {
+  const activeTarget: RisingWaveReadTarget =
+    adoptedTarget === "alternate" && getRisingWaveAlternateDatabaseUrl() ? "alternate" : "env";
+  evictInactiveRisingWavePool(activeTarget);
+});
 
 export function getRisingWaveDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const value = env.RISINGWAVE_DATABASE_URL?.trim();
@@ -434,59 +499,113 @@ async function executeRisingWaveQuery<T extends pg.QueryResultRow>(
   const acquireWaitMs = performance.now() - acquireStartedAt;
   const poolState = getRisingWavePoolState(pool);
   const statementStartMs = Date.now();
+  let result: pg.QueryResult<T>;
+  let primaryDurationMs: number;
   try {
-    const result = await client.query<T>(queryText, values);
-    const primaryDurationMs = Math.max(0, Date.now() - statementStartMs);
+    result = await client.query<T>(queryText, values);
+    primaryDurationMs = Math.max(0, Date.now() - statementStartMs);
     observeStatement("risingwave", statementKindFromText(queryText), statementStartMs);
-    try {
-      maybeScheduleRisingWaveShadowRead(pool, queryText, values, result.rows, primaryDurationMs);
-    } catch {
-      // Shadow read scheduling must never turn a successful primary read into an error.
-    }
-    return { result, acquireWaitMs, poolState };
   } catch (error) {
     observeStatement("risingwave", statementKindFromText(queryText), statementStartMs, error);
     throw asRisingWaveOverload(error);
   } finally {
     client.release();
   }
+
+  // Return the connection before any shadow work, including the copy of the result.
+  // Never mirror the alternate pool back to the old cluster.
+  try {
+    if (risingWavePools.get("env")?.pool === pool) {
+      maybeScheduleRisingWaveShadowRead(pool, queryText, values, result.rows, primaryDurationMs);
+    }
+  } catch {
+    // Shadow read scheduling must never turn a successful primary read into an error.
+  }
+  return { result, acquireWaitMs, poolState };
 }
 
-export function getRisingWavePool(): pg.Pool | null {
-  const databaseUrl = getRisingWaveDatabaseUrl();
-  if (!databaseUrl) return null;
+/**
+ * Atomically selects both the RisingWave pool serving main reads now and its
+ * effective read target in a single read of `currentRisingWaveReadTarget()`.
+ * When `"alternate"` is selected without a configured alternate URL (or when
+ * RisingWave is unconfigured), `target` is `"env"` so `pool` and `target` can
+ * never disagree across a concurrent flag flip.
+ */
+export function getRisingWavePoolWithTarget(
+  env: NodeJS.ProcessEnv = process.env,
+): { pool: pg.Pool | null; target: RisingWaveReadTarget } {
+  const envUrl = getRisingWaveDatabaseUrl(env);
+  if (!envUrl) return { pool: null, target: "env" };
+  ensureRisingWaveReadTargetRefresh();
+  const wanted = currentRisingWaveReadTarget();
+  // The target module only adopts "alternate" while a URL is configured; if the
+  // URL is gone since (env changed under a live process), serve env.
+  const alternateUrl = wanted === "alternate" ? getRisingWaveAlternateDatabaseUrl(env) : null;
+  const activeTarget: RisingWaveReadTarget = alternateUrl ? "alternate" : "env";
+  evictInactiveRisingWavePool(activeTarget);
+  return activeTarget === "alternate"
+    ? { pool: risingWavePoolFor("alternate", alternateUrl!, env), target: "alternate" }
+    : { pool: risingWavePoolFor("env", envUrl, env), target: "env" };
+}
 
-  if (_risingWavePool && _risingWaveUrl === databaseUrl) {
-    return _risingWavePool;
+/**
+ * The pool of the RisingWave cluster serving main reads now: the
+ * RISINGWAVE_DATABASE_URL cluster, or the alternate one while the
+ * `risingwave_read_alternate_v0` flag selects it (risingwaveReadTarget.ts).
+ * Null when RisingWave is not configured at all.
+ */
+export function getRisingWavePool(env: NodeJS.ProcessEnv = process.env): pg.Pool | null {
+  return getRisingWavePoolWithTarget(env).pool;
+}
+
+/** The RisingWave target whose pool getRisingWavePool returns now (for trace attributes). */
+export function getRisingWaveReadTarget(env: NodeJS.ProcessEnv = process.env): RisingWaveReadTarget {
+  return currentRisingWaveReadTarget() === "alternate" && getRisingWaveAlternateDatabaseUrl(env) ? "alternate" : "env";
+}
+
+function risingWavePoolFor(
+  target: RisingWaveReadTarget,
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): pg.Pool {
+  const existing = risingWavePools.get(target);
+  if (existing && existing.url === databaseUrl) return existing.pool;
+  if (existing) {
+    risingWavePools.delete(target);
+    retireRisingWavePool(existing.pool, `replaced-${target}`);
   }
-
-  if (_risingWavePool) {
-    void _risingWavePool.end().catch((err) => {
-      console.error("[risingwave] failed to close replaced pool:", err.message);
-    });
-  }
-
-  _risingWaveUrl = databaseUrl;
-  _risingWavePool = new pg.Pool({
+  const parsedMax = Number(env.RISINGWAVE_POOL_MAX || "10");
+  const max = Number.isFinite(parsedMax) && parsedMax >= 1 ? Math.trunc(parsedMax) : 10;
+  const min = Math.min(DEFAULT_RISINGWAVE_POOL_MIN, max);
+  const poolConfig: pg.PoolConfig & {
+    Client?: new (config?: string | pg.ClientConfig) => pg.ClientBase;
+  } = {
     connectionString: databaseUrl,
-    max: Number(process.env.RISINGWAVE_POOL_MAX || "10"),
-    connectionTimeoutMillis: getRisingWaveConnectionTimeoutMillis(),
-    idleTimeoutMillis: 60_000,
+    max,
+    min,
+    connectionTimeoutMillis: getRisingWaveConnectionTimeoutMillis(env),
+    idleTimeoutMillis: DEFAULT_RISINGWAVE_IDLE_TIMEOUT_MS,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
     ssl: databaseUrl.includes("risingwave.cloud") ? { rejectUnauthorized: false } : undefined,
-  });
-  _risingWavePool.on("error", (err) => {
-    console.error("[risingwave] unexpected pool error:", err.message);
+    ...(customPoolClientConstructor ? { Client: customPoolClientConstructor } : {}),
+  };
+  const pool = new pg.Pool(poolConfig);
+  const label = target === "env" ? "risingwave" : "risingwave-alternate";
+  pool.on("error", (err) => {
+    console.error(`[${label}] unexpected pool error:`, err.message);
   });
   // Same crash guard as the primary pool (task #269): pg-pool detaches its
   // idle 'error' listener from checked-out clients, so a dropped connection
   // between queries would otherwise take the process down.
-  attachPoolClientErrorHandler(_risingWavePool, "risingwave");
-  return _risingWavePool;
+  attachPoolClientErrorHandler(pool, label);
+  risingWavePools.set(target, { pool, url: databaseUrl });
+  return pool;
 }
 
-export function getRisingWavePoolState(pool: pg.Pool | null = _risingWavePool): RisingWavePoolState {
+export function getRisingWavePoolState(
+  pool: pg.Pool | null = risingWavePools.get(getRisingWaveReadTarget())?.pool ?? null,
+): RisingWavePoolState {
   return {
     rw_pool_total: pool?.totalCount ?? 0,
     rw_pool_idle: pool?.idleCount ?? 0,
@@ -495,10 +614,28 @@ export function getRisingWavePoolState(pool: pg.Pool | null = _risingWavePool): 
 }
 
 export async function closeRisingWavePool() {
-  if (_risingWavePool) {
-    await _risingWavePool.end();
+  stopRisingWaveReadTargetRefresh();
+  const activePools = [...risingWavePools.values()].map(({ pool }) => pool);
+  risingWavePools.clear();
+  const pendingRetiredPools: pg.Pool[] = [];
+  for (const [pool, timer] of retiredRisingWavePools) {
+    clearTimeout(timer);
+    pendingRetiredPools.push(pool);
   }
-  _risingWavePool = null;
-  _risingWaveUrl = null;
+  retiredRisingWavePools.clear();
+  const inFlightEnds = [...endingRisingWavePools];
+  for (const pool of new Set([...activePools, ...pendingRetiredPools])) {
+    await pool.end();
+  }
+  await Promise.all(inFlightEnds);
   await closeRisingWaveShadowPool();
 }
+
+export const __testRisingWavePool = {
+  setClientConstructor(ctor: (new (config?: string | pg.ClientConfig) => pg.ClientBase) | undefined) {
+    customPoolClientConstructor = ctor;
+  },
+  isRetiredPendingDrain(pool: pg.Pool): boolean {
+    return retiredRisingWavePools.has(pool);
+  },
+};

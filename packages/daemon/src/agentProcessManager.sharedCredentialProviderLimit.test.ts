@@ -1461,12 +1461,10 @@ model = "k3.1-pro"
   }, 20_000);
 });
 
-// #proj-runtime:#102 (11-24, hetzner-ax42-maple): one Claude sign-in shared by
-// several agents. Kirby on Fable used up the Fable weekly window while the
-// account's own weekly window was at 77%; the whole sign-in was held, Ray on
-// Opus included, for ~12 h. A per-model window holds only that model's agents,
-// until that window's reset.
-describe("#proj-runtime:#102: a Claude per-model window holds only that model's agents (legacy host)", () => {
+// #proj-runtime:#102, #proj-runtime:#161: Claude quota holds are always
+// isolated per `(credential, model)` pool (or `self:<agentId>` when model is
+// unknown), never broadcast across different models on the same sign-in.
+describe("#proj-runtime:#102 / #161: Claude quota holds are isolated per (credential, model) pool (legacy host)", () => {
   const NOW_MS = Date.parse("2026-11-23T22:04:00.000Z");
   const RESET_ISO = "2026-11-24T18:59:59.000Z";
   const RESET_MS = Date.parse(RESET_ISO);
@@ -1476,10 +1474,14 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
   const FABLE_PEER = "fable-peer";
   const FABLE_TEXT = "You've reached your Fable limit. Switch to another model, or manage usage credits at claude.ai.";
   const claude = (model: string): Partial<AgentConfig> => ({ runtime: "claude", model });
-  /** Claude Code's lines for the hit: the rejected window (no type this daemon knows), then the refusal. */
-  const fableHit = (sessionId: string): ParsedEvent[] => {
+  /** Claude Code's lines for the hit: structured rate_limit_event + synthetic refusal. */
+  const fableHit = (sessionId: string, rateLimitType?: string): ParsedEvent[] => {
     const normalizer = new ClaudeEventNormalizer(() => NOW_MS);
-    normalizer.normalizeLine(JSON.stringify({ type: "rate_limit_event", session_id: sessionId, rate_limit_info: { status: "rejected", resetsAt: RESET_MS / 1000 } }));
+    normalizer.normalizeLine(JSON.stringify({
+      type: "rate_limit_event",
+      session_id: sessionId,
+      rate_limit_info: { status: "rejected", resetsAt: RESET_MS / 1000, ...(rateLimitType ? { rateLimitType } : {}) },
+    }));
     return normalizer.normalizeLine(JSON.stringify({
       type: "assistant",
       error: "rate_limit",
@@ -1488,24 +1490,16 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
       message: { model: "<synthetic>", content: [{ type: "text", text: FABLE_TEXT }] },
     }));
   };
-  const incidentUsage = (): AccountUsageSnapshot => ({
-    kind: "available",
-    rateLimited: false,
-    windows: [
-      { label: "Current week (all models)", id: "seven_day", usedRatio: 0.77, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "account" } },
-      { label: "Current week (Fable)", id: "model_scoped:Fable", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "model", name: "Fable" } },
-    ],
-  } as AccountUsageSnapshot);
   const fableHeldDetail = formatProviderLimitHeldDetail({ resetsAt: RESET_ISO, modelWindow: "Fable" });
 
-  test("Kirby's Fable hit holds the Fable agents until the Fable reset and not Ray on Opus; the held status names the weekly Fable window and its reset", async () => {
+  test("Kirby's Fable hit holds the Fable agents until the reset and not Ray on Opus; structured seven_day_fable names the weekly Fable window", async () => {
     await withManager(async (h) => {
       vi.setSystemTime(NOW_MS);
       await startIdle(h, KIRBY, claude("fable"));
       await startIdle(h, RAY, claude("opus"));
       await startIdle(h, FABLE_PEER, claude("claude-fable-5-2"));
 
-      await h.emit(KIRBY, [...fableHit(`session-${KIRBY}`), { kind: "turn_end", sessionId: `session-${KIRBY}` }]);
+      await h.emit(KIRBY, [...fableHit(`session-${KIRBY}`, "seven_day_fable"), { kind: "turn_end", sessionId: `session-${KIRBY}` }]);
 
       const ledger = providerLimitsOf(h.manager).ledger;
       expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toMatchObject({ pool: "model:fable", modelWindow: "Fable", untilMs: RESET_MS, resetsAt: RESET_ISO });
@@ -1514,7 +1508,6 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
       expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
       expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
       expect(activities(h, RAY).some((frame) => frame.deliveryHold), "Ray is never stated held").toBe(false);
-      // #proj-runtime:#106: the stated hold names the model and its reset; the first hit's event its pool and model window.
       expect(activities(h, FABLE_PEER).filter((frame) => frame.deliveryHold).at(-1)?.deliveryHold).toMatchObject({ reason: "provider_limit", model: "Fable", resetsAtMs: RESET_MS });
       expect(h.events.find((event) => event.name === "daemon.agent.runtime_error_delivery_backoff" && event.attrs.agentId === KIRBY)?.attrs)
         .toMatchObject({ pool: "model:fable", modelWindow: "Fable" });
@@ -1526,7 +1519,6 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
       expect(fableHeldDetail).toContain("weekly Fable usage limit");
       expect(fableHeldDetail).toContain(`(limit resets at ${RESET_ISO})`);
 
-      // The Fable hold ends at the Fable window's reset.
       const peerWrites = writes(h, FABLE_PEER);
       await vi.advanceTimersByTimeAsync(RESET_MS - Date.now());
       await settle(() => writes(h, FABLE_PEER) > peerWrites);
@@ -1534,7 +1526,26 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
     });
   }, 20_000);
 
-  test("an agent of unknown model (default) hitting the Fable window records it as Fable's and its own: it and the Fable agents wait; Ray on Opus and another unknown-model agent do not (#107)", async () => {
+  test("#proj-runtime:#161: Fable hit with seven_day_overage_included holds Fable peers only and never holds Opus", async () => {
+    await withManager(async (h) => {
+      vi.setSystemTime(NOW_MS);
+      await startIdle(h, KIRBY, claude("fable"));
+      await startIdle(h, RAY, claude("opus"));
+      await startIdle(h, FABLE_PEER, claude("claude-fable-5-2"));
+
+      await h.emit(KIRBY, [...fableHit(`session-${KIRBY}`, "seven_day_overage_included"), { kind: "turn_end", sessionId: `session-${KIRBY}` }]);
+
+      const ledger = providerLimitsOf(h.manager).ledger;
+      expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toMatchObject({ pool: "model:fable", rateLimitType: "seven_day_overage_included", untilMs: RESET_MS });
+      expect(ledger.get(CLAUDE, Date.now(), "model:opus")).toBeUndefined();
+      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+      expect(await deliveryReachesRuntime(h, RAY, "for Ray on Opus")).toBe(true);
+      expect(await deliveryReachesRuntime(h, FABLE_PEER, "for Fable peer")).toBe(false);
+    });
+  }, 20_000);
+
+  test("an agent of unknown model (default) hitting quota records only in its own self:<id> pool; Ray on Opus, Fable, and other unknown-model agents are unaffected (#107 / #161)", async () => {
     await withManager(async (h) => {
       vi.setSystemTime(NOW_MS);
       const DEFAULT_AGENT = "default-model";
@@ -1548,98 +1559,17 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
 
       const ledger = providerLimitsOf(h.manager).ledger;
       expect(ledger.get(CLAUDE, Date.now()), "not the whole sign-in").toBeUndefined();
-      expect(ledger.get(CLAUDE, Date.now(), "model:fable")?.pool).toBe("model:fable");
+      expect(ledger.get(CLAUDE, Date.now(), `self:${DEFAULT_AGENT}`)?.pool).toBe(`self:${DEFAULT_AGENT}`);
+      expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toBeUndefined();
+      expect(ledger.get(CLAUDE, Date.now(), "model:opus")).toBeUndefined();
       expect(h.m.agents.get(DEFAULT_AGENT)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
-      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
       expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
-      // #proj-runtime:#107: another agent of unknown model inherits nobody's model window: only its own hit holds it.
       expect(h.m.agents.get(OTHER_DEFAULT)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
       expect(await deliveryReachesRuntime(h, RAY, "for Ray on Opus")).toBe(true);
+      expect(await deliveryReachesRuntime(h, FABLE_PEER, "for Fable peer")).toBe(true);
       expect(await deliveryReachesRuntime(h, OTHER_DEFAULT, "for the other unknown-model agent")).toBe(true);
       expect(await deliveryReachesRuntime(h, DEFAULT_AGENT, "for the default-model agent")).toBe(false);
-    });
-  }, 20_000);
-
-  test("the incident's whole-sign-in hold: a re-check with its usage reading releases Ray on Opus and keeps the Fable agents held until the Fable reset", async () => {
-    const reads: Array<string | null | undefined> = [];
-    await withManager(async (h) => {
-      vi.setSystemTime(NOW_MS);
-      await startIdle(h, RAY, claude("opus"));
-      await startIdle(h, FABLE_PEER, claude("fable"));
-      // As 1.25.13 recorded Kirby's hit (on the OAR host): for the whole sign-in, until the Fable reset.
-      providerLimitsOf(h.manager).ledger.record(CLAUDE, {
-        attempts: 1,
-        reason: "rate_limited",
-        untilMs: RESET_MS,
-        providerLimitKind: "quota_exhausted",
-        resetsAt: RESET_ISO,
-        recordedAtMs: NOW_MS,
-      }, { host: "oar", agentId: KIRBY });
-      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
-      expect(await deliveryReachesRuntime(h, FABLE_PEER, "for the Fable agent")).toBe(false);
-
-      // Past the re-check's anti-burst cooldown, a message for Ray re-checks the account's usage.
-      vi.setSystemTime(NOW_MS + 10 * MINUTE_MS);
-      const rayWrites = writes(h, RAY);
-      expect(await h.manager.deliverMessage(RAY, message("for Ray on Opus"))).toBe(true);
-      await settle(() => writes(h, RAY) > rayWrites);
-      expect(writes(h, RAY), "Ray's held message goes").toBeGreaterThan(rayWrites);
-      expect(reads).toEqual(["opus"]);
-
-      const ledger = providerLimitsOf(h.manager).ledger;
-      expect(ledger.get(CLAUDE, Date.now(), "model:opus")).toBeUndefined();
-      expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toMatchObject({ pool: "model:fable", modelWindow: "Fable", untilMs: RESET_MS });
-      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
-      expect(h.events.find((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.agentId === RAY)?.attrs)
-        .toMatchObject({ recheck_outcome: "released", rescoped_to_model_windows: true, host: "legacy" });
-      h.manager.respondToActivityProbe(FABLE_PEER, "probe-fable-held");
-      expect(activities(h, FABLE_PEER).at(-1)).toMatchObject({ probeId: "probe-fable-held", detail: fableHeldDetail });
-
-      const peerWrites = writes(h, FABLE_PEER);
-      await vi.advanceTimersByTimeAsync(RESET_MS - Date.now() - MINUTE_MS);
-      await settle();
-      expect(writes(h, FABLE_PEER), "still held a minute before the Fable reset").toBe(peerWrites);
-      await vi.advanceTimersByTimeAsync(MINUTE_MS);
-      await settle(() => writes(h, FABLE_PEER) > peerWrites);
-      expect(writes(h, FABLE_PEER), "released at the Fable reset").toBeGreaterThan(peerWrites);
-    }, {
-      readAccountUsageForQuotaReset: async ({ config: cfg }) => {
-        reads.push(cfg.model);
-        return incidentUsage();
-      },
-    });
-  }, 20_000);
-  test("an unseen model's full window (Zephyr) with room on the account: a re-check releases Ray on Opus and re-scopes the whole-sign-in hold to model:zephyr", async () => {
-    await withManager(async (h) => {
-      vi.setSystemTime(NOW_MS);
-      await startIdle(h, RAY, claude("opus"));
-      providerLimitsOf(h.manager).ledger.record(CLAUDE, {
-        attempts: 1,
-        reason: "rate_limited",
-        untilMs: RESET_MS,
-        providerLimitKind: "quota_exhausted",
-        resetsAt: RESET_ISO,
-        recordedAtMs: NOW_MS,
-      }, { host: "oar", agentId: "zephyr-agent" });
-      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
-
-      vi.setSystemTime(NOW_MS + 10 * MINUTE_MS);
-      const rayWrites = writes(h, RAY);
-      expect(await h.manager.deliverMessage(RAY, message("for Ray on Opus"))).toBe(true);
-      await settle(() => writes(h, RAY) > rayWrites);
-      expect(writes(h, RAY), "Ray's held message goes").toBeGreaterThan(rayWrites);
-      const ledger = providerLimitsOf(h.manager).ledger;
-      expect(ledger.get(CLAUDE, Date.now()), "no whole-sign-in hold").toBeUndefined();
-      expect(ledger.get(CLAUDE, Date.now(), "model:zephyr")).toMatchObject({ pool: "model:zephyr", modelWindow: "Zephyr", untilMs: RESET_MS });
-    }, {
-      readAccountUsageForQuotaReset: async () => ({
-        kind: "available",
-        rateLimited: false,
-        windows: [
-          { label: "Current week (all models)", id: "seven_day", usedRatio: 0.4, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "account" } },
-          { label: "Current week (Zephyr)", id: "model_scoped:Zephyr", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "model", name: "Zephyr" } },
-        ],
-      } as AccountUsageSnapshot),
     });
   }, 20_000);
 });
@@ -1658,7 +1588,7 @@ test("#proj-runtime:#146: a Claude agent with CLAUDE_CODE_OAUTH_TOKEN is isolate
     await startIdle(h, TOKEN_AGENT, claudeSonnet({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" }));
 
     await hitQuota(h, DEFAULT_A);
-    expect(h.m.lifecycleRecords.getProviderLimit(SHARED_CLAUDE)).toBeDefined();
+    expect(providerLimitsOf(h.manager).ledger.get(SHARED_CLAUDE, Date.now(), "model:sonnet")).toBeDefined();
     expect(h.m.agents.get(DEFAULT_PEER)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
     expect(h.m.agents.get(TOKEN_AGENT)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
     expect(activities(h, TOKEN_AGENT).some((frame) => frame.deliveryHold)).toBe(false);
@@ -1677,8 +1607,8 @@ test("#proj-runtime:#146: a Claude agent with CLAUDE_CODE_OAUTH_TOKEN is isolate
       { kind: "turn_end", sessionId: `session-${TOKEN_AGENT}` },
     ]);
     expect(usageLookupCalls, "direct OAuth token agent must not borrow on-disk account-usage reset lookup").toBe(0);
-    expect(h.m.lifecycleRecords.getProviderLimit(`agent:${TOKEN_AGENT}`)).toBeDefined();
-    expect(h.m.lifecycleRecords.getProviderLimit(SHARED_CLAUDE)).toBeUndefined();
+    expect(providerLimitsOf(h.manager).ledger.get(`agent:${TOKEN_AGENT}`, Date.now(), "model:sonnet")).toBeDefined();
+    expect(providerLimitsOf(h.manager).ledger.get(SHARED_CLAUDE, Date.now(), "model:sonnet")).toBeUndefined();
     expect(h.m.agents.get(TOKEN_AGENT)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
     expect(h.m.agents.get(DEFAULT_PEER)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
     expect(activities(h, DEFAULT_PEER).some((frame) => frame.deliveryHold)).toBe(false);

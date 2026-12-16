@@ -49,6 +49,13 @@ export interface ThisDeviceFlags {
    * (and "connected") only once it is listed.
    */
   awaitingListing: boolean;
+  /**
+   * This machine is attached to the current server under another Raft
+   * account: the server lists it as that account's Computer, never this
+   * one's. Add can only say so (and offer to disconnect it there); waiting
+   * for it to be listed would wait forever (#214).
+   */
+  otherAccountHere: boolean;
   /** The service runs (the status line says "Running · Update required" or "Stopped · …"). */
   serviceRunning: boolean;
 }
@@ -79,6 +86,8 @@ export interface ThisDeviceInput {
   diagnosticsFailed?: boolean;
   /** Its attachment names the current server (this account's), but the server does not list it yet. */
   awaitingListing?: boolean;
+  /** Its attachment to the current server is another Raft account's. */
+  otherAccountHere?: boolean;
   /** The shell has the host state, but reading it failed: unknown, never guessed from the service status. */
   hostReadFailed?: boolean;
 }
@@ -133,6 +142,7 @@ export function deriveThisDeviceState(input: ThisDeviceInput): ThisDeviceState {
     updateAvailable: input.updateAvailable === true,
     diagnosticsFailed: input.diagnosticsFailed === true,
     awaitingListing: input.ready && input.awaitingListing === true,
+    otherAccountHere: input.ready && input.otherAccountHere === true,
     serviceRunning: input.running,
   };
   return {

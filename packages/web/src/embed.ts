@@ -51,9 +51,10 @@
  * the page draw the only bar once it says it does. The page's toolbar then carries the title and version too, renders
  * `open-in-browser` at the header's end (`hostOpenInBrowser=1` once mounted) and `desktop-mode` in ⋯ (each asks the
  * App through `#host=<item>`), and once drawn the page writes `hostToolbar=1`; the App drops its own bar after that.
- * `hostDesktop=on|off` is the App's Desktop mode, which the App keeps current in the query and announces with a
- * `raft:host-state` event on the window. Kept in the URL by the keeper: a navigation that dropped `hostToolbar` would
- * bring the App's bar back over the page's.
+ * `hostDesktop=on|off` is the App's Desktop mode, and `hostExpanded=on|off` is whether the App's split-pane Artifact
+ * column (`row-expand`, #proj-mobile:#636) is expanded to fill the row; the App keeps both current in the query and
+ * announces changes with a `raft:host-state` event on the window. Kept in the URL by the keeper: a navigation that
+ * dropped `hostToolbar` would bring the App's bar back over the page's.
  *
  * `hostLoaded=1` (#proj-workspace:#302, Lagoon, mobile #4829): with the host shell, the page writes it into its
  * address once, the moment the Artifact's loading splash would start its ending (the page in the frame, or the file
@@ -79,6 +80,13 @@
  * A link to a message there (the original message, in the bar and in the title's details; a "Linked from" message)
  * then asks the App with `#host=open&to=<encoded address>` (artifactPageOpening) instead of going there. Any other
  * value is ignored (the page goes there itself, as before); a comma list naming `message` counts. Latched with the rest and kept in the URL by the keeper.
+ *
+ * `hostOpen=person` with the host shell (#proj-workspace:#523 / #524; artin, Lagoon, Tenny): the App opens an agent's
+ * or member's native profile card over the Artifact page when asked with `#host=open&to=<encoded /s/<slug>/(agent|human)/<id>>`
+ * (artifactPageOpening), leaving the Artifact page and sandbox mounted underneath. Only emitted when `person` is in
+ * `hostOpen` (e.g. `hostOpen=message,person`); in a host shell that does not declare `person` (shipped `1.39.1` / `1.40.0`
+ * Apps, which treat leaving `/artifacts/<id>` as a close), `useOpenPerson` returns `null` so actor names and avatars stay
+ * plain text. Latched with the rest and kept in the URL by the keeper.
  *
  * `#host=open-external&to=<encoded http(s) URL>` with the host shell, on any page (#proj-workspace:#355; Lagoon,
  * Tenny): a link to another site asks the App to open it outside its WebView, as the person's link setting says,
@@ -148,6 +156,12 @@ export interface EmbedMode {
    */
   hostOpensApps?: true;
   /**
+   * `hostOpen=person` with the host shell: the App opens an agent/human profile card over the page when asked with
+   * `#host=open&to=<encoded /s/<slug>/(agent|human)/<id>>` (#proj-workspace:#524). Latched with the rest, and kept in
+   * the URL by the keeper.
+   */
+  hostOpensPeople?: true;
+  /**
    * `hostBar=apps` with the host shell: the App's bottom bar draws the Apps a person adds to their navigation bar
    * (#proj-workspace:#503). Latched with the rest, and kept in the URL by the keeper.
    */
@@ -172,15 +186,17 @@ const HOST_HEAD_VALUE = /^[1-9]\d{1,2}$/;
 const EMBED_LANG_VALUE = /^[A-Za-z0-9_-]{1,32}$/;
 
 /**
- * Something the App does itself when the page asks through `#host=<item>` (artifactPageOpening): `desktop-mode` is an
- * item of the page's ⋯; `open-in-browser` renders at the end of the page's header for 1.30 (#proj-mobile:#364);
- * `copy-link` is the page's own Copy link, done with the system clipboard (a WebView may refuse the page's clipboard
- * write; Lagoon, mobile #4870); `share-link` opens the native share sheet for the Artifact's link from the phone Share
- * drawer (#proj-workspace:#375).
+ * Something the App does itself when the page asks through `#host=<item>` (artifactPageOpening): `desktop-mode` and
+ * `float-window` are items of the page's ⋯; `open-in-browser` renders at the end of the page's header for 1.30
+ * (#proj-mobile:#364); `copy-link` is the page's own Copy link, done with the system clipboard (a WebView may refuse
+ * the page's clipboard write; Lagoon, mobile #4870); `share-link` opens the native share sheet for the Artifact's link
+ * from the phone Share drawer (#proj-workspace:#375); `row-expand` renders the Expand / Restore window control at the
+ * end of the embedded Artifact header after ⋯ so an iPad split-pane Artifact column can expand to fill the row
+ * (#proj-mobile:#636, state in `hostExpanded=on|off`).
  */
-export type HostMenuItem = "desktop-mode" | "open-in-browser" | "copy-link" | "share-link" | "float-window";
+export type HostMenuItem = "desktop-mode" | "open-in-browser" | "copy-link" | "share-link" | "float-window" | "row-expand";
 
-const HOST_MENU_ITEMS: readonly HostMenuItem[] = ["desktop-mode", "open-in-browser", "copy-link", "share-link", "float-window"];
+const HOST_MENU_ITEMS: readonly HostMenuItem[] = ["desktop-mode", "open-in-browser", "copy-link", "share-link", "float-window", "row-expand"];
 
 function parseHostMenu(value: string | null): HostMenuItem[] {
   if (!value) return [];
@@ -208,6 +224,7 @@ export function parseEmbedMode(search: string): EmbedMode {
     ...(params.get("back") === "host" ? { hostBack: true as const } : {}),
     ...(hostOpenNames(params.get("hostOpen"), "message") ? { hostOpensMessages: true as const } : {}),
     ...(hostOpenNames(params.get("hostOpen"), "app") ? { hostOpensApps: true as const } : {}),
+    ...(hostOpenNames(params.get("hostOpen"), "person") ? { hostOpensPeople: true as const } : {}),
     ...(hostBarNames(params.get("hostBar"), "apps") ? { hostBarApps: true as const } : {}),
     ...hostMenuOf(params),
     ...hostConversationOf(params),
@@ -318,19 +335,26 @@ export function hostOpensApps(): boolean {
   return mode.embedded && mode.shell === "host" && mode.hostOpensApps === true;
 }
 
-/** What the App opens itself, as `hostOpen=` names it: a message (`#host=open&to=`), an App's homepage (`#host=open-app&to=`). */
-type HostOpenName = "message" | "app";
+/** True when the App opens an agent/human profile card over the page (`hostOpen=person` with the host shell) ⇒ actor links set `#host=open&to=`. */
+export function hostOpensPeople(): boolean {
+  const mode = getEmbedMode();
+  return mode.embedded && mode.shell === "host" && mode.hostOpensPeople === true;
+}
 
-/** `hostOpen=` names what the App opens itself, a comma list (`message`, `app`, maybe more later): whether it names `name`. */
+/** What the App opens itself, as `hostOpen=` names it: a message (`#host=open&to=`), an App's homepage (`#host=open-app&to=`), a person/agent profile (`#host=open&to=`). */
+type HostOpenName = "message" | "app" | "person";
+
+/** `hostOpen=` names what the App opens itself, a comma list (`message`, `app`, `person`, maybe more later): whether it names `name`. */
 function hostOpenNames(value: string | null, name: HostOpenName): boolean {
   return value !== null && value.split(",").includes(name);
 }
 
-/** What the App named in `hostOpen=` at entry, as the keeper writes it back: all in one value (`message,app`). */
+/** What the App named in `hostOpen=` at entry, as the keeper writes it back: all in one value (`message,app,person`). */
 function declaredHostOpen(mode: EmbedMode): HostOpenName[] {
   const names: HostOpenName[] = [];
   if (mode.hostOpensMessages) names.push("message");
   if (mode.hostOpensApps) names.push("app");
+  if (mode.hostOpensPeople) names.push("person");
   return names;
 }
 
@@ -438,7 +462,31 @@ export function readHostDesktop(search: string): boolean | null {
   return lastHostDesktop;
 }
 
-/** The window event the App fires after changing `hostDesktop` in the address. */
+/**
+ * Whether the App's split-pane Artifact column is expanded to fill the row (`hostExpanded=on|off`, #proj-mobile:#636):
+ * read from the address as it is now, which the App keeps current alongside `raft:host-state`. Absent (`null`) means
+ * expand is not currently available (e.g. no other column beside the Artifact, or `row-expand` not declared), so the
+ * page hides the button and clears the remembered value so the keeper never re-injects a stale `hostExpanded`. Only
+ * when an SPA navigation strips the embed query (`embed` absent) is the last value remembered for the keeper.
+ */
+let lastHostExpanded: boolean | null = null;
+
+export function readHostExpanded(search: string): boolean | null {
+  if (!hostMenuItems().includes("row-expand")) return null;
+  const params = new URLSearchParams(search);
+  const value = params.get("hostExpanded");
+  if (value === "on" || value === "off") {
+    lastHostExpanded = value === "on";
+    return lastHostExpanded;
+  }
+  if (params.get("embed") === SUPPORTED_EMBED) {
+    lastHostExpanded = null;
+    return null;
+  }
+  return lastHostExpanded;
+}
+
+/** The window event the App fires after changing `hostDesktop` or `hostExpanded` in the address. */
 export const HOST_STATE_EVENT = "raft:host-state";
 
 /**
@@ -478,6 +526,7 @@ export function withEmbedParams(current: URLSearchParams): URLSearchParams {
   if (toolbarDrawn) next.set("hostToolbar", "1");
   if (openInBrowserShown) next.set("hostOpenInBrowser", "1");
   if (lastHostDesktop !== null && !next.has("hostDesktop")) next.set("hostDesktop", lastHostDesktop ? "on" : "off");
+  if (lastHostExpanded !== null && !next.has("hostExpanded")) next.set("hostExpanded", lastHostExpanded ? "on" : "off");
   return next;
 }
 
@@ -512,14 +561,15 @@ export function needsEmbedRepair(search: string): boolean {
     || (mode.lang !== undefined && !params.has("lang"))
     || (toolbarDrawn && params.get("hostToolbar") !== "1")
     || (openInBrowserShown && params.get("hostOpenInBrowser") !== "1")
-    || (lastHostDesktop !== null && !params.has("hostDesktop"));
+    || (lastHostDesktop !== null && !params.has("hostDesktop"))
+    || (lastHostExpanded !== null && !params.has("hostExpanded"));
 }
 
 /** Test seam. Production never resets: the mode is decided once, at entry. */
 export const __embedTestInternals = {
   parseEmbedMode,
   SUPPORTED_EMBED,
-  reset: () => { latched = null; toolbarDrawn = false; openInBrowserShown = false; lastHostDesktop = null; pageShown = false; },
+  reset: () => { latched = null; toolbarDrawn = false; openInBrowserShown = false; lastHostDesktop = null; lastHostExpanded = null; pageShown = false; },
 };
 
 /**

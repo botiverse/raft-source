@@ -1,0 +1,31 @@
+{
+  "formatVersion": 1,
+  "id": "read_then_newer_live_answer_at_old_position_keeps_it",
+  "rule": "position",
+  "title": "A read does not cover a live message that arrives after it: an answer at the old position keeps it unread",
+  "why": "The viewer read the row through 100. Live 101 arrives afterwards and counts. An answer still at 100 (computed before 101, or before the read) re-applies 101 above it. The read reaches only through 100, so 101 stays unread (#raft-architecture:#67 class A: the app dropped it to 0 while a read hold stood).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow, applyRead, mergeAnswer)",
+      "packages/web/src/store/activityReadState.ts (releaseActivityReadHoldForMessage)"
+    ],
+    "app": [
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/ActivityRowPosition.kt (reduceActivityRow)",
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/SharedActivityLocalMutationOverlay.kt (heldRead)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "read", "seq": "100" },
+    { "act": "liveMessage", "seq": "101", "counts": true, "mentionsViewer": false },
+    { "act": "answer", "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 0, "position": "100" }, "reread": false },
+    { "afterStep": 2, "row": { "unreadCount": 1, "position": "101" }, "reread": false },
+    { "afterStep": 3, "row": { "unreadCount": 1, "hasMention": false, "position": "101" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": false, "position": "101" }, "reread": false }
+}

@@ -12,19 +12,21 @@ import { lazySchema } from "./lazySchema";
  */
 
 /**
- * The `timeoutMs` the Computer passes to OAR's `upgrade`. OAR applies it to
- * its update check AND to the updater run, each up to this bound (downloads
- * can take minutes), so one upgrade takes at most twice this, plus OAR's two
- * version reads (30 s each).
+ * OAR's native updater run bound (`UPGRADE_TIMEOUT_MS` in `@botiverse/oar`,
+ * 10 min; downloads for large binaries such as `agy` and `codex` regularly
+ * exceed 5 min). The daemon leaves `timeoutMs` unset when calling OAR's
+ * `upgrade` so OAR keeps its 20 s update-check bound (`CHECK_TIMEOUT_MS`)
+ * separate from its 10 min updater bound instead of applying one timeout to
+ * both.
  */
-export const RUNTIME_UPGRADE_TIMEOUT_MS = 5 * 60_000;
+export const RUNTIME_UPGRADE_TIMEOUT_MS = 10 * 60_000;
 /**
  * The server's relay budget for an upgrade round trip. Worst case on the
- * Computer: the check and the updater (2 × RUNTIME_UPGRADE_TIMEOUT_MS =
- * 10 min), OAR's version reads before and after (2 × 30 s), the initial
- * installation probe (up to 30 s), and the post-failure installation probe
- * (up to 30 s): about 12 min, inside a 13 min wait. The rescan after it runs
- * once the answer is sent.
+ * Computer: OAR's update check (20 s), the updater run
+ * (`RUNTIME_UPGRADE_TIMEOUT_MS` = 10 min), OAR's version reads before and
+ * after (2 × 30 s), the initial installation probe (up to 30 s), and the
+ * post-failure installation probe (up to 30 s): about 12 min 20 s, inside a
+ * 13 min wait. The rescan after it runs once the answer is sent.
  */
 export const RUNTIME_UPGRADE_RELAY_BUDGET_MS = 13 * 60_000;
 
@@ -46,6 +48,20 @@ export const RUNTIME_UPGRADE_UNSUPPORTED_REASONS = ["unsupported_installation", 
 export const runtimeVersionSchema = lazySchema("runtimeVersionSchema", () => z.string().max(64).regex(/^[0-9A-Za-z][0-9A-Za-z.+_-]*$/u));
 
 /**
+ * OAR's `failed` reason (0.149): `timed_out`, OAR stopped the updater at its
+ * bound (RUNTIME_UPGRADE_TIMEOUT_MS); `permission_denied`, the Computer's
+ * account cannot write where the runtime is installed; `unknown`, anything
+ * else. A word this build does not know (a newer Computer's) reads as `unknown`.
+ */
+export const RUNTIME_UPGRADE_FAILURE_REASONS = ["timed_out", "permission_denied", "unknown"] as const;
+export type RuntimeUpgradeFailureReason = (typeof RUNTIME_UPGRADE_FAILURE_REASONS)[number];
+
+/** A `failed` outcome's reason as read here: a known word, or `unknown`. */
+export function runtimeUpgradeFailureReasonOf(reason: string): RuntimeUpgradeFailureReason {
+  return (RUNTIME_UPGRADE_FAILURE_REASONS as readonly string[]).includes(reason) ? reason as RuntimeUpgradeFailureReason : "unknown";
+}
+
+/**
  * What an upgrade did, from OAR's `UpgradeResult` without its `output`
  * (and without `current`'s check, `failed`'s message or `unsupported`'s
  * detail, which can name paths). A version OAR could not read is absent.
@@ -56,8 +72,15 @@ export const runtimeUpgradeResultSchema = lazySchema("runtimeUpgradeResultSchema
   z.strictObject({ kind: z.literal("current"), version: runtimeVersionSchema.optional() }),
   /** The updater ran and exited 0, yet the runtime reports the same version. */
   z.strictObject({ kind: z.literal("unchanged"), version: runtimeVersionSchema.optional() }),
-  /** The updater failed (non-zero exit, timeout) and the version did not move, yet the runtime still runs. */
-  z.strictObject({ kind: z.literal("failed"), exitCode: z.number().int().nullable() }),
+  /**
+   * The updater failed (non-zero exit, timeout) and the version did not move,
+   * yet the runtime still runs. `reason` (OAR 0.149's, RUNTIME_UPGRADE_FAILURE_REASONS):
+   * absent means unknown. A Computer sends it only to a server that reads it
+   * (SERVER_CAPABILITY_RUNTIME_UPGRADE_FAILED_REASON_V1), and the server
+   * passes it only to a page that asked (`failedReason: true`): this object
+   * is strict, so an older reader would refuse the whole answer.
+   */
+  z.strictObject({ kind: z.literal("failed"), exitCode: z.number().int().nullable(), reason: z.string().max(64).transform(runtimeUpgradeFailureReasonOf).optional() }),
   /** The updater failed (non-zero exit, timeout, or threw) and the post-failure check found the runtime can no longer run: reinstall it. */
   z.strictObject({ kind: z.literal("broken"), exitCode: z.number().int().nullable() }),
   z.strictObject({ kind: z.literal("unsupported"), reason: z.enum(RUNTIME_UPGRADE_UNSUPPORTED_REASONS) }),
@@ -109,6 +132,16 @@ export const runtimeUpdateCheckSchema = lazySchema("runtimeUpdateCheckSchema", (
   z.object({
     kind: z.literal("unavailable"),
     reason: z.string().max(64).transform((reason): RuntimeUpdateCheckUnavailableReason => (isRuntimeUpdateCheckUnavailableReason(reason) ? reason : "lookup_failed")),
+    /**
+     * OAR 0.149: for an installation whose updates are managed elsewhere
+     * (RUNTIME_UPDATE_CHECK_MANAGED_ELSEWHERE_REASONS), the installed version
+     * and the one the runtime's release source reports, both or neither, so
+     * the web can say "installed → latest available; update it the way you
+     * installed it" without offering Upgrade. The web reads them only
+     * together; an older reader strips them (this object is not strict).
+     */
+    installed: runtimeVersionSchema.optional(),
+    latest: runtimeVersionSchema.optional(),
     checkedAt: z.string().datetime({ offset: true }),
   }),
 ]));

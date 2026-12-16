@@ -259,21 +259,23 @@ test("S-8: an end at a Codex access change says the parent's access changed and 
   assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "codex_access_changed" } }),
     "w1 ended: your Codex access changed, and it ran outside the new access.");
   assert.equal(workerEndItemSummary({ kind: "codex_access_changed" }), "ended: your Codex access changed");
+  // #45 (Sage, a4ff5955): the row of a Worker whose --cwd now leads somewhere else.
+  assert.equal(workerEndItemSummary({ kind: "cwd_moved", path: "/w/wt", now: "/h/.ssh" }), "ended: its directory changed");
 });
 
 test("`raft worker end --done` warns of commits not pushed, and says nothing otherwise", () => {
   assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH, SLOCK_DIRTY], more: 0 }, "Fixed."),
-    "Not ended: 3 commits on agent/retry-fix (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    "Not ended: 3 commits on agent/retry-fix (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.");
   // No upstream: no count (it would count all the history no remote has).
   assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, upstream: null }], more: 0 }, "Fixed."),
-    "Not ended: agent/retry-fix (repos/slock) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    "Not ended: agent/retry-fix (repos/slock) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.");
   // The note names the branch: nothing to say.
   assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH, SLOCK_DIRTY], more: 0 }, "Left on agent/retry-fix in repos/slock."), null);
   // A word that only holds it does not name it.
   assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, branch: "main", upstream: "origin/main" }], more: 0 }, "The rest remains."),
-    "Not ended: 3 commits on main (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    "Not ended: 3 commits on main (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.");
   assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, branch: "main", upstream: "origin/main", unpushed: { count: 1, shas: ["a1b2c3d"] } }], more: 0 }, "x"),
-    "Not ended: 1 commit on main (repos/slock) is not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    "Not ended: 1 commit on main (repos/slock) is not pushed. Push them only if your brief says to; otherwise name the branch (on a detached HEAD, the path) in your ending note, or run the same command again to end as it is.");
   assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH], more: 0 }, "Fixed."), null);
 });
 

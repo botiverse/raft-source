@@ -1,14 +1,13 @@
 /**
  * Activity's "To answer" list (待回答, #triage:#654; shared toAnswer.ts,
  * docs/contracts/to-answer.md): the open question and request cards waiting on
- * the person in the current server, behind `to_answer_list`.
+ * the person in the current server.
  *
  * - Read from GET /api/actions/to-answer, which decides every card (its
  *   conversation readable, the card theirs to answer); nothing here decides
  *   who sees what. The app shell (features/thread/useToAnswerListLive, for
  *   the marks outside Activity: store/toAnswerWaiting) and ThreadsInbox ask
- *   for a read, only while the flag is on, so with it off nothing is ever
- *   fetched.
+ *   for a read.
  * - Live: `to-answer:changed` (store/listChangedSocket.ts). `opened` re-reads
  *   (debounced); `ended` marks the row ("Answered by X", "Withdrawn"...), takes
  *   it out of the count at once and removes it TO_ANSWER_ENDED_LINGER_MS

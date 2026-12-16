@@ -72,8 +72,8 @@ export interface OarLaunch {
    * session is confirmed permanently unresumable in this workspace
    * (`ResumeCwdError` reasons `other_cwd` or `not_listed`), while keeping the
    * session on transient/unconfirmed reads (`cwd_unreported`,
-   * `listing_unavailable`). Scoped to Windows Grok launches so Linux/macOS
-   * Grok keeps its existing fallback behavior.
+   * `listing_unavailable`). Windows Grok launches (Linux/macOS Grok keeps its
+   * existing fallback behavior) and Antigravity (#151).
    */
   newSessionOnResumeConfirmedElsewhere?: true;
   /**

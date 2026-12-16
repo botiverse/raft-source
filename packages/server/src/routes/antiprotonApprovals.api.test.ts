@@ -247,7 +247,7 @@ async function cardsOf(operationId: string) {
   return getDb().select({
     userId: agentRuntimeApprovalCards.userId, messageId: agentRuntimeApprovalCards.messageId, channelId: messages.channelId, senderId: messages.senderId,
     metadata: messages.actionMetadata, state: actionCards.state, executedByUserId: actionCards.executedByUserId, executedAt: actionCards.executedAt,
-    submittedInput: actionCards.submittedInput, result: actionCards.result,
+    submittedInput: actionCards.submittedInput, result: actionCards.result, confirmationVersion: actionCards.confirmationVersion,
   })
     .from(agentRuntimeApprovalCards)
     .innerJoin(agentRuntimeApprovals, eq(agentRuntimeApprovals.id, agentRuntimeApprovalCards.approvalId))
@@ -856,6 +856,8 @@ test("unavailable is Raft's guess: only antiproton's not_found ends a hold, an e
   const fake = fakeAntiproton();
   const item = fake.add(heldItem(w.agent.id, w.server.id));
   await hintFor(app.baseUrl, w, item);
+  const versionsOf = (card: { confirmationVersion: number; metadata: unknown }) => [card.confirmationVersion, (card.metadata as ActionCardMetadata).confirmationVersion];
+  assert.deepEqual(versionsOf((await cardsOf(item.operationId))[0]!), [1, 1], "a new card carries the row's confirmation version");
 
   fake.setAgentListStatus(404, "route_not_found");
   await hintFor(app.baseUrl, w, item);
@@ -870,14 +872,27 @@ test("unavailable is Raft's guess: only antiproton's not_found ends a hold, an e
   fake.setAgentListStatus(404);
   await hintFor(app.baseUrl, w, item);
   assert.equal((await holdOf(item.operationId))!.status, "unavailable", "antiproton's not_found for the agent");
-  assert.equal((await cardsOf(item.operationId))[0]!.state, "executed");
+  const [ended] = await cardsOf(item.operationId);
+  assert.equal(ended!.state, "executed");
+  assert.deepEqual(versionsOf(ended!), [1, 1], "ending it keeps the version");
 
   fake.setAgentListStatus(200);
   await hintFor(app.baseUrl, w, item);
   assert.equal((await holdOf(item.operationId))!.status, "pending", "antiproton says it is still pending: that wins");
   const [reopened] = await cardsOf(item.operationId);
   assert.deepEqual([reopened!.state, reopened!.result, reopened!.executedAt], ["prepared", null, null], "the card is open again");
+  // #triage:#831: a client keeps an ended card unless the open copy has a higher version, in the row and the message alike.
+  assert.deepEqual([(reopened!.metadata as ActionCardMetadata).state, ...versionsOf(reopened!)], ["prepared", 2, 2], "reopening raises the confirmation version");
   assert.equal((await cardsOf(item.operationId)).length, 1, "the same card, not a second one");
+  // #triage:#831: a client that missed the reopen presses under version 1. Refused, with the card as it is now
+  // (its new version) to redraw from; nothing is decided.
+  const stale = await decide(app.baseUrl, w, "agentOwner", reopened!.messageId, "approve");
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal(stale.body.errorCode, "CONFIRMATION_VERSION_MISMATCH");
+  assert.deepEqual([stale.body.metadata?.kind, stale.body.metadata?.state, stale.body.metadata?.confirmationVersion], ["action-card", "prepared", 2]);
+  assert.ok(stale.body.metadata?.presentation?.card, "served as every card is, with its spec");
+  assert.equal((await holdOf(item.operationId))!.status, "pending", "the stale press decided nothing");
+  assert.equal(decides(fake.calls).length, 0, "nothing went to antiproton");
 
   fake.update(item.operationId, { status: "denied", decidedBy: { via: "console", approver: "ops" }, decidedAt: new Date().toISOString() });
   fake.setAgentListStatus(404);

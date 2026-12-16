@@ -460,7 +460,7 @@ export function workerDelegatedText(input: {
   lines.push(`When you are finished with it: raft worker end --object "${one(input.object)}" --done (you keep any other conversation you hold; what you write with it goes only to @${one(input.parentHandle)}).`);
   if (input.heldSeveralLine) lines.push(input.heldSeveralLine);
   // Sage's wording: with several held, its conversation file is empty, so a PR's notices come to it only when the PR names one.
-  if (input.holdsSeveral) lines.push(`You now hold more than one conversation, so updates on a PR you open arrive in none of them unless you name one: stamp pr create --conversation "${one(input.object)}" for this one (--conversation "" names none).`);
+  if (input.holdsSeveral) lines.push(`You now hold more than one conversation, so updates on a PR you open with Stamp arrive in none of them unless you name one: stamp pr create --conversation "${one(input.object)}" for this one (--conversation "" names none).`);
   const note = input.note?.trim();
   if (note) lines.push(`@${one(input.parentHandle)}'s note: ${note}`);
   return lines.join("\n");

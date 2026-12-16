@@ -102,3 +102,20 @@ test("#421 a real fetch failure reports its code from the cause chain", async ()
   );
   assert.equal(errorCodeOf(caught), causeCode, "the code must be recovered from err.cause");
 });
+
+// #wg-agent-migration:#49: a migration that cannot reach object storage must say
+// whether it was DNS, a refused or reset connection, a timeout or a TLS chain a
+// proxy broke. These are the codes undici and Node's TLS put on `err.cause`.
+test("#49 the TLS-chain, DNS and undici codes a blocked object-storage request fails with are reported", () => {
+  for (const code of [
+    "ENOTFOUND", "EAI_AGAIN", "EAI_FAIL", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ERR_STREAM_PREMATURE_CLOSE",
+    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_CLOSED", "UND_ERR_ABORTED", "UND_ERR_PRX_TLS",
+    "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_SSL_WRONG_VERSION_NUMBER",
+  ]) {
+    const fetchFailure = new TypeError("fetch failed", { cause: fsError(code) });
+    assert.equal(errorCodeOf(fetchFailure), code, code);
+    assert.equal(errorClassOf(fetchFailure), "TypeError", "the class stays TypeError");
+  }
+  assert.equal(errorCodeOf(new TypeError("fetch failed", { cause: fsError("UND_ERR_SOMETHING_NEW") })), "other");
+});

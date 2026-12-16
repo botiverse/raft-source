@@ -42,7 +42,7 @@
  * out only the other sign-ins that used it: signed in with it
  * (`session_families.sign_in_passkey_id`), last stepped up with it
  * (`step_up_passkey_id`, stepUpVerification), or, created before those were
- * recorded (SESSION_FAMILY_PASSKEY_IDS_CUTOFF), verified with a passkey since
+ * recorded (sessionFamilyPasskeyIdsCutoff), verified with a passkey since
  * it was registered
  * (sessionService webFamiliesThatUsedPasskey; a passkey proves nothing about
  * a sign-in that never used it). The person may ask for every other one

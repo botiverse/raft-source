@@ -157,6 +157,15 @@ async function taskByNumber(channelId: string, taskNumber: number) {
   return row!;
 }
 
+/**
+ * A status line's structure (shared taskStatusNotice.ts): what clients word in
+ * their reader's language. The actor is a reference with the name the line
+ * shows as its fallback.
+ */
+function statusNotice(taskNumber: number, actor: { kind: "user" | "agent"; id: string; fallback: string }, status: string, title: string) {
+  return { kind: "task-status", version: 1, taskNumber, actor, status, title };
+}
+
 async function conversationLines(conversationId: string, subtypes: string[]) {
   const rows = await getDb().select().from(messages).where(and(
     eq(messages.channelId, conversationId),
@@ -369,6 +378,7 @@ test("F10 the statuses of a task v2 task, forwards and back: one line per change
     });
     // The actor by display name, as every lifecycle line names it (web, claim, assign).
     assert.equal(line.content, `${emoji} ${fx.agentB.displayName || fx.agentB.name} moved #${taskNumber} "${title}" to ${label}`);
+    assert.deepEqual(line.actionMetadata, statusNotice(taskNumber, { kind: "agent", id: fx.agentB.id, fallback: fx.agentB.displayName || fx.agentB.name }, status, title));
     assert.equal(line.channelId, conversationId);
     assert.equal(line.messageType, "system");
     assert.equal(line.causalActorId, fx.agentB.id);
@@ -494,6 +504,7 @@ test("F11 a task v2 task without its conversation: the first status change creat
     return rows.length > 0 ? rows : null;
   });
   assert.equal(line!.content, `🔄 ${fx.member.displayName} moved #${task!.taskNumber} "first move" to In Progress`);
+  assert.deepEqual(line!.actionMetadata, statusNotice(task!.taskNumber, { kind: "user", id: fx.member.id, fallback: fx.member.displayName! }, "in_progress", "first move"));
   const facts = await waitFor("creator entry", async () => {
     const rows = (await userFacts(line!.id)).filter((fact) => fact.receiverId === fx.owner.id);
     return rows.length > 0 ? rows : null;
@@ -583,6 +594,7 @@ test("claim (agent, by number) of a task already assigned to the claimer: the st
   });
   const actorName = fx.agentB.displayName || fx.agentB.name;
   assert.equal(lines[1]!.content, `🔄 ${actorName} moved #${taskNumber} "${title}" to In Progress`);
+  assert.deepEqual(lines[1]!.actionMetadata, statusNotice(taskNumber, { kind: "agent", id: fx.agentB.id, fallback: actorName }, "in_progress", title));
   assert.equal(lines[1]!.systemSubtype, "task.lifecycle_thread");
   assert.equal(lines[1]!.causalActorId, fx.agentB.id);
   assert.deepEqual(await mentionRows(lines[1]!.id), []);
@@ -607,6 +619,7 @@ test("claim of an untaken Todo task (agent and web): the took line, then the sta
     `📌 ${agentName} took #${agentTask!.taskNumber} "agent takes it"`,
     `🔄 ${agentName} moved #${agentTask!.taskNumber} "agent takes it" to In Progress`,
   ]);
+  assert.deepEqual(agentLines[1]!.actionMetadata, statusNotice(agentTask!.taskNumber, { kind: "agent", id: fx.agentB.id, fallback: agentName }, "in_progress", "agent takes it"));
   assert.equal((await activeFollow(agentConversation, "agent", fx.agentB.id))?.reason, "assigned");
 
   const memberToken = await login(app.baseUrl, fx.member.email);
@@ -621,6 +634,7 @@ test("claim of an untaken Todo task (agent and web): the took line, then the sta
     `📌 ${fx.member.displayName} took #${webTask!.taskNumber} "web takes it"`,
     `🔄 ${fx.member.displayName} moved #${webTask!.taskNumber} "web takes it" to In Progress`,
   ]);
+  assert.deepEqual(webLines[1]!.actionMetadata, statusNotice(webTask!.taskNumber, { kind: "user", id: fx.member.id, fallback: fx.member.displayName! }, "in_progress", "web takes it"));
   for (const row of [...agentLines, ...webLines]) assert.deepEqual(await mentionRows(row.id), [], "a claim mentions nobody");
   assert.equal((await activeFollow(webConversation, "user", fx.member.id))?.reason, "assigned");
   assert.deepEqual(await getDb().select().from(messages).where(eq(messages.channelId, fx.channel.id)), [], "nothing in the channel itself");

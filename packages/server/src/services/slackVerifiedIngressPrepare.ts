@@ -16,9 +16,11 @@ import { evaluateFeatureFlag } from "./featureFlagService";
 import { slackBridgeDatabaseRuntimeRevision } from "./slackBridgeDatabaseRuntimeAuthority";
 import type { SlackVerifiedIngressAad } from "./slackVerifiedIngressContracts";
 import { hasSlackFallbackAuthor, slackFallbackWaitElapsed, SLACK_REPEAT_FALLBACK_WAIT_MS } from "./slackFallbackPolicy";
-import { parseVerifiedSlackMessage, parseVerifiedSlackReaction } from "./slackVerifiedIngressNormalize";
+import { isSlackMetadataOnlyChange, parseVerifiedSlackReaction, readVerifiedSlackMessage,
+  SLACK_CONTENT_MESSAGE_SUBTYPES } from "./slackVerifiedIngressNormalize";
 import { prepareSlackVerifiedBot } from "./slackVerifiedIngressBot";
 import type { PreparedVerifiedSlackEvent, SlackIngressPreparationContext } from "./slackVerifiedIngressRuntime";
+import type { SlackIngressRule } from "./slackIngressOutcomeDetail";
 
 /**
  * Prepare a verified durable message from current provider/binding authority.
@@ -40,7 +42,8 @@ export function createSlackVerifiedIngressPreparer(input: {
       ? envelope.event as Record<string, unknown> : null;
     const isMessage = inner?.type === "message";
     const isReaction = inner?.type === "reaction_added" || inner?.type === "reaction_removed";
-    const message = isMessage ? parseVerifiedSlackMessage(event) : null;
+    const read = isMessage ? readVerifiedSlackMessage(event) : null;
+    const message = read && !("failure" in read) ? read : null;
     const reaction = isReaction ? parseVerifiedSlackReaction(event) : null;
     const actorValue = message ? message.author.user : reaction?.externalActorId;
     const anonymous = Boolean(message && (actorValue === undefined || actorValue === null
@@ -50,19 +53,27 @@ export function createSlackVerifiedIngressPreparer(input: {
       && !Array.isArray(inner.message) ? inner.message as Record<string, unknown> : inner;
     const isBot = !!messageBody && (messageBody.bot_id != null || messageBody.app_id != null
       || messageBody.bot_profile != null || messageBody.subtype === "bot_message");
+    // Notices (joins, topic changes, deletions, tombstones of deleted thread
+    // parents) carry no new content, also when wrapped in a message_changed.
     const unsupportedSubtype = isMessage && typeof inner?.subtype === "string"
-      && !["message_changed", "file_share", "bot_message"].includes(inner.subtype);
-    if (unsupportedSubtype) return { kind: "skip", reason: "unsupported_message_subtype" };
-    if (!isMessage && !isReaction) return { kind: "skip", reason: "unsupported_event" };
+      && inner.subtype !== "message_changed" && !SLACK_CONTENT_MESSAGE_SUBTYPES.includes(inner.subtype);
+    if (unsupportedSubtype) return { kind: "skip", reason: "unsupported_message_subtype", rule: "message_subtype_unsupported" };
+    if (isMessage && messageBody !== inner && messageBody?.subtype !== undefined && (typeof messageBody?.subtype !== "string"
+      || !SLACK_CONTENT_MESSAGE_SUBTYPES.includes(messageBody.subtype))) {
+      return { kind: "skip", reason: "unsupported_message_subtype", rule: "changed_message_subtype_unsupported" };
+    }
+    if (!isMessage && !isReaction) return { kind: "skip", reason: "unsupported_event", rule: "event_type_unsupported" };
+    if (isSlackMetadataOnlyChange(event)) return { kind: "skip", reason: "message_change_metadata_only", rule: "changed_message_unchanged" };
     const senderMissing = isMessage && !!messageBody && (messageBody.user === undefined || messageBody.user === null
       || (typeof messageBody.user === "string" && !messageBody.user.trim()));
     if (!isBot && senderMissing && (typeof messageBody?.text !== "string" || !messageBody.text.trim())) {
-      return { kind: "skip", reason: "unsupported_event" };
+      return { kind: "skip", reason: "unsupported_event", rule: "message_sender_and_text_missing" };
     }
-    const earlyReason = (isMessage && !message) || (isReaction && !reaction) || typeof actorId !== "string"
-        || (!anonymous && !actorId.trim()) || actorId.length > 160 || /[\r\n\0]/u.test(actorId) ? "invalid_event_shape" as const
-        : null;
-    if (!aad.providerConversationId) return { kind: "unrecognized", reason: earlyReason ?? "invalid_event_shape" };
+    const earlyRule: SlackIngressRule | null = read && "failure" in read ? read.failure
+      : isReaction && !reaction ? "reaction_shape_invalid"
+        : typeof actorId !== "string" || (!anonymous && !actorId.trim()) || actorId.length > 160 || /[\r\n\0]/u.test(actorId)
+          ? "actor_id_invalid" : null;
+    if (!aad.providerConversationId) return { kind: "unrecognized", reason: "invalid_event_shape", rule: earlyRule ?? "conversation_missing" };
     const at = input.now();
     if (!(at instanceof Date) || !Number.isFinite(at.getTime()) || !(receivedAt instanceof Date)
       || !Number.isFinite(receivedAt.getTime()) || at < receivedAt) return { kind: "wait", reason: "clock_unavailable" };
@@ -103,12 +114,12 @@ export function createSlackVerifiedIngressPreparer(input: {
       return { kind: "wait", reason: "bridge_disabled" };
     }
     if (isBot) {
-      if (!message) return { kind: "unrecognized", reason: "invalid_event_shape" };
+      if (!message) return { kind: "unrecognized", reason: "invalid_event_shape", rule: earlyRule ?? "bot_event_not_message" };
       return prepareSlackVerifiedBot({ db: input.db, payloadSealer: input.payloadSealer, aad, message,
         authority, receivedAt, at, custody, syncEnabled: input.botSyncEnabled === true });
     }
-    if (earlyReason) return { kind: "unrecognized", reason: earlyReason };
-    if (typeof actorId !== "string") return { kind: "unrecognized", reason: "invalid_event_shape" };
+    if (earlyRule) return { kind: "unrecognized", reason: "invalid_event_shape", rule: earlyRule };
+    if (typeof actorId !== "string") return { kind: "unrecognized", reason: "invalid_event_shape", rule: "actor_id_invalid" };
     const validateUnresolved = async (tx: DatabaseTransaction, checkedAt: Date): Promise<boolean> => {
       if (!Number.isFinite(checkedAt.getTime())) return false;
         const [lockedInstall] = await tx.select().from(externalAppInstalls)

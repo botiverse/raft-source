@@ -4,6 +4,8 @@ import {
   APP_NOTIFICATION_CHOICES_CAPABILITY,
   hasAppNotificationChoicesCapability,
   hasManualContextCapability,
+  hasMessageUiCapability,
+  MESSAGE_UI_CAPABILITY,
   hasPlanUpgradeCardCapability,
   hasReminderAppCliCapability,
   hasReminderServerAckCapability,
@@ -83,6 +85,16 @@ test("the reminder-app CLI capability is a versioned comma-delimited token, at i
   assert.equal(hasReminderAppCliCapability("reminder-app-cli@2"), true, "a later version");
   for (const header of [undefined, null, 1, "", MANUAL_CONTEXT_CAPABILITY, "reminder-app-cli", "reminder-app-cli@0", "reminder-app-cli@01", "reminder-app-cli@1x", "x-reminder-app-cli@1"]) {
     assert.equal(hasReminderAppCliCapability(header), false, String(header));
+  }
+});
+
+test("#proj-chat:#74: the message UI capability is a versioned comma-delimited token, at its version or later", () => {
+  assert.equal(MESSAGE_UI_CAPABILITY, "message-ui@1");
+  assert.equal(hasMessageUiCapability(MESSAGE_UI_CAPABILITY), true);
+  assert.equal(hasMessageUiCapability(`${MANUAL_CONTEXT_CAPABILITY}, ${MESSAGE_UI_CAPABILITY} ,message-frames@1`), true);
+  assert.equal(hasMessageUiCapability("message-ui@2"), true, "a later version");
+  for (const header of [undefined, null, 1, ["message-ui@1"], "", MANUAL_CONTEXT_CAPABILITY, "message-ui", "message-ui@0", "message-ui@01", "message-ui@1x", "x-message-ui@1", "message-ui@1;x", "MESSAGE-UI@1"]) {
+    assert.equal(hasMessageUiCapability(header), false, String(header));
   }
 });
 

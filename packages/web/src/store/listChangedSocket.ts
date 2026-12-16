@@ -7,9 +7,8 @@
 // the page is hidden a hook reads nothing: it reads once when the page shows
 // (visiblePoll.ts createVisiblePoll).
 //
-// A flag that gates what the server lists (pro_seat_add for seat notices,
-// app_prompt_text_consent for the Apps review) is changed by Feature Flag
-// Admin straight in Postgres, so no server writer pings; its
+// A flag that gates what the server lists (pro_seat_add for seat notices) is
+// changed by Feature Flag Admin straight in Postgres, so no server writer pings; its
 // `server:features-changed` notice (keys as a hint) asks the gated list once.
 //
 // These, the mount read and the hooks' 5-minute safety poll while visible are
@@ -26,7 +25,6 @@
 // (rail_places:apps_changed: an App paused, resumed, its homepage, name or
 // icon), reads them again too.
 import {
-  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   JOINT_INVITES_CHANGED_EVENT,
   LIST_CHANGED_EVENTS,
   PERMISSION_UPDATES_CHANGED_EVENT,
@@ -74,7 +72,6 @@ const NOTIFY: Record<ListChangedEventName, (serverId: string) => void> = {
 /** Flags whose value changes what a list's server read returns. */
 const LIST_GATING_FLAGS: ReadonlyArray<readonly [flagKey: string, event: ListChangedEventName]> = [
   [PRO_SEAT_ADD_FEATURE_FLAG_KEY, SEAT_JOIN_BLOCKS_CHANGED_EVENT],
-  [APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, PERMISSION_UPDATES_CHANGED_EVENT],
 ];
 
 const refreshes = new Map<string, CoalescedRefresh>();

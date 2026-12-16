@@ -29,7 +29,6 @@ import { revealAgentListOnOpen } from "./agentListReveal";
 export function MarketplaceInstallConfirm({
   listing,
   serverName,
-  promptTextConsent,
   saving,
   errorBanner,
   installWithBot,
@@ -39,7 +38,6 @@ export function MarketplaceInstallConfirm({
 }: {
   listing: ConnectedAppListing;
   serverName: string;
-  promptTextConsent: boolean;
   /** The install is running: nothing closes it and Add says Adding…. */
   saving: boolean;
   errorBanner: ReactNode;
@@ -105,7 +103,7 @@ export function MarketplaceInstallConfirm({
             disabled={saving}
             onChange={handleAgentAccessChange}
           />
-          {promptTextConsent && listing.promptTextRevisionId ? (
+          {listing.promptTextRevisionId ? (
             <AppPromptTextSection fields={listing.promptTextFields} service={listing.clientId} />
           ) : null}
           {errorBanner}

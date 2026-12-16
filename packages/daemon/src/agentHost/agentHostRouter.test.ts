@@ -6,7 +6,8 @@ import { exampleMessage } from "../axExampleFixtures";
 import type { AgentStartAcceptance } from "../agentStartDispatchProjection";
 import { getDriver, registeredRuntimeIds } from "../drivers/index";
 import { NON_RETRYABLE_SPAWN_FAILURE_REASONS, UNCOUNTED_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
-import { installationSetupUserMessage, OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
+import { installationSetupUserMessage, OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError, RuntimeNotAllowedStartError } from "../spawnFailureErrors";
+import { ALLOWED_RUNTIMES_ENV, resetAllowedRuntimesForTests } from "../allowedRuntimes";
 import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
 import { classifySpawnFailure, startFailureActivity } from "../spawnFailureClassification";
 import { SpecHandbacks } from "../specHandbacks";
@@ -297,7 +298,7 @@ async function rejectsOarOnly(promise: Promise<unknown>): Promise<OarOnlyStartEr
 
 test("structure: every OAR-only driver has an OAR launch, and its spawn is never a way to run it", () => {
   const oarOnly = registeredRuntimeIds().filter((id) => getDriver(id).oarOnly);
-  assert.deepEqual(oarOnly.sort(), ["bottega", "codex", "devin", "dsh", "muse", "pi", "qoder", "qwen"]);
+  assert.deepEqual(oarOnly.sort(), ["bottega", "codex", "devin", "dsh", "minimax-code", "muse", "pi", "qoder", "qwen"]);
   for (const id of oarOnly) {
     assert.ok(OAR_HOSTED_RUNTIMES.has(id), `${id} is launched by the OAR host`);
     assert.throws(() => getDriver(id).spawn({} as never), /runs only on the OAR host/);
@@ -1058,5 +1059,44 @@ test("AgentHostRouter records prelaunchRoute declines as stage oar_prelaunch_rou
       session_id_present: true,
       fallback_reason: "claude_version_unsupported",
     });
+  }
+});
+
+// RAFT_DAEMON_ALLOWED_RUNTIMES: a start of a runtime the Computer leaves out runs on neither host and says why.
+// Teeth: drop the router's runtimeNotAllowedReason check -> RED.
+test("an unlisted runtime's start is refused before either host, with the allowlist's sentence; unset starts as before", async () => {
+  const previous = process.env[ALLOWED_RUNTIMES_ENV];
+  try {
+    process.env[ALLOWED_RUNTIMES_ENV] = "claude,antigravity,dsh";
+    resetAllowedRuntimesForTests();
+    for (const cfg of [config(), oarOnlyConfig(), config({ runtime: "cursor", runtimeHost: undefined })]) {
+      const { legacy, oar, traces, hosts, released } = router();
+      const credentialed = { ...cfg, agentCredentialKey: "sk_agent_a", agentCredentialId: "cred-a" };
+      const error = await rejectsOarOnly(hosts.startAgent("agent-1", credentialed, undefined, undefined, undefined, "launch-1"));
+      assert.ok(error instanceof RuntimeNotAllowedStartError);
+      assert.deepEqual(legacy.calls, []);
+      assert.equal(oar.started.length, 0);
+      assert.deepEqual(released, ["agent-1:cred-a"]);
+      const reason = `Runtime "${cfg.runtime}" is not allowed on this Computer (RAFT_DAEMON_ALLOWED_RUNTIMES=claude,antigravity,dsh).`;
+      assert.equal(error.message, reason);
+      const classified = classifySpawnFailure(error);
+      assert.equal(classified.reason, "runtime_config_invalid");
+      assert.equal(classified.userMessage, reason);
+      assert.deepEqual(traces.map((trace) => [trace.host, trace.stage, trace.fallback_reason]), [["none", "runtime_not_allowed", "runtime_not_allowed"]]);
+    }
+    {
+      const { oar, hosts } = router();
+      await hosts.startAgent("agent-1", config({ runtime: "antigravity" }), undefined, undefined, undefined, "launch-1");
+      assert.equal(oar.started.length, 1, "a listed runtime starts");
+    }
+    delete process.env[ALLOWED_RUNTIMES_ENV];
+    resetAllowedRuntimesForTests();
+    const { oar, hosts } = router();
+    await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+    assert.equal(oar.started.length, 1, "unset: starts as before");
+  } finally {
+    if (previous === undefined) delete process.env[ALLOWED_RUNTIMES_ENV];
+    else process.env[ALLOWED_RUNTIMES_ENV] = previous;
+    resetAllowedRuntimesForTests();
   }
 });

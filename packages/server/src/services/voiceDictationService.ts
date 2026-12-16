@@ -20,11 +20,8 @@ import {
   VOICE_DICTATION_BURST_LIMIT,
   VOICE_DICTATION_DAILY_PERMIT_LIMITS,
   VOICE_DICTATION_DAILY_SECONDS_LIMITS,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
   VOICE_DICTATION_INTERNAL_FLAG_KEY,
-  VOICE_DICTATION_OPUS_FLAG_KEY,
   VOICE_DICTATION_PERMIT_METERED_SECONDS,
   VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   VOICE_DICTATION_SESSION_MAX_SECONDS,
@@ -225,7 +222,6 @@ export type IssueVoiceDictationPermitResult =
   | { ok: true; version: 2; issued: VoiceDictationV2PermitIssued }
   | { ok: false; code: "invalid_request" }
   | { ok: false; code: "voice_dictation_disabled" }
-  | { ok: false; code: "voice_dictation_http_fallback_disabled" }
   | { ok: false; code: "voice_dictation_reusable_disabled" }
   | { ok: false; code: "dictation_rate_limited"; retryAfterSeconds: number }
   | { ok: false; code: "dictation_quota_exceeded"; version: 1; used: number; limit: number; resetsAt: string; retryAfterSeconds: number }
@@ -323,7 +319,7 @@ export async function issueVoiceDictationPermit(input: {
     return { ok: false, code: "invalid_request" };
   }
 
-  const [flag, httpFallbackFlag, reusablePermitFlag, internalFlag, role] = await Promise.all([
+  const [flag, reusablePermitFlag, internalFlag, role] = await Promise.all([
     tracePhase(
       () => evaluateFeatureFlag({ key: VOICE_DICTATION_FEATURE_FLAG_KEY, serverId, userId }),
       (_durationMs, result) => ({
@@ -331,13 +327,6 @@ export async function issueVoiceDictationPermit(input: {
         attrs: { enabled: result.enabled },
       }),
     ),
-    version === 2
-      ? evaluateFeatureFlag({
-          key: VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
-          serverId,
-          userId,
-        }).catch(() => ({ enabled: false as const, reason: "evaluation_error" as const }))
-      : Promise.resolve({ enabled: false as const, reason: "v1_unsupported" as const }),
     version === 2
       ? evaluateFeatureFlag({
           key: VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
@@ -367,11 +356,6 @@ export async function issueVoiceDictationPermit(input: {
   if (!role || role === "guest") {
     trace("guest_refused");
     return { ok: false, code: "voice_dictation_disabled" };
-  }
-  const httpFallbackEnabled = httpFallbackFlag.enabled;
-  if (mode === "http" && !httpFallbackEnabled) {
-    trace("http_fallback_disabled", { permit_mode: mode });
-    return { ok: false, code: "voice_dictation_http_fallback_disabled" };
   }
   const reusablePermitEnabled = reusablePermitFlag.enabled;
   if (reusable && !reusablePermitEnabled) {
@@ -425,18 +409,7 @@ export async function issueVoiceDictationPermit(input: {
         serverId,
         userId,
       }).catch(() => ({ enabled: false as const, reason: "evaluation_error" as const }));
-  const opusFlagPromise = evaluateFeatureFlag({
-    key: VOICE_DICTATION_OPUS_FLAG_KEY,
-    serverId,
-    userId,
-  }).catch(() => ({ enabled: false as const, reason: "evaluation_error" as const }));
-  const dictionaryFlagPromise = evaluateFeatureFlag({
-    key: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-    serverId,
-    userId,
-  }).catch(() => ({ enabled: false as const, reason: "evaluation_error" as const }));
-  const personalTermsPromise: Promise<readonly string[]> = dictionaryFlagPromise.then(async (dictFlag) => {
-    if (!dictFlag.enabled) return [];
+  const personalTermsPromise: Promise<readonly string[]> = (async () => {
     try {
       return await loadPersonalDictionary(userId);
     } catch (dictError) {
@@ -449,7 +422,7 @@ export async function issueVoiceDictationPermit(input: {
       });
       return [];
     }
-  });
+  })();
   personalTermsPromise.catch(() => {});
   const entitlementPromise = tracePhase(
     () => loadEntitlement(db, serverId, now),
@@ -534,7 +507,6 @@ export async function issueVoiceDictationPermit(input: {
   const planTier = entitlement.plan === "free" ? "free" : "paid";
   const { bucketDate, resetsAt, secondsUntilReset } = utcDayWindow(now);
   const accelFlag = await accelFlagPromise;
-  const opusEnabled = (await opusFlagPromise).enabled;
   const viewerCountry = normalizeViewerCountry(input.viewerCountry);
 
   // Thin-client v2 & v3 reusable: holt-live owns daily seconds metering per
@@ -658,8 +630,6 @@ export async function issueVoiceDictationPermit(input: {
         {
           version: 2,
           quotaWarning,
-          opusEnabled,
-          httpFallbackEnabled,
           reusablePermitEnabled,
         },
       );
@@ -675,8 +645,6 @@ export async function issueVoiceDictationPermit(input: {
         personal_dict_count: (await personalTermsPromise).length,
         stream_url_source: "internal",
         quota_warning: quotaWarning,
-        opus_enabled: opusEnabled,
-        http_fallback_enabled: httpFallbackEnabled,
         reusable_permit_enabled: reusablePermitEnabled,
         ...(reusable ? { reusable: true } : {}),
         permit_mode: mode,
@@ -758,8 +726,6 @@ export async function issueVoiceDictationPermit(input: {
       const clientPolicy = buildDictationRouteClientPolicy(route, {
         version: 2,
         quotaWarning,
-        opusEnabled,
-        httpFallbackEnabled,
         reusablePermitEnabled,
       });
       trace("issued", {
@@ -774,8 +740,6 @@ export async function issueVoiceDictationPermit(input: {
         personal_dict_count: (await personalTermsPromise).length,
         stream_url_source: route.streamUrlSource,
         quota_warning: quotaWarning,
-        opus_enabled: opusEnabled,
-        http_fallback_enabled: httpFallbackEnabled,
         reusable_permit_enabled: reusablePermitEnabled,
         ...(reusable ? { reusable: true } : {}),
         permit_mode: mode,
@@ -998,8 +962,6 @@ export async function issueVoiceDictationPermit(input: {
   const clientPolicy = buildDictationRouteClientPolicy(route, {
     version: 1,
     quotaWarning,
-    opusEnabled,
-    httpFallbackEnabled: false,
     reusablePermitEnabled: false,
   });
   trace("issued", {
@@ -1013,8 +975,6 @@ export async function issueVoiceDictationPermit(input: {
     personal_dict_count: (await personalTermsPromise).length,
     stream_url_source: route.streamUrlSource,
     quota_warning: quotaWarning,
-    opus_enabled: opusEnabled,
-    http_fallback_enabled: false,
     permit_mode: mode,
     ...(route.viewerCountry ? { viewer_country: route.viewerCountry } : {}),
   });

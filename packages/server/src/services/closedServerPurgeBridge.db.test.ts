@@ -62,6 +62,9 @@ test("a channel once bound to Slack (binding revoked, inbound events, a delivery
   const [projection] = await db.insert(channels).values({ serverId: server.id, name: `joint-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
   const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical!.id, createdByServerId: storage.id, createdByUserId: fixture.owner.id }).returning();
   await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: server.id, localChannelId: projection!.id });
+  // Its creator's active copy on a live server keeps the joint alive (closedServerKeptChannels jointKeptAliveSql).
+  const [hostCopy] = await db.insert(channels).values({ serverId: storage.id, name: `joint-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
+  await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: storage.id, localChannelId: hostCopy!.id, role: "host" });
   const [keptEvent] = await db.insert(externalInboundEvents).values(inbound(fixture, projection!.id, null) as typeof externalInboundEvents.$inferInsert).returning();
 
   // F5 (#botiverse-raft-IM-bridge:#73): an attempt's request record (Feishu chat and message ids) goes with its row.
@@ -132,6 +135,9 @@ test("a large Slack-bound channel is cleared in batches the run's guards stop be
   const [projection] = await db.insert(channels).values({ serverId: server.id, name: `joint-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
   const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical!.id, createdByServerId: storage.id, createdByUserId: fixture.owner.id }).returning();
   await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: server.id, localChannelId: projection!.id });
+  // Its creator's active copy on a live server keeps the joint alive (closedServerKeptChannels jointKeptAliveSql).
+  const [hostCopy] = await db.insert(channels).values({ serverId: storage.id, name: `joint-${randomUUID().slice(0, 8)}`, type: "joint" }).returning();
+  await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: storage.id, localChannelId: hostCopy!.id, role: "host" });
   const keptIds: string[] = [];
   for (let i = 0; i < 3; i++) {
     const [row] = await db.insert(externalInboundEvents).values(inbound(fixture, projection!.id, null) as typeof externalInboundEvents.$inferInsert).returning();

@@ -179,6 +179,12 @@ export class ActionCardConfirmationRequiredError extends Error {
 export class ActionCardConfirmationVersionMismatchError extends Error {
   readonly status = 409 as const;
   readonly code = "CONFIRMATION_VERSION_MISMATCH" as const;
+  /**
+   * The card as served now, set by the route once it knows the caller may see
+   * it (actionCardsService.withCurrentCardOnVersionMismatch), so the client
+   * redraws it (ActionCardConfirmationVersionMismatchBody). Never set here.
+   */
+  metadata?: ActionCardMetadata;
 
   constructor() {
     super("This action card confirmation is stale; reconfirm the card and retry.");
@@ -198,6 +204,19 @@ export function isActionCardConversionError(err: unknown): err is ActionCardConv
     || err instanceof ActionCardReconfirmationRequiredError
     || err instanceof ActionCardConfirmationRequiredError
     || err instanceof ActionCardConfirmationVersionMismatchError;
+}
+
+/**
+ * The 409 body of a card-writability refusal on a dialog route (agents,
+ * channels): `{ error, code }`, and for a version mismatch also `errorCode`
+ * and the card as served now when the route attached it
+ * (ActionCardConfirmationVersionMismatchBody).
+ */
+export function actionCardConversionRefusalBody(err: ActionCardConversionError): { error: string; code: string; errorCode?: string; metadata?: ActionCardMetadata } {
+  if (err instanceof ActionCardConfirmationVersionMismatchError) {
+    return { error: err.message, code: err.code, errorCode: err.code, ...(err.metadata ? { metadata: err.metadata } : {}) };
+  }
+  return { error: err.message, code: err.code };
 }
 
 export type ConversionActionCardJob = {

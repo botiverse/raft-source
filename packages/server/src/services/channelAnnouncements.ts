@@ -1,5 +1,8 @@
 /**
- * Channel announcements (#proj-chat:#29, flag channel_announcement_v0).
+ * Channel announcements (#proj-chat:#29). On wherever the announcement's app
+ * is (Artifacts: workspace_artifacts_v0, which the deployment answers); the
+ * rollout flag channel_announcement_v0 is retired (the deployment answers it
+ * the same way for old App builds, apps/artifacts/deployment.ts).
  *
  * A channel's announcement is one object homed in that channel, of the one
  * registered kind that declares `channelAnnouncement` (an Artifact): its id
@@ -8,11 +11,11 @@
  * comments the discussion, and who sees it is the home's rule.
  *
  * - A joint has an announcement only while every server sharing it has the
- *   flag (and the announcement's app) on (`jointsWithoutAnnouncements`): the
+ *   announcement's app on (`jointsWithoutAnnouncements`): the
  *   id is one value on every side's copy, so it is every side's or nobody's.
  *   With one side off it reads as none everywhere, binds no push, tells no
  *   agent, and can't be set.
- * - Read (`resolveChannelAnnouncements`): only while the flag is on for the
+ * - Read (`resolveChannelAnnouncements`): only while the app is on for the
  *   reader's server; an id stands only while the reader can see the object
  *   (core's object visibility, both servers' app flag included) and it is
  *   still homed in that channel (for a joint, the joint's canonical channel
@@ -29,7 +32,6 @@
  */
 import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import {
-  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF,
   RAFT_HINTS,
   asArtifactId,
@@ -45,7 +47,7 @@ import {
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channelAgents, channelHumans, channels } from "../db/schema";
 import { actorKey, actorNames } from "../platform/actors";
-import { appEnabledOn, appEnabledOnLiveServers } from "../platform/flags";
+import { appEnabledOnLiveServers } from "../platform/flags";
 import { channelAnnouncementObjectKind } from "../apps/firstPartyApps";
 import { sentenceQuoting, type RefusalInput, type RefusalStatus } from "../lib/refusal";
 import { actorHasChannelCapability } from "../lib/channelActorPermissions";
@@ -56,18 +58,25 @@ import {
   resolveAgentFacingDmRefs,
 } from "./channelService";
 import { assertDmHumanPeersAreMembers, DmPeerNotMemberError } from "./dmSendPolicy";
-import { evaluateFeatureFlag, evaluateFeatureFlags } from "./featureFlagService";
+import { evaluateFeatureFlags } from "./featureFlagService";
 import { visibleObjectsOf } from "./objectSummaries";
 import { isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "./planService";
 import { jointHomeProjections, jointHomeRecords, type ServerViewActor } from "./visibilityService";
 
-/** Whether channel announcements are on for this server; an evaluation failure reads as off. */
+/**
+ * Whether channel announcements are on for this server: the announcement's
+ * app (Artifacts) is; an evaluation failure, or no such app, reads as off.
+ */
 export async function channelAnnouncementsEnabled(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
-  try {
-    return (await evaluateFeatureFlag({ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, serverId }, executor)).enabled;
-  } catch {
-    return false;
-  }
+  return (await channelAnnouncementsEnabledOn([serverId], executor)).has(serverId);
+}
+
+/** channelAnnouncementsEnabled for many servers in one batched evaluation: the ones it is on for. */
+async function channelAnnouncementsEnabledOn(serverIds: readonly string[], executor?: DatabaseExecutor): Promise<Set<string>> {
+  const appFlag = channelAnnouncementObjectKind()?.app.flag;
+  if (!appFlag || serverIds.length === 0) return new Set();
+  const answers = await evaluateFeatureFlags(serverIds.map((serverId) => ({ key: appFlag, serverId })), executor).catch(() => []);
+  return new Set(serverIds.filter((_, index) => answers[index]?.enabled === true));
 }
 
 /** Each of these channel ids' joint canonical channel when it is a joint projection, else itself. One query. */
@@ -81,14 +90,14 @@ async function canonicalOf(ids: readonly string[], executor: DatabaseExecutor = 
 /**
  * The joints among `jointChannelIds` (a projection of one, or its canonical
  * channel) that have no announcement now: a server sharing the joint has
- * announcements off, or the announcement's app off (or is gone). A joint's
+ * the announcement's app off (or is gone). A joint's
  * announcement is one id on every side's copy. A side with it off could
  * neither see nor remove it, yet its members were refused their own pushes
  * to the Artifact, and read its title in the channel's event line (security
  * review v1.21.63, L1 and L2); so it is every sharing server's or nobody's.
  * An evaluation failure reads as off. A joint with no active projection is
- * not in the answer: only its own server's flag applies, as for any channel.
- * Two queries and one batched evaluation per flag; none for no ids.
+ * not in the answer: only its own server's app flag applies, as for any channel.
+ * Two queries and one batched evaluation; none for no ids.
  */
 async function jointsWithoutAnnouncements(jointChannelIds: readonly string[], executor: DatabaseExecutor = getDb()): Promise<Set<string>> {
   const ids = [...new Set(jointChannelIds)];
@@ -105,12 +114,9 @@ async function jointsWithoutAnnouncements(jointChannelIds: readonly string[], ex
   const appFlag = channelAnnouncementObjectKind()?.app.flag;
   const on = new Set<ServerId>();
   try {
-    const [announcements, app] = await Promise.all([
-      appEnabledOn(servers, CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, { executor }),
-      appFlag ? appEnabledOnLiveServers(servers, appFlag, { executor }) : Promise.resolve(servers.map(() => false)),
-    ]);
+    const app = appFlag ? await appEnabledOnLiveServers(servers, appFlag, { executor }) : servers.map(() => false);
     servers.forEach((serverId, index) => {
-      if (announcements[index] && app[index]) on.add(serverId);
+      if (app[index]) on.add(serverId);
     });
   } catch {
     // Off for every server.
@@ -119,8 +125,8 @@ async function jointsWithoutAnnouncements(jointChannelIds: readonly string[], ex
 }
 
 /**
- * The channel's `type` when this channel has announcements now (the flag on for
- * its server and, for a joint, for every server sharing it), else null.
+ * The channel's `type` when this channel has announcements now (on for its
+ * server and, for a joint, for every server sharing it), else null.
  */
 export async function channelAnnouncementTypeInForce(channelId: string, executor: DatabaseExecutor = getDb()): Promise<string | null> {
   const [channel] = await executor.select({ serverId: channels.serverId, type: channels.type }).from(channels).where(eq(channels.id, channelId)).limit(1);
@@ -130,7 +136,7 @@ export async function channelAnnouncementTypeInForce(channelId: string, executor
 }
 
 /**
- * Whether this channel has announcements now: the flag on for its server
+ * Whether this channel has announcements now: on for its server
  * and, for a joint, for every server sharing it (jointsWithoutAnnouncements).
  * False for a channel that does not exist.
  */
@@ -193,7 +199,7 @@ export interface ChannelAnnouncementRow {
 /**
  * The announcement of each of these channels as `viewer` sees it, null for
  * none; channels that can't have one (a DM, a thread) are absent. Null (not
- * a map) while the flag is off for the viewer's server: callers then add no
+ * a map) while announcements are off for the viewer's server: callers then add no
  * `announcement` field at all. A person gets ChannelAnnouncementForPerson
  * (who made the current version and its note, whether they have seen it, and
  * the first line of its text); an agent the plain one. With
@@ -272,7 +278,7 @@ export async function resolveChannelAnnouncements(
 /**
  * resolveChannelAnnouncements for channels whose rows the caller holds
  * without the stored id (the agent directory): reads it, in one query, only
- * while the flag is on.
+ * while announcements are on.
  */
 export async function resolveChannelAnnouncementsOf(
   viewer: ServerViewActor,
@@ -288,7 +294,7 @@ export async function resolveChannelAnnouncementsOf(
 
 /**
  * The row as a payload: without the stored id, with `announcement` (as
- * `viewer` sees it) only while the flag is on and the channel can have one,
+ * `viewer` sees it) only while announcements are on and the channel can have one,
  * and `announcementUnavailable` beside it when it can't have one now.
  */
 export function withChannelAnnouncement<T extends { id: string; announcementArtifactId?: string | null }>(
@@ -353,9 +359,9 @@ export const CHANNEL_ANNOUNCEMENT_NEXT_STEPS = {
 /**
  * Whether `actor` may set (`raw` an object id) or remove (`raw` null) this
  * channel's announcement, and the id to store. In order: the value, the
- * channel's type (no DM or thread), the flag for the actor's server, the
+ * channel's type (no DM or thread), announcements on for the actor's server, the
  * permission (`canEditChannelMetadata`, the caller's editChannelMetadata
- * check), then for a set: on a joint, the flag for every server sharing it,
+ * check), then for a set: on a joint, on for every server sharing it,
  * and the object, which the actor must see, homed in this channel. Each
  * refusal says why and what to do instead.
  */
@@ -493,7 +499,7 @@ async function channelAnnouncementChannelIdsOf(homeChannelId: string, executor: 
 /**
  * The agents to tell that this object, homed in `homeChannelId`, got a new
  * version, because it is the announcement of a live channel of theirs whose
- * server has the flag on: each agent member once, with that channel as it
+ * server has announcements on: each agent member once, with that channel as it
  * names it (`#name`). Empty when it is no channel's announcement. Who may
  * see the object is the caller's check.
  */
@@ -513,8 +519,7 @@ export async function channelAnnouncementAudience(
   const supported = rows.filter((row) => channelTypeSupportsAnnouncement(row.type));
   if (supported.length === 0) return [];
   const servers = [...new Set(supported.map((row) => row.serverId))];
-  const answers = await evaluateFeatureFlags(servers.map((serverId) => ({ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, serverId })), executor).catch(() => []);
-  const on = new Set(servers.filter((_, index) => answers[index]?.enabled === true));
+  const on = await channelAnnouncementsEnabledOn(servers, executor);
   const withoutOne = await jointsWithoutAnnouncements(supported.filter((row) => row.type === "joint").map((row) => row.id), executor);
   const live = supported.filter((row) => on.has(row.serverId) && !withoutOne.has(row.id));
   if (live.length === 0) return [];
@@ -575,8 +580,7 @@ export async function channelAnnouncementPushRefusal(
   ))).filter((row) => channelTypeSupportsAnnouncement(row.type));
   if (rows.length === 0) return null;
   const servers = [...new Set(rows.map((row) => row.serverId))];
-  const answers = await evaluateFeatureFlags(servers.map((serverId) => ({ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, serverId })), executor).catch(() => []);
-  const on = new Set(servers.filter((_, index) => answers[index]?.enabled === true));
+  const on = await channelAnnouncementsEnabledOn(servers, executor);
   // A joint with announcements off on one side has none, so it binds nobody's push.
   const withoutOne = await jointsWithoutAnnouncements(rows.filter((row) => row.type === "joint").map((row) => row.id), executor);
   const live = rows.filter((row) => on.has(row.serverId) && !withoutOne.has(row.id));

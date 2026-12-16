@@ -87,7 +87,7 @@ test("the can't-preview Download is busy while it runs, and one press is one dow
   };
   render(
     <TestIntlProvider>
-      <ArtifactFrameFallback state={{ status: "error", code: "NOT_FRAMED" } as never} retry={() => {}} openInTab={() => {}} onDownload={onDownload} />
+      <ArtifactFrameFallback state={{ status: "error", code: "NOT_FRAMED" } as never} retry={() => {}} onDownload={onDownload} />
     </TestIntlProvider>,
   );
   const button = screen.getByTestId("artifact-frame-download");
@@ -141,7 +141,7 @@ test("two presses in the same tick, before the busy render, still start one down
   };
   render(
     <TestIntlProvider>
-      <ArtifactFrameFallback state={{ status: "error", code: "NOT_FRAMED" } as never} retry={() => {}} openInTab={() => {}} onDownload={onDownload} />
+      <ArtifactFrameFallback state={{ status: "error", code: "NOT_FRAMED" } as never} retry={() => {}} onDownload={onDownload} />
     </TestIntlProvider>,
   );
   const button = screen.getByTestId("artifact-frame-download");
@@ -177,4 +177,23 @@ test("another version opened while a can't-preview Download runs shows its own D
   } finally {
     setArtifactSourceForTests(null);
   }
+});
+
+// A frame whose page never spoke (Porthole's `framing`, shown as `needs-tab`; #customer-support:#354): a network or a
+// proxy answered in its place, so the screen says it couldn't load and offers Retry, never a new tab (Raft Desktop
+// would open that in the app again).
+test("a frame blocked before its page spoke says it couldn't load and offers only Retry", () => {
+  let retried = 0;
+  render(
+    <TestIntlProvider>
+      <ArtifactFrameFallback state={{ status: "fallback", kind: "needs-tab" }} retry={() => { retried += 1; }} />
+    </TestIntlProvider>,
+  );
+  const screenState = screen.getByTestId("artifact-frame-needs-tab");
+  assert.match(screenState.textContent ?? "", /This Artifact couldn't load/);
+  assert.match(screenState.textContent ?? "", /Your network or a proxy may be blocking it\. Check your connection and try again\./);
+  assert.equal(screenState.querySelectorAll("button").length, 1, "Retry is its one way out");
+  assert.ok(screen.queryByTestId("artifact-frame-open-tab") === null, "no open-in-new-tab button");
+  fireEvent.click(screen.getByTestId("artifact-frame-retry"));
+  assert.equal(retried, 1);
 });

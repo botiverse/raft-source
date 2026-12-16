@@ -18,7 +18,6 @@ import { agents, machines, servers, thirdPartyAgentEvents, users } from "../db/s
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { createOAuthClient, listPendingThirdPartyAgentEventMessages, markThirdPartyAgentEventsDelivered, rebuildPendingThirdPartyAgentEventMessages, requestAgentAccess } from "../services/oauthService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItemGroups } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../services/inboxItemsLaunch";
 import { wakeForEventsMergedSinceHandover } from "../services/appItemWakeCoalescing";
@@ -97,12 +96,8 @@ async function stored(id: string) {
   return row!;
 }
 
-async function itemsOn() {
-  await createFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-}
 
 test("delivery inbox: accepted into the item, never pushed, and no re-delivery picks it up", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const res = await s.send({ object: { ref: "pr-15635" }, delivery: "inbox" });
   assert.equal(res.status, 202, JSON.stringify(res.body));
@@ -127,7 +122,6 @@ test("delivery inbox: accepted into the item, never pushed, and no re-delivery p
 });
 
 test("a repeat of an inbox event (same externalEventId) is deduped and still wakes no one", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const first = await s.send({ object: { ref: "pr-1" }, delivery: "inbox", externalEventId: "merged-pr-1" });
   // Even sent the second time without `delivery`: the stored event's stands.
@@ -141,7 +135,6 @@ test("a repeat of an inbox event (same externalEventId) is deduped and still wak
 });
 
 test("a later wake event on the same item wakes as usual; the agent reads both there", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const quiet = await s.send({ object: { ref: "pr-1" }, delivery: "inbox", summary: "PR 1 merged" });
   const loud = await s.send({ object: { ref: "pr-1" }, summary: "PR 1 checks failed on staging" });
@@ -155,7 +148,6 @@ test("a later wake event on the same item wakes as usual; the agent reads both t
 });
 
 test("handing over an item's wake does not push an inbox event that came after it", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const pushes: string[] = [];
   const deliverer = { deliverMessage: async (_agentId: string, message: { third_party_event?: { id: string } | null }) => { pushes.push(message.third_party_event!.id); } };
@@ -167,7 +159,8 @@ test("handing over an item's wake does not push an inbox event that came after i
   assert.equal((await stored(quiet.body.id)).status, "queued", "still unread in the item");
 });
 
-test("inbox items off: delivery inbox wakes as before, and the answer says so", async ({ app }) => {
+test("inbox items off (no launch time): delivery inbox wakes as before, and the answer says so", async ({ app }) => {
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   const s = await seed(app);
   const res = await s.send({ object: { ref: "pr-1" }, delivery: "inbox" });
   assert.equal(res.status, 202);
@@ -178,7 +171,6 @@ test("inbox items off: delivery inbox wakes as before, and the answer says so", 
 });
 
 test("delivery wake, or none, is today's behaviour; anything else is a 400 naming the field", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app);
   const explicit = await s.send({ object: { ref: "a" }, delivery: "wake" });
   const absent = await s.send({ object: { ref: "b" } });
@@ -235,7 +227,6 @@ async function untilObservation(agentId: string, expected: unknown) {
 }
 
 test("an agent whose CLI Raft hasn't seen yet is woken, and the answer says it stops after its next command", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app, { cli: false });
   const res = await s.send({ object: { ref: "pr-1" }, delivery: "inbox" });
   assert.equal(res.status, 202);
@@ -246,7 +237,6 @@ test("an agent whose CLI Raft hasn't seen yet is woken, and the answer says it s
 });
 
 test("only the CLI's own requests record it: inbox-items@1 holds the event, its absence wakes, other clients change nothing", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app, { cli: false });
   const apiKey = (await mintAgentCredential({ agentId: s.agent.id, scopes: ["send", "read"], name: "cli", issuedVia: "computer", createdByUserId: null })).apiKey;
   const declared = { declared: true, machineId: null, daemonVersion: null };
@@ -275,7 +265,6 @@ test("only the CLI's own requests record it: inbox-items@1 holds the event, its 
 });
 
 test("RFC 081 §15.10 note 4: app-notification-choices@1 is recorded with the same answer and counts by the same rule; answers from before it read as no", async ({ app }) => {
-  await itemsOn();
   const s = await seed(app, { cli: false });
   const apiKey = (await mintAgentCredential({ agentId: s.agent.id, scopes: ["send", "read"], name: "cli", issuedVia: "computer", createdByUserId: null })).apiKey;
   // Today's CLI: the answer is written exactly as before (no appChoices key), so recorded answers stay equal.

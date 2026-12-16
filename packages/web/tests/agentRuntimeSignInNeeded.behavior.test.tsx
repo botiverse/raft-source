@@ -12,7 +12,7 @@ import type { ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TooltipProvider } from "@botiverse/raft-ui";
 import { MemoryRouter } from "react-router-dom";
-import type { AgentRuntimeErrorState, SpawnFailureReason } from "@botiverse/raft-shared";
+import type { AgentRuntimeErrorState, RaftCredentialHoldActivityDiagnostic, SpawnFailureReason } from "@botiverse/raft-shared";
 import { afterEach, beforeEach, test, vi } from "vitest";
 
 import { TestIntlProvider } from "./helpers/intl";
@@ -460,4 +460,65 @@ test("reverse: any other failed start keeps the grey light and the daemon's text
     header.unmount();
     vi.restoreAllMocks();
   }
+});
+
+// #proj-o11y:#47: the server refuses an agent's Raft credential and its
+// Computer could not get it a new one. The daemon says so typed on the idle
+// status (`raftCredentialHold`); the badge shows it instead of "Online", with
+// Retry (restart: a new launch gets a new key) for whoever may restart it.
+// The carrier and store cases are in raftCredentialRefused.test.ts.
+const RC_AGENT = "agent-refused";
+const RC_MACHINE = "machine-1";
+const RC_HOLD: RaftCredentialHoldActivityDiagnostic = { reason: "raft_credential_refused", code: "revoked" };
+const RC_OLD_DAEMON_TEXT = "Can't reach Raft: this agent's Raft credential was revoked, and this Computer could not get it a new one. Restart the agent.";
+
+function seedRaftCredentialAgent(options: { raftCredentialHold?: RaftCredentialHoldActivityDiagnostic; resetCalls: string[] }) {
+  useServerStore.setState({ current: { id: "server-1", slug: "team", name: "Team", role: "admin" } } as never);
+  useAuthStore.setState({ user: { id: "user-admin" } } as never);
+  useMachineStore.setState({ machines: [{ id: RC_MACHINE, name: "Dev Box", status: "online", runtimes: ["claude"] }] } as never);
+  useAgentStore.setState({
+    agents: [{
+      id: RC_AGENT, name: "refused", displayName: "Refused", avatarUrl: null, description: null, status: "active",
+      model: "sonnet", runtime: "claude", serverRole: "member", executionMode: "byoc", envVars: null,
+      machineId: RC_MACHINE, reasoningEffort: null, creatorType: "user", creatorId: "user-admin",
+    }],
+    agentActivities: {
+      [RC_AGENT]: {
+        activity: "online",
+        activityDetail: RC_OLD_DAEMON_TEXT,
+        detailKind: "idle",
+        ...(options.raftCredentialHold ? { raftCredentialHold: options.raftCredentialHold } : {}),
+      },
+    },
+    resetAgent: async (agentId: string, mode: string) => { options.resetCalls.push(`${agentId}:${mode}`); },
+  } as never);
+}
+
+// Teeth: drop the `raftCredentialRefused` branch of the badge's activityText -> RED ("Online").
+test("the typed hold: the error light, the reason line, and Retry (restart) for whoever may restart it", async () => {
+  const resetCalls: string[] = [];
+  seedRaftCredentialAgent({ raftCredentialHold: RC_HOLD, resetCalls });
+  const agent = useAgentStore.getState().agents[0]!;
+  mount(<AgentStatusBadge agentId={RC_AGENT} showDetail credentialAgent={agent} canRestart />);
+
+  const chip = screen.getByTestId("agent-status-chip");
+  assert.match(chip.textContent ?? "", /Raft credential invalid: this Computer couldn't get it a new one\. Restart the agent\./);
+  assert.equal(chip.getAttribute("data-credential-reason"), "raft_credential_refused");
+  fireEvent.click(screen.getByTestId("agent-status-retry"));
+  await waitFor(() => assert.deepEqual(resetCalls, [`${RC_AGENT}:restart`]));
+
+  cleanup();
+  mount(<AgentStatusBadge agentId={RC_AGENT} showDetail={false} credentialAgent={agent} canRestart={false} />);
+  assert.equal(screen.getByTestId("agent-status-chip").textContent, "Raft credential invalid", "compact: the short title, for every member");
+  assert.ok(screen.queryByTestId("agent-status-retry") === null, "no Retry for whoever may not restart it");
+});
+
+test("an older daemon's frame (text only, no typed hold) is unchanged: Online, no Retry", () => {
+  seedRaftCredentialAgent({ resetCalls: [] });
+  const agent = useAgentStore.getState().agents[0]!;
+  mount(<AgentStatusBadge agentId={RC_AGENT} showDetail={false} credentialAgent={agent} canRestart />);
+  const chip = screen.getByTestId("agent-status-chip");
+  assert.equal(chip.textContent, "Online");
+  assert.equal(chip.getAttribute("data-credential-reason"), null);
+  assert.ok(screen.queryByTestId("agent-status-retry") === null, "no Retry");
 });

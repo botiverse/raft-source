@@ -40,6 +40,26 @@ export function readInboxItem(item: InboxItem): InboxItem {
 }
 
 /**
+ * An @ on a message the unread does not count (a task conversation's
+ * lifecycle line): the row has no unread, and a read still has it to clear.
+ * Not a mention-only row (not a member), whose first unread is the @ itself.
+ */
+export function hasUncountedMention(item: InboxItem): boolean {
+  if (item.kind === "mention_action" || item.kind === "object") return false;
+  return item.hasMention && item.unreadCount <= 0 && item.firstUnreadMessageId === null;
+}
+
+/**
+ * A channel or DM row whose only unread is such an @: opening it sends a read
+ * (inboxStore markRead, a read-all), as opening an unread row does. Without
+ * one the @ waits on the opened view's own read, which only reaches the
+ * newest message it loaded. A thread's panel reads all of it on opening.
+ */
+export function mentionNeedsReadOnOpen(item: InboxItem): boolean {
+  return (item.kind === "channel" || item.kind === "dm") && hasUncountedMention(item);
+}
+
+/**
  * A conversation row once its conversation is read here (inboxStore
  * clearReadForChannel), or null when the read leaves it as it is. The read
  * covers every mention up to it, also one on a message the unread does not
@@ -49,11 +69,18 @@ export function readInboxItem(item: InboxItem): InboxItem {
  * it: a persisted read leaves the row as this makes it (#244 step 3a). A
  * mention-only row (not a member: no count, its first unread is the @) keeps
  * its @ through a read, as the server keeps it until Done.
+ *
+ * `mentionCovered` false: the read that was sent stops below the @'s message
+ * (inboxReadProjection readCoversMention), where the server still shows the @.
+ * The count is cleared as before; the @ and its jump target stay until a read
+ * that covers them, or the server's answer, clears them.
  */
-export function conversationReadInboxItem(item: InboxItem): InboxItem | null {
+export function conversationReadInboxItem(item: InboxItem, mentionCovered = true): InboxItem | null {
   if (item.kind === "mention_action" || item.kind === "object") return null;
-  const uncountedMention = item.hasMention && item.firstUnreadMessageId === null;
-  if (item.unreadCount <= 0 && !uncountedMention) return null;
+  if (item.unreadCount <= 0 && !hasUncountedMention(item)) return null;
+  if (!mentionCovered && item.hasMention) {
+    return item.unreadCount <= 0 ? null : { ...item, unreadCount: 0, firstUnreadMessageId: null } as InboxItem;
+  }
   return { ...readInboxItem(item), firstMentionMessageId: null } as InboxItem;
 }
 

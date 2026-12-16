@@ -151,6 +151,25 @@ export function runtimeErrorDeliveryBackoffDelayMs(
 export const QUOTA_RESET_BACKOFF_MAX_MS = 60 * 60_000;
 
 /**
+ * Exponential delivery backoff ceiling for a provider limit when no usable
+ * reset time was reported (#o11y-alerts:5d7b806c): `quota_exhausted` grows up
+ * to `QUOTA_RESET_BACKOFF_MAX_MS` (60 min) instead of polling every 5 min
+ * (`RUNTIME_ERROR_DELIVERY_BACKOFF_MAX_MS`), unless a caller explicitly set a
+ * custom `maxMs` (e.g. fast tests). `transient_rate_limit` and non-limit
+ * errors keep `defaultMaxMs`.
+ */
+export function providerLimitExponentialBackoffMaxMs(
+  providerLimit: Pick<RuntimeProviderLimit, "kind"> | undefined,
+  defaultMaxMs: number,
+  hasExplicitMaxMs: boolean,
+): number {
+  if (!hasExplicitMaxMs && providerLimit?.kind === "quota_exhausted") {
+    return Math.max(defaultMaxMs, QUOTA_RESET_BACKOFF_MAX_MS);
+  }
+  return defaultMaxMs;
+}
+
+/**
  * The furthest ahead a reported quota reset is believed (#proj-runtime:#66).
  * Claude's longest window is seven days; a reset later than this (or a value
  * in milliseconds read as seconds) is no reset, and the limit waits as if

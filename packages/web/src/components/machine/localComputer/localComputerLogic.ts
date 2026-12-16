@@ -108,6 +108,43 @@ export function attachedHereByOtherAccount(
   return machines.some((m) => m.id === row.machineId && m.computerAttachedByCurrentUser === false);
 }
 
+export interface AttachmentHere {
+  /** This machine's attachment to the server is another Raft account's (attachedHereByOtherAccount). */
+  otherAccountHere: boolean;
+  /** An attachment names the server, and it is this account's (or not known to be another's). */
+  attachmentHere: boolean;
+  /** One of the server's machines for this account, or an attachment of this account names the server. */
+  attachedHere: boolean;
+  /** Added here, but the server's computers do not list it yet (once they have loaded). */
+  awaitingListing: boolean;
+}
+
+/**
+ * Where this machine stands on the current server, for this account
+ * (useLocalComputerHost): an attachment another Raft account made here is not
+ * this account's, so it is neither "attached here" nor "waiting to be listed":
+ * the server lists that machine, under the other account, and never will as
+ * this account's (#214: Add This Mac then waited forever at its last step).
+ */
+export function deriveAttachmentHere(input: {
+  servers: readonly { serverSlug: string | null }[] | undefined;
+  serverSlug: string | null;
+  /** attachedHereByOtherAccount's answer (a boolean, so a store reader re-renders only when it changes). */
+  otherAccountHere: boolean;
+  /** correlateSelfMachine's answer: this machine's row for this account. */
+  machineId: string | null;
+  machinesLoaded: boolean;
+}): AttachmentHere {
+  const { servers, serverSlug, otherAccountHere, machineId, machinesLoaded } = input;
+  const attachmentHere = serverSlug !== null && !otherAccountHere && (servers ?? []).some((row) => row.serverSlug === serverSlug);
+  return {
+    otherAccountHere,
+    attachmentHere,
+    attachedHere: machineId !== null || attachmentHere,
+    awaitingListing: attachmentHere && machineId === null && machinesLoaded,
+  };
+}
+
 export interface ControlsInput {
   service?: ServiceState;
   upgrade?: UpgradeRecord | null;

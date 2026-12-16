@@ -26,7 +26,7 @@ const { readActivityRowOnOpen, resetInboxUnreadFlipTraceForTests } = await impor
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { consumeReadStateUpdate, getAcceptedReadState } = await import("../src/store/readStateSync");
 const { applyReadStateUpdate } = await import("../src/store/applyReadStateUpdate");
-const { resetInFlightReadHoldsForTests } = await import("../src/store/inboxInFlightReadHold");
+const { inFlightReadKeepsRead, resetInFlightReadHoldsForTests, setInFlightRowReadForTests } = await import("../src/store/inboxInFlightReadHold");
 const { default: api } = await import("../src/api/client");
 
 const originalPost = api.post.bind(api);
@@ -273,6 +273,140 @@ describe("while the read's answer is in flight (local read hold)", () => {
     useMessageStore.setState({ channelMessages: { [CHANNEL]: [message(98), message(99), message(100), message(101)] } as never } as never);
     useMessageStore.getState().applyReadStateProjection(CHANNEL);
     assert.ok(listed().unreadCount > 0, "101 arrived after the open");
+  });
+
+  test("a quiet line past the read is loaded but not counted: the opened row stays read (#raft-architecture:#67)", async () => {
+    const item = setup();
+    await openPending(item);
+    emitted = [];
+    // A line quiet for people (seq 105): loaded, not counted, the row does not move for it.
+    // The re-count still counts 99 and 100 under the old cursor (98); its newest loaded seq is 105.
+    const quiet = { ...message(105), id: "quiet-105", senderType: "system", senderId: null, messageType: "system", quietForPeople: true };
+    useMessageStore.setState({ channelMessages: { [CHANNEL]: [message(98), message(99), message(100), quiet] } as never } as never);
+    useMessageStore.getState().applyReadStateProjection(CHANNEL);
+    assert.equal(listed().latestActivitySeq, "100");
+    assert.equal(listed().unreadCount, 0, "the newest message the re-count counted (100) is the read's");
+    assert.deepEqual(flips(), []);
+  });
+
+  test("a counted message past the read after a quiet line still shows unread", async () => {
+    const item = setup();
+    await openPending(item);
+    const quiet = { ...message(105), id: "quiet-105", senderType: "system", senderId: null, messageType: "system", quietForPeople: true };
+    useMessageStore.setState({ channelMessages: { [CHANNEL]: [message(98), message(99), message(100), quiet, message(106)] } as never } as never);
+    useMessageStore.getState().applyReadStateProjection(CHANNEL);
+    assert.ok(listed().unreadCount > 0, "106 counts and is past the read");
+  });
+
+  test("another device's read is not this read's ack: a re-count still keeps the opened row read (#raft-architecture:#67, Tenny 19269854)", async () => {
+    const item = setup();
+    await openPending(item);
+    // Another device reads through 99 at a newer version than this tab held: the cursor moves forward, not back.
+    applyReadStateUpdate({ serverId: SERVER, scopeId: CHANNEL, maxReadSeq: 99, readStateVersion: 2 });
+    useMessageStore.getState().applyReadStateProjection(CHANNEL);
+    assert.equal(listed().unreadCount, 0, "100 is this read's, whose ack has not come");
+  });
+
+  test("a served answer past the row as shown keeps the opened row read until the read's ack, even after another device's read (#raft-architecture:#67, Tenny f9020bd2, 19269854)", async () => {
+    const item = setup();
+    const pending = await openPending(item);
+    let served = { seq: "105", unreadCount: 1, readStateVersion: 2, maxReadSeq: 100 };
+    api.get = (async () => {
+      const { seq, unreadCount, readStateVersion, maxReadSeq } = served;
+      const items = [{
+        ...row({ lastMessageId: `message-${seq}`, latestActivitySeq: seq, readStateLatestActivitySeq: seq, doneFrontierSeq: seq, unreadCount, firstUnreadMessageId: unreadCount > 0 ? `message-${seq}` : null }),
+        readState: { kind: "present", readStateVersion, maxReadSeq: String(maxReadSeq), latestActivity: { messageId: `message-${seq}`, seq } },
+      }];
+      return { headers: { "x-raft-inbox-backend": "risingwave" }, data: { items, totalCount: 1, totalUnreadCount: unreadCount, activeUnreadCount: unreadCount, hasMore: false } };
+    }) as typeof api.get;
+    const rowReads: [string, string, boolean][] = [];
+    setInFlightRowReadForTests((scopeId, trigger, insert) => rowReads.push([scopeId, trigger, insert]));
+    // Another device's read at exactly the row as shown (100) lands first: it is not this read's ack.
+    applyReadStateUpdate({ serverId: SERVER, scopeId: CHANNEL, maxReadSeq: 100, readStateVersion: 2 });
+    // An answer computed before this read committed: 105 (a quiet line the row did not show) and 1 unread.
+    await useInboxStore.getState().refreshInbox({ background: true });
+    await flush();
+    assert.equal(listed().unreadCount, 0, "before the ack no answer ends the hold");
+    pending.answer({ ok: true, maxReadSeq: 105, readStateVersion: 3 });
+    await flush();
+    settle = null;
+    setInFlightRowReadForTests(null);
+    assert.deepEqual(rowReads, [], "the ack covers the kept answer (105): nothing to re-read");
+    served = { ...served, readStateVersion: 3, maxReadSeq: 105 };
+    await useInboxStore.getState().refreshInbox({ background: true });
+    await flush();
+    assert.equal(listed().unreadCount, 0, "the ack covers 105");
+    served = { ...served, seq: "106" };
+    await useInboxStore.getState().refreshInbox({ background: true });
+    await flush();
+    assert.equal(listed().unreadCount, 1, "106 is past the ack");
+  });
+
+  test("an answer kept read before the ack with activity past the ack's cursor re-reads its row once the ack lands", async () => {
+    const item = setup();
+    const pending = await openPending(item);
+    const rowReads: [string, string, boolean][] = [];
+    setInFlightRowReadForTests((scopeId, trigger, insert) => rowReads.push([scopeId, trigger, insert]));
+    try {
+      api.get = (async () => ({
+        headers: { "x-raft-inbox-backend": "risingwave" },
+        data: {
+          items: [{
+            ...row({ lastMessageId: "message-107", latestActivitySeq: "107", readStateLatestActivitySeq: "107", doneFrontierSeq: "107", unreadCount: 1, firstUnreadMessageId: "message-107" }),
+            readState: { kind: "present", readStateVersion: 1, maxReadSeq: "98", latestActivity: { messageId: "message-107", seq: "107" } },
+          }],
+          totalCount: 1, totalUnreadCount: 1, activeUnreadCount: 1, hasMore: false,
+        },
+      })) as typeof api.get;
+      // No live event for 107 reached this tab (a missed frame): only the answer has it.
+      await useInboxStore.getState().refreshInbox({ background: true });
+      await flush();
+      assert.equal(listed().unreadCount, 0, "before the ack no answer ends the hold");
+      pending.answer({ ok: true, maxReadSeq: 105, readStateVersion: 2 });
+      await flush();
+      settle = null;
+      assert.deepEqual(rowReads, [[CHANNEL, "row_unjudged", true]], "107 is past the ack (105): its row is re-read");
+    } finally {
+      setInFlightRowReadForTests(null);
+    }
+  });
+
+  test("a live counted message since the read lets a served answer with it raise the row before the ack", async () => {
+    const item = setup();
+    await openPending(item);
+    // 101 arrived live and counted: the row shows it unread (the live patch).
+    useInboxStore.setState({ items: [row({ lastMessageId: "message-101", latestActivitySeq: "101", readStateLatestActivitySeq: "101", doneFrontierSeq: "101", unreadCount: 1, firstUnreadMessageId: "message-101" })] });
+    api.get = (async () => ({
+      headers: { "x-raft-inbox-backend": "risingwave" },
+      data: {
+        items: [{
+          ...row({ lastMessageId: "message-101", latestActivitySeq: "101", readStateLatestActivitySeq: "101", doneFrontierSeq: "101", unreadCount: 1, firstUnreadMessageId: "message-101" }),
+          readState: { kind: "present", readStateVersion: 2, maxReadSeq: "100", latestActivity: { messageId: "message-101", seq: "101" } },
+        }],
+        totalCount: 1, totalUnreadCount: 1, activeUnreadCount: 1, hasMore: false,
+      },
+    })) as typeof api.get;
+    await useInboxStore.getState().refreshInbox({ background: true });
+    await flush();
+    assert.equal(listed().unreadCount, 1);
+  });
+
+  test("a re-count whose newest counted message has no seq is not judged: the row stays read and is re-read (the shared rule's unjudged)", async () => {
+    const item = setup();
+    await openPending(item);
+    const rereads: [string, string, boolean][] = [];
+    setInFlightRowReadForTests((scopeId, trigger, insert) => rereads.push([scopeId, trigger, insert]));
+    try {
+      // The loaded projection skips a message without a seq; a projection may still name one (its type allows it).
+      const recount = { unreadCount: 1, hasMention: false, firstUnreadMessageId: "message-x", firstMentionMessageId: null, complete: true, newestCountedMessage: { id: "message-x", seq: null, createdAt: null } };
+      assert.equal(inFlightReadKeepsRead(CHANNEL, listed(), recount), true, "kept read, not raised");
+      assert.deepEqual(rereads, [[CHANNEL, "row_unjudged", false]]);
+      // A judged one past the row's activity still raises it, and asks nothing.
+      assert.equal(inFlightReadKeepsRead(CHANNEL, listed(), { ...recount, newestCountedMessage: { id: "message-101", seq: 101, createdAt: null } }), false);
+      assert.equal(rereads.length, 1);
+    } finally {
+      setInFlightRowReadForTests(null);
+    }
   });
 
   test("a failed write lifts the hold: the read did not happen", async () => {

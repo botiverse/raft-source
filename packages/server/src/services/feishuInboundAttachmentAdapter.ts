@@ -32,8 +32,8 @@
  *   (`provider_conversation_external`, for this message, as the member sync names it); any other 4xx refused for
  *   good; 5xx and transport failures transient.
  * - A file is not retried forever: the message waits for it, and every later message of its group waits behind it.
- *   Once 30 minutes have passed since its job's first attempt (FEISHU_ATTACHMENT_RETRY_WINDOW_MS; a paused bridge's
- *   claims do not count) and it has been tried at least FEISHU_ATTACHMENT_MIN_ATTEMPTS times, a failure that would be
+ *   Once 30 minutes have passed since its job's first attempt (INBOUND_ATTACHMENT_RETRY_WINDOW_MS; a paused bridge's
+ *   claims do not count) and it has been tried at least INBOUND_ATTACHMENT_MIN_ATTEMPTS times, a failure that would be
  *   retried ends the file instead (`provider_attachment_retry_exhausted`), so the message commits, marked
  *   unavailable. A job that waited in a busy queue still gets its tries.
  */
@@ -44,6 +44,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Database, DatabaseExecutor } from "../db/index";
 import { externalActorProjections, externalInboundEvents } from "../db/schema";
 import {
+  boundInboundAttachmentRetry,
   type ExternalAttachmentAuthority,
   type ExternalAttachmentProviderFailure,
   type ExternalInboundAttachmentProviderAdapter,
@@ -80,13 +81,6 @@ const FILENAME_MAX_CHARS = 200;
  * only as a sanity limit; classifyFailure ends a file whose wait would hold its group past the retry window.
  */
 const RATE_LIMIT_WAIT_MAX_MS = 24 * 60 * 60_000;
-/**
- * How long a file is retried after its message was handed off. Well under the shared event's 24 h body expiry: the
- * group's later messages wait behind this one, and an expired body would lose the message instead of marking it.
- */
-export const FEISHU_ATTACHMENT_RETRY_WINDOW_MS = 30 * 60_000;
-/** Tries a file always gets before the window can end it (a job first worked on late, or behind a busy queue). */
-export const FEISHU_ATTACHMENT_MIN_ATTEMPTS = 3;
 /** Sizes counted from answers without Content-Length kept in memory, so the next phase does not count again. */
 const COUNTED_SIZES_MAX = 256;
 
@@ -410,21 +404,7 @@ export function createFeishuInboundAttachmentAdapter(
       countedSizes.delete([handle.authorityFingerprint, handle.providerFileId, handle.mimeType].join("\0"));
     },
     classifyFailure(error, context) {
-      const failure = classifyFeishuAttachmentFailure(error);
-      if ((failure.class !== "transient" && failure.class !== "rate_limited") || !context) return failure;
-      const exhausted = { class: "deterministic", reason: "provider_attachment_retry_exhausted", retryAfterMs: null, scope: "occurrence_local" } as const;
-      const windowEnd = (context.firstAttemptAt ?? context.jobCreatedAt).getTime() + FEISHU_ATTACHMENT_RETRY_WINDOW_MS;
-      const enoughTries = context.attempts >= FEISHU_ATTACHMENT_MIN_ATTEMPTS;
-      // Retried long enough: the message commits with this file marked unavailable rather than hold its group.
-      if (enoughTries && context.now.getTime() >= windowEnd) return exhausted;
-      if (failure.class === "rate_limited" && failure.retryAfterMs !== null) {
-        // Feishu's reset is waited for in full, never cut short. A wait as long as the whole window would hold the
-        // group that long: the file ends now. A wait that runs past the window's end ends it now too, once it has
-        // had its tries.
-        if (failure.retryAfterMs >= FEISHU_ATTACHMENT_RETRY_WINDOW_MS) return exhausted;
-        if (enoughTries && context.now.getTime() + failure.retryAfterMs > windowEnd) return exhausted;
-      }
-      return failure;
+      return boundInboundAttachmentRetry(classifyFeishuAttachmentFailure(error), context);
     },
   };
 }

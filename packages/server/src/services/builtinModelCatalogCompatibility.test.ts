@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
-import type { BuiltInRuntimeProviderId, RuntimeConfig } from "@botiverse/raft-shared";
+import {
+  LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES,
+  PI_BUILTIN_PROVIDER_MODELS,
+  RUNTIME_MODELS,
+  type BuiltInRuntimeProviderId,
+  type RuntimeConfig,
+} from "@botiverse/raft-shared";
 import {
   BuiltInModelCatalogError,
   assertBuiltInPresetSupportedByCatalog,
+  assertBuiltInPresetSupportedForOptimisticMachine,
+  builtInCatalogModelNeedingNewerComputer,
   builtInCatalogSelection,
+  builtInPresetGapForConfig,
   builtInPresetSelectionChanged,
   filterBuiltInPiFormOptionSourceForCatalog,
+  filterBuiltInPiFormOptionSourceForOptimisticMachine,
 } from "./builtinModelCatalogCompatibility";
 import { buildBuiltInPiFormOptionSource } from "./runtimeFormDefinitionService";
 
@@ -320,4 +330,91 @@ test("#wg-runtime-form:#33: older Computer without minimax/MiniMax-M4 hides it f
     mode: { kind: "default" },
     hostUserState: "forbidden",
   }, newOutcome, target));
+});
+
+test("#proj-runtime:#164: legacy 300-entry truncated Built-in catalog does not false-flag cut-off providers while keeping pre-cutoff detection", () => {
+  const fullBuiltin = (RUNTIME_MODELS.builtin ?? []).map((entry) => entry.id);
+  assert.ok(fullBuiltin.length > LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES);
+  const truncated300 = new Set(fullBuiltin.slice(0, LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES));
+  assert.equal(truncated300.size, LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES);
+  assert.equal(truncated300.has("openrouter/openrouter/free"), false);
+
+  // Mid-OpenRouter (the provider sitting on entry 300) must not false-flag.
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset("openrouter/openrouter/free", "openrouter"), truncated300),
+    null,
+  );
+
+  // Providers positioned past entry 300 (absent from the truncated slice) must not false-flag.
+  const firstOpenAi = PI_BUILTIN_PROVIDER_MODELS.openai?.[0]?.id;
+  assert.ok(firstOpenAi);
+  assert.equal(truncated300.has(firstOpenAi), false);
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset(firstOpenAi, "openai"), truncated300),
+    null,
+  );
+
+  // A provider completely emitted before the 300-entry cutoff (e.g. minimax on an older
+  // Computer missing MiniMax-M4) is still caught accurately.
+  const oldTruncated300 = new Set(
+    fullBuiltin.filter((id) => id !== "minimax/MiniMax-M4").slice(0, LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES),
+  );
+  assert.equal(oldTruncated300.size, LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES);
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset("minimax/MiniMax-M4", "minimax"), oldTruncated300),
+    "minimax/MiniMax-M4",
+  );
+
+  // An untruncated catalog (size !== 300) still flags genuinely missing models on any provider.
+  const fullWithoutOpenRouterFree = new Set(fullBuiltin.filter((id) => id !== "openrouter/openrouter/free"));
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset("openrouter/openrouter/free", "openrouter"), fullWithoutOpenRouterFree),
+    "openrouter/openrouter/free",
+  );
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset("openrouter/openrouter/free", "openrouter"), new Set(fullBuiltin)),
+    null,
+  );
+  // #proj-runtime:#165: explicit `truncated: true` is display-only, never authoritative for absence checks.
+  assert.equal(
+    builtInCatalogModelNeedingNewerComputer(preset("openrouter/openrouter/free", "openrouter"), fullWithoutOpenRouterFree, { truncated: true }),
+    null,
+  );
+});
+
+test("#proj-runtime:#165: optimistic Built-in compatibility uses static builtInPresetGap without Redis catalog slices", () => {
+  assert.equal(
+    builtInPresetGapForConfig(preset("openrouter/openrouter/free", "openrouter"), {
+      hasOptimisticCapability: true,
+      computerVersion: "1.68.0",
+    }),
+    null,
+  );
+  assert.doesNotThrow(() =>
+    assertBuiltInPresetSupportedForOptimisticMachine(preset("openrouter/openrouter/free", "openrouter"), {
+      machineId: "m-opt",
+      daemonVersion: "1.68.0",
+      computerVersion: "1.68.0",
+    }),
+  );
+  assert.throws(
+    () =>
+      assertBuiltInPresetSupportedForOptimisticMachine(preset("minimax/MiniMax-M4", "minimax"), {
+        machineId: "m-old",
+        daemonVersion: "1.59.0",
+        computerVersion: "1.59.0",
+      }),
+    (err: unknown) => err instanceof BuiltInModelCatalogError && err.code === "builtin_model_unsupported_by_target" && /v1\.60\.0/.test(err.message),
+  );
+
+  const modelSource = buildBuiltInPiFormOptionSource("model");
+  assert.ok(modelSource && modelSource.kind === "dependent_select");
+  const filteredOld = filterBuiltInPiFormOptionSourceForOptimisticMachine(modelSource, "1.59.0");
+  assert.equal(filteredOld.kind, "dependent_select");
+  assert.equal(filteredOld.optionsByValue.minimax?.some((opt) => opt.value === "minimax/MiniMax-M4"), false);
+  assert.equal(filteredOld.optionsByValue.openrouter?.some((opt) => opt.value === "openrouter/openrouter/free"), true);
+
+  const filteredNew = filterBuiltInPiFormOptionSourceForOptimisticMachine(modelSource, "1.68.0");
+  assert.equal(filteredNew.kind, "dependent_select");
+  assert.equal(filteredNew.optionsByValue.minimax?.some((opt) => opt.value === "minimax/MiniMax-M4"), true);
 });

@@ -22,17 +22,55 @@ afterEach(async () => {
 });
 
 async function listen(server: Server, port = 0): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, "127.0.0.1");
+  });
   servers.push(server);
-  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", () => resolve()));
   return (server.address() as AddressInfo).port;
 }
 
 async function freePort(): Promise<number> {
   const probe = createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => resolve());
+  });
   const { port } = probe.address() as AddressInfo;
   await new Promise<void>((resolve) => probe.close(() => resolve()));
   return port;
+}
+
+/**
+ * Allocate a GA port after the primary server is already bound on `mainPort`
+ * (preventing the OS from assigning the just-freed GA port to `mainPort`),
+ * and retry if a concurrent test worker claims the probed port before bind.
+ */
+async function startGaListener(primary: Server, mainPort: number, env: NodeJS.ProcessEnv) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const gaPort = await freePort();
+    env[GA_INGRESS_LOCAL_PORT_ENV] = String(gaPort);
+    const ga = createGaIngressListener(primary, mainPort, env);
+    assert.ok(ga);
+    assert.equal(ga.port, gaPort);
+    try {
+      await listen(ga.server, ga.port);
+      return { ga, gaPort };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EADDRINUSE" && attempt < 4) continue;
+      throw err;
+    }
+  }
+  throw new Error("exhausted attempts to bind a free GA port");
 }
 
 function get(port: number, path: string): Promise<{ status: number; body: string }> {
@@ -70,16 +108,12 @@ async function mainServer(env: NodeJS.ProcessEnv) {
 }
 
 test("requests and WebSocket upgrades on the GA port reach the same app, and are ga; the main port stays as it was", async () => {
-  const gaPort = await freePort();
-  const env = { [GA_INGRESS_LOCAL_PORT_ENV]: String(gaPort) } as NodeJS.ProcessEnv;
+  const env = {} as NodeJS.ProcessEnv;
   const { server, seen } = await mainServer(env);
   const mainPort = await listen(server);
-  const ga = createGaIngressListener(server, mainPort, env);
-  assert.ok(ga);
-  assert.equal(ga.port, gaPort);
+  const { ga, gaPort } = await startGaListener(server, mainPort, env);
   assert.equal(ga.server.keepAliveTimeout, 310_000, "out-idles the ALB like the main server");
   assert.equal(ga.server.headersTimeout, 320_000);
-  await listen(ga.server, ga.port);
 
   assert.deepEqual(JSON.parse((await get(gaPort, "/ingress")).body), { ingress: "ga", localPort: gaPort });
   assert.deepEqual(JSON.parse((await get(mainPort, "/ingress")).body), { ingress: "direct", localPort: mainPort });
@@ -97,8 +131,7 @@ test("requests and WebSocket upgrades on the GA port reach the same app, and are
 });
 
 test("Socket.IO attached to the main server serves the GA port too, over polling and WebSocket, and each of its HTTP requests is ga", async () => {
-  const gaPort = await freePort();
-  const env = { [GA_INGRESS_LOCAL_PORT_ENV]: String(gaPort) } as NodeJS.ProcessEnv;
+  const env = {} as NodeJS.ProcessEnv;
   const app = express();
   app.get("/health", (_req, res) => res.send("ok"));
   const server = createServer(app);
@@ -112,8 +145,7 @@ test("Socket.IO attached to the main server serves the GA port too, over polling
   server.prependListener("request", record);
   server.prependListener("upgrade", record);
   const mainPort = await listen(server);
-  const ga = createGaIngressListener(server, mainPort, env)!;
-  await listen(ga.server, ga.port);
+  const { gaPort } = await startGaListener(server, mainPort, env);
   try {
     assert.equal((await get(gaPort, "/health")).body, "ok", "the app still answers beside the engine");
     for (const transports of [["polling"], ["websocket"], ["polling", "websocket"]]) {

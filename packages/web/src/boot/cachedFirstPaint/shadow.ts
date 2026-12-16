@@ -2,7 +2,10 @@
 // "The boot conversation's latest page"; boot timing fields in docs/frontend/boot-requests.md, "Measuring").
 //
 // Writes the boot conversation's latest page encrypted, reads and decrypts it at the next boot, and only reports
-// what it would have done (`cached_paint`, `cached_paint_ms`, `cached_age_bucket`, `cached_diff`). Nothing read
+// what it would have done (`cached_paint`, `cached_paint_ms`, `cached_age_bucket`, `cached_diff`, and how long each step
+// of the read took: `cached_start_ms`, `cached_key_ms`, `cached_read_ms`, `cached_decrypt_ms`, `cached_build_ms`,
+// `cached_rows`). A read still running at boot timing's report (`shadow_late`) is reported once more when it settles
+// (`slock.web.cached_paint_late`: how late, and which step was slow). Nothing read
 // from the device is shown, and nothing of it reaches any store: the decrypted rows are reduced to their
 // (id, seq, revision, deletedAt) shapes for `cached_diff` and dropped.
 //
@@ -69,14 +72,48 @@ export type CachedPaint =
   | "skipped_no_key"
   | "discarded_auth";
 
-export interface CachedPaintAttrs {
+/**
+ * How long each step of the boot read took (null: not finished by then, or a row failed to decrypt or match). The steps
+ * run one after another (decrypt and build row by row, each summed):
+ * - `cached_start_ms`: the read started, ms since navigation start (after the device's tables named the server);
+ * - `cached_key_ms`: the person's key from main over the bridge (safeStorage) and its import;
+ * - `cached_read_ms`: the kept page and the person's /auth/me record from IndexedDB;
+ * - `cached_decrypt_ms`: every row decrypted (AES-GCM) and parsed;
+ * - `cached_build_ms`: the rows' shapes built and checked against their records;
+ * - `cached_rows`: how many rows were decrypted.
+ */
+export interface CachedReadPhases {
+  cached_start_ms: number | null;
+  cached_key_ms: number | null;
+  cached_read_ms: number | null;
+  cached_decrypt_ms: number | null;
+  cached_build_ms: number | null;
+  cached_rows: number | null;
+}
+
+export interface CachedPaintAttrs extends CachedReadPhases {
   cached_paint: CachedPaint | null;
   cached_paint_ms: number | null;
   cached_age_bucket: CachedAgeBucket | null;
   cached_diff: CachedDiff | null;
 }
 
-export const NO_CACHED_PAINT_ATTRS: CachedPaintAttrs = { cached_paint: null, cached_paint_ms: null, cached_age_bucket: null, cached_diff: null };
+const NO_READ_PHASES: CachedReadPhases = { cached_start_ms: null, cached_key_ms: null, cached_read_ms: null, cached_decrypt_ms: null, cached_build_ms: null, cached_rows: null };
+
+export const NO_CACHED_PAINT_ATTRS: CachedPaintAttrs = { cached_paint: null, cached_paint_ms: null, cached_age_bucket: null, cached_diff: null, ...NO_READ_PHASES };
+
+/**
+ * `slock.web.cached_paint_late`: a boot read still running when boot timing reported (`shadow_late`), once it settled.
+ * `cached_paint` is what it settled to (`shadow_ready`: the rows were decrypted, too late; or a miss, as in boot
+ * timing), `cached_paint_ms` when (ms since navigation start, whatever the outcome), `boot_reported_ms` when boot
+ * timing reported: `cached_paint_ms - boot_reported_ms` is how late it was.
+ */
+export interface CachedPaintLateAttrs extends CachedReadPhases {
+  cached_paint: CachedPaint;
+  cached_paint_ms: number;
+  boot_reported_ms: number;
+  cached_age_bucket: CachedAgeBucket | null;
+}
 
 /** What the boot opens, known once the device's tables are read. */
 export interface CachedBootTarget {
@@ -119,6 +156,8 @@ export interface CachedFirstPaintDeps {
   serverConfirmed(serverId: string): boolean;
   setTimer?(run: () => void, ms: number): unknown;
   clearTimer?(timer: unknown): void;
+  /** Sends `slock.web.cached_paint_late` (boot timing's emitter); absent, nothing is sent. */
+  reportLate?(attrs: CachedPaintLateAttrs): void;
 }
 
 interface BootState {
@@ -132,6 +171,9 @@ interface BootState {
   shapes: CachedRowShape[] | null;
   /** The boot's first fresh page (of the cached conversation, once that is known), and whose it is. */
   fresh: { principalId: string; serverId: string; scopeId: string; shapes: CachedRowShape[] } | null;
+  phases: CachedReadPhases;
+  /** Set when boot timing reported while the read was still running (ms since navigation start). */
+  lateReportedMs: number | null;
 }
 
 interface PendingWrite {
@@ -195,7 +237,27 @@ export function createCachedFirstPaint(deps: CachedFirstPaintDeps): CachedFirstP
   }
 
   function settleBoot(paint: CachedPaint): void {
-    if (bootState && bootState.paint === "pending") bootState.paint = paint;
+    if (!bootState || bootState.paint !== "pending") return;
+    bootState.paint = paint;
+    reportLate(deps.sinceNavigation());
+  }
+
+  /** A read boot timing reported as `shadow_late` has settled: says when, and what each step took. Once. */
+  function reportLate(settledMs: number): void {
+    if (!bootState || bootState.lateReportedMs === null || bootState.paint === "pending") return;
+    const attrs: CachedPaintLateAttrs = {
+      cached_paint: bootState.paint,
+      cached_paint_ms: settledMs,
+      boot_reported_ms: bootState.lateReportedMs,
+      cached_age_bucket: bootState.ageBucket,
+      ...bootState.phases,
+    };
+    bootState.lateReportedMs = null;
+    try {
+      deps.reportLate?.(attrs);
+    } catch {
+      // Telemetry must never affect the boot.
+    }
   }
 
   function diffIfBoth(): void {
@@ -222,24 +284,44 @@ export function createCachedFirstPaint(deps: CachedFirstPaintDeps): CachedFirstP
     const { principalId, serverId, conversationId } = target;
     if (!principalId) return settleBoot("miss_none");
     if (target.tokenExpired) return settleBoot("skipped_expired_token");
+    // Each step's duration, for boot timing (and the late report): measured only, nothing changes on it.
+    const phases = bootState?.phases ?? { ...NO_READ_PHASES };
+    const mark = () => deps.sinceNavigation();
+    let at = mark();
+    phases.cached_start_ms = at;
     const generation = deps.userGeneration(principalId);
     const key = await cryptoKey(bridge, environmentId, principalId, false);
+    phases.cached_key_ms = mark() - at;
     if (key === "no_key") return settleBoot("skipped_no_key");
     if (!key || !serverId) return settleBoot("miss_none");
+    at = mark();
     const page = await deps.store.readPage(environmentId, serverId, principalId);
-    if (!page) return settleBoot("miss_none");
+    if (!page) {
+      phases.cached_read_ms = mark() - at;
+      return settleBoot("miss_none");
+    }
     const checkedAt = await deps.store.authCheckedAt(environmentId, principalId);
+    phases.cached_read_ms = mark() - at;
     if (checkedAt === null || deps.now() - checkedAt > CACHED_FIRST_PAINT_MAX_AUTH_AGE_MS) return settleBoot("miss_stale");
     if (!conversationId || page.segment.scopeId !== conversationId) return settleBoot("miss_key");
     const shapes: CachedRowShape[] = [];
     try {
       const rows = [...page.messages].sort(compareRows);
+      let decryptMs = 0;
+      let buildMs = 0;
       for (const record of rows) {
+        at = mark();
         const display = await decryptRecord(key, messageAdditionalData(record), record);
+        const decrypted = mark();
+        decryptMs += decrypted - at;
         const shape = rowShapeOf(display);
         if (!shape || shape.id !== record.id || shape.seq !== record.seq) throw new Error("row does not match its record");
         shapes.push(shape);
+        buildMs += mark() - decrypted;
       }
+      phases.cached_decrypt_ms = decryptMs;
+      phases.cached_build_ms = buildMs;
+      phases.cached_rows = shapes.length;
     } catch {
       return settleBoot("miss_decrypt");
     }
@@ -251,6 +333,7 @@ export function createCachedFirstPaint(deps: CachedFirstPaintDeps): CachedFirstP
     bootState.shapes = shapes;
     bootState.scopeId = page.segment.scopeId;
     diffIfBoth();
+    reportLate(bootState.paintMs);
   }
 
   function scheduleWrite(): void {
@@ -312,7 +395,7 @@ export function createCachedFirstPaint(deps: CachedFirstPaintDeps): CachedFirstP
     async boot(landing, target) {
       if (bootState) return;
       const bridge = deps.bridge();
-      bootState = { paint: "pending", paintMs: null, ageBucket: null, diff: null, principalId: null, serverId: null, scopeId: null, shapes: null, fresh: null };
+      bootState = { paint: "pending", paintMs: null, ageBucket: null, diff: null, principalId: null, serverId: null, scopeId: null, shapes: null, fresh: null, phases: { ...NO_READ_PHASES }, lateReportedMs: null };
       if (landing === "other") {
         // Not measured; the clean-up still runs.
         bootState = null;
@@ -420,12 +503,15 @@ export function createCachedFirstPaint(deps: CachedFirstPaintDeps): CachedFirstP
       if (!bootState) return NO_CACHED_PAINT_ATTRS;
       let paint: CachedPaint = bootState.paint === "pending" ? "shadow_late" : bootState.paint;
       if ((windowKind === "message" || windowKind === "remembered") && paint !== "skipped_flag") paint = "skipped_link";
+      // Still reading: reported again when it settles (reportLate).
+      if (paint === "shadow_late") bootState.lateReportedMs = deps.sinceNavigation();
       const ready = paint === "shadow_ready" || paint === "discarded_auth";
       return {
         cached_paint: paint,
         cached_paint_ms: ready ? bootState.paintMs : null,
         cached_age_bucket: ready ? bootState.ageBucket : null,
         cached_diff: paint === "shadow_ready" ? bootState.diff : null,
+        ...bootState.phases,
       };
     },
   };

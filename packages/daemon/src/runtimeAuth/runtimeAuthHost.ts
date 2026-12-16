@@ -1,8 +1,10 @@
 import { homedir } from "node:os";
 
-import type { AuthStatus, InstallationSnapshot, LastAccount, LoginAccount, LoginUnsupportedReason, ProviderAuthFacade, ProviderLoginEvent, ProviderLoginInteraction, Runtime, UpdateCheck } from "@botiverse/oar";
+import type { AuthStatus, AvailableInstallation, InstallationSnapshot, LastAccount, LoginAccount, LoginUnsupportedReason, ProviderAuthFacade, ProviderAuthStatus, ProviderLoginEvent, ProviderLoginInteraction, Runtime, UpdateCheck } from "@botiverse/oar";
 import type { QwenProvider, QwenProviderAuth } from "@botiverse/oar/runtimes/qwen";
 import {
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+  RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH,
   RUNTIME_AUTH_PROVIDER_LIST_LIMIT,
   RUNTIME_AUTH_RUNTIMES,
   RUNTIME_AUTH_UNSUPPORTED_REASONS,
@@ -23,7 +25,6 @@ import {
   runtimeAuthProvidersResultSchema,
   runtimeAuthSignsInPerProvider,
   runtimeAuthStatusSchema,
-  runtimeAuthStatusOnly,
   runtimeAuthSupports,
   type RuntimeAuthAccount,
   type RuntimeAuthLastAccount,
@@ -47,7 +48,7 @@ import { readPiCliInstallation } from "../drivers/index";
 import type { OarProviderAuth } from "../oarLoader";
 import { withRaftRuntimeFloor } from "../raftRuntimeFloor";
 import { runtimeMayBeUpgradable, runtimeUpgradable } from "../runtimeUpgrade";
-import { RuntimeUpdateChecks, updateCheckTraceOutcome } from "../runtimeUpdateCheck";
+import { RuntimeUpdateChecks, runtimeUpdateRefreshDelayMs, updateCheckTraceOutcome } from "../runtimeUpdateCheck";
 import { runtimeInstallable, runtimeMayBeInstallable } from "../runtimeInstall";
 import { kimiSdkAuthLogin, kimiSdkAuthLogout, type KimiSdkAuth } from "./kimiSdkAuth";
 import {
@@ -161,9 +162,9 @@ export const RUNTIME_AUTH_LOGOUT_TIMEOUT_MS = 30_000;
 export const RUNTIME_AUTH_PROVIDER_TIMEOUT_MS = 20_000;
 
 /** Runtimes only the OAR host runs, which does not run on Windows (agentHost/oarAgentHost.ts). */
-const OAR_HOST_ONLY_RUNTIMES: ReadonlySet<RuntimeAuthRuntime> = new Set(["qoder", "qwen", "dsh", "bottega", "muse", "devin"]);
+const OAR_HOST_ONLY_RUNTIMES: ReadonlySet<RuntimeAuthRuntime> = new Set(["qoder", "qwen", "dsh", "bottega", "muse", "devin", "minimax-code"]);
 
-/** Whether Raft runs this runtime on a Computer of this platform (Qoder, Qwen Code, DeepSeek Harness, Bottega, Muse Code and Devin CLI not on Windows); Install uses it too. */
+/** Whether Raft runs this runtime on a Computer of this platform (Qoder, Qwen Code, DeepSeek Harness, Bottega, Muse Code, Devin CLI and MiniMax Code not on Windows); Install uses it too. */
 export function runtimeAuthRunsOn(runtimeId: RuntimeAuthRuntime, platform: NodeJS.Platform): boolean {
   return !(OAR_HOST_ONLY_RUNTIMES.has(runtimeId) && platform === "win32");
 }
@@ -181,6 +182,16 @@ export function runtimeAuthRunsOn(runtimeId: RuntimeAuthRuntime, platform: NodeJ
 export const RUNTIME_AUTH_OAR_ENV: Readonly<Partial<Record<RuntimeAuthRuntime, Readonly<Record<string, string | null>>>>> = {
   antigravity: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 };
+
+/**
+ * The region an OAR login takes, in OAR's words, for a runtime whose web login
+ * asks for one and is run through OAR: MiniMax Code (`mcode login --region
+ * global|cn`). Kimi Code's region goes to its SDK instead (runKimiLogin).
+ */
+export function oarLoginRegionOption(login: { runtime: RuntimeAuthRuntime; region: RuntimeAuthLoginRegion | undefined }): { region?: "global" | "cn" } {
+  if (login.runtime !== "minimax-code" || login.region === undefined) return {};
+  return { region: login.region === "mainland-cn" ? "cn" : "global" };
+}
 
 function oarEnvOption(runtimeId: RuntimeAuthRuntime): { env?: Record<string, string | null> } {
   const env = RUNTIME_AUTH_OAR_ENV[runtimeId];
@@ -222,6 +233,9 @@ export type RuntimeAuthHostMessage =
 
 /** What changed a runtime's machine-shared credentials: a web login, a logout, or a provider key saved. */
 export type RuntimeAuthCredentialsChange = "login" | "logout" | "connect_provider";
+
+/** Subset of OAR's `ProviderAuthFacade` implemented by `createPiCliProviderAuth` (OAR 0.151). */
+export type PiCliProviderAuth = Pick<ProviderAuthFacade, "loginProviders" | "login" | "status" | "logout">;
 
 export interface RuntimeAuthHostDeps {
   /** OAR's runtime, for every runtime but Kimi. */
@@ -292,6 +306,13 @@ export interface RuntimeAuthHostDeps {
    */
   loadPiAuth?(): Promise<ProviderAuthFacade>;
   /**
+   * External official Pi CLI provider sign-ins (OAR 0.151's
+   * `createPiCliProviderAuth`, #proj-runtime:#163: `google-ai-ultra` OAuth).
+   * Called only with a probed `via: "executable"` Pi installation and the same
+   * env external Pi sessions use; never Built-in Pi.
+   */
+  loadPiCliAuth?(installation: AvailableInstallation): Promise<PiCliProviderAuth>;
+  /**
    * OpenCode 2's sign-ins on this Computer: the daemon's one facade
    * (opencodeProviderSignIn.ts), closed on shutdown through `close()`.
    */
@@ -319,6 +340,8 @@ export interface RuntimeAuthHostDeps {
   providerSettingsCwd?: string;
   /** Coalescing window for interim progressive status frames; defaults to `RUNTIME_AUTH_PROGRESSIVE_FLUSH_MS`. */
   progressiveFlushMs?: number;
+  /** The wait before each look for expired update checks; `runtimeUpdateRefreshDelayMs()` (20 min ± 5 min) when absent. */
+  updateRefreshDelayMs?(): number;
 }
 
 interface ActiveLogin {
@@ -365,6 +388,8 @@ export class RuntimeAuthHost {
   private readonly updateChecks: RuntimeUpdateChecks;
   /** The installation each runtime's status read in the current report, so its kept update check can be matched without probing again. */
   private readonly installations = new Map<RuntimeAuthRuntime, InstallationSnapshot>();
+  /** The next look for expired update checks (`armUpdateRefresh`); cleared by `cancelAll`. */
+  private updateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: RuntimeAuthHostDeps) {
     this.updateChecks = new RuntimeUpdateChecks({
@@ -519,22 +544,28 @@ export class RuntimeAuthHost {
   /**
    * Upgrade on the web: the update check kept for each upgradable runtime's
    * installation, as this report's status read it (runtimeUpdateCheck.ts).
-   * Never waits on a check: a runtime with no fresh answer is left out (the
-   * web offers Upgrade as before) and its check starts in the background;
-   * once the checks settle, one more report carries them. Never throws.
+   * Never waits on a check: a runtime with no fresh answer has its check
+   * started in the background and carries its expired answer meanwhile, or
+   * is left out with none (the web offers Upgrade as before); once the checks
+   * settle, one more report carries them. Never throws.
    */
   private async updatesOf(upgradable: readonly RuntimeAuthRuntime[]): Promise<RuntimeUpdates> {
     const checks = await Promise.all(upgradable.map(async (runtimeId) => {
-      try {
-        const installation = this.installations.get(runtimeId);
-        const kept = this.updateChecks.keptFor(runtimeId, installation);
-        if (!kept) this.updateChecks.start(runtimeId, await this.deps.loadRuntime(runtimeId), installation);
-        return [runtimeId, kept] as const;
-      } catch {
-        return [runtimeId, null] as const;
-      }
+      const installation = this.installations.get(runtimeId);
+      if (!this.updateChecks.freshFor(runtimeId, installation)) await this.startUpdateCheck(runtimeId, installation);
+      return [runtimeId, this.updateChecks.keptFor(runtimeId, installation)] as const;
     }));
     return Object.fromEntries(checks.filter(([, check]) => check !== null));
+  }
+
+  /** Starts this runtime's update check unless one is fresh or running; a runtime that fails to load cannot renew an expired answer, which is dropped. Never throws. */
+  private async startUpdateCheck(runtimeId: RuntimeAuthRuntime, installation: InstallationSnapshot | undefined, stillWanted: () => boolean = () => true): Promise<void> {
+    try {
+      const runtime = await this.deps.loadRuntime(runtimeId);
+      if (stillWanted()) this.updateChecks.start(runtimeId, runtime, installation);
+    } catch {
+      this.updateChecks.dropExpired(runtimeId);
+    }
   }
 
   /**
@@ -619,6 +650,7 @@ export class RuntimeAuthHost {
           }
           this.deps.send({ type: "machine:runtime_auth:status", report });
           this.lastReport = { run, report };
+          if (report.upgradable?.length && this.deps.serverReadsUpdates?.()) this.armUpdateRefresh();
           const attrs: Record<string, string | undefined> = { trigger: current };
           for (const runtimeId of runtimes) {
             attrs[runtimeId] = report.runtimes[runtimeId]?.kind;
@@ -813,9 +845,41 @@ export class RuntimeAuthHost {
     if (mayHaveSaved && this.deps.serverReads()) await this.reportStatus("connect_provider").catch(() => undefined);
   }
 
-  /** Stops every running login (daemon shutdown or a lost server connection's cleanup). */
+  /**
+   * Upgrade on the web: a kept update check expires after an hour, and only a
+   * report checked again, so a Computer that stays connected would show a
+   * version as latest long after a newer one shipped. Every ~20 min (jittered,
+   * so a fleet does not check in lockstep) this looks at the runtimes the last
+   * report named upgradable and starts the check of each whose kept answer has
+   * expired, on the installation that report read; no report of its own (no
+   * status query runs). A check that settles with an answer reports as any
+   * does (`onSettled`, trigger `update_check`). Nothing expired: nothing
+   * starts, nothing is sent. Armed by a report sent to a server that reads
+   * update checks, and stopped by `cancelAll` (disconnect, shutdown) or a
+   * server that no longer reads them.
+   */
+  private armUpdateRefresh(): void {
+    if (this.updateRefreshTimer !== null) return;
+    this.updateRefreshTimer = setTimeout(() => {
+      this.updateRefreshTimer = null;
+      if (!this.deps.serverReads() || !this.deps.serverReadsUpdates?.()) return;
+      // Re-armed first, so a `cancelAll` while a runtime loads clears the next look too.
+      this.armUpdateRefresh();
+      const epoch = this.reportEpoch;
+      for (const runtimeId of this.lastReport?.report.upgradable ?? []) {
+        if (!this.updateChecks.expired(runtimeId)) continue;
+        // Not after a disconnect while the runtime loaded: the next connection's ready report starts it.
+        void this.startUpdateCheck(runtimeId, this.installations.get(runtimeId), () => epoch === this.reportEpoch);
+      }
+    }, this.deps.updateRefreshDelayMs?.() ?? runtimeUpdateRefreshDelayMs());
+    this.updateRefreshTimer.unref?.();
+  }
+
+  /** Stops every running login (daemon shutdown or a lost server connection's cleanup), and the look for expired update checks. */
   cancelAll(): void {
     this.reportEpoch += 1;
+    if (this.updateRefreshTimer !== null) clearTimeout(this.updateRefreshTimer);
+    this.updateRefreshTimer = null;
     for (const cancel of [...this.activeProgressiveTimers]) cancel();
     for (const login of this.logins.values()) login.controller.abort();
   }
@@ -837,12 +901,14 @@ export class RuntimeAuthHost {
       if (runtimeId === "pi") return await this.piStatus();
       if (runtimeId === "opencode") return await this.opencodeStatus();
       const runtime = await this.deps.loadRuntime(runtimeId);
-      // A status-only runtime without an OAR authStatus query (DeepSeek Harness,
-      // Bottega): whether OAR finds a usable installation is all there is to say
-      // (too old: `version_unsupported`); its credentials are not Raft's to read.
-      // Status-only runtimes that DO expose `authStatus` (Devin CLI: `devin auth status`)
+      // A runtime without an OAR authStatus query: status-only ones (DeepSeek
+      // Harness, Bottega), and MiniMax Code, which OAR signs in but cannot
+      // read back. Whether OAR finds a usable installation is all there is to
+      // say (too old: `version_unsupported`); its credentials are not Raft's
+      // to read, so a usable one is `unknown`, never `logged_in`/`logged_out`.
+      // Runtimes that DO expose `authStatus` (Devin CLI: `devin auth status`)
       // fall through below to report real logged_in / logged_out / unknown status.
-      if (runtime.installation && runtimeAuthStatusOnly(runtimeId) && !runtime.authStatus) {
+      if (runtime.installation && !runtime.authStatus) {
         const installation = withRaftRuntimeFloor(runtimeId, await runtime.installation());
         this.installations.set(runtimeId, installation);
         return installation.kind === "available" ? { kind: "unknown" } : { kind: "unavailable", reason: unusableInstallationReason(installation) };
@@ -902,7 +968,7 @@ export class RuntimeAuthHost {
         }
         return this.askForCode(loginId, login, prompt.signal);
       },
-    }, { openBrowser, ...oarEnvOption(login.runtime) });
+    }, { openBrowser, ...oarEnvOption(login.runtime), ...oarLoginRegionOption(login) });
     let result = await invokeLogin(false);
     if (
       result.kind === "unsupported"
@@ -977,10 +1043,42 @@ export class RuntimeAuthHost {
     return this.deps.loadPiAuth();
   }
 
+  /**
+   * External official Pi CLI provider auth (OAR 0.151 `createPiCliProviderAuth`,
+   * #proj-runtime:#163): null unless wired and the probed external `pi`
+   * installation is an executable.
+   */
+  private async piCliAuth(knownInstallation?: InstallationSnapshot): Promise<PiCliProviderAuth | null> {
+    if (!this.deps.loadPiCliAuth) return null;
+    let installation = knownInstallation ?? this.installations.get("pi");
+    if (!installation) {
+      const runtime = await this.deps.loadRuntime("pi");
+      if (!runtime.installation) return null;
+      installation = await probeOarInstallation(runtime, "pi", this.deps.platform ?? process.platform);
+      this.installations.set("pi", installation);
+    }
+    if (installation.kind !== "available" || installation.via !== "executable") return null;
+    return this.deps.loadPiCliAuth(installation);
+  }
+
   /** Reads `~/.pi/agent/auth.json` without resolving anything (no OAuth refresh, no key command run). */
-  private async readPiStoreStatus(): Promise<RuntimeAuthStatus> {
+  private async readPiStoreStatus(knownInstallation?: InstallationSnapshot): Promise<RuntimeAuthStatus> {
     const auth = await this.piAuth();
-    const providers = piSignedInProviders(await auth.listProviders({ resolve: false }), auth.loginProviders());
+    const sdkStored = await auth.listProviders({ resolve: false });
+    const sdkLogin = auth.loginProviders();
+    const cliAuth = await this.piCliAuth(knownInstallation).catch(() => null);
+    const cliLogin = cliAuth?.loginProviders() ?? [];
+    if (cliLogin.length === 0) {
+      const providers = piSignedInProviders(sdkStored, sdkLogin);
+      return providers.length > 0 ? checkedStatus({ kind: "logged_in", providers }) : { kind: "logged_out" };
+    }
+    const cliIds = new Set(cliLogin.map((provider) => provider.providerId));
+    const cliStatuses = (await Promise.all(
+      cliLogin.map((provider) => cliAuth!.status(provider.providerId).catch(() => null)),
+    )).filter((status): status is ProviderAuthStatus => status !== null);
+    const mergedStored = [...sdkStored.filter((entry) => !cliIds.has(entry.providerId)), ...cliStatuses];
+    const mergedLogin = [...sdkLogin.filter((provider) => !cliIds.has(provider.providerId)), ...cliLogin];
+    const providers = piSignedInProviders(mergedStored, mergedLogin);
     return providers.length > 0 ? checkedStatus({ kind: "logged_in", providers }) : { kind: "logged_out" };
   }
 
@@ -996,7 +1094,7 @@ export class RuntimeAuthHost {
     const installation = await probeOarInstallation(runtime, "pi", this.deps.platform ?? process.platform);
     this.installations.set("pi", installation);
     if (installation.kind !== "available") return { kind: "unavailable", reason: unusableInstallationReason(installation) };
-    return this.readPiStoreStatus();
+    return this.readPiStoreStatus(installation);
   }
 
   /**
@@ -1006,10 +1104,51 @@ export class RuntimeAuthHost {
    * address pasted by the person. Any other question ends it as
    * `interaction_failed`; a provider with no flow Raft can run from here is
    * never started.
+   *
+   * Providers listed by `createPiCliProviderAuth` (external official Pi CLI,
+   * e.g. `google-ai-ultra`, #proj-runtime:#163) run on the CLI facade with
+   * strict verbatim `info` disclosure relay (never truncated or silently
+   * dropped).
    */
   private async runPiLogin(loginId: RuntimeAuthLoginId, login: ActiveLogin): Promise<RuntimeAuthLoginResult> {
     const providerId = login.providerId;
     if (!providerId) return { kind: "failed", reason: "interaction_failed" };
+    const cliAuth = await this.piCliAuth().catch(() => null);
+    const cliProvider = cliAuth?.loginProviders().find((candidate) => candidate.providerId === providerId);
+    if (cliAuth && cliProvider) {
+      if (!cliProvider.methods.some((method) => method.method === "oauth")) return { kind: "unsupported", reason: "unsupported_installation" };
+      if (piOAuthFlow(providerId) === "computer_only") return { kind: "unsupported", reason: "unsupported_installation" };
+      let refused = false;
+      const refuse = (what: string): never => {
+        refused = true;
+        throw new Error(`unsupported Pi CLI login ${what}`);
+      };
+      const interaction: ProviderLoginInteraction = {
+        signal: login.controller.signal,
+        onEvent: (event) => {
+          // Required Pi disclosure (`info` with data-usage notice & terms URL)
+          // must reach the web verbatim: never truncate or silently drop it.
+          if (!this.relayEvent(loginId, webEvent(event, { preserveFullInfo: true }))) refuse(`event ${event.kind}`);
+        },
+        prompt: async (prompt) => {
+          if (prompt.kind !== "manual_code") return refuse(`prompt ${prompt.kind}`);
+          return this.askForCode(loginId, login, prompt.signal);
+        },
+      };
+      try {
+        await cliAuth.login(providerId, "oauth", interaction);
+        return { kind: "logged_in" };
+      } catch (error) {
+        if (login.controller.signal.aborted) return { kind: "cancelled" };
+        if (refused) return { kind: "failed", reason: "interaction_failed" };
+        return { kind: "failed", reason: piLoginFailureReason(error) };
+      }
+    }
+    // Google AI Ultra sign-in MUST run through the external official Pi CLI
+    // (`createPiCliProviderAuth`), never the embedded Pi SDK facade (#proj-runtime:#163).
+    if (providerId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID) {
+      return { kind: "unsupported", reason: "unsupported_installation" };
+    }
     const auth = await this.piAuth();
     const provider = auth.loginProviders().find((candidate) => candidate.providerId === providerId);
     // A provider pi does not list here, or one with no account sign-in: nothing to run, not a refused sign-in.
@@ -1058,6 +1197,11 @@ export class RuntimeAuthHost {
   /** Clears one Pi provider's stored sign-in (its `auth.json` entry); a key in the environment still counts for Pi after it. */
   private async runPiLogout(providerId: string | undefined): Promise<RuntimeAuthLogoutResult> {
     if (!providerId) return { kind: "failed", reason: "rejected" };
+    const cliAuth = await this.piCliAuth().catch(() => null);
+    if (cliAuth?.loginProviders().some((candidate) => candidate.providerId === providerId)) {
+      await cliAuth.logout(providerId);
+      return { kind: "logged_out" };
+    }
     await (await this.piAuth()).logout(providerId);
     return { kind: "logged_out" };
   }
@@ -1216,9 +1360,26 @@ export class RuntimeAuthHost {
   private async runListProviders(runtimeId: RuntimeAuthRuntime, trace: ErrorKindTrace): Promise<RuntimeAuthProvidersResult> {
     if (runtimeId === "pi") {
       // pi's own `/login` list, every provider in it: Raft keeps no list.
+      // Merge external official Pi CLI providers (`createPiCliProviderAuth`,
+      // #proj-runtime:#163) only when `cliAuth.loginProviders()` is non-empty.
       const auth = await this.piAuth();
       const stored = new Map((await auth.listProviders({ resolve: false })).map((entry) => [entry.providerId, entry]));
-      const shown = auth.loginProviders()
+      const cliAuth = await this.piCliAuth().catch(() => null);
+      const cliLogin = cliAuth?.loginProviders() ?? [];
+      const cliIds = new Set(cliLogin.map((provider) => provider.providerId));
+      for (const provider of cliLogin) {
+        const status = await cliAuth!.status(provider.providerId).catch(() => undefined);
+        if (status) stored.set(provider.providerId, status);
+        else stored.delete(provider.providerId);
+      }
+      const loginProviders = [
+        // Never expose `google-ai-ultra` from the embedded Pi SDK facade: it is
+        // shown only when external official Pi CLI `createPiCliProviderAuth().loginProviders()`
+        // includes it (#proj-runtime:#163).
+        ...auth.loginProviders().filter((provider) => !cliIds.has(provider.providerId) && provider.providerId !== PI_GOOGLE_AI_ULTRA_PROVIDER_ID),
+        ...cliLogin,
+      ];
+      const shown = loginProviders
         .map((provider) => piWebProvider(provider, stored.get(provider.providerId)))
         .filter((provider): provider is RuntimeAuthProvider => provider !== null);
       return { kind: "listed", providers: shown.slice(0, RUNTIME_AUTH_PROVIDER_LIST_LIMIT) };
@@ -1557,7 +1718,7 @@ function checkedStatus(status: RuntimeAuthStatus): RuntimeAuthStatus {
   return runtimeAuthStatusSchema.safeParse(status).success ? status : { kind: "unknown" };
 }
 
-function webEvent(event: ProviderLoginEvent): RuntimeAuthLoginEvent | null {
+function webEvent(event: ProviderLoginEvent, options?: { preserveFullInfo?: boolean }): RuntimeAuthLoginEvent | null {
   switch (event.kind) {
     case "auth_url":
       return { kind: "auth_url", url: event.url, ...(event.instructions ? { instructions: event.instructions.slice(0, 500) } : {}) };
@@ -1569,6 +1730,9 @@ function webEvent(event: ProviderLoginEvent): RuntimeAuthLoginEvent | null {
         ...(event.expiresInSeconds ? { expiresInSeconds: Math.min(3600, Math.round(event.expiresInSeconds)) } : {}),
       };
     case "info":
+      if (options?.preserveFullInfo) {
+        return event.message.length <= RUNTIME_AUTH_LOGIN_INFO_MAX_LENGTH ? { kind: "info", message: event.message } : null;
+      }
       return { kind: "info", message: event.message.slice(0, 500) };
     default:
       return null;

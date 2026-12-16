@@ -470,7 +470,7 @@ test("raft action prepare --help: its agent:create_external example is a valid c
   const parsed = actionCardActionSchema.safeParse(JSON.parse(examples[0]![1]!));
   assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
   assert.equal(parsed.data?.type, "agent:create_external");
-  assert.match(help, /raft agent login claim --card <the card's id>/);
+  assert.match(help, /raft agent login claim --card <the card's message id>/);
   assert.match(help, /within 24 hours of the confirm/);
   assert.match(help, /At most 3 of your\nagent:create_external cards/);
   assert.match(help, /"runBy"\n\("proposer", the default/);

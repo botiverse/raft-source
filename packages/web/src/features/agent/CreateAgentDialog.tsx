@@ -13,7 +13,7 @@ import { useServerStore } from "../../store/serverStore";
 import api from "../../api/client";
 import { suggestAgentName, validateAgentNameReason, getRuntimeInfo, runtimeAvailabilitySuffix, PLAN_CONFIG, getBillingCapacityLimitLabel, getBillingCapacityLimitState, getBillingUsage, AGENT_LIMIT_REACHED_CODE, PROFILE_DESCRIPTION_MAX_LENGTH, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
 import { agentCreateSeats, refusedAgentSeatsShort } from "./agentCreateSeats";
-import type { CapacityLimitDetail, RuntimeSelectionOption, ServerPlan } from "@botiverse/raft-shared";
+import type { CapacityLimitDetail, KnownReasoningEffort, RuntimeSelectionOption, ServerPlan } from "@botiverse/raft-shared";
 import { formatNameValidationError } from "../../i18n/nameValidation";
 import { formatRuntimeAvailabilitySuffix, formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useNewAgentRuntimeOptions } from "../../hooks/useRuntimeSelectionCatalog";
@@ -62,6 +62,7 @@ import { onboardingRuntimeCandidates, pickCreateAgentRuntime, reconcileCreateAge
 import { ProposedEnvVarsField } from "./ProposedEnvVarsField";
 import { proposedEnvVarEntries, proposedEnvVarsForSubmit } from "./proposedEnvVars";
 import { SuggestedRuntimeNotice } from "./SuggestedRuntimeNotice";
+import { applySuggestedRuntimeModel, draftWithoutSuggestion, useCardModelSuggestion } from "./suggestedRuntimeModel";
 import { showCreatedAgentToast } from "./createdAgentToast";
 import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
@@ -94,6 +95,7 @@ export function CreateAgentDialog({
   prefilledHosting,
   prefilledHostedModel,
   prefilledRuntime,
+  prefilledModel, prefilledReasoningEffort,
   prefilledEnvVars,
   prefilledEnvVarsProposer,
   minimumDaemonVersion,
@@ -147,6 +149,9 @@ export function CreateAgentDialog({
   prefilledHostedModel?: string;
   /** A card's suggested runtime, preselected (pickCreateAgentRuntime, SuggestedRuntimeNotice). */
   prefilledRuntime?: string;
+  /** A card's suggested model / effort: only where offered, dropped on a Computer or runtime change (suggestedRuntimeModel.ts). */
+  prefilledModel?: string;
+  prefilledReasoningEffort?: KnownReasoningEffort;
   /**
    * A card's proposed environment variables (`suggestedEnvVars`): shown open
    * and editable, labelled as the proposer's (ProposedEnvVarsField); only what
@@ -237,8 +242,6 @@ export function CreateAgentDialog({
     [storeMachines, pinnedMachineId, currentUserId],
   );
   const currentServer = useServerStore((s) => s.current);
-  const rescanRuntimes = useMachineStore((s) => s.rescanRuntimes);
-  const [runtimesRescanning, setRuntimesRescanning] = useState(false);
   const createAgentFormRef = useRef<HTMLFormElement>(null);
   // The person's edits to a card's proposed variables (they start as the card's).
   const [proposedEnvVars, setProposedEnvVars] = useState(() => proposedEnvVarEntries(prefilledEnvVars));
@@ -364,6 +367,7 @@ export function CreateAgentDialog({
     signInStateOf,
   );
   const [runtime, setRuntime] = useState(defaultRuntime);
+  const { suggestion: modelSuggestion, drop: dropModelSuggestion } = useCardModelSuggestion(prefilledModel, prefilledReasoningEffort);
   // Until the person picks one, Create Cindy's runtime follows the sign-in read.
   const [onboardingRuntimeChosen, setOnboardingRuntimeChosen] = useState(false);
   const chooseOnboardingRuntime = useCallback((value: string) => {
@@ -412,8 +416,11 @@ export function CreateAgentDialog({
   const v2Values = runtimeFormV2.status === "ready"
     ? v2Draft?.key === runtimeFormV2Key
       ? v2Draft.values
-      : initialRuntimeFormV2Values(runtimeFormV2.form, runtimeFormV2.sources)
+      : applySuggestedRuntimeModel(runtimeFormV2.form, runtimeFormV2.sources, initialRuntimeFormV2Values(runtimeFormV2.form, runtimeFormV2.sources), modelSuggestion)
     : null;
+  // The person's move from one Computer or runtime to another (not a first pick) drops the card's suggestion, draft too.
+  const dropSuggestion = useCallback(() => { dropModelSuggestion(); setV2Draft((draft) => draftWithoutSuggestion(draft, runtimeFormV2Key, runtimeFormV2, modelSuggestion)); }, [dropModelSuggestion, runtimeFormV2Key, runtimeFormV2, modelSuggestion]);
+  const choosePickedRuntime = useCallback((value: string) => { if (runtime && value !== runtime) dropSuggestion(); setRuntime(value); }, [runtime, dropSuggestion]);
   const v2Errors = runtimeFormV2.status === "ready" && v2Values
     ? validateRuntimeFormV2(runtimeFormV2.form, runtimeFormV2.sources, v2Values)
     : {};
@@ -516,16 +523,6 @@ export function CreateAgentDialog({
   const handleConnectComputerClick = useCallback(() => { onClose(); openAddComputer(); }, [onClose, openAddComputer]);
   const needsCindy = useNeedsComputerCopy("agent.create.cindyNeedsComputerDescription"), needsAgent = useNeedsComputerCopy("agent.create.needsComputerDescription");
 
-  const handleRescanRuntimes = useCallback(() => {
-    if (!selectedMachineId) return;
-    setRuntimesRescanning(true);
-    void rescanRuntimes(selectedMachineId)
-      .catch(() => undefined)
-      // The fresh list lands on its own via the capabilities push; this
-      // only stops the spinner, it is not "the answer arriving".
-      .finally(() => setTimeout(() => setRuntimesRescanning(false), 1200));
-  }, [selectedMachineId, rescanRuntimes]);
-
   const handleOnboardingStartOverClick = useCallback(() => {
     if (onOnboardingStartOver) void onOnboardingStartOver();
   }, [onOnboardingStartOver]);
@@ -536,13 +533,14 @@ export function CreateAgentDialog({
 
   const handleMachineChange = useCallback((val: unknown) => {
     if (typeof val !== "string") return;
+    if ((hostedSelected || selectedMachineId) && val !== (hostedSelected ? HOSTED_COMPUTER_CHOICE : selectedMachineId)) dropSuggestion();
     setHostedSelected(val === HOSTED_COMPUTER_CHOICE);
     if (val === HOSTED_COMPUTER_CHOICE) return;
     setSelectedMachineId(val);
     setRuntime("");
     // Another Computer, another sign-in read: the pick follows it again.
     setOnboardingRuntimeChosen(false);
-  }, [setSelectedMachineId]);
+  }, [dropSuggestion, hostedSelected, selectedMachineId, setSelectedMachineId]);
 
   const reloadHostedModels = hostedModels.reload;
   const handleHostedModelsReload = useCallback(() => { void reloadHostedModels(); }, [reloadHostedModels]);
@@ -1109,10 +1107,8 @@ export function CreateAgentDialog({
                   runtimeOptions={onboardingRuntimeOptions}
                   runtimeLabel={formatMessage({ id: "agent.runtimeConfig.runtime" })}
                   reserveRuntimeMessage={false}
-                  runtimesRescanning={runtimesRescanning}
-                  onRescanRuntimes={selectedMachineId ? handleRescanRuntimes : undefined}
                   upgradeServerId={currentServer?.id}
-                  upgradeMachineId={selectedMachineId}
+                  machineId={selectedMachineId || null}
                   upgradeRuntimeVersion={selectedMachine?.runtimeVersions?.[runtime] ?? null}
                   upgradeComputerVersion={selectedMachine?.computerVersion ?? selectedMachine?.daemonVersion ?? null}
                   upgradeCanManage={runtimeAuthVisible}
@@ -1454,12 +1450,12 @@ export function CreateAgentDialog({
               showValidationErrors={validationAttempted}
               runtimeFormV2={runtimeFormV2Prop}
               runtime={runtime}
-              onRuntimeChange={setRuntime}
+              onRuntimeChange={choosePickedRuntime}
               runtimeOptions={runtimeOptions}
               runtimeBelowDescription={runtimeBelowDescription}
               runtimeListAction={runtimeListAction}
               upgradeServerId={currentServer?.id}
-              upgradeMachineId={selectedMachineId}
+              machineId={selectedMachineId || null}
               upgradeRuntimeVersion={selectedMachine?.runtimeVersions?.[runtime] ?? null}
               upgradeComputerVersion={selectedMachine?.computerVersion ?? selectedMachine?.daemonVersion ?? null}
               upgradeCanManage={runtimeAuthVisible}

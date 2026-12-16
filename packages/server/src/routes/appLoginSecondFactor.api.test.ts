@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import jwt from "jsonwebtoken";
-import { vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { getDb } from "../db/index";
 import { sessionFamilies } from "../db/schema";
@@ -19,6 +19,12 @@ import { revokeSessionFamilyInTransaction } from "../services/sessionService";
 import { createApiTest } from "../test/integration/apiTest";
 import { signInForTest } from "../test/integration/credentials";
 import { enrollSecondFactor, useTotpSecretKey } from "../test/integration/secondFactor";
+import { __setGrantlessDeviceLoginRefusedForTests } from "../services/deviceLoginGrantRequired";
+
+// These tests sign in through the legacy grantless device login, which the
+// rollout switch (device_login_grant_required_v0) can turn back on.
+beforeEach(() => __setGrantlessDeviceLoginRefusedForTests(false));
+afterEach(() => __setGrantlessDeviceLoginRefusedForTests(null));
 
 const test = createApiTest();
 useTotpSecretKey();

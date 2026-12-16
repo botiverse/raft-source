@@ -91,6 +91,8 @@ import {
   formatCardStdinDeadlineDiagnostic,
   formatMessageCardNotStored,
   formatMessageCardSentHint,
+  formatMessageUiAttached,
+  formatMessageUiNotStored,
   formatReusedChannelNameNote,
   formatSentChannelCard,
   formatSentPeerCard,
@@ -107,6 +109,15 @@ import {
   shellQuoteArg,
   type LoadedCard,
 } from "./_card";
+import {
+  isMessageUiRefusal,
+  loadUiFile,
+  messageUiDisabledError,
+  messageUiRefusal,
+  messageUiTextRequiredError,
+  messageUiWithCardError,
+  type LoadedUi,
+} from "./_ui";
 import { emitDraftHeld, emitDraftResolved, type DraftTraceScope } from "./_draftResolvedTrace";
 import {
   isContinuationRefusal,
@@ -145,6 +156,8 @@ interface SendOpts extends ReviewerIsolationOpts {
   json?: boolean;
   /** RFC 082: post the message as a card read from this JSON file; stdin is then optional (the card's fallback text). */
   card?: string;
+  /** #proj-chat:#74: attach one generated view, read from this TSX file; the text on stdin is required. */
+  ui?: string;
 }
 
 const MESSAGE_HEREDOC_DELIMITER = "RAFTMSG";
@@ -412,8 +425,15 @@ export function rejectArgContent(positionalContent: string[], opts: Pick<SendOpt
 }
 
 export function validateDraftSendFlags(
-  opts: Pick<SendOpts, "sendDraft" | "discardDraft" | "expectedDraftKey" | "anyway" | "attachmentId" | "mention" | "card">,
+  opts: Pick<SendOpts, "sendDraft" | "discardDraft" | "expectedDraftKey" | "anyway" | "attachmentId" | "mention" | "card" | "ui">,
 ): void {
+  if (opts.ui !== undefined && opts.card !== undefined) throw messageUiWithCardError();
+  if (opts.ui !== undefined && (opts.sendDraft || opts.discardDraft)) {
+    throw cliError(
+      undefined,
+      `--ui cannot be used with ${opts.sendDraft ? "--send-draft" : "--discard-draft"}: a saved draft keeps the view it was saved with. To change the view, send again normally with --ui.`,
+    );
+  }
   if (opts.card !== undefined && (opts.sendDraft || opts.discardDraft)) {
     throw new SendContentError(
       "CARD_WITH_SAVED_DRAFT_UNSUPPORTED",
@@ -471,14 +491,17 @@ export function formatHeldSendOutput(
   data: FreshnessHoldOutputData,
   reviewerIsolation = false,
   draftSaved = true,
-  /** RFC 082: the held message is a card (`--card`); `file` is its card file when this run was given one. */
-  card?: { file: string | null },
+  /**
+   * RFC 082: the held message is a card (`--card`); `file` is its card file when this run was given one.
+   * With `flag: "--ui"` it carries a generated view instead (#proj-chat:#74), whose text is required.
+   */
+  card?: { file: string | null; flag?: "--card" | "--ui" },
 ): CliReplyText {
   const withholdContext = reviewerIsolation || data.freshnessContextMode === "withheld";
   const sendNothing = heldSendNothing((data.newMessageCount ?? 0) > 0);
   // A card message is sent again with its card; its text on stdin is optional.
-  const cardFlag = card ? ` --card ${card.file ? shellQuoteArg(card.file) : "<file>"}` : "";
-  const bodyLine = (text: string) => card ? `${text} (optional with --card)` : text;
+  const cardFlag = card ? ` ${card.flag ?? "--card"} ${card.file ? shellQuoteArg(card.file) : "<file>"}` : "";
+  const bodyLine = (text: string) => card && card.flag !== "--ui" ? `${text} (optional with --card)` : text;
   if (!draftSaved) {
     return formatFreshnessHoldOutput(target, data, {
       ...(withholdContext ? { withholdContext: true } : {}),
@@ -807,6 +830,8 @@ async function sendWithReconciliation(
     cardFile?: string | null;
   },
 ): Promise<MessageSendOutcome> {
+  // A refusal because of the view says nothing was posted, at 503 too (the check could not run): nothing to reconcile.
+  const refusedForUi = (answer: Parameters<typeof isMessageUiRefusal>[0] | undefined): boolean => body.ui !== undefined && answer !== undefined && isMessageUiRefusal(answer);
   let res;
   try {
     let initialFailure: unknown;
@@ -817,7 +842,7 @@ async function sendWithReconciliation(
       initialFailure = err;
     }
 
-    if (initialFailure !== undefined || (res && !res.ok && res.status >= 500)) {
+    if (initialFailure !== undefined || (res && !res.ok && res.status >= 500 && !refusedForUi(res))) {
       const originalResponse = res;
       const throwUnconfirmedInitialFailure = (): never => {
         const originalDraftStillSaved =
@@ -856,7 +881,9 @@ async function sendWithReconciliation(
           throw markIdempotentReplayFailure(err, target, idempotencyKey, originalDraftStillSaved);
         }
         if (!res.ok) {
-          // The same-key replay over the message budget: refused before it ran, so nothing is unknown.
+          // The same-key replay refused for its view, or over the message budget: refused before it ran, so nothing is unknown.
+          const replayUiRefusal = refusedForUi(res) ? messageUiRefusal(res) : null;
+          if (replayUiRefusal) throw replayUiRefusal;
           const replayRateLimited = rateLimitedResponse(res);
           if (replayRateLimited) throw rateLimitedSendError(replayRateLimited, agentId, target, idempotencyKey, reviewerIsolation);
           const originalDraftStillSaved =
@@ -907,6 +934,9 @@ async function sendWithReconciliation(
     // shows it too.
     const cardRefusal = body.card !== undefined ? messageCardRefusal(res, "send", cardFile ?? "<file>") : null;
     if (cardRefusal) throw cardRefusal;
+    // #proj-chat:#74: a refusal because of the view (nothing was posted), with the check's diagnostics.
+    const uiRefusal = refusedForUi(res) ? messageUiRefusal(res) : null;
+    if (uiRefusal) throw uiRefusal;
     // Over the agent's or the Server's message budget: nothing was posted.
     // Retryable after the Server's wait; the agent decides, the CLI doesn't
     // resend behind its back.
@@ -986,6 +1016,8 @@ interface SendBodyInput {
   content: string;
   /** RFC 082: the card, as the sender wrote it. */
   card?: MessageCardInput;
+  /** #proj-chat:#74: the generated view's source, as the sender wrote it. */
+  ui?: string;
   attachmentIds: string[];
   mentions: AgentApiStructuredMention[];
   idempotencyKey: string;
@@ -1038,6 +1070,7 @@ function buildSendBody(agentId: string, input: SendBodyInput): SendBodyPlan {
     // A card without text: no content, so the Server derives the fallback from the card.
     ...(input.card && input.content.length === 0 ? {} : { content: input.content }),
     ...(input.card ? { card: input.card } : {}),
+    ...(input.ui !== undefined ? { ui: input.ui } : {}),
     idempotencyKey: input.idempotencyKey,
     draftReholdCount: input.reholdCount,
   };
@@ -1095,6 +1128,7 @@ async function writeSentOutput(
     cardForSend,
     peerForSend,
     messageCard = false,
+    messageUi = false,
   }: {
     json: boolean;
     reviewerIsolation: boolean;
@@ -1104,6 +1138,8 @@ async function writeSentOutput(
      * it went out as text only when not.
      */
     messageCard?: boolean;
+    /** #proj-chat:#74: the message was sent with a view. The receipt says whether the answer stored it (`messageUi`). */
+    messageUi?: boolean;
     /** A saved draft was replaced (and archived): the receipt says where its body went. */
     replacementArchiveAttempted: boolean;
     replacementRecoveryFilePath: string | null;
@@ -1111,7 +1147,8 @@ async function writeSentOutput(
     peerForSend: SendBodyPlan["peerForSend"];
   },
 ): Promise<void> {
-  const cardSection = (messageId: string | undefined, stored: { revision: number } | undefined): string => {
+  const cardSection = (messageId: string | undefined, stored: { revision: number } | undefined, view: unknown): string => {
+    if (messageUi) return `\n${view && typeof view === "object" ? formatMessageUiAttached() : formatMessageUiNotStored()}`;
     if (!messageCard || !messageId) return "";
     return `\n${stored ? formatMessageCardSentHint(messageId, stored.revision) : formatMessageCardNotStored()}`;
   };
@@ -1138,7 +1175,7 @@ async function writeSentOutput(
       adoptCliReplyText(
         `Message commit confirmed for ${raftOneLineValue(target)}. Message ID: ${data.messageId}\n`
         + "The original response was lost, so delivery-side receipt details (including mention delivery warnings and recent unread context) are unavailable; no message was replayed."
-        + cardSection(data.messageId, data.messageCard)
+        + cardSection(data.messageId, data.messageCard, data.messageUi)
         + replacementSection,
       ),
       NL,
@@ -1178,7 +1215,7 @@ async function writeSentOutput(
   // The target's name was another channel's before a rename: name that channel (once, until the agent posts here).
   const formerChannel = typeof data.reusedNameNote?.formerChannel === "string" ? data.reusedNameNote.formerChannel : null;
   const reusedNameSection = formerChannel ? `\n${formatReusedChannelNameNote(target, formerChannel)}` : "";
-  const cardHintSection = cardSection(data.messageId, data.messageCard);
+  const cardHintSection = cardSection(data.messageId, data.messageCard, data.messageUi);
   const driveByTip = formatDriveByJoinedToPostTip(target, data);
   const driveBySection = driveByTip ? `\n\n${driveByTip}` : "";
 
@@ -1309,6 +1346,9 @@ async function handleMessageSend(
   // RFC 082: `--card <file>` (checked here), or the card a saved draft was sent with.
   let loadedCard: LoadedCard | undefined;
   let outgoingCard: MessageCardInput | undefined;
+  // #proj-chat:#74: `--ui <file>` (read and checked here), or the view a saved draft was sent with.
+  let loadedUi: LoadedUi | undefined;
+  let outgoingUi: string | undefined;
   let previousDraftReholdCount = 0;
   let seenUpToSeq: number | undefined;
   let seenExactSeqs: number[] = [];
@@ -1342,6 +1382,16 @@ async function handleMessageSend(
           },
         });
         content = text !== undefined && text.trim().length > 0 ? text : undefined;
+      } else if (opts.ui !== undefined) {
+        // Checked before stdin is consumed, as a card is. With a view the text is required, and it is the sender's own.
+        loadedUi = loadUiFile(opts.ui);
+        try {
+          content = await resolveSendContent(ctx.io.stdin ?? process.stdin);
+        } catch (err) {
+          if (err instanceof SendContentError && err.code === "MISSING_CONTENT") throw messageUiTextRequiredError(err);
+          throw err;
+        }
+        outgoingUi = loadedUi.source;
       } else {
         content = await resolveSendContent(ctx.io.stdin ?? process.stdin);
       }
@@ -1440,6 +1490,7 @@ async function handleMessageSend(
     }
     outgoingContent = savedDraft.content;
     outgoingCard = savedDraft.card;
+    outgoingUi = savedDraft.ui;
     outgoingAttachmentIds = savedDraft.attachmentIds;
     outgoingMentions = explicitMentions.length > 0 ? explicitMentions : (savedDraft.mentions ?? []);
     idempotencyKey = savedDraft.idempotencyKey ?? idempotencyKey;
@@ -1472,6 +1523,12 @@ async function handleMessageSend(
     }
   }
 
+  // A view goes only to a Server that says it takes one: any other would
+  // ignore it and post the text alone. Unknown (the read failed) is a no too.
+  if (outgoingUi !== undefined && (await agentFeatures(ctx, agentContext))?.genUi !== true) {
+    throw messageUiDisabledError();
+  }
+
   for (const mention of outgoingMentions) {
     if (!structuredRaftMentionStillAppears(outgoingContent, mention.name)) {
       throw cliError(
@@ -1485,9 +1542,10 @@ async function handleMessageSend(
   // The continuation pilot (continuations_pilot_v0) asks instead of saving a
   // draft. Read from the Server only where it changes something; off, unknown
   // or unreadable keeps the draft flow. A card message is not plain text: its
-  // draft keeps the card (RFC 082).
+  // draft keeps the card (RFC 082). Neither is a message with a view: its
+  // draft keeps the view's source, which a continuation's args never hold.
   const pilotAsks = async (): Promise<boolean> => (
-    !opts.sendDraft && !opts.json && !reviewerIsolation && !outgoingCard
+    !opts.sendDraft && !opts.json && !reviewerIsolation && !outgoingCard && outgoingUi === undefined
     && continuationsSupportedRuntime(ctx.env) && await continuationsPilotOn(ctx, agentContext)
   );
   const continuationArgs = (): SendContinuationArgs => ({
@@ -1529,6 +1587,7 @@ async function handleMessageSend(
         idempotencyKey,
         mentions: outgoingMentions,
         ...(outgoingCard ? { card: outgoingCard } : {}),
+        ...(outgoingUi !== undefined ? { ui: outgoingUi } : {}),
         savedAt: currentTimeMs(),
         reholdCount: previousDraftReholdCount,
         seenUpToSeq,
@@ -1556,6 +1615,7 @@ async function handleMessageSend(
     target,
     content: outgoingContent,
     ...(outgoingCard ? { card: outgoingCard } : {}),
+    ...(outgoingUi !== undefined ? { ui: outgoingUi } : {}),
     attachmentIds: outgoingAttachmentIds,
     mentions: outgoingMentions,
     idempotencyKey,
@@ -1582,6 +1642,7 @@ async function handleMessageSend(
         idempotencyKey,
         mentions: outgoingMentions,
         ...(outgoingCard ? { card: outgoingCard } : {}),
+        ...(outgoingUi !== undefined ? { ui: outgoingUi } : {}),
         savedAt: currentTimeMs(),
         reholdCount: previousDraftReholdCount,
         seenUpToSeq,
@@ -1622,6 +1683,7 @@ async function handleMessageSend(
         idempotencyKey,
         mentions: outgoingMentions,
         ...(outgoingCard ? { card: outgoingCard } : {}),
+        ...(outgoingUi !== undefined ? { ui: outgoingUi } : {}),
         savedAt: currentTimeMs(),
         reholdCount: previousDraftReholdCount + 1,
         // A hold for the card alone showed no messages: keep what was attested.
@@ -1648,7 +1710,9 @@ async function handleMessageSend(
         data,
         contextWasWithheld,
         heldDraftSaved,
-        outgoingCard ? { file: loadedCard?.file ?? null } : undefined,
+        outgoingUi !== undefined
+          ? { file: loadedUi?.file ?? null, flag: "--ui" }
+          : outgoingCard ? { file: loadedCard?.file ?? null } : undefined,
       );
       writeText(ctx.io, heldText);
       countRendered(agentContext.agentId, heldForCardOnly ? "card_hold" : "freshness_hold", heldText);
@@ -1710,6 +1774,7 @@ async function handleMessageSend(
     cardForSend,
     peerForSend,
     messageCard: outgoingCard !== undefined,
+    messageUi: outgoingUi !== undefined,
   });
 }
 
@@ -1781,6 +1846,8 @@ export const messageSendCommand = defineCommand(
         flags: "--card <file>",
         description: "Post the message as a card, from this JSON file (see Card messages below). The text on stdin is then optional.",
       },
+      // #proj-chat:#74: on only where the Server says so (`features.genUi`), so it is not in --help: static help is the same for every Server.
+      { flags: "--ui <file>", description: "Attach one generated view, from this TSX file. The text on stdin is required.", hidden: true },
     ],
   },
   async (ctx, positionalContent: string[], opts: SendOpts) => {
@@ -1822,7 +1889,30 @@ export function continuationsSupportedRuntime(env: NodeJS.ProcessEnv): boolean {
   return runtime === undefined || CONTINUATIONS_PILOT_RUNTIMES.has(runtime);
 }
 
-const pilotReads = new WeakMap<CommandContext, Promise<boolean>>();
+type AgentContextFeatures = { continuationsPilot?: boolean; genUi?: boolean };
+const featureReads = new WeakMap<CommandContext, Promise<AgentContextFeatures | null>>();
+
+/**
+ * What the agent's Server says is on for it (the agent context's `features`),
+ * read with the command's own client and credential, at most once per command
+ * (a CLI process runs one). Null when the read failed; a Server that reports
+ * nothing answers an empty list.
+ */
+function agentFeatures(ctx: CommandContext, agentContext: ReturnType<CommandContext["loadAgentContext"]>): Promise<AgentContextFeatures | null> {
+  let read = featureReads.get(ctx);
+  if (!read) {
+    read = (async () => {
+      try {
+        const res = await createAgentApiSurfaceClient(ctx.createApiClient(agentContext)).agent.context();
+        return res.ok ? (res.data?.features ?? {}) : null;
+      } catch {
+        return null;
+      }
+    })();
+    featureReads.set(ctx, read);
+  }
+  return read;
+}
 
 /**
  * Whether the continuation pilot (`continuations_pilot_v0`) is on for this
@@ -1833,19 +1923,7 @@ const pilotReads = new WeakMap<CommandContext, Promise<boolean>>();
  * read, or a Server that does not report it, is off.
  */
 export function continuationsPilotOn(ctx: CommandContext, agentContext: ReturnType<CommandContext["loadAgentContext"]>): Promise<boolean> {
-  let read = pilotReads.get(ctx);
-  if (!read) {
-    read = (async () => {
-      try {
-        const res = await createAgentApiSurfaceClient(ctx.createApiClient(agentContext)).agent.context();
-        return res.ok && res.data?.features?.continuationsPilot === true;
-      } catch {
-        return false;
-      }
-    })();
-    pilotReads.set(ctx, read);
-  }
-  return read;
+  return agentFeatures(ctx, agentContext).then((features) => features?.continuationsPilot === true);
 }
 
 /**

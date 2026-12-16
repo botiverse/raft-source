@@ -3188,6 +3188,13 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   //   `allowNetwork: false` site (6 each) are unchanged. 1.5.0's changes (pi-schema tool
   //   validation, the models.dev v2 catalog) live outside the credential/availability path.
   //
+  //   1.8.0 -> 1.9.0 was re-verified: `diff` of dist/core/model-runtime.js between
+  //   1.8.0 (sha256 0f05531e14ed5309b109a63256e9c9a9a4068d6921cb372b7c8375a93414be58) and
+  //   1.9.0 (sha256 e1fda34a4e82e1062442b7bda82d8cf7d443cbf4a8a05d5d7a1b7bfa3111f0f5) is
+  //   5 lines (1 import + adding `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` to the
+  //   initial `providers` list). `synchronizeCredentialState`, `refreshProviderAvailability`,
+  //   and all 6 `allowNetwork: false` sites are byte-identical, so the offline seeding guarantee holds.
+  //
   //   1.7.0 -> 1.8.0 was re-verified and is the strongest form: `diff` of
   //   dist/core/model-runtime.js between the two packed artifacts is EMPTY (byte-identical,
   //   sha256 0f05531e14ed5309b109a63256e9c9a9a4068d6921cb372b7c8375a93414be58), and
@@ -3230,7 +3237,7 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   // Then update VERIFIED_AGAINST *and* the three sibling 0.8x.y labels below (the positive-control
   // comment, the "never triggers a remote model refresh (pi X)" test name, and its comment) --
   // otherwise they assert a version nobody re-checked.
-  const VERIFIED_AGAINST = "1.8.0";
+  const VERIFIED_AGAINST = "1.9.0";
   const pkg = JSON.parse(
     readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
   ) as { dependencies: Record<string, string> };
@@ -3247,8 +3254,8 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   }
 });
 
-test("Pi auth seeding never triggers a remote model refresh (pi 1.8.0)", async () => {
-  // Under 1.8.0 the offline guarantee lives inside the library: credential synchronization
+test("Pi auth seeding never triggers a remote model refresh (pi 1.9.0)", async () => {
+  // Under 1.9.0 the offline guarantee lives inside the library: credential synchronization
   // refreshes with allowNetwork:false and reconciles only local catalog/composition/availability.
   // Our side of the contract is that seeding issues NO refresh of its own — remote freshness is a
   // separate, deliberate caller decision. This counts refreshes rather than inspecting arguments,

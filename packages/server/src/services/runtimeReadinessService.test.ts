@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import type { ReadinessFact } from "@botiverse/raft-shared";
+import {
+  LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES,
+  RUNTIME_MODELS,
+  type ReadinessFact,
+} from "@botiverse/raft-shared";
 import {
   agentReadinessForViewer,
   COMPUTER_RESTART_GRACE_MS,
@@ -517,4 +521,125 @@ test("#proj-runtime:#150: computer_feature_too_old flags Antigravity <1.25.8 (ad
   assert.deepEqual(attnCold.items[0]?.agentIds, ["bi-m4"]);
   const attnWarm = computerAttentionForViewer(oldComputer, [agyExplicit, builtinPresetMissing], null, { userId: "computer-owner", isServerAdmin: false }, NOW, new Map(), new Set(["bi-m4"]));
   assert.equal(attnWarm.count, 0);
+});
+
+test("#proj-runtime:#164: legacy 300-entry truncated Built-in catalog does not false-block openrouter/openrouter/free", () => {
+  const truncatedModels = (RUNTIME_MODELS.builtin ?? [])
+    .slice(0, LEGACY_DAEMON_MODEL_CATALOG_MAX_ENTRIES)
+    .map((m) => ({ id: m.id, label: m.label }));
+  const legacyComputer = computer({
+    confirmedRuntimes: ["builtin"],
+    computerVersion: "1.65.0",
+    modelCatalog: {
+      runtimes: {
+        builtin: {
+          models: truncatedModels,
+          updatedAt: new Date(NOW - 5_000).toISOString(),
+        },
+      },
+    },
+  });
+  const openrouterFreeAgent = {
+    id: "bi-or-free",
+    name: "orfree",
+    runtime: "builtin",
+    model: "openrouter/openrouter/free",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "openrouter", apiKey: "sk-or-test" },
+      model: { kind: "preset", id: "openrouter/openrouter/free" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+    creatorType: "user",
+    creatorId: "agent-owner",
+    ownerUserId: "agent-owner",
+  };
+  const viewer = { userId: "agent-owner", isServerAdmin: false, isGuest: false };
+  const readiness = agentReadinessForViewer(openrouterFreeAgent, legacyComputer, viewer, NOW, "Agnes", { hasLiveSession: false });
+  assert.equal(readiness.state, "ready");
+  assert.equal(readiness.primary, null);
+});
+
+test("#proj-runtime:#165: optimistic Built-in Computers evaluate readiness from static builtInPresetGap with real minVersion, and truncated dynamic catalogs never mark models unavailable", () => {
+  const viewer = { userId: "agent-owner", isServerAdmin: false, isGuest: false };
+  const openrouterFreeAgent = {
+    id: "bi-or-free-opt",
+    name: "orfree",
+    runtime: "builtin",
+    model: "openrouter/openrouter/free",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "openrouter", apiKey: "sk-or-test" },
+      model: { kind: "preset", id: "openrouter/openrouter/free" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+    creatorType: "user",
+    creatorId: "agent-owner",
+    ownerUserId: "agent-owner",
+  };
+  const minimaxM4Agent = {
+    ...openrouterFreeAgent,
+    id: "bi-m4-opt",
+    model: "minimax/MiniMax-M4",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "sk-mm-test" },
+      model: { kind: "preset", id: "minimax/MiniMax-M4" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+  };
+
+  // Capable Computer with NO builtin Redis slice: openrouter/openrouter/free is ready (even if a stale slice existed).
+  const capable168 = computer({
+    confirmedRuntimes: ["builtin"],
+    computerVersion: "1.68.0",
+    builtinOptimisticModelsCapable: true,
+    modelCatalog: { runtimes: {} },
+  });
+  assert.equal(agentReadinessForViewer(openrouterFreeAgent, capable168, viewer, NOW, "Agnes", { hasLiveSession: false }).state, "ready");
+  assert.equal(agentReadinessForViewer(minimaxM4Agent, capable168, viewer, NOW, "Agnes", { hasLiveSession: false }).state, "ready");
+
+  // Capable Computer below MiniMax-M4's static minVersion gets a real minVersion ("1.60.0", never null).
+  const capableOld = computer({
+    confirmedRuntimes: ["builtin"],
+    computerVersion: "1.59.0",
+    builtinOptimisticModelsCapable: true,
+    modelCatalog: { runtimes: {} },
+  });
+  const m4Readiness = agentReadinessForViewer(minimaxM4Agent, capableOld, viewer, NOW, "Agnes", { hasLiveSession: false });
+  assert.equal(m4Readiness.state, "blocked");
+  assert.equal(m4Readiness.primary?.code, "computer_feature_too_old");
+  assert.equal(m4Readiness.primary?.params?.minVersion, "1.60.0");
+
+  // Truncated dynamic catalog on a closed-catalog runtime (antigravity) is display-only: never emits model_unavailable.
+  const truncatedDynamicComputer = computer({
+    confirmedRuntimes: ["antigravity"],
+    computerVersion: "1.68.0",
+    modelCatalog: {
+      runtimes: {
+        antigravity: {
+          models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro" }],
+          updatedAt: new Date(NOW - 1_000).toISOString(),
+          truncated: true,
+        },
+      },
+    },
+  });
+  const agyAgent = {
+    id: "agy-trunc",
+    name: "agy",
+    runtime: "antigravity",
+    model: "gemini-4-neon",
+    modelSetAt: new Date(NOW - 60_000).toISOString(),
+    creatorType: "user",
+    creatorId: "agent-owner",
+    ownerUserId: "agent-owner",
+  };
+  assert.equal(agentReadinessForViewer(agyAgent, truncatedDynamicComputer, viewer, NOW, "Agnes", { hasLiveSession: false }).state, "ready");
 });

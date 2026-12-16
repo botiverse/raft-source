@@ -46,7 +46,7 @@ export interface Channel extends ExternalFreezeFields {
   type: "channel" | "private" | "joint" | "dm" | "thread";
   /** The member's explicit notification level here (contract §2.2; absent = default or an older server). */
   notificationLevel?: "default" | "all" | "mentions" | "none" | null;
-  /** Channel announcements (channel_announcement_v0): boolean hint on list rows (`hasAnnouncement`), stored id on `channel:updated`, resolved object on single-row read/PATCH. */
+  /** Channel announcements: boolean hint on list rows (`hasAnnouncement`), stored id on `channel:updated`, resolved object on single-row read/PATCH. */
   hasAnnouncement?: boolean;
   announcementArtifactId?: string | null;
   announcement?: ChannelAnnouncement | null;

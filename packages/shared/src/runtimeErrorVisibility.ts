@@ -1,4 +1,5 @@
 import { redactDiagnosticCredentials } from "./diagnosticRedaction";
+import { LeftContextRegExp, notAfter, replaceMatches } from "./leftContextRegExp";
 import type { RuntimeErrorClass, RuntimeErrorRequiredAction } from "./index";
 
 /**
@@ -24,13 +25,17 @@ import type { RuntimeErrorClass, RuntimeErrorRequiredAction } from "./index";
 // assignments (e.g. `NODE_ENV=production` must survive).
 //
 // Linear by construction (the server runs this on text a Computer sends): the
-// key is read from the start of its run of key characters only (the
-// lookbehind), and the lookahead finds the secret word inside that run before
-// anything is consumed. The earlier form, `\b[A-Za-z0-9._-]*(?:WORD)[A-Za-z0-9._-]*`,
+// key is read from the start of its run of key characters only (the left
+// context: no lookbehind, which Safari < 16.4 cannot parse; leftContextRegExp.ts),
+// and the lookahead finds the secret word inside that run before anything is
+// consumed. The earlier form, `\b[A-Za-z0-9._-]*(?:WORD)[A-Za-z0-9._-]*`,
 // retried every word boundary and every split of a long run with no assignment
 // after it (`TOKEN-TOKEN-...`): cubic, seconds for 10 KB.
-const SECRET_ASSIGNMENT_KEY_PATTERN =
-  /(?<![A-Za-z0-9._-])(?=[A-Za-z0-9._-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|PRIVKEY|CREDENTIAL))([A-Za-z0-9._-]+)\s*(?:=|:)\s*(?!\[REDACTED_TOKEN\])("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,"'<>]+)/gi;
+const SECRET_ASSIGNMENT_KEY_PATTERN = new LeftContextRegExp(
+  notAfter("A-Za-z0-9._-"),
+  String.raw`(?=[A-Za-z0-9._-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|PRIVKEY|CREDENTIAL))([A-Za-z0-9._-]+)\s*(?:=|:)\s*(?!\[REDACTED_TOKEN\])("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s;,"'<>]+)`,
+  "gi",
+);
 // The value: quoted, bare, or an opening quote with no closing one, which
 // runs to the end of the text (a cut text can end inside a quoted secret, and
 // the bare form excludes quotes, so `password: "correct horse` would match
@@ -45,7 +50,11 @@ const SECRET_ASSIGNMENT_KEY_PATTERN =
 // Not this scrubber's own encoded URL password (`%5BREDACTED_PASSWORD%5D@host.tld`,
 // from a password with a `/` masked before the URL pass): rereading it as an
 // email changed the text on a second scrub.
-const EMAIL_PATTERN = /(?<![A-Za-z0-9._%+-])(?!%5BREDACTED_)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const EMAIL_PATTERN = new LeftContextRegExp(
+  notAfter("A-Za-z0-9._%+-"),
+  String.raw`(?!%5BREDACTED_)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`,
+  "g",
+);
 // GitHub token family (ghp/gho/ghs/ghu/ghr), bare and not caught by the URL/
 // path redactors. Also npx/npm-style auth tokens and the common `github_pat_`
 // personal-access-token prefix, all of which are credential-shaped bare text.
@@ -81,17 +90,17 @@ export function scrubRuntimeErrorText(value: string): string {
   // Connection-string passwords and YAML block secrets first: the passes below
   // would read `pw@host.tld` as an email (leaving a password's part before a
   // `/` visible) and rewrite `secret: |` to `secret=[…]`, leaving the block.
-  let scrubbed = redactDiagnosticCredentials(String(value ?? ""), { mask: "[REDACTED_TOKEN]", hexBlobs: false, structuralOnly: true })
+  const credentialsScrubbed = redactDiagnosticCredentials(String(value ?? ""), { mask: "[REDACTED_TOKEN]", hexBlobs: false, structuralOnly: true })
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED_TOKEN]")
-    .replace(/\b(?:sk|sk-ant|sk-proj|xox[baprs]?)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]")
-    .replace(EMAIL_PATTERN, "[REDACTED_EMAIL]")
+    .replace(/\b(?:sk|sk-ant|sk-proj|xox[baprs]?)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]");
+  let scrubbed = replaceMatches(credentialsScrubbed, EMAIL_PATTERN, () => "[REDACTED_EMAIL]")
     .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => redactUrlQuery(url))
     // Windows first: `C:/Users/x` is not left as `C:` + a POSIX path.
     .replace(WINDOWS_USER_PATH_PATTERN, "[REDACTED_PATH]")
     .replace(/\/Users\/[^\s"'<>:]+(?:\/[^\s"'<>:]+)*/g, "[REDACTED_PATH]")
     .replace(/\/home\/[^\s"'<>:]+(?:\/[^\s"'<>:]+)*/g, "[REDACTED_PATH]");
   // Env/field assignments with a secret-shaped key: keep the key label, redact value.
-  scrubbed = scrubbed.replace(SECRET_ASSIGNMENT_KEY_PATTERN, (_match, key: string) => `${String(key).trim()}=[REDACTED_TOKEN]`);
+  scrubbed = replaceMatches(scrubbed, SECRET_ASSIGNMENT_KEY_PATTERN, (_match, key: string) => `${String(key).trim()}=[REDACTED_TOKEN]`);
   // Generic credential assignment (password/secret/token = value): redact value.
   scrubbed = scrubbed.replace(GENERIC_CREDENTIAL_ASSIGNMENT_PATTERN, (_m, prefix: string) => `${prefix}[REDACTED_TOKEN]`);
   // GitHub token family + github_pat_.
@@ -205,7 +214,7 @@ const USAGE_LIMIT_PATTERN = /\busage limit\b|\bquota (?:exceeded|limit|reached|e
 // stored without a typed class (older daemons, older rows).
 const BILLING_PATTERN = /\bpayment required\b|\bbilling or credit balance is exhausted\b|\binsufficient\s+(?:balance|credits?|funds)\b|\b(?:usage|credit|account)\s+balance\b[^.]*\b(?:exhausted|depleted)\b/i;
 const MODEL_UNAVAILABLE_PATTERN = /\bdoes not include access to the configured model\b|\busage not included in your plan\b|\bmodel\b[^.\n]{0,80}\b(?:not supported|not available)\b|\bunsupported\b[^.\n]{0,40}\bmodel\b/i;
-const AUTH_REQUIRED_PATTERN = /\bis not logged in\b|\bnot signed in\b|\blogin required\b|\bplease log in\b|\bauthentication failed\b|\binvalid api key\b|\bmodel provider rejected the (?:api key|request)\b|\baccess token could not be refreshed\b/i;
+const AUTH_REQUIRED_PATTERN = /\bis not logged in\b|\bnot signed in\b|\blogin required\b|\bsign-in required\b|\bsign in again\b|\bplease log in\b|\bauthentication failed\b|\binvalid api key\b|\bmodel provider rejected the (?:api key|request)\b|\baccess token could not be refreshed\b/i;
 // The daemon's fixed sentence for a message refused for its length (formatRuntimeMessageTooLargeMessage).
 const MESSAGE_TOO_LARGE_PATTERN = /\bis too long for [^.\n]{1,40} to take in one message\b/i;
 const INPUT_TOO_LARGE_PATTERN = /\binput that is too large\b|\binput too large\b|\bINPUT_TOO_LARGE\b|\bmaximum context length is [\d,]+ tokens?\b/i;

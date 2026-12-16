@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +24,8 @@ import {
   AGENT_MIGRATION_DIRECTORY_MODES_PATH,
   restoreAgentMigrationDirectoryModes,
   stageAndCommitAgentMigrationResumableBundle,
+  readAgentMigrationSkippedLinks,
+  type AgentMigrationCreateSymlink,
   type AgentMigrationPlacementStep,
   streamAgentMigrationResumableBundle,
   validateAgentMigrationControlManifest,
@@ -1789,5 +1791,110 @@ test("a Windows source writes no modes list", async () => {
   } finally {
     Object.defineProperty(process, "platform", platform);
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** Runs `work` as if on `platform` (process.platform), restoring it after. */
+async function onPlatform<T>(platform: NodeJS.Platform, work: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+/** A symlink() that fails as Windows does without Developer Mode or an administrator (or with another code). */
+function refusingSymlink(code: string, created: string[] = []): AgentMigrationCreateSymlink {
+  return async (_linkTarget, linkPath) => {
+    created.push(linkPath);
+    throw Object.assign(new Error(`${code}: operation not permitted, symlink -> '${linkPath}'`), { code });
+  };
+}
+
+/** A workspace with two symlinks (a Python venv's `bin/python3 -> python` among them), bundled and its chunks stored on the target. */
+async function windowsTargetFixture(root: string) {
+  const workspace = path.join(root, "source", "agents", "agent-win");
+  const targetHome = path.join(root, "target");
+  const finalWorkspace = path.join(targetHome, "agents", "agent-win");
+  await mkdir(path.join(workspace, "tools", "venv", "bin"), { recursive: true });
+  await writeFile(path.join(workspace, "MEMORY.md"), "windows target\n");
+  await writeFile(path.join(workspace, "tools", "venv", "bin", "python"), "#!python\n");
+  await symlink("python", path.join(workspace, "tools", "venv", "bin", "python3"));
+  await symlink("MEMORY.md", path.join(workspace, "memory-link"));
+  const built = await buildBundle({ workspacePath: workspace, migrationId: "migration-win", migrationGeneration: "generation-win" });
+  const residue = await classifyAgentMigrationTargetResidue({ control: built.control, slockHome: targetHome, finalWorkspacePath: finalWorkspace });
+  const chunksDirectory = path.join(residue.generationRootPath, "chunks");
+  for (const chunk of built.control.bundle.chunks) {
+    await verifyAndStoreAgentMigrationChunk({ control: built.control, chunkIndex: chunk.index, chunk: built.openChunk(chunk.index), chunksDirectory });
+  }
+  const stage = (createSymlink: AgentMigrationCreateSymlink) => stageAndCommitAgentMigrationResumableBundle({
+    control: built.control,
+    controlSha256: built.controlSha256,
+    slockHome: targetHome,
+    chunksDirectory,
+    finalWorkspacePath: finalWorkspace,
+  }, { createSymlink });
+  return { built, finalWorkspace, generationRoot: residue.generationRootPath, stage };
+}
+
+// #wg-agent-migration:#47. RED proof: without createExtractedSymlink the
+// first symlink() rejects with EPERM and the move fails (NODE_EPERM).
+test("a Windows target that may not create symlinks (EPERM) leaves them out, commits the rest, and records them for the arrival report", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-windows-symlink-"));
+  try {
+    const fixture = await windowsTargetFixture(root);
+    const tried: string[] = [];
+    const committed = await onPlatform("win32", () => fixture.stage(refusingSymlink("EPERM", tried)));
+    assert.equal(committed.outcome, "committed");
+    assert.equal(tried.length, 2, "each link was tried");
+    assert.equal(committed.extractedEntries, fixture.built.control.archive.entryCount, "the archive's commit condition still holds");
+    assert.equal(await readFile(path.join(fixture.finalWorkspace, "MEMORY.md"), "utf8"), "windows target\n");
+    assert.equal(await readFile(path.join(fixture.finalWorkspace, "tools", "venv", "bin", "python"), "utf8"), "#!python\n");
+    assert.equal(existsSync(path.join(fixture.finalWorkspace, "tools", "venv", "bin", "python3")), false);
+    assert.equal(existsSync(path.join(fixture.finalWorkspace, "memory-link")), false);
+    assert.deepEqual(await readAgentMigrationSkippedLinks(fixture.generationRoot), {
+      count: 2,
+      paths: ["memory-link", "tools/venv/bin/python3"],
+    });
+
+    // A restart that finds the workspace committed still has them to report.
+    const replay = await onPlatform("win32", () => fixture.stage(refusingSymlink("EPERM")));
+    assert.equal(replay.outcome, "already-committed");
+    assert.equal((await readAgentMigrationSkippedLinks(fixture.generationRoot)).count, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Windows target that creates every symlink records none", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-windows-symlink-ok-"));
+  try {
+    const fixture = await windowsTargetFixture(root);
+    const committed = await onPlatform("win32", () => fixture.stage((linkTarget, linkPath) => symlink(linkTarget, linkPath)));
+    assert.equal(committed.outcome, "committed");
+    assert.equal(await readlink(path.join(fixture.finalWorkspace, "tools", "venv", "bin", "python3")), "python");
+    assert.deepEqual(await readAgentMigrationSkippedLinks(fixture.generationRoot), { count: 0, paths: [] });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("only Windows EPERM is skipped: another error on Windows, or EPERM elsewhere, still fails the move with nothing committed", async () => {
+  for (const [platform, code] of [["win32", "EACCES"], ["win32", "EEXIST"], ["linux", "EPERM"], ["darwin", "EPERM"]] as const) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "migration-symlink-fails-"));
+    try {
+      const fixture = await windowsTargetFixture(root);
+      await assert.rejects(
+        onPlatform(platform, () => fixture.stage(refusingSymlink(code))),
+        (error: NodeJS.ErrnoException) => error.code === code,
+        `${platform} ${code}`,
+      );
+      assert.equal(existsSync(fixture.finalWorkspace), false, `${platform} ${code}: nothing committed`);
+      assert.deepEqual(await readAgentMigrationSkippedLinks(fixture.generationRoot), { count: 0, paths: [] });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

@@ -16,24 +16,18 @@
  */
 import { randomUUID } from "node:crypto";
 import {
-  asServerId,
   validateVoiceDictationDictionaryTerm,
-  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
   VOICE_DICTATION_DICTIONARY_LIMITS,
-  type ServerId,
   type VoiceDictationDictionaryEntry,
   type VoiceDictationDictionaryInvalidTermReason,
   type VoiceDictationDictionaryResponse,
   type VoiceDictationDictionarySettings,
   type VoiceDictationDictionarySource,
 } from "@botiverse/raft-shared";
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { serverMembers, servers, userVoiceDictationSettings, userVoiceDictationTerms, users } from "../db/schema";
+import { userVoiceDictationSettings, userVoiceDictationTerms } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
-import { evaluateFeatureFlag } from "./featureFlagService";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const DEFAULT_SETTINGS: VoiceDictationDictionarySettings = {
   enabled: true,
@@ -58,57 +52,6 @@ function toSettingsDto(
     enabled: row.enabled,
     autoLearnEnabled: row.autoLearnEnabled,
   };
-}
-
-/**
- * Verify an optional `X-Server-Id` header on user-scoped dictionary routes.
- * Only forwards a canonical lowercase `serverId` into feature-flag evaluation
- * when the authenticated caller holds an active membership on an active,
- * non-joint-storage server (any role, including guest). Canonicalizing the
- * UUID prevents uppercase/mixed-case headers from bypassing `deny` rules,
- * farming percentage buckets, or failing server-rule matches from Swift/iOS.
- */
-export async function resolveVerifiedOptionalDictionaryServerId(
-  userId: string,
-  rawServerId: string | undefined,
-): Promise<ServerId | null> {
-  if (typeof rawServerId !== "string") return null;
-  const normalized = rawServerId.trim().toLowerCase();
-  if (!UUID_RE.test(normalized)) return null;
-  try {
-    const [row] = await getDb()
-      .select({ serverId: serverMembers.serverId })
-      .from(serverMembers)
-      .innerJoin(servers, eq(servers.id, serverMembers.serverId))
-      .innerJoin(users, eq(users.id, serverMembers.userId))
-      .where(and(
-        eq(serverMembers.serverId, normalized),
-        eq(serverMembers.userId, userId),
-        isNull(servers.deletedAt),
-        ne(servers.kind, "joint_storage"),
-        isNull(users.retiredAt),
-      ))
-      .limit(1);
-    return row ? asServerId(row.serverId.toLowerCase()) : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function isVoiceDictationDictionaryEnabled(input: {
-  userId: string;
-  serverId?: ServerId | null;
-}): Promise<boolean> {
-  try {
-    const result = await evaluateFeatureFlag({
-      key: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
-      userId: input.userId,
-      ...(input.serverId ? { serverId: input.serverId } : {}),
-    });
-    return result.enabled === true;
-  } catch {
-    return false;
-  }
 }
 
 export async function getVoiceDictationDictionary(

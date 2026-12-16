@@ -482,9 +482,12 @@ export async function listMigratedRemindersToDisarm(
 }
 
 /**
- * Record that `reminder.cancel` for this migrated revision was sent (or that
- * the owner's Computer is offline, whose reconnect snapshot lists scheduled
- * rows only). CAS on the version, so a later change is never masked.
+ * Claim the `reminder.cancel` for this migrated revision: pending -> not_armed.
+ * The arm watchdog calls it BEFORE pushing and pushes only when it returns
+ * true, so across replicas exactly one sends the cancel (task #197). Marked
+ * whether or not the push then lands: an offline Computer's reconnect
+ * snapshot lists scheduled rows only. CAS on the version, so a later change is
+ * never masked.
  */
 export async function markMigratedReminderDisarmed(
   reminderId: string,
@@ -1003,9 +1006,37 @@ export async function recordReminderArmed(
  */
 export const REMINDER_ARM_MACHINE_ONLINE_WINDOW_MS = 90_000;
 
+/**
+ * CROSS-REPLICA CLAIM (task #197). The arm watchdog runs on every replica with
+ * no lease, so the re-push is gated by a claim on the row itself: an attempt
+ * stamps `armState='not_armed', armUpdatedAt=now`, and a row in `not_armed`
+ * is claimable again only once that stamp is older than this cooldown. The
+ * stamp and the check sit in one UPDATE, so Postgres re-checks the WHERE on
+ * the locked row and exactly one replica wins each attempt; only the winner
+ * pushes. Shorter than the 30 s tick so a lone replica still retries every
+ * tick; with N replicas a row is re-pushed at most once per cooldown instead
+ * of N times per tick.
+ */
+export const REMINDER_ARM_RESYNC_COOLDOWN_MS = 25_000;
+
+/**
+ * Claim gate for the watchdog's re-push. `pending` / wrong-revision `armed`
+ * rows are claimable at once (the claim moves them to `not_armed`); a
+ * `not_armed` row only after its last stamp aged past the cooldown.
+ */
+function armResyncClaimable(now: Date, cooldownMs: number | undefined) {
+  if (cooldownMs === undefined) return undefined;
+  const stampedBefore = new Date(now.getTime() - cooldownMs);
+  return or(
+    ne(reminders.armState, "not_armed"),
+    isNull(reminders.armUpdatedAt),
+    lte(reminders.armUpdatedAt, stampedBefore),
+  );
+}
+
 export async function getReminderArmGaps(
   horizonAt: Date,
-  opts: ReminderServiceOptions & { limit?: number } = {},
+  opts: ReminderServiceOptions & { limit?: number; cooldownMs?: number } = {},
 ): Promise<ReminderRow[]> {
   // OFFLINE MACHINES ARE NOT GAPS (task #441). A reminder whose agent sits on an
   // offline machine can never receive an armed receipt, so re-pushing it only
@@ -1015,7 +1046,8 @@ export async function getReminderArmGaps(
   // keeps premise (b) below: a selected row that is skipped without being
   // stamped would hold its place at the head and starve everything behind it.
   // Agents with no machine keep the historical behaviour.
-  const onlineAfter = new Date(getClock(opts).now().getTime() - REMINDER_ARM_MACHINE_ONLINE_WINDOW_MS);
+  const now = getClock(opts).now();
+  const onlineAfter = new Date(now.getTime() - REMINDER_ARM_MACHINE_ONLINE_WINDOW_MS);
   const rows = await getExecutor(opts)
     .select(getTableColumns(reminders))
     .from(reminders)
@@ -1033,6 +1065,9 @@ export async function getReminderArmGaps(
         isNull(agents.machineId),
         gte(machines.lastHeartbeat, onlineAfter),
       ),
+      // Rows still cooling down are not claimable (markReminderNotArmed), so
+      // they must not take batch slots from rows that are.
+      armResyncClaimable(now, opts.cooldownMs),
     ))
     // FAIRNESS / BOUNDED REACH (task #801). Ordering by fireAt alone starves:
     // a row does not leave this predicate by being attempted -- markReminderNotArmed
@@ -1076,11 +1111,17 @@ export async function getReminderArmGaps(
   return rows as ReminderRow[];
 }
 
+/**
+ * Record `not_armed` for this revision. With `cooldownMs` (the arm watchdog)
+ * it is also the cross-replica claim: it succeeds only for the one replica
+ * whose UPDATE moves the row, and only that caller may push. Without it (an
+ * arm_rejected receipt) it records unconditionally.
+ */
 export async function markReminderNotArmed(
   reminderId: string,
   ownerAgentId: string,
   expectedVersion: number,
-  opts: ReminderServiceOptions = {},
+  opts: ReminderServiceOptions & { cooldownMs?: number } = {},
 ): Promise<ReminderRow | null> {
   const now = getClock(opts).now();
   const [row] = await getExecutor(opts)
@@ -1096,6 +1137,7 @@ export async function markReminderNotArmed(
         isNull(reminders.armedVersion),
         ne(reminders.armedVersion, expectedVersion),
       ),
+      armResyncClaimable(now, opts.cooldownMs),
     ))
     .returning();
   return (row as ReminderRow | undefined) ?? null;

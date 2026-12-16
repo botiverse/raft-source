@@ -20,6 +20,8 @@
 // type that also completes by its own path (completesWithoutForm) keeps its
 // own card when its forms do not fit.
 
+import { isMessageUiKind } from "@botiverse/raft-shared";
+import { withoutAgentHiddenMessageUi } from "./messageUi/agentMessageUiField";
 import {
   actionCardSpecNames,
   actionCardSpecWithoutComputerNames,
@@ -241,10 +243,13 @@ function wholeActionCardPresentation(action: StoredActionCardAction, ctx: Action
  * a request card's refusal sentence (withoutRefusalMessage), and with a closed question card's state as stored (`closed`), whether it
  * comes from storage or from a read built for people's clients, which has it
  * as `expired` (shared withAgentReadActionCardState). Every agent-facing
- * exit of a card passes here: the Agent API's message envelope, an agent's
+ * exit of a card passes here (and a generated view's metadata, #proj-chat:#74,
+ * which leaves with its kind only: withoutAgentHiddenMessageUi): the Agent API's message envelope, an agent's
  * own mutation answers, prepare and withdraw, the legacy machine-key routes.
  */
 export function withoutAgentHiddenActionCardSpec<T>(metadata: T): T {
+  // #proj-chat:#74: a generated view's source and snapshot never reach an agent either; this is the same exit.
+  if (isMessageUiKind(metadata)) return withoutAgentHiddenMessageUi(metadata);
   if (!isRecord(metadata) || metadata.kind !== "action-card") return metadata;
   const read = withAgentReadActionCardState(withoutRefusalMessage(withExternalAgentLoginServedState(withoutExternalInviteAddresses(metadata))));
   const presentation = read.presentation;

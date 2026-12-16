@@ -120,8 +120,11 @@ export const COMPACT_ROW_TITLE = "min-w-0 truncate text-callout text-foreground"
 /** The Tasks page's title group: all the room the row has left (not just its
  *  own content), so the title wraps instead of pushing the row wider. */
 export const COMPACT_ROW_TITLE_GROUP_WRAP = "flex min-w-0 flex-[1_1_10rem] items-baseline gap-1.5 [&>svg]:self-center [&>[data-avatar-context]]:self-center [&>[data-row-mark]]:self-center";
-/** The Tasks page's title: wraps, breaking anywhere a long word would overflow (Raft DS › Table). */
-export const COMPACT_ROW_TITLE_WRAP = "min-w-0 text-callout text-foreground [overflow-wrap:anywhere]";
+/** The Tasks page's title: wraps, breaking anywhere a long word would overflow (Raft DS › Table), at most 3
+ *  lines and then an ellipsis, as a task's description folds after 3 lines. A task from before task conversations
+ *  has a whole message as its title: unclamped, its row beside the trailing group became a narrow strip thousands
+ *  of pixels tall (cs116). */
+export const COMPACT_ROW_TITLE_WRAP = "min-w-0 line-clamp-3 text-callout text-foreground [overflow-wrap:anywhere]";
 
 /** The trailing group: at the right, wrapping as a whole. */
 export const COMPACT_ROW_TRAILING = "ml-auto flex min-w-0 shrink-0 items-baseline gap-2 [&>svg]:self-center [&>[data-avatar-context]]:self-center [&>[data-row-mark]]:self-center";

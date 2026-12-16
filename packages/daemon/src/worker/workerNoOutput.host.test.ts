@@ -23,7 +23,7 @@ test("a running turn without output past its threshold: one worker:<name> item t
     assert.ok(trace);
     assert.equal(trace.attrs.waited, "no");
     const [item] = workers.parentInbox.read("agent-1", "worker:w1")!.items.filter((each) => each.summary.startsWith("no output"));
-    assert.match(item!.head, /^w1 \(#general:#7\) has not committed, changed a file or posted for \d+s, and its turn is still running\.$/u);
+    assert.match(item!.head, /^w1 \(#general:#7\) has made no output for \d+s \(no commit, file change, post or task status change\), and its turn is still running\.$/u);
     const tail = item!.tail!.split("\n");
     assert.match(tail[0]!, /^Last output: none since it started \d+s ago\.$/u);
     assert.match(tail[1]!, /^Last action: \d+s ago\. This turn started \d+s ago\.$|^This turn started \d+s ago\.$/u);

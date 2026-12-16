@@ -236,6 +236,8 @@ export async function seedUserChannelsScenario(): Promise<UserChannelsScenario> 
   const scout = await createAgent(serverA.id, "Scout", agentOptions);
   const boltAgent = await createAgent(serverA.id, "Bolt", agentOptions);
   const scoutElsewhere = await createAgent(serverB.id, "Scout", agentOptions);
+  // Only on server B: A's callers must not find it (its runtime and model stay with B).
+  await createAgent(serverB.id, "OnlyOnB", { runtime: "codex", model: "gpt-5" });
   await db.update(serverAgentMembers).set({ role: "admin" }).where(eq(serverAgentMembers.agentId, ada.id));
 
   const pubOne = await createChannel(serverA.id, "pub-one");
@@ -506,8 +508,16 @@ async function withListedDifferences(
     subjectRoles: { member: 0, admin: 0 },
   };
   if (!outcome.ok) return { outcome, differences };
-  const { user, page } = outcome.data;
-  let { memberships, skippedChannels } = outcome.data;
+  const { page } = outcome.data;
+  let { user, memberships, skippedChannels } = outcome.data;
+
+  // Q4: an agent subject also carries its public runtime and model (the web hover card's fields).
+  if (user.kind === "agent") {
+    const [row] = await getDb().select({ runtime: agents.runtime, model: agents.model }).from(agents)
+      .where(and(eq(agents.serverId, scenario.serverId), eq(agents.name, user.value.name)));
+    assert.ok(row, `${name} is an agent of server A`);
+    user = { kind: "agent", value: { ...user.value, runtime: row.runtime, model: row.model } };
+  }
 
   // Q3
   const namesakeOnly = new Set(scenario.jointNamesakeOnly.filter((pair) => pair.subject === name).map((pair) => pair.channel));
@@ -552,7 +562,7 @@ async function withListedDifferences(
   return {
     outcome: {
       ...outcome,
-      data: { ...outcome.data, memberships, skippedChannels },
+      data: { ...outcome.data, user, memberships, skippedChannels },
       text: formatAgentUserInfo(user, memberships, page, skippedChannels),
     },
     differences,

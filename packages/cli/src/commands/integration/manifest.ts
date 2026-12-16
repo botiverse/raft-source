@@ -18,7 +18,7 @@ import {
   validateAgentManifestV1,
   type AgentManifestV1,
 } from "./manifestV1";
-import { manifestRedirectError, resolveManifestRoute } from "./manifestRoute";
+import { manifestRedirectError, resolveAppHostRoute, type AppHostPolicy } from "./manifestRoute";
 
 export {
   AGENT_MANIFEST_SCHEMA_V1,
@@ -429,6 +429,8 @@ export function validateAgentManifest(value: unknown): AgentManifest {
 export async function fetchAgentManifest(
   url: string,
   env: NodeJS.ProcessEnv = process.env,
+  // The App as the Raft server lists it: its grant, whether a local demo is allowed, its URLs (manifestRoute.ts).
+  app: AppHostPolicy = {},
 ): Promise<AgentManifest> {
   const parsed = new URL(url);
   if (parsed.protocol !== "https:") {
@@ -438,7 +440,7 @@ export async function fetchAgentManifest(
     throw new Error("agent behavior manifest URL must not include credentials");
   }
   // The public-address rule, a pinned connection and no redirects (manifestRoute.ts).
-  const route = await resolveManifestRoute(parsed, env);
+  const route = await resolveAppHostRoute(parsed, env, app, "manifest");
   try {
     return await readAgentManifestResponse(parsed, await fetchWithChosenDispatcher(parsed, {
       headers: { accept: "application/json" },

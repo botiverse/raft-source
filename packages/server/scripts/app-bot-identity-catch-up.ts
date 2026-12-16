@@ -61,6 +61,9 @@ export interface CatchUpTotals {
   handle: number;
   handleKept: number;
   handleKeptByReason: Record<string, number>;
+  /** Bots whose display name stays as it is on their Server: the App's name looks like someone's there. */
+  displayNameKept: number;
+  displayNameKeptByReason: Record<string, number>;
   queued: number;
 }
 
@@ -73,6 +76,8 @@ function rowLine(clientId: string, change: AppBotIdentityChange): string {
     previousHandle: change.previousHandle,
     handle: change.handle,
     ...(change.handleKept ? { wantedHandle: change.handleKept.wanted, keptReason: change.handleKept.reason } : {}),
+    // Never the display name itself (the audit row on the Server has it).
+    ...(change.displayNameKept ? { displayNameKeptReason: change.displayNameKept.reason } : {}),
   })}`;
 }
 
@@ -84,12 +89,12 @@ export async function runCatchUp(
   const executor = deps.executor ?? getDb();
   const log = deps.log ?? ((line: string) => console.log(line));
   const clientIds = options.clientId ? [options.clientId] : await listAppsWithLiveBots(executor);
-  const totals: CatchUpTotals = { apps: clientIds.length, appsToChange: 0, bots: 0, displayName: 0, handle: 0, handleKept: 0, handleKeptByReason: {}, queued: 0 };
+  const totals: CatchUpTotals = { apps: clientIds.length, appsToChange: 0, bots: 0, displayName: 0, handle: 0, handleKept: 0, handleKeptByReason: {}, displayNameKept: 0, displayNameKeptByReason: {}, queued: 0 };
   const toQueue: string[] = [];
   for (const clientId of clientIds) {
     const { changes } = await syncAppBotIdentity(executor, { clientId, dryRun: true });
     if (changes.length === 0) continue;
-    // Only kept handles and nothing else to write: a later sync tries again, but there is nothing to queue now.
+    // Only kept handles or names and nothing else to write: a later sync tries again, but there is nothing to queue now.
     if (changes.some((change) => change.changedFields.length > 0)) toQueue.push(clientId);
     totals.appsToChange += 1;
     for (const change of changes) {
@@ -100,6 +105,10 @@ export async function runCatchUp(
       if (change.handleKept) {
         totals.handleKept += 1;
         totals.handleKeptByReason[change.handleKept.reason] = (totals.handleKeptByReason[change.handleKept.reason] ?? 0) + 1;
+      }
+      if (change.displayNameKept) {
+        totals.displayNameKept += 1;
+        totals.displayNameKeptByReason[change.displayNameKept.reason] = (totals.displayNameKeptByReason[change.displayNameKept.reason] ?? 0) + 1;
       }
     }
   }

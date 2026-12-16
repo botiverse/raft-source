@@ -4,6 +4,7 @@ import {
   emitHostEvent,
   hasRaftHostCapability,
   hasRaftHostEventBridge,
+  RAFT_HOST_BACK_EVENT,
   readRaftHostOnboardingContext,
   requestHostedOnboardingServerSwitch,
 } from "../src/embed/hostBridge";
@@ -237,18 +238,21 @@ test("throwing .version getter: still soft-fails", () => {
   assert.equal(hasRaftHostEventBridge(), false);
 });
 
-test("hasRaftHostCapability checks window.RaftHost.capabilities safely and emits viewport:orientation", () => {
+test("hasRaftHostCapability checks window.RaftHost.capabilities safely and emits viewport:orientation and navigation:back-intercept", () => {
   removeHost();
   assert.equal(hasRaftHostCapability("viewport:orientation"), false);
+  assert.equal(hasRaftHostCapability("navigation:back-intercept"), false);
+  assert.equal(RAFT_HOST_BACK_EVENT, "raft:host-back");
 
   const cap: Capture = { calls: [] };
   installHost(cap);
   assert.equal(hasRaftHostCapability("viewport:orientation"), false);
+  assert.equal(hasRaftHostCapability("navigation:back-intercept"), false);
 
   Object.defineProperty(window, "RaftHost", {
     value: Object.freeze({
       version: "raft-host-v1",
-      capabilities: Object.freeze(["raft-feedback-v1", "viewport:orientation"]),
+      capabilities: Object.freeze(["raft-feedback-v1", "viewport:orientation", "navigation:back-intercept"]),
       emit(kind: string, payload: object) {
         cap.calls.push({ kind, payload });
       },
@@ -257,12 +261,21 @@ test("hasRaftHostCapability checks window.RaftHost.capabilities safely and emits
     configurable: true,
   });
   assert.equal(hasRaftHostCapability("viewport:orientation"), true);
+  assert.equal(hasRaftHostCapability("navigation:back-intercept"), true);
   assert.equal(hasRaftHostCapability("unknown:cap"), false);
 
   emitHostEvent("viewport:orientation", { orientation: "landscape" });
   emitHostEvent("viewport:orientation", { orientation: "auto" });
+  emitHostEvent("navigation:back-intercept", { active: true });
+  emitHostEvent("navigation:back-result", { id: "back-1", handled: true });
+  emitHostEvent("navigation:back-intercept", { active: false });
+  emitHostEvent("navigation:back-result", { id: "back-2", handled: false });
   assert.deepEqual(cap.calls, [
     { kind: "viewport:orientation", payload: { orientation: "landscape" } },
     { kind: "viewport:orientation", payload: { orientation: "auto" } },
+    { kind: "navigation:back-intercept", payload: { active: true } },
+    { kind: "navigation:back-result", payload: { id: "back-1", handled: true } },
+    { kind: "navigation:back-intercept", payload: { active: false } },
+    { kind: "navigation:back-result", payload: { id: "back-2", handled: false } },
   ]);
 });

@@ -94,11 +94,12 @@ function RailAppPage({ tabs, serverId, serverSlug, clientId }: {
   }), [clientId, owner, serverId]);
 
   // A link out of the App to another App with a page here opens that App's page, on the page the link is to (its tab
-  // sent there, or its page opened there where it had none: railAppTabs).
+  // sent there, or its page opened there where it had none: railAppTabs). The App's page asked for it (`byPage`): a page
+  // already on that address loads it again (#proj-workspace:#518).
   useEffect(() => setRailAppPageOpener((linked) => {
     const other = usableRailAppOn(serverId, linked);
     if (!other) return false;
-    openRailAppAt(railBrowserOwner(serverId, other.clientId), linked);
+    openRailAppAt(railBrowserOwner(serverId, other.clientId), linked, { byPage: true });
     navigate(railAppPagePath(serverSlug, other.clientId));
     return true;
   }), [navigate, serverId, serverSlug]);
@@ -133,9 +134,9 @@ function RailAppView({ tabs, owner, homepage, origin, title }: {
   useBrowserTabsList(tabs);
   useEffect(() => {
     // On its homepage, or the page of the App a link was to (railAppStart); where it has a page, where it is, but a
-    // link's page goes to the link (#proj-workspace:#513).
+    // link's page goes to the link (#proj-workspace:#513), loaded again where another App's page asked for it (#518).
     const start = railAppStart(owner, homepage, origin);
-    useBrowserTabsStore.getState().openUrl(owner, start.url, { app: { origin }, explicit: start.explicit });
+    useBrowserTabsStore.getState().openUrl(owner, start.url, { app: { origin }, explicit: start.explicit, ...(start.byPage ? { byPage: true } : null) });
     return attachBrowserViews(tabs, owner);
   }, [homepage, origin, owner, tabs]);
   // The App's one view shows here unless its App tab (workspace tabs) showed it since (pageViewPlace); with workspace

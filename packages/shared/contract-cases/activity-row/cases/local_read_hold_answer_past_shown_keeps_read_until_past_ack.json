@@ -1,0 +1,34 @@
+{
+  "formatVersion": 1,
+  "id": "local_read_hold_answer_past_shown_keeps_read_until_past_ack",
+  "rule": "position",
+  "title": "A read made here keeps the row read through an answer past the row as shown, until an answer past the read's ack",
+  "why": "The row at 100 has a quiet line at 105 after it (it neither counts nor moves the row). The viewer reads the row here: the read cursor goes to 105, past the row as shown. An answer computed before the read committed carries the quiet line's 105 and still counts 1. A client that ends its read hold on any answer past the row as shown (105 > 100) showed the just-read row unread until the next answer (the app's read overlay). The hold is bounded by the read's own cursor: before the read's ack no answer ends it; an ack covering the answer keeps the row read; only an answer past the ack is new activity (#raft-architecture:#67, Tenny f9020bd2).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxInFlightReadHold.ts (inFlightReadHoldsAnswer: before the read's own ack)",
+      "packages/web/src/store/activityReadState.ts (activityReadHoldCovers: the ack's maxReadSeq)",
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: readSeq)"
+    ],
+    "app": [
+      "compose/shared-data/src/commonMain/kotlin/build/raft/app/data/SharedActivityLocalMutationOverlay.kt (holds: isPastReadAck)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 1, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "105", "counts": false, "mentionsViewer": false, "moves": false },
+    { "act": "localRead", "seq": "105" },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "105", "mentionOnly": false } },
+    { "act": "read", "seq": "105" },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "105", "mentionOnly": false } },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "106", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 1, "position": "100" }, "reread": false },
+    { "afterStep": 2, "row": { "unreadCount": 0, "position": "100" }, "reread": false },
+    { "afterStep": 3, "row": { "unreadCount": 0, "hasMention": false, "position": "105" }, "reread": false },
+    { "afterStep": 5, "row": { "unreadCount": 0, "hasMention": false, "position": "105" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "hasMention": false, "position": "106", "mentionOnly": false }, "reread": false }
+}

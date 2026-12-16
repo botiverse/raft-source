@@ -154,6 +154,36 @@ export type ExternalInboundAttachmentFailureContext = Readonly<{
   now: Date;
 }>;
 
+/**
+ * How long an inbound file is retried after its first attempt. Its conversation's later messages wait behind its
+ * message, so past this the message lands with the file marked unavailable instead (Feishu since #81, Slack since
+ * #botiverse-raft-IM-bridge:#92). Well under a Feishu shared event's 24 h body expiry, which would lose the message.
+ */
+export const INBOUND_ATTACHMENT_RETRY_WINDOW_MS = 30 * 60_000;
+/** Tries a file always gets before the window can end it (a job first worked on late, or behind a busy queue). */
+export const INBOUND_ATTACHMENT_MIN_ATTEMPTS = 3;
+
+/**
+ * Ends a retryable inbound file failure once the file has had its tries and its window: the message then commits
+ * with this file marked unavailable rather than hold its conversation. A provider's rate-limit wait is never cut
+ * short, but a wait as long as the whole window, or one running past its end once the tries are spent, ends now.
+ */
+export function boundInboundAttachmentRetry(
+  failure: ExternalAttachmentProviderFailure,
+  context: ExternalInboundAttachmentFailureContext | undefined,
+): ExternalAttachmentProviderFailure {
+  if ((failure.class !== "transient" && failure.class !== "rate_limited") || !context) return failure;
+  const exhausted = { class: "deterministic", reason: "provider_attachment_retry_exhausted", retryAfterMs: null, scope: "occurrence_local" } as const;
+  const windowEnd = (context.firstAttemptAt ?? context.jobCreatedAt).getTime() + INBOUND_ATTACHMENT_RETRY_WINDOW_MS;
+  const enoughTries = context.attempts >= INBOUND_ATTACHMENT_MIN_ATTEMPTS;
+  if (enoughTries && context.now.getTime() >= windowEnd) return exhausted;
+  if (failure.class === "rate_limited" && failure.retryAfterMs !== null) {
+    if (failure.retryAfterMs >= INBOUND_ATTACHMENT_RETRY_WINDOW_MS) return exhausted;
+    if (enoughTries && context.now.getTime() + failure.retryAfterMs > windowEnd) return exhausted;
+  }
+  return failure;
+}
+
 export interface ExternalOutboundAttachmentProviderAdapter<TUploadHandle> {
   readonly provider: string;
   readonly capabilities: ExternalAttachmentCapabilityManifest;

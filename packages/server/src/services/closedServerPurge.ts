@@ -42,6 +42,13 @@
 //   purge clears whose bridge rows it deletes first;
 // - each first-party app's own count (FirstPartyApp.purgeServer, `count`),
 //   told the kept channels as the delete tells them (KeptChannels.apps).
+// - the joints no other server keeps alive (KeptChannels.orphanedJoints,
+//   jointKeptAliveSql), which the delete removes whole: joints_orphaned,
+//   joints_would_block / joint_live_copies (an open server still sees a
+//   channel of it: the delete would hold the server), and for the rest, over
+//   every channel of each (jointDeletionOf `all`, deduplicated): joint_channels,
+//   joint_messages, joint_tasks, joint_attachments, joint_attachment_objects,
+//   joint_attachment_bytes, apart from the server's own channel counts.
 //
 // `delete`: on the primary, servers not yet purged, each claimed with a lease
 // (purge_lease_until / purge_lease_token on servers) and resumed at its
@@ -65,6 +72,11 @@
 //
 // Telemetry: one `closed_server_purge.count.server` per server counted, one
 // `closed_server_purge.delete.server` per server the run worked on, one
+// `closed_server_purge.delete.joint_blocked` per joint a server's purge left
+// because an open server still sees a channel of it (the joint,
+// that server, how many channels), one `closed_server_purge.delete.held` per
+// server such joints hold (blocked: its whole purge waits, retried daily;
+// the joints, their blocking servers, days past its 30-day cutoff), one
 // `closed_server_purge.run.finished` per run
 // (docs/observability/reading-telemetry.md). Ids and numbers only, never a
 // name or content.
@@ -121,6 +133,7 @@ import {
   purgeErrorMessageOf,
   closedServerPurgeEligibleSql,
   closedServerPurgeOpenSql,
+  heldJointChannels,
   LOCK_TIMEOUT,
   MESSAGE_BATCH_START,
   purgeClosedServer,
@@ -131,7 +144,7 @@ import {
   type ClosedServerPurgeRunContext,
   type ClosedServerPurgeServerResult,
 } from "./closedServerPurgeDelete";
-import { keptChannelsOf } from "./closedServerKeptChannels";
+import { jointDeletionOf, keptChannelsOf } from "./closedServerKeptChannels";
 import { closedServerPurgeRowScope, ownAppNeverSharedSql, type ClosedServerPurgeFinishStep } from "./closedServerPurgeFinish";
 import { closedServerPurgeRowDeletes } from "./closedServerPurgeClassification";
 import { closedServerPurgeComputersPendingSql, deleteClosedServerComputers, type ClosedServerPurgeComputersResult } from "./closedServerPurgeComputers";
@@ -142,6 +155,8 @@ export { CLOSED_SERVER_PURGE_AFTER_MS, CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, clo
 export const CLOSED_SERVER_PURGE_SERVER_EVENT = "closed_server_purge.count.server";
 export const CLOSED_SERVER_PURGE_DELETE_SERVER_EVENT = "closed_server_purge.delete.server";
 export const CLOSED_SERVER_PURGE_RUN_EVENT = "closed_server_purge.run.finished";
+export const CLOSED_SERVER_PURGE_JOINT_BLOCKED_EVENT = "closed_server_purge.delete.joint_blocked";
+export const CLOSED_SERVER_PURGE_HELD_EVENT = "closed_server_purge.delete.held";
 export const CLOSED_SERVER_PURGE_COMPUTERS_SERVER_EVENT = "closed_server_purge.computers.server";
 
 const RUN_BUDGET_MS = 5 * 60_000;
@@ -472,6 +487,7 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
   let rowsDeletedTotal: number | null = null;
   const deleted = { messages: 0, walBytes: 0 };
   const computerTotal = (key: string) => result.computers.reduce((n, entry) => n + (entry.counts[key] ?? 0), 0);
+  const purgedTotal = (key: string) => result.purged.reduce((n, entry) => n + (entry.counts[key] ?? 0), 0);
   const finish = (reason: ClosedServerPurgeStopReason) => {
     result.stoppedReason = reason;
     const outcomes = (outcome: string) => result.purged.filter((entry) => entry.outcome === outcome).length;
@@ -500,6 +516,12 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
       // Every server in `rows_deleted` now (all runs): the count at the start, plus what entered it, less what left it.
       ...(rowsDeletedTotal !== null ? { servers_in_rows_deleted: rowsDeletedTotal + rowsDeletedMoves() } : {}),
       servers_blocked: outcomes("blocked"),
+      joints_deleted: purgedTotal("joints_deleted"),
+      joints_blocked: purgedTotal("joints_blocked"),
+      // Of those, left because an open server still sees a channel of the joint (closed_server_purge.delete.joint_blocked).
+      joints_blocked_live_copy: purgedTotal("joints_blocked_live_copy"),
+      // Servers whose whole purge such a joint holds this run (closed_server_purge.delete.held).
+      servers_held_by_joint: result.purged.filter((entry) => entry.outcome === "blocked" && (entry.blockedJoints?.length ?? 0) > 0).length,
       servers_delete_failed: outcomes("failed"),
       servers_delete_flag_off: outcomes("flag_off"),
       servers_delete_not_server_rule: serversDeleteNotServerRule,
@@ -639,6 +661,26 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
         duration_ms: clock().getTime() - serverStarted,
         ...entry.counts,
       });
+      for (const joint of entry.blockedJoints ?? []) {
+        for (const blocker of joint.servers) {
+          recordTraceEvent(CLOSED_SERVER_PURGE_JOINT_BLOCKED_EVENT, {
+            server_id: entry.serverId,
+            joint_id: joint.jointId,
+            blocking_server_id: blocker.serverId,
+            reason: joint.reason,
+            live_channels: blocker.channels,
+          });
+        }
+      }
+      if (entry.outcome === "blocked" && entry.blockedJoints && entry.blockedJoints.length > 0) {
+        recordTraceEvent(CLOSED_SERVER_PURGE_HELD_EVENT, {
+          server_id: entry.serverId,
+          joints: entry.blockedJoints.length,
+          blocking_joint_ids: entry.blockedJoints.map((joint) => joint.jointId).join(","),
+          blocking_server_ids: [...new Set(entry.blockedJoints.flatMap((joint) => joint.servers.map((blocker) => blocker.serverId)))].sort().join(","),
+          days_past_cutoff: entry.heldDaysPastCutoff ?? 0,
+        });
+      }
     };
 
     let cursor: string | null = null;
@@ -799,7 +841,7 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
         let complete = true;
         let timedOut: { step: string; sqlstate: string; errorClass: string; error: unknown } | null = null;
         try {
-          await countServer(reader, serverId, apps, counts, checkTime, progress);
+          await countServer(reader, serverId, apps, counts, checkTime, progress, clock());
         } catch (error) {
           runStep = `count.${progress.step || "pass"}`;
           if (error instanceof BudgetExhausted) {
@@ -867,8 +909,9 @@ const add = (counts: ClosedServerCounts, key: string, n: number) => {
  * Fill `counts` for one closed server; `checkTime` throws when the run must
  * stop. `progress.step` names the step being read (`kept`, `app_<app>`,
  * `joint_receipt`, `channels`, `tasks`, `attachments`, `attachment_objects`,
- * `messages`, `object_events`, `rows_<table>`, `own_apps`,
- * `channels_bridged`): where a timeout happened.
+ * `messages`, `joints`, `joint_tasks`, `joint_attachments`,
+ * `joint_attachment_objects`, `joint_messages`, `object_events`,
+ * `rows_<table>`, `own_apps`, `channels_bridged`): where a timeout happened.
  */
 export async function countServer(
   reader: Database,
@@ -877,15 +920,26 @@ export async function countServer(
   counts: ClosedServerCounts,
   checkTime: () => void = () => {},
   progress: { step: string } = { step: "" },
+  now: Date = new Date(),
 ): Promise<void> {
-  for (const key of ["channels", "channels_skipped_joint", "channels_skipped_receipt", "messages", "attachments", "attachment_objects", "attachment_bytes", "tasks", "object_events", "apps_failed"]) {
+  for (const key of [
+    "channels", "channels_skipped_joint", "channels_skipped_receipt", "messages", "attachments", "attachment_objects", "attachment_bytes", "tasks", "object_events", "apps_failed",
+    "joints_orphaned", "joints_would_block", "joints_would_block_closed_peer", "joint_live_copies",
+    "joint_channels", "joint_messages", "joint_tasks", "joint_attachments", "joint_attachment_objects", "joint_attachment_bytes",
+  ]) {
     counts[key] = 0;
   }
 
   // What the purge keeps (keptChannelsOf): the apps are told, as the delete tells them, so their counts leave the kept objects out.
   checkTime();
   progress.step = "kept";
-  const kept = await readOnly(reader, (tx) => keptChannelsOf(tx, serverId));
+  const kept = await readOnly(reader, (tx) => keptChannelsOf(tx, serverId, now));
+  // And, as the delete's apps step, every channel of a joint a closed member the flag holds (heldJointChannels).
+  const isDelete = async (peer: ServerId) => {
+    const [evaluation] = await evaluateFeatureFlags([{ key: CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, serverId: peer }]);
+    return closedServerPurgeModeOf(evaluation!) === "delete";
+  };
+  const keepForApps = [...new Set([...kept.apps, ...await heldJointChannels(serverId, kept, now, isDelete, (work) => readOnly(reader, work))])];
 
   // Apps first, as the purge will (design: before the channel pass).
   for (const app of apps) {
@@ -893,7 +947,7 @@ export async function countServer(
     checkTime();
     progress.step = `app_${snake(app.id)}`;
     try {
-      const answer = await readOnly(reader, (executor) => app.purgeServer!(serverId, { executor, limit: 0, mode: "count", keepChannelIds: kept.apps }));
+      const answer = await readOnly(reader, (executor) => app.purgeServer!(serverId, { executor, limit: 0, mode: "count", keepChannelIds: keepForApps }));
       for (const [key, n] of Object.entries(answer.counts)) counts[`app_${snake(app.id)}_${snake(key)}`] = n;
     } catch (error) {
       const code = sqlstateOf(error);
@@ -936,27 +990,40 @@ export async function countServer(
     if (kept.length === 0) continue;
     counts.channels! += kept.length;
 
-    checkTime();
-    await readOnly(reader, async (tx) => {
-      progress.step = "tasks";
-      const [taskRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(tasks).where(inArray(tasks.channelId, kept));
-      add(counts, "tasks", Number(taskRow?.n ?? 0));
-      progress.step = "attachments";
-      const [attachmentRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(attachments).where(inArray(attachments.channelId, kept));
-      add(counts, "attachments", Number(attachmentRow?.n ?? 0));
-      progress.step = "attachment_objects";
-      const objectIds = tx.selectDistinct({ id: attachments.objectId }).from(attachments).where(inArray(attachments.channelId, kept));
-      const [objectRow] = await tx.select({ n: sql<number>`count(*)::int`, bytes: sql<string>`coalesce(sum(${attachmentObjects.sizeBytes}), 0)::text` })
-        .from(attachmentObjects).where(inArray(attachmentObjects.id, objectIds));
-      add(counts, "attachment_objects", Number(objectRow?.n ?? 0));
-      add(counts, "attachment_bytes", Number(objectRow?.bytes ?? 0));
-    });
+    await countChannelContents(reader, kept, "", counts, checkTime, progress);
+  }
 
-    for (const channelId of kept) {
-      checkTime();
-      progress.step = "messages";
-      add(counts, "messages", await countChannelMessages(reader, channelId));
+  // The joints no other server keeps alive (KeptChannels.orphanedJoints): the delete's joint step removes each whole,
+  // wherever its channels are (canonical on the joint storage server, its threads and task conversations, every
+  // member's copies), unless an open server still sees one of them (liveCopies: nothing of the joint is deleted and
+  // the server is held). Counted apart from the server's own channels (joint_*): only the joints the delete would remove.
+  counts.joints_orphaned = kept.orphanedJoints.length;
+  const jointChannelIds = new Set<string>();
+  for (const joint of kept.orphanedJoints) {
+    checkTime();
+    progress.step = "joints";
+    const planned = await readOnly(reader, (tx) => jointDeletionOf(tx, joint, serverId, now));
+    if (planned.liveCopies.length > 0) {
+      counts.joints_would_block! += 1;
+      counts.joint_live_copies! += planned.liveCopies.length;
+      continue;
     }
+    // A closed member the flag does not give `delete` holds the joint too (JointDeletion.closedPeers).
+    if (planned.closedPeers.length > 0) {
+      let held = false;
+      for (const peer of planned.closedPeers) if (!(await isDelete(peer))) held = true;
+      if (held) {
+        counts.joints_would_block! += 1;
+        counts.joints_would_block_closed_peer! += 1;
+        continue;
+      }
+    }
+    for (const id of planned.all) jointChannelIds.add(id);
+  }
+  const jointIds = [...jointChannelIds];
+  counts.joint_channels = jointIds.length;
+  for (let index = 0; index < jointIds.length; index += CHANNEL_CHUNK) {
+    await countChannelContents(reader, jointIds.slice(index, index + CHANNEL_CHUNK), "joint_", counts, checkTime, progress);
   }
 
   // object_events by server, chunked on (server_id, seq).
@@ -1004,6 +1071,41 @@ export async function countServer(
     ) bound
     ${keptIds.length > 0 ? sql`WHERE channel_id NOT IN (${sql.join(keptIds.map((id) => sql`${id}::uuid`), sql`, `)})` : sql``}`)));
   counts.channels_bridged = Number(bridged?.n ?? 0);
+}
+
+/**
+ * Tasks, attachments, their distinct objects and bytes, and messages of a
+ * chunk of channels, under `<prefix><key>` (and progress.step `<prefix><step>`).
+ */
+async function countChannelContents(
+  reader: Database,
+  channelIds: string[],
+  prefix: "" | "joint_",
+  counts: ClosedServerCounts,
+  checkTime: () => void,
+  progress: { step: string },
+): Promise<void> {
+  checkTime();
+  await readOnly(reader, async (tx) => {
+    progress.step = `${prefix}tasks`;
+    const [taskRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(tasks).where(inArray(tasks.channelId, channelIds));
+    add(counts, `${prefix}tasks`, Number(taskRow?.n ?? 0));
+    progress.step = `${prefix}attachments`;
+    const [attachmentRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(attachments).where(inArray(attachments.channelId, channelIds));
+    add(counts, `${prefix}attachments`, Number(attachmentRow?.n ?? 0));
+    progress.step = `${prefix}attachment_objects`;
+    const objectIds = tx.selectDistinct({ id: attachments.objectId }).from(attachments).where(inArray(attachments.channelId, channelIds));
+    const [objectRow] = await tx.select({ n: sql<number>`count(*)::int`, bytes: sql<string>`coalesce(sum(${attachmentObjects.sizeBytes}), 0)::text` })
+      .from(attachmentObjects).where(inArray(attachmentObjects.id, objectIds));
+    add(counts, `${prefix}attachment_objects`, Number(objectRow?.n ?? 0));
+    add(counts, `${prefix}attachment_bytes`, Number(objectRow?.bytes ?? 0));
+  });
+
+  for (const channelId of channelIds) {
+    checkTime();
+    progress.step = `${prefix}messages`;
+    add(counts, `${prefix}messages`, await countChannelMessages(reader, channelId));
+  }
 }
 
 /**

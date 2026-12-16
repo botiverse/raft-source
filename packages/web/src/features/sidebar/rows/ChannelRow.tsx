@@ -1,4 +1,4 @@
-import { SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle, Status } from "@botiverse/raft-ui";
+import { SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle } from "@botiverse/raft-ui";
 import Tooltip from "../../../components/ui/Tooltip";
 import { useCallback, useLayoutEffect, useRef, useState, memo } from "react";
 import type { RefObject } from "react";
@@ -24,7 +24,6 @@ import { SidebarActivityMutedMark } from "./SidebarActivityMutedMark";
 import { SidebarBrowserInUseMark } from "./SidebarBrowserInUseMark";
 import type { SidebarBrowserInUse } from "./SidebarBrowserInUseMark";
 import { channelDisplayName } from "../../../components/agent/channelDisplayName";
-import { useToAnswerWaitingInChannel } from "../../../store/toAnswerWaiting";
 
 // Per-row leaf components. Two properties make them the fix for the
 // channel-switch freeze:
@@ -77,8 +76,6 @@ export const ChannelRow = memo(function ChannelRow({
   const hasDraft = useMessageStore((s) => !!s.drafts[channel.id]);
   // Not joined: no scan, no thread-unread mark.
   const threadUnread = useParentThreadUnread(channel.joined ? channel.id : null);
-  // Cards in the channel, its threads or its tasks still waiting on the person (To answer, #raft-architecture:#65).
-  const toAnswerWaiting = useToAnswerWaitingInChannel(channel.id);
   // Display-language (react-intl) — the row owns its own marker copy so the
   // memoized leaf does not need a new prop from the parent.
   const { formatMessage } = useIntl();
@@ -158,19 +155,6 @@ export const ChannelRow = memo(function ChannelRow({
         >
           <AtSign />
         </SidebarItemIndicator>
-        </Tooltip>
-      )}
-      {/* Waiting on you: the square status light in the information colour, after the name and the @. */}
-      {toAnswerWaiting > 0 && (
-        <Tooltip content={formatMessage({ id: "thread.toAnswer.waitingTag" }, { count: toAnswerWaiting })}>
-          <Status
-            variant="information"
-            size="sm"
-            className="ml-1.5"
-            role="img"
-            data-testid="sidebar-to-answer-marker"
-            aria-label={formatMessage({ id: "thread.toAnswer.waitingTag" }, { count: toAnswerWaiting })}
-          />
         </Tooltip>
       )}
       {/* After the name and the @, before the count / dot / pencil. */}

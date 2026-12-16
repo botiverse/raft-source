@@ -5,6 +5,7 @@ import path from "node:path";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { SpawnContext } from "../drivers/types";
 import type { SessionCapabilityDeclaration } from "@botiverse/oar";
+import { createMiniMaxCodeRuntime } from "@botiverse/oar/community/minimax-code";
 import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
 import { devinRuntime } from "@botiverse/oar/runtimes/devin";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
@@ -38,9 +39,9 @@ const installationAt = (version: string) => ({ ...installation, version });
 
 // Typed per OarOnlyRuntimeId: a runtime added to OAR_ONLY_RUNTIMES does not
 // compile here until someone names its OAR runtime and writes down its answer.
-const REAL_RUNTIMES: Record<OarOnlyRuntimeId, Parameters<typeof oarInstalledSessionCapabilities>[0]> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime };
+const REAL_RUNTIMES: Record<OarOnlyRuntimeId, Parameters<typeof oarInstalledSessionCapabilities>[0]> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime, "minimax-code": createMiniMaxCodeRuntime() };
 /** OAR's real capability answer for this runtime's installation. */
-const REAL_VERSIONS: Record<OarOnlyRuntimeId, string> = { qwen: "0.26.9", qoder: "1.1.78", dsh: "0.1.0", bottega: "0.3.1", muse: "1.4.25", devin: "3000.14.30821" };
+const REAL_VERSIONS: Record<OarOnlyRuntimeId, string> = { qwen: "0.26.9", qoder: "1.1.78", dsh: "0.1.0", bottega: "0.3.1", muse: "1.4.25", devin: "3000.14.30821", "minimax-code": "0.8.5" };
 const realCaps = (runtimeId: OarOnlyRuntimeId, version: string = REAL_VERSIONS[runtimeId]): SessionCapabilityDeclaration =>
   oarInstalledSessionCapabilities(REAL_RUNTIMES[runtimeId], installationAt(version) as never);
 
@@ -81,6 +82,8 @@ test("who gets managed MCP is OAR 0.131.0's real capability answer alone: qwen (
     muse: { busyDelivery: "now", managedMcp: true },
     // Devin CLI: steer when advertised, and refuses credentialed session MCP (`mcpServerCredentials`).
     devin: { busyDelivery: "now", managedMcp: false },
+    // MiniMax Code (OAR 0.150 community): `steer: false`, and refuses credentialed session MCP (`mcpServerCredentials`).
+    "minimax-code": { busyDelivery: "after_turn", managedMcp: false },
   });
   // Why: qwen declares steer false; qoder steer true; dsh leaves steer to its handshake.
   assert.equal(realCaps("qwen").steer, false);
@@ -136,6 +139,24 @@ test("an OAR-only launch: OAR's executable, the standing prompt as system prompt
     busyDelivery: "now",
     standingPromptInFirstInput: true,
   });
+  // MiniMax Code refuses `systemPrompt` but takes `appendSystemPrompt` (OAR writes it to
+  // `mcode acp --append-system-prompt-file`), so the standing prompt never rides in the first
+  // input; `endTurnProcessesOnAbort` is refused, so it is not asked for. The launch sample for
+  // the staging trial (Raft's default MiniMax agent: model "default", no effort, fresh session).
+  const minimax = oarOnlyLaunch("minimax-code", ctx({ runtime: "minimax-code", model: "default", reasoningEffort: null, sessionId: null }), { PATH: "/bin" }, installation, realCaps("minimax-code"), {});
+  assert.deepEqual(minimax, {
+    runtimeId: "minimax-code",
+    installation,
+    options: {
+      cwd: "/work/agent-1",
+      env: { PATH: "/bin" },
+      appendSystemPrompt: "standing instructions",
+    },
+    busyDelivery: "after_turn",
+  });
+  // A typed model and a resumed session pass through as for any OAR-only runtime.
+  const minimaxResumed = oarOnlyLaunch("minimax-code", ctx({ runtime: "minimax-code", model: "MiniMax-M3", reasoningEffort: null, sessionId: "mcode-session-1" }), {}, installation, realCaps("minimax-code"), {});
+  assert.deepEqual(minimaxResumed.options, { cwd: "/work/agent-1", env: {}, appendSystemPrompt: "standing instructions", model: "MiniMax-M3", resume: "mcode-session-1" });
   assert.equal(fresh.options.model, undefined);
   assert.equal(fresh.options.effort, undefined, "no effort without a chosen model");
   assert.equal(fresh.options.resume, undefined);
@@ -519,4 +540,12 @@ test("detectOarOnlyModelSource forwards OAR's default model mark so DSH preselec
       { id: "deepseek-official/deepseek-flash", label: "DeepSeek-V4.1-Flash", efforts: ["off", "low", "high", "max"], defaultEffort: "high" },
     ],
   );
+});
+
+test("detectOarOnlyModelSource answers `unsupported` for a runtime OAR has no model lister for, and MiniMax Code exposes listModels in OAR 0.151", async () => {
+  const minimax = createMiniMaxCodeRuntime();
+  assert.equal(typeof minimax.listModels, "function", "OAR 0.151 added listModels to MiniMax Code");
+  const withoutListModels = { ...minimax, listModels: undefined };
+  // The form's source status reads a missing lister as `unsupported` (the Computer cannot list them), not as a failed read.
+  assert.deepEqual(await detectOarOnlyModelSource("minimax-code", { loadRuntime: async () => withoutListModels }), { kind: "unsupported" });
 });

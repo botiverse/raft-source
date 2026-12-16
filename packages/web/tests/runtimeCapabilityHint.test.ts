@@ -25,6 +25,7 @@ const EXPECTED: Record<string, { recommended: true } | { limited?: true; hint: s
   bottega: { hint: "runtime.capabilityHint.noSubagentsCompactionUnreported" },
   muse: { hint: "runtime.capabilityHint.compactionUnreported" },
   devin: { hint: "runtime.capabilityHint.noSubagentsCompactionUnreported" },
+  "minimax-code": { limited: true, hint: "runtime.capabilityHint.noSteeringNoSubagentsCompactionUnreported" },
 };
 
 test("every non-deprecated runtime gets Recommended, or Limited and/or its expected hint, or nothing", () => {
@@ -51,7 +52,7 @@ test("every non-deprecated runtime gets Recommended, or Limited and/or its expec
 
 test("Limited is exactly the runtimes without mid-turn steering; never a recommended one, nor one Raft doesn't know", () => {
   const limited = Object.keys(RUNTIME_RAFT_CAPABILITIES).filter((id) => isLimitedRuntime(id)).sort();
-  assert.deepEqual(limited, ["copilot", "cursor", "gemini", "opencode", "qwen"]);
+  assert.deepEqual(limited, ["copilot", "cursor", "gemini", "minimax-code", "opencode", "qwen"]);
   assert.equal(isLimitedRuntime("claude"), false);
   assert.equal(isLimitedRuntime("codex"), false);
   assert.equal(isLimitedRuntime("no-such-runtime"), false);
@@ -93,9 +94,8 @@ test("Pi (Legacy SDK) says it still runs and how to move to Pi or Built-in Pi (c
 
   assert.equal(deprecatedRuntimeWarningId("pi-sdk"), "agent.detail.piSdkRuntimeWarning");
   const warning = formatMessage({ id: deprecatedRuntimeWarningId("pi-sdk") });
-  for (const words of ["Pi (Legacy SDK)", "still runs", "pi CLI (v1.4.0 or later)", "switch to Pi", "Built-in Pi", "memory and files", "not the conversation in progress"]) {
-    assert.ok(warning.includes(words), words);
-  }
+  // One sentence (cindyz, cs87): it still works, and where to move.
+  assert.equal(warning, "Legacy runtime. It still works. To move off it, switch to Built-in Pi or Pi.");
   assert.equal(deprecatedRuntimeWarningId("cursor"), "agent.detail.deprecatedRuntimeWarning", "other deprecated runtimes keep the generic warning");
 });
 

@@ -1,0 +1,104 @@
+{
+  "formatVersion": 1,
+  "id": "joint_row_live_not_counted_keeps_message_takes_served_count",
+  "rule": "joint_live",
+  "title": "A joint row a live message did not count (counts false or null) keeps that message over an answer without it, and takes the answer's count",
+  "why": "Tenny (#raft-architecture:#67 31826b2c, point 2): the keep holds the live count only when the live raise counted, as web (preserveNewerChannelActivity `counts`) and the app do; the shared reducer used to keep the whole row. A message that did not count raised nothing, so an answer without it still speaks for the count: read on another device down to 1 (step 2), then 0 (step 4), while the row keeps showing the newer message. `counts: null` (cannot be judged) is the same: not counted, the answer decides.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityJointRow.ts (reduceActivityJointRow)",
+      "packages/web/src/store/inboxJointLiveKeep.ts, inboxStore.ts (preserveNewerChannelActivity, preserveNewerThreadActivity), inboxRowPosition.ts (jointKeep)"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "app",
+      "reason": "The app follows this case set (ActivityRowPosition.kt) after it is synced.",
+      "followUp": "#raft-architecture:#67 (Lagoon)"
+    }
+  ],
+  "given": {
+    "row": {
+      "unreadCount": 2,
+      "hasMention": false,
+      "position": "700",
+      "mentionOnly": false,
+      "messageId": "m-700",
+      "messageAt": "2026-12-10T08:00:00.000Z"
+    }
+  },
+  "steps": [
+    {
+      "act": "liveMessage",
+      "seq": "701",
+      "messageId": "m-701",
+      "createdAt": "2026-12-10T08:00:01.000Z",
+      "counts": false,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "700",
+        "mentionOnly": false,
+        "messageId": "m-700",
+        "messageAt": "2026-12-10T08:00:00.000Z"
+      }
+    },
+    {
+      "act": "liveMessage",
+      "seq": "702",
+      "messageId": "m-702",
+      "createdAt": "2026-12-10T08:00:02.000Z",
+      "counts": null,
+      "mentionsViewer": false
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "700",
+        "mentionOnly": false,
+        "messageId": "m-700",
+        "messageAt": "2026-12-10T08:00:00.000Z"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "row": {
+        "unreadCount": 2,
+        "messageId": "m-701"
+      }
+    },
+    {
+      "afterStep": 2,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-701",
+        "position": "701"
+      }
+    },
+    {
+      "afterStep": 3,
+      "row": {
+        "unreadCount": 1,
+        "messageId": "m-702"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "messageId": "m-702",
+      "messageAt": "2026-12-10T08:00:02.000Z",
+      "position": "702"
+    }
+  }
+}

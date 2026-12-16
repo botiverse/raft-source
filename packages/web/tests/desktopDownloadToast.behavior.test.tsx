@@ -552,33 +552,58 @@ describe("the Downloads panel (#triage:#786)", () => {
     assert.ok(screen.queryByTestId("downloads-panel-clear-all") === null);
   });
 
-  test("a desktop that predates the panel: nothing opens, and the Downloaded toast has no link to it", async () => {
+  test("a desktop that predates the panel: nothing opens", async () => {
     host([], { list: undefined, onEntries: undefined });
     renderGate();
     act(() => openDownloadsPanel());
     await flush();
     assert.ok(screen.queryByTestId("downloads-panel") === null);
+  });
+
+  test("the Downloaded toast has one action, Show in Finder, and no link to the panel even where it exists (Jasper, #proj-desktop:85a18100)", async () => {
+    host([]);
+    renderGate();
     const toast = desktopDownloadToast(
       { id: id("d1"), filename: "a.pdf", phase: "completed", receivedBytes: 1, totalBytes: 1, openable: true },
       { platform: "darwin", formatMessage: ((d: { id: string }) => d.id) as never, formatNumber: String as never, downloads: { open: async () => true, showInFolder: () => {} }, retry: null, close: () => {} },
     );
-    assert.equal(toast?.data?.moreLink, undefined);
+    assert.equal(toast?.actionProps?.children, "desktop.download.showInFinder");
+    assert.deepEqual(Object.keys(toast?.data ?? {}), ["fileTitle"], "only the file's name (which opens it), no link under it");
   });
 
-  test("the Downloaded toast links to the panel on a desktop that has it", async () => {
-    host([]);
-    renderGate();
-    let closed = 0;
-    const toast = desktopDownloadToast(
-      { id: id("d1"), filename: "a.pdf", phase: "completed", receivedBytes: 1, totalBytes: 1, openable: true },
-      { platform: "darwin", formatMessage: ((d: { id: string }) => d.id) as never, formatNumber: String as never, downloads: { open: async () => true, showInFolder: () => {} }, retry: null, close: () => { closed += 1; } },
-    );
-    assert.equal(toast?.data?.moreLink?.label, "desktop.download.viewAll");
-    assert.equal(toast?.actionProps?.children, "desktop.download.showInFinder", "its one action stays Show in Finder");
-    act(() => toast!.data!.moreLink!.onClick());
+  test("Show in Finder of a file that is gone is not silent (#customer-support:#294): main says so and a toast tells the person", async () => {
+    let answer: "shown" | "missing" | "failed" = "missing";
+    const calls = host([entry({ id: id("ok") })], {
+      reveal: async (d) => { calls.push(`reveal ${d}`); return answer; },
+    });
+    render(<TestIntlProvider><LocalizedToastProvider><DownloadsPanelGate /></LocalizedToastProvider></TestIntlProvider>);
+    act(() => openDownloadsPanel());
     await flush();
-    assert.equal(closed, 1);
-    assert.ok(screen.getByTestId("downloads-panel"));
+    const show = () => fireEvent.click(within(row("ok")).getByRole("button", { name: "Show report.pdf in Finder" }));
+    show();
+    await flush();
+    assert.deepEqual(calls, ["reveal ok"], "asked with reveal, never the unanswered showInFolder as well");
+    assert.ok(await screen.findByText("This file was moved or deleted"));
+    act(() => toast.dismiss());
+    await flush();
+    answer = "failed";
+    show();
+    assert.ok(await screen.findByText("Couldn't show this file"));
+    act(() => toast.dismiss());
+    await flush();
+    answer = "shown";
+    show();
+    await flush();
+    assert.ok(screen.queryByText("This file was moved or deleted") === null && screen.queryByText("Couldn't show this file") === null, "shown: nothing more to say");
+    // The Downloaded toast's Show in Finder goes the same way.
+    answer = "missing";
+    const downloaded = desktopDownloadToast(
+      { id: id("ok"), filename: "report.pdf", phase: "completed", receivedBytes: 1, totalBytes: 1, openable: true },
+      { platform: "darwin", formatMessage: ((d: { id: string }) => d.id) as never, formatNumber: String as never, downloads: { open: async () => true, showInFolder: (d) => { calls.push(`show ${d}`); }, reveal: async (d) => { calls.push(`reveal ${d}`); return answer; } }, retry: null, close: () => {} },
+    );
+    act(() => downloaded!.actionProps!.onClick());
+    assert.ok(await screen.findByText("This file was moved or deleted"));
+    assert.deepEqual(calls, ["reveal ok", "reveal ok", "reveal ok", "reveal ok"]);
   });
 
   test("applyEntriesChange: in place, new first, removed gone", () => {

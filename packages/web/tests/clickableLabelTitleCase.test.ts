@@ -79,6 +79,8 @@ const PHRASES = [
   "Home Screen", "Boring Gray", "Raft Yellow", "Microsoft Entra", "Slock Manual", "System Settings",
   "AppSumo Lifetime Pro",
   "Hacker News",
+  // MiniMax's two account regions, named as MiniMax names them (MiniMax Code's sign-in region choice)
+  "MiniMax Global", "MiniMax China",
   // A Feishu app's credentials, named as the Feishu developer console names them (Settings › IM bridges › Feishu)
   "App Secret", "Encrypt Key", "Verification Token",
   // Key names, as the keyboard shortcuts panel spells them
@@ -688,7 +690,6 @@ const CLICKABLE_LABEL_IDS = [
   "message.chatPanel.upgradeForMoreChannels",
   "message.chatPanel.viewBilling",
   "message.composer.cancelRecoveredUpload",
-  "message.composer.dictation.feedback.submit",
   "message.composer.dictation.fallback.discard",
   "message.composer.dictation.fallback.retry",
   "message.composer.dictation.fallback.retrying",
@@ -877,6 +878,11 @@ const CLICKABLE_LABEL_IDS = [
   "settings.connectedApps.cardButtons.allow",
   "settings.connectedApps.cardButtons.allowDialog.confirm",
   "settings.connectedApps.cardButtons.revoke",
+  "settings.connectedApps.privateNetwork.allow",
+  "settings.connectedApps.privateNetwork.allowNew",
+  "settings.connectedApps.privateNetwork.change",
+  "settings.connectedApps.privateNetwork.dialog.confirm",
+  "settings.connectedApps.privateNetwork.remove",
   "settings.connectedApps.createLink",
   "settings.connectedApps.deleteApp",
   "settings.connectedApps.editor.regenerateClientSecret",

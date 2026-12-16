@@ -1,4 +1,4 @@
-import { RUNTIME_UPDATE_CHECK_MANAGED_ELSEWHERE_REASONS } from "@botiverse/raft-shared";
+import { compareComputerVersions, isComputerSemver, RUNTIME_UPDATE_CHECK_MANAGED_ELSEWHERE_REASONS } from "@botiverse/raft-shared";
 import type { RuntimeUpdateCheck, RuntimeUpgradeResult } from "@botiverse/raft-shared";
 import type { MessageId } from "../../i18n/messages/en";
 
@@ -45,7 +45,14 @@ export function runtimeUpgradeCopy(state: RuntimeUpgradeState): RuntimeUpgradeCo
         ? { id: "machine.runtimeUpgrade.currentVersion", values: { version: result.version }, tone: "success" }
         : { id: "machine.runtimeUpgrade.current", tone: "success" };
     case "unchanged": return { id: "machine.runtimeUpgrade.unchanged", tone: "warning" };
-    case "failed": return { id: "machine.runtimeUpgrade.failed", tone: "warning" };
+    // OAR's reason (0.149) where the Computer and server pass it; unknown or none: as before.
+    case "failed":
+      return {
+        id: result.reason === "timed_out" ? "machine.runtimeUpgrade.failed.timedOut"
+          : result.reason === "permission_denied" ? "machine.runtimeUpgrade.failed.permissionDenied"
+          : "machine.runtimeUpgrade.failed",
+        tone: "warning",
+      };
     case "broken": return { id: "machine.runtimeUpgrade.broken", tone: "warning" };
     case "unsupported":
       return { id: result.reason === "requires_terminal" ? "machine.runtimeUpgrade.requiresTerminal" : "machine.runtimeUpgrade.unsupportedInstallation", tone: "warning" };
@@ -68,8 +75,9 @@ export function runtimeUpgradeRefusal(code: string | null): Extract<RuntimeUpgra
  * The card's line for the Computer's update check (docs/contracts/runtime-auth.md
  * §6d), in place of the bare version: "1.5.10 → 1.5.11 available", "1.5.11 ·
  * Latest", that its updates are managed outside Raft (a package manager,
- * updates turned off), or that it could not check. Null with no check (an older Computer
- * or server): the card shows the bare version as before.
+ * updates turned off; with "1.5.10 → 1.5.11 available" in front when the
+ * Computer read a newer release there), or that it could not check. Null with
+ * no check (an older Computer or server): the card shows the bare version as before.
  */
 export function runtimeUpdateCheckCopy(update: RuntimeUpdateCheck | null, version: string | null): { id: MessageId; values?: Record<string, string> } | null {
   if (!update) return null;
@@ -80,9 +88,18 @@ export function runtimeUpdateCheckCopy(update: RuntimeUpdateCheck | null, versio
   }
   // A deliberate choice (a package manager, updates turned off): not a failure to check.
   if ((RUNTIME_UPDATE_CHECK_MANAGED_ELSEWHERE_REASONS as readonly string[]).includes(update.reason)) {
+    // Upgrade stays hidden (runtimeUpgradeButtonShown): the person updates it the way they installed it.
+    if (update.installed && update.latest && olderRelease(update.installed, update.latest)) {
+      return { id: "machine.runtimeUpgrade.managedElsewhereUpdateAvailable", values: { installed: update.installed, latest: update.latest } };
+    }
     return version ? { id: "machine.runtimeUpgrade.managedElsewhereVersion", values: { version } } : { id: "machine.runtimeUpgrade.managedElsewhere" };
   }
   return version ? { id: "machine.runtimeUpgrade.checkUnavailableVersion", values: { version } } : { id: "machine.runtimeUpgrade.checkUnavailable" };
+}
+
+/** Whether `installed` is older than `latest` by SemVer precedence; false for anything that is not SemVer (it cannot be compared). */
+function olderRelease(installed: string, latest: string): boolean {
+  return isComputerSemver(installed) && isComputerSemver(latest) && compareComputerVersions(installed, latest) < 0;
 }
 
 /**

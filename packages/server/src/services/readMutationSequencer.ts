@@ -228,6 +228,19 @@ export class CompatibilityReadMutationPendingError extends Error {
   }
 }
 
+/**
+ * Admission could not get a lock within the sequencer lock_timeout (55P03).
+ * Nothing was admitted, so the caller may send the same write again; routes
+ * answer 429 `read_mutation_busy` with Retry-After, never a 500
+ * (#proj-deploy:#100).
+ */
+export class ReadMutationBusyError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super("read mutation admission timed out waiting for a lock; nothing was admitted", options);
+    this.name = "ReadMutationBusyError";
+  }
+}
+
 function assertSafeBoundary(value: unknown, field: string): asserts value is number {
   if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > 2_147_483_647) {
     throw new ReadMutationError("INVALID_MUTATION_PAYLOAD", `${field} must be a non-negative 32-bit integer`);
@@ -1333,70 +1346,25 @@ export async function admitReadMutation(input: ReadMutationAdmissionInput): Prom
     throw new ReadMutationError("INVALID_MUTATION_PAYLOAD", "Done mutations are human-only");
   }
   return sequencerTransaction(async (tx) => {
+    const startedAtMs = currentTimeMs();
     await lockReadMutationAdmissionFence(tx, {
       serverId: input.serverId,
       principalKind,
       principalId: input.principalId,
       actor: input.actor,
     });
-    const authority = await lockAuthority(tx, input.serverId, principalKind, input.principalId);
-    const [live] = await tx.select().from(readMutations).where(and(
-      eq(readMutations.serverId, input.serverId),
-      eq(readMutations.principalType, principalKind),
-      eq(readMutations.principalId, input.principalId),
-      eq(readMutations.mutationId, input.mutationId),
-    )).limit(1);
-    if (live) {
-      if (live.payloadHash !== payloadHash) {
-        throw new ReadMutationError(
-          "MUTATION_ID_PAYLOAD_MISMATCH",
-          "mutationId was already used with a different payload",
-        );
-      }
-      const receipt = admissionReceiptFromLive(
-        live,
-        live.state === "applied" || live.state === "retired_no_effect" ? "ALREADY_TERMINAL" : "ALREADY_ADMITTED",
-      );
-      return {
-        ...receipt,
-        ack: await boundStoredChannelReadAllAck(tx, {
-          serverId: live.serverId,
-          principalKind,
-          principalId: live.principalId,
-          kind: live.kind,
-          scopeId: live.scopeId,
-          ack: receipt.ack,
-        }),
-      };
-    }
+    const fenceLockedAtMs = currentTimeMs();
+    const replayKey = { serverId: input.serverId, principalKind, principalId: input.principalId, mutationId: input.mutationId, payloadHash };
+    // An exact replay answers as before, without resolving the scope again.
+    const replay = await readAdmissionReplay(tx, replayKey);
+    if (replay) return replay;
 
-    const [tombstone] = await tx.select().from(readMutationTombstones).where(and(
-      eq(readMutationTombstones.serverId, input.serverId),
-      eq(readMutationTombstones.principalType, principalKind),
-      eq(readMutationTombstones.principalId, input.principalId),
-      eq(readMutationTombstones.mutationId, input.mutationId),
-    )).limit(1);
-    if (tombstone) {
-      if (tombstone.payloadHash !== payloadHash) {
-        throw new ReadMutationError(
-          "MUTATION_ID_PAYLOAD_MISMATCH",
-          "mutationId was already used with a different payload",
-        );
-      }
-      return {
-        outcome: "ALREADY_TERMINAL",
-        serverId: tombstone.serverId,
-        principalId: tombstone.principalId,
-        mutationId: tombstone.mutationId,
-        payloadHash: tombstone.payloadHash,
-        authoritySeq: tombstone.originalAuthoritySeq,
-        state: tombstone.terminalState,
-        terminalReason: tombstone.terminalReason as ReadMutationTerminalReason,
-        terminalDigest: tombstone.terminalDigest,
-        ack: null,
-      };
-    }
-
+    // Scope resolution and the Done frontier checks take row locks of their
+    // own (channel, membership, thread parent, joint rows), each of which may
+    // wait up to the sequencer lock_timeout. They run before the authority
+    // row is taken (#proj-deploy:#100): that row serializes every read write
+    // of this person on this server, and holding it through these waits made
+    // the person's other read writes fail with 55P03.
     const resolvedScope = mutation.kind === "global_read_all"
       ? null
       : await resolveAuthorizedReadMutationScope(tx, {
@@ -1438,6 +1406,15 @@ export async function admitReadMutation(input: ReadMutationAdmissionInput): Prom
       }
     }
 
+    const scopeResolvedAtMs = currentTimeMs();
+    // The short critical section: authority row → replay re-check (a
+    // concurrent admission of the same mutationId may have committed) →
+    // insert → seq bump → commit. Only that rare concurrent-replay answer
+    // resolves a scope again here, on rows this transaction already holds.
+    const authority = await lockAuthority(tx, input.serverId, principalKind, input.principalId);
+    const authorityLockedAtMs = currentTimeMs();
+    const concurrentReplay = await readAdmissionReplay(tx, replayKey);
+    if (concurrentReplay) return concurrentReplay;
     const authoritySeq = authority.nextAuthoritySeq;
     const [inserted] = await tx.insert(readMutations).values({
       serverId: input.serverId,
@@ -1463,8 +1440,85 @@ export async function admitReadMutation(input: ReadMutationAdmissionInput): Prom
       eq(readMutationAuthorities.principalType, principalKind),
       eq(readMutationAuthorities.principalId, input.principalId),
     ));
+    const insertedAtMs = currentTimeMs();
+    safeAddTraceEvent("server.read_mutation_sequencer.admission_timing", () => ({
+      kind: mutation.kind,
+      fence_ms: fenceLockedAtMs - startedAtMs,
+      scope_ms: scopeResolvedAtMs - fenceLockedAtMs,
+      authority_wait_ms: authorityLockedAtMs - scopeResolvedAtMs,
+      authority_held_ms: insertedAtMs - authorityLockedAtMs,
+    }));
     return admissionReceiptFromLive(inserted, "ADMITTED");
+  }).catch((error: unknown) => {
+    if (!isLockNotAvailable(error)) throw error;
+    safeAddTraceEvent("server.read_mutation_sequencer.admission_busy", () => ({ kind: mutation.kind }));
+    throw new ReadMutationBusyError({ cause: error });
   });
+}
+
+/**
+ * An earlier admission of the same mutationId: its receipt (live row or
+ * tombstone), MUTATION_ID_PAYLOAD_MISMATCH for another payload, else null.
+ */
+async function readAdmissionReplay(
+  tx: DatabaseTransaction,
+  key: { serverId: string; principalKind: ReadMutationPrincipalKind; principalId: string; mutationId: string; payloadHash: string },
+): Promise<ReadMutationAdmissionReceipt | null> {
+  const [live] = await tx.select().from(readMutations).where(and(
+    eq(readMutations.serverId, key.serverId),
+    eq(readMutations.principalType, key.principalKind),
+    eq(readMutations.principalId, key.principalId),
+    eq(readMutations.mutationId, key.mutationId),
+  )).limit(1);
+  if (live) {
+    if (live.payloadHash !== key.payloadHash) {
+      throw new ReadMutationError(
+        "MUTATION_ID_PAYLOAD_MISMATCH",
+        "mutationId was already used with a different payload",
+      );
+    }
+    const receipt = admissionReceiptFromLive(
+      live,
+      live.state === "applied" || live.state === "retired_no_effect" ? "ALREADY_TERMINAL" : "ALREADY_ADMITTED",
+    );
+    return {
+      ...receipt,
+      ack: await boundStoredChannelReadAllAck(tx, {
+        serverId: live.serverId,
+        principalKind: key.principalKind,
+        principalId: live.principalId,
+        kind: live.kind,
+        scopeId: live.scopeId,
+        ack: receipt.ack,
+      }),
+    };
+  }
+
+  const [tombstone] = await tx.select().from(readMutationTombstones).where(and(
+    eq(readMutationTombstones.serverId, key.serverId),
+    eq(readMutationTombstones.principalType, key.principalKind),
+    eq(readMutationTombstones.principalId, key.principalId),
+    eq(readMutationTombstones.mutationId, key.mutationId),
+  )).limit(1);
+  if (!tombstone) return null;
+  if (tombstone.payloadHash !== key.payloadHash) {
+    throw new ReadMutationError(
+      "MUTATION_ID_PAYLOAD_MISMATCH",
+      "mutationId was already used with a different payload",
+    );
+  }
+  return {
+    outcome: "ALREADY_TERMINAL",
+    serverId: tombstone.serverId,
+    principalId: tombstone.principalId,
+    mutationId: tombstone.mutationId,
+    payloadHash: tombstone.payloadHash,
+    authoritySeq: tombstone.originalAuthoritySeq,
+    state: tombstone.terminalState,
+    terminalReason: tombstone.terminalReason as ReadMutationTerminalReason,
+    terminalDigest: tombstone.terminalDigest,
+    ack: null,
+  };
 }
 
 export async function claimNextReadMutation(input: {
@@ -2787,11 +2841,17 @@ export async function executeReadMutationClaim(input: {
   if (input.failpoint === "before_effect") throw new ReadMutationFailpointError(input.failpoint);
 
   const executeOnce = () => sequencerTransaction(async (tx) => {
+    const startedAtMs = currentTimeMs();
     const jointPreparation = await prepareJointReadFanout(tx, input.claim);
     // Task #93 line B: servers first, so holding the member row and then inserting a servers-FK row (read_mutations/authority)
     // cannot deadlock with transitionMemberRole. The authority decision below is unchanged.
     await lockReadMutationServerRow(tx, input.claim.serverId);
-    await lockAuthority(tx, input.claim.serverId, input.claim.principalKind, input.claim.principalId);
+    // The effect runs without the authority row (#proj-deploy:#100): the
+    // lease already serializes execution (a claim takes only the minimum
+    // nonterminal mutation, and only once its predecessor is terminal), and
+    // the terminal CAS on lease owner + generation below rolls a stale
+    // executor's effect back. The row is taken just before that CAS, so the
+    // person's admissions and claims never wait on capture/apply locks.
     const [minimum] = await tx.select().from(readMutations).where(and(
       eq(readMutations.serverId, input.claim.serverId),
       eq(readMutations.principalType, input.claim.principalKind),
@@ -2978,6 +3038,14 @@ export async function executeReadMutationClaim(input: {
     // only the admission queue wait was measurable. A caller-pinned clock
     // (input.now) is kept as-is so deterministic tests stay deterministic.
     const terminalAt = input.now ?? currentDate();
+    const effectAppliedAtMs = currentTimeMs();
+    // Authority row, then the read_mutations row: the order claim and
+    // compaction use. Held from here to commit only. Every transaction that
+    // takes this row (admission, claim, frontier, compaction) takes its
+    // content/membership row locks before it, never after, so waiting here
+    // while holding cursor or channel rows closes no cycle.
+    await lockAuthority(tx, minimum.serverId, minimum.principalType, minimum.principalId);
+    const authorityLockedAtMs = currentTimeMs();
     const [terminalized] = await tx.update(readMutations).set({
       state: terminalState,
       capturedBoundary: boundary,
@@ -3007,6 +3075,13 @@ export async function executeReadMutationClaim(input: {
       eq(readMutationAuthorities.principalType, minimum.principalType),
       eq(readMutationAuthorities.principalId, minimum.principalId),
     ));
+    safeAddTraceEvent("server.read_mutation_sequencer.execution_timing", () => ({
+      kind: minimum.kind,
+      scope_count: boundary.length,
+      effect_ms: effectAppliedAtMs - startedAtMs,
+      authority_wait_ms: authorityLockedAtMs - effectAppliedAtMs,
+      authority_held_ms: currentTimeMs() - authorityLockedAtMs,
+    }));
     return completeAck;
   });
   // A deadlock (40P01) rolled the whole transaction back, nothing of it
@@ -3385,6 +3460,16 @@ export async function getReadMutationFrontier(input: {
     if (!await lockActiveReadMutationPrincipal(tx, input.serverId, principalKind, input.principalId)) {
       throw new ReadMutationError("SCOPE_NOT_FOUND", "read mutation authority was not found");
     }
+    // Scope authorization takes channel/membership row locks: before the
+    // authority row, like admission and execution (#proj-deploy:#100), so a
+    // Done executor holding its channel row FOR UPDATE while it waits for the
+    // authority row cannot deadlock with this read.
+    const authorizedScopes = await resolveAuthorizedReadMutationScopes(tx, {
+      serverId: input.serverId,
+      principalKind,
+      principalId: input.principalId,
+      scopeIds,
+    });
     const authority = await lockAuthority(tx, input.serverId, principalKind, input.principalId);
     const currentUpper = authority.nextAuthoritySeq - 1;
     const snapshotUpperAuthoritySeq = input.snapshotUpperAuthoritySeq ?? currentUpper;
@@ -3491,12 +3576,6 @@ export async function getReadMutationFrontier(input: {
     const hasNext = !input.mutationId && items.length > limit;
     if (hasNext) items = items.slice(0, limit);
 
-    const authorizedScopes = await resolveAuthorizedReadMutationScopes(tx, {
-      serverId: input.serverId,
-      principalKind,
-      principalId: input.principalId,
-      scopeIds,
-    });
     const authorizedScopeIds = authorizedScopes.map((scope) => scope.scopeId);
     const scopeRows = authorizedScopeIds.length === 0
       ? []

@@ -404,7 +404,7 @@ test("authorize links only a pairing for the server it names, a computer grant, 
     const agentKey = await post(app, "/api/auth/device/authorize", { clientName: "raft", grant: { kind: "agent_key" }, pairingId: pairing.pairingId, serverSlug: serverA.slug });
     assert.deepEqual([agentKey.status, agentKey.body.paired], [201, false], "not a computer grant");
     const session = await post(app, "/api/auth/device/authorize", { clientName: "raft", pairingId: pairing.pairingId, serverSlug: serverA.slug });
-    assert.deepEqual([session.status, session.body.paired], [201, false], "a device session");
+    assert.deepEqual([session.status, session.body.code], [426, "device_login_upgrade_required"], "a device session: refused before any pairing");
     assert.equal((await authorize(app, { pairingId: { nested: true }, serverSlug: serverA.slug })).paired, false, "malformed id: never an error");
     // None of those touched it: the right request still links.
     assert.equal((await status(app, owner.bearer, pairing.pairingId)).body.state, "waiting");

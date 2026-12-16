@@ -527,6 +527,32 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "建議的執行環境",
     },
   },
+  "actionCard.field.suggestedModel": {
+    source: "actionCard.field.suggestedModel",
+    text: {
+      "en": "Suggested model",
+      "es": "Modelo sugerido",
+      "pt-br": "Modelo sugerido",
+      "ru": "Рекомендуемая модель",
+      "ko": "추천 모델",
+      "ja": "推奨のモデル",
+      "zh-cn": "建议的模型",
+      "zh-tw": "建議的模型",
+    },
+  },
+  "actionCard.field.suggestedEffort": {
+    source: "actionCard.field.suggestedEffort",
+    text: {
+      "en": "Suggested reasoning effort",
+      "es": "Nivel de razonamiento sugerido",
+      "pt-br": "Nível de raciocínio sugerido",
+      "ru": "Рекомендуемая глубина рассуждений",
+      "ko": "추천 추론 강도",
+      "ja": "推奨の推論の強度",
+      "zh-cn": "建议的推理强度",
+      "zh-tw": "建議的推理強度",
+    },
+  },
   "actionCard.field.hosting": {
     source: "actionCard.field.hosting",
     text: {
@@ -1437,11 +1463,32 @@ export const ACTION_CARD_MESSAGES = {
       "zh-cn": "由你在运行它的机器上登录。只输入你自己终端上显示的代码。",
     },
   },
-  "actionCard.createExternalAgent.seat": {
+  // The card's secondary button (schemaVersion 15): the external agent dialog, to rename it, drop channels or (proposer)
+  // switch to signing it in yourself; Create agent beside it creates it as the card proposes.
+  "actionCard.createExternalAgent.editOrSignIn": {
     source: null,
     text: {
-      "en": "Uses 1 seat",
-      "zh-cn": "占用 1 个席位",
+      "en": "Edit or sign in myself",
+      "es": "Editar o entrar yo",
+      "pt-br": "Editar ou entrar eu",
+      "ru": "Изменить или войти",
+      "ko": "수정하거나 직접 로그인",
+      "ja": "編集または自分でサインイン",
+      "zh-cn": "修改或由我登录",
+      "zh-tw": "修改或由我登入",
+    },
+  },
+  "actionCard.createExternalAgent.edit": {
+    source: null,
+    text: {
+      "en": "Edit first",
+      "es": "Editar primero",
+      "pt-br": "Editar primeiro",
+      "ru": "Сначала изменить",
+      "ko": "먼저 수정",
+      "ja": "先に編集",
+      "zh-cn": "先修改",
+      "zh-tw": "先修改",
     },
   },
   "actionCard.createExternalAgent.login.waiting": {
@@ -3097,6 +3144,8 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "模型",
     },
   },
+  // No longer written (no plan charges an agent a whole seat): kept so an
+  // agent:create card prepared before, which stores this label, still reads.
   "actionCard.preparedRequest.field.seatsAfter": {
     source: null,
     text: {

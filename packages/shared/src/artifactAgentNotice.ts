@@ -29,7 +29,7 @@
 //   is about its own comment, as a mention is about it). A state change that
 //   asks nothing of it: queued, never pushed, so it wakes no agent
 //   (task #340). A reopen tells no one.
-// A channel's announcement (#proj-chat:#29, channel_announcement_v0): a new
+// A channel's announcement (#proj-chat:#29): a new
 // version of the Artifact a channel has as its announcement tells that
 // channel's other agents, `subscribed` with `channelAnnouncement` (`following`,
 // `comments` and `version` null; an agent already told `your_file_changed`

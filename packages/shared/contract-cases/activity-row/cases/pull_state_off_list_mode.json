@@ -10,7 +10,7 @@
       "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
     ],
     "server": [
-      "packages/server/src/routes/sync.ts (inboxRows state off on every v2 answer while the rows flag is off for the viewer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+      "packages/server/src/routes/sync.ts (inboxRows state off on every v2 answer while the rows are not served for the viewer: a guest, or no RisingWave); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
     ]
   },
   "knownGaps": [

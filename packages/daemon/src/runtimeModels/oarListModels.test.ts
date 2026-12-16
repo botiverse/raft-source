@@ -199,6 +199,42 @@ test("projection: an unreadable-menu reason is scrubbed like a start failure bef
   assert.ok(!reason.includes("sk-live-"), reason);
 });
 
+test("projection (#oar-raft:#117): OAR's per-level copy is kept for the kept levels only, scrubbed and bounded", () => {
+  const label = (entry: ModelEntry) => entry.id;
+  const [model] = projectOarModelEntries([{
+    id: "m",
+    effortLevels: ["high", "turbo", "low"],
+    effortDetails: [
+      { id: "high", description: "Deeper\nreasoning" },
+      { id: "turbo", displayName: "Turbo", description: `Reads /Users/alice/notes.txt ${"x".repeat(400)}` },
+      // Not in effortLevels, a duplicate, a malformed id, and an entry with neither text.
+      { id: "ghost", displayName: "Ghost" },
+      { id: "high", description: "second copy" },
+      { id: "Bad Id", displayName: "Bad" },
+      { id: "low" },
+    ],
+  }], { label, keepReasoningEfforts: true });
+  const details = model?.reasoningEffortDetails ?? [];
+  assert.deepEqual(details.map((detail) => detail.id), ["high", "turbo"]);
+  assert.deepEqual(details[0], { id: "high", description: "Deeper reasoning" });
+  assert.equal(details[1]?.label, "Turbo");
+  const description = details[1]?.description ?? "";
+  assert.match(description, /\[REDACTED_PATH\]/);
+  assert.ok(!description.includes("/Users/alice"), description);
+  assert.ok(description.length <= 200 && description.endsWith("…"), description);
+
+  // Omitted when nothing is left, when the levels are not kept, or with no menu.
+  assert.deepEqual(projectOarModelEntries([{ id: "m", effortLevels: ["low"], effortDetails: [{ id: "low" }, { id: "high", displayName: "High" }] }], { label, keepReasoningEfforts: true }), [
+    { id: "m", label: "m", supportedReasoningEfforts: ["low"], verified: "launchable" },
+  ]);
+  assert.deepEqual(projectOarModelEntries([{ id: "m", effortLevels: ["low"], effortDetails: [{ id: "low", displayName: "Low" }] }], { label, keepReasoningEfforts: false }), [
+    { id: "m", label: "m", verified: "launchable" },
+  ]);
+  assert.deepEqual(projectOarModelEntries([{ id: "m", effortLevels: [], effortDetails: [{ id: "low", displayName: "Low" }] }], { label, keepReasoningEfforts: true, keepEmptyEffortLevels: true }), [
+    { id: "m", label: "m", supportedReasoningEfforts: [], verified: "launchable" },
+  ]);
+});
+
 /** OAR's OpenCode installation as `readOpenCodeInstallation` would report it. */
 const OPENCODE_INSTALLED = async (): Promise<InstallationSnapshot> => ({ kind: "available", via: "executable", command: "/usr/local/bin/opencode", version: "opencode v2.3.0" });
 

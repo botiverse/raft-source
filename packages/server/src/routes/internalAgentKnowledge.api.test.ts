@@ -7,7 +7,8 @@ import { desc, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import { agentKnowledgeEvents, users } from "../db/schema";
-import { sanitizeAgentKnowledgeContent } from "../services/agentKnowledgeService";
+import { recordAgentKnowledgeEvent, sanitizeAgentKnowledgeContent } from "../services/agentKnowledgeService";
+import { agentKnowledgeAuditWriteFailuresTotal } from "../metrics";
 import {
   MANUAL_CONTEXT_CAPABILITY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
@@ -992,4 +993,169 @@ test("agent-api Manual serves the secrets topic only on a Server with the App in
     assert.equal(integration.status, 200);
     assert.doesNotMatch((await integration.json() as { content?: string }).content ?? "", /raft secret|secrets app|\bvault\b/i);
   }
+});
+
+// A NUL in topic or query is refused at the request edge with a 400 (#triage:#816);
+// before, the lookup finished and the audit insert failed in Postgres (22021) as a 500.
+test("agent-api Manual get and search refuse a NUL in topic or query with a 400 and record nothing", async ({ app }) => {
+  const fixture = await seedFixture();
+  const before = await latestKnowledgeEvent();
+  for (const path of [
+    `/internal/agent-api/knowledge?topic=a%00b${VALID_KNOWLEDGE_CONTEXT}`,
+    `/internal/agent-api/knowledge/search?query=a%00b${VALID_KNOWLEDGE_CONTEXT}`,
+  ]) {
+    const res = await fetch(`${app.baseUrl}${path}`, { headers: agentHeaders(fixture.apiKey) });
+    assert.equal(res.status, 400, path);
+    assert.equal((await res.json() as { code?: string }).code, "content_contains_nul", path);
+  }
+  assert.equal((await latestKnowledgeEvent())?.id, before?.id);
+});
+
+// The audit row is written after the read has finished: when it cannot be
+// written, the agent still gets the read's answer, never a 500.
+test("agent-api Manual answers its read when the audit insert fails", async ({ app }) => {
+  const fixture = await seedFixture();
+  const db = getDb();
+  const insert = db.insert.bind(db);
+  const refused = Object.assign(new Error("invalid byte sequence for encoding \"UTF8\": 0x00"), { code: "22021" });
+  const spy = vi.spyOn(db, "insert").mockImplementation(((table: Parameters<typeof db.insert>[0]) => (
+    table === agentKnowledgeEvents ? { values: () => refusedInsert(refused) } : insert(table)
+  )) as unknown as typeof db.insert);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const failedBefore = await auditWriteFailures("failed");
+  try {
+    const get = (topic: string) => fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge?topic=${encodeURIComponent(topic)}${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: agentHeaders(fixture.apiKey) },
+    );
+    const found = await get("integration");
+    assert.equal(found.status, 200, await found.clone().text());
+    const missing = await get("qzxv-no-such-topic");
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json() as { code?: string }).code, "knowledge_not_found");
+    const search = await fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge/search?query=${encodeURIComponent("qzxv jjjq zzzqq")}&scope=recipes${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: agentHeaders(fixture.apiKey) },
+    );
+    assert.equal(search.status, 404);
+    assert.ok(spy.mock.calls.some(([table]) => table === agentKnowledgeEvents));
+    const logged = errors.mock.calls.filter(([line]) => line === "[agent-knowledge] audit insert failed");
+    assert.equal(logged.length, 3);
+    assert.deepEqual(logged[0]![1], { status: "success", operation: "get", sqlstate: "22021", error_type: "Error" });
+    // v1.64.0 audit L8: each row was tried twice before it was given up, and counted for the alert.
+    assert.equal(spy.mock.calls.filter(([table]) => table === agentKnowledgeEvents).length, 6);
+    assert.equal(await auditWriteFailures("failed"), failedBefore + 3);
+  } finally {
+    spy.mockRestore();
+    errors.mockRestore();
+  }
+});
+
+/** An insert builder that refuses with `error`, awaited directly or after onConflictDoNothing() (the retry). */
+function refusedInsert(error: Error) {
+  const refuse = () => Promise.reject(error);
+  return {
+    then: (onFulfilled?: (value: never) => unknown, onRejected?: (reason: unknown) => unknown) => refuse().then(onFulfilled, onRejected),
+    onConflictDoNothing: refuse,
+  };
+}
+
+async function auditWriteFailures(outcome: "retried" | "failed"): Promise<number> {
+  return (await agentKnowledgeAuditWriteFailuresTotal.get()).values.find((value) => value.labels.outcome === outcome)?.value ?? 0;
+}
+
+// v1.64.0 audit L8: the audit row is no longer lost to one failed insert.
+test("agent-api Manual audit insert that fails once is tried again and the row is kept", async ({ app }) => {
+  const fixture = await seedFixture();
+  const db = getDb();
+  const insert = db.insert.bind(db);
+  let failures = 0;
+  const spy = vi.spyOn(db, "insert").mockImplementation(((table: Parameters<typeof db.insert>[0]) => {
+    if (table === agentKnowledgeEvents && failures === 0) {
+      failures += 1;
+      return { values: () => refusedInsert(Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" })) };
+    }
+    return insert(table);
+  }) as unknown as typeof db.insert);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const retriedBefore = await auditWriteFailures("retried");
+  const failedBefore = await auditWriteFailures("failed");
+  try {
+    const res = await fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge?topic=integration&turn_id=turn-retry${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: agentHeaders(fixture.apiKey) },
+    );
+    assert.equal(res.status, 200, await res.clone().text());
+    const [row] = await db.select().from(agentKnowledgeEvents).where(eq(agentKnowledgeEvents.agentId, fixture.agentId));
+    assert.equal(row?.turnId, "turn-retry");
+    assert.equal(row?.status, "success");
+    assert.equal(await auditWriteFailures("retried"), retriedBefore + 1);
+    assert.equal(await auditWriteFailures("failed"), failedBefore);
+    assert.equal(errors.mock.calls.filter(([line]) => line === "[agent-knowledge] audit insert failed").length, 0);
+  } finally {
+    spy.mockRestore();
+    errors.mockRestore();
+  }
+});
+
+// v1.64.0 audit L8 (Tenny): an insert that committed but whose answer was lost
+// (the connection dropped after the commit) is retried under the same id and
+// writes nothing more: one row, not two.
+test("a retried Manual audit insert whose first try committed leaves one row", async ({ app }) => {
+  const fixture = await seedFixture();
+  const db = getDb();
+  const insert = db.insert.bind(db);
+  let lostAnswers = 0;
+  const spy = vi.spyOn(db, "insert").mockImplementation(((table: Parameters<typeof db.insert>[0]) => {
+    if (table === agentKnowledgeEvents && lostAnswers === 0) {
+      lostAnswers += 1;
+      return {
+        values: async (row: typeof agentKnowledgeEvents.$inferInsert) => {
+          await insert(agentKnowledgeEvents).values(row);
+          throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "08006" });
+        },
+      };
+    }
+    return insert(table);
+  }) as unknown as typeof db.insert);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const failedBefore = await auditWriteFailures("failed");
+  try {
+    const res = await fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge?topic=integration&turn_id=turn-committed${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: agentHeaders(fixture.apiKey) },
+    );
+    assert.equal(res.status, 200, await res.clone().text());
+    const rows = await db.select().from(agentKnowledgeEvents).where(eq(agentKnowledgeEvents.agentId, fixture.agentId));
+    assert.deepEqual(rows.map((row) => row.turnId), ["turn-committed"]);
+    assert.equal(await auditWriteFailures("failed"), failedBefore);
+  } finally {
+    spy.mockRestore();
+    errors.mockRestore();
+  }
+});
+
+// v1.64.0 audit L8: a NUL (which Postgres refuses in text, 22021) is taken out
+// of the row's text rather than losing the row, whatever path the text came by.
+test("the Manual audit row keeps caller text without its NUL bytes", async ({ app: _app }) => {
+  const fixture = await seedFixture();
+  const failedBefore = await auditWriteFailures("failed");
+  await recordAgentKnowledgeEvent({
+    serverId: fixture.serverId,
+    agentId: fixture.agentId,
+    topicOrPath: "inte\u0000gration",
+    source: "cli",
+    status: "not_found",
+    operation: "get",
+    turnId: "turn\u0000-nul",
+    intent: "Find\u0000 the page",
+    reason: "\u0000Because",
+    clientVersion: "1.2.3\u0000",
+  });
+  const [row] = await getDb().select().from(agentKnowledgeEvents).where(eq(agentKnowledgeEvents.agentId, fixture.agentId));
+  assert.deepEqual(
+    { topicOrPath: row?.topicOrPath, turnId: row?.turnId, intent: row?.intent, reason: row?.reason, clientVersion: row?.clientVersion },
+    { topicOrPath: "integration", turnId: "turn-nul", intent: "Find the page", reason: "Because", clientVersion: "1.2.3" },
+  );
+  assert.equal(await auditWriteFailures("failed"), failedBefore);
 });

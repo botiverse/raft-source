@@ -8,6 +8,7 @@ import {
   createAttachmentPreviewBridgeTransform,
 } from "../services/attachmentPreviewBridge";
 import jwt from "jsonwebtoken";
+import { attachmentUploadSpoolRefusedTotal } from "../metrics";
 import multer from "multer";
 import fs from "node:fs";
 import { eq, inArray, and, isNull, isNotNull } from "drizzle-orm";
@@ -17,6 +18,7 @@ import {
   PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   type AttachmentPreviewResponse,
   type AttachmentVideoInfoResponse,
+  type ServerId,
   summarizeAttachmentPreviewResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
@@ -66,9 +68,27 @@ import { getRequestHistoryWindow, isAttachmentBehindWindow } from "../services/h
 import { terminateAttachmentReservationWithExecutor, resolveAttachmentLifecycleDatabaseNow } from "../services/attachmentLifecycleService";
 import { assertChannelWritableOrConversionDrainInTransaction } from "../services/channelConversionFenceService";
 import { reconcileConversionUploadBlocker } from "../services/channelConversionUploadReconciliation";
-import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
+import { uploadAttachmentSources } from "../services/attachmentUploadWriterService";
+import {
+  asSpooledUploadFile,
+  isAttachmentUploadSpoolFailure,
+  attachmentUploadSpoolMaxBytes,
+  attachmentUploadSpoolReservedBytes,
+  createAttachmentSpoolStorage,
+  tryReserveAttachmentUploadSpool,
+  removeSpooledUploads,
+  spooledUploadSource,
+} from "../services/attachmentUploadSpool";
 import { buildSvgRasterTransferKey } from "../services/attachmentTransferIntentService";
 import { sendJsonServerError } from "./errorResponse";
+import {
+  getAttachmentUploadResponseSchema,
+  reuseAttachmentPathParamsSchema,
+  reuseAttachmentRequestSchema,
+} from "@botiverse/raft-shared/src/attachmentUploadContract";
+import { stickerRefusalMessage } from "@botiverse/raft-shared/src/attachmentPresentation";
+import { reuseStickerAttachment } from "../services/attachmentReuseService";
+import { ChannelConversionInProgressError } from "../services/channelConversionFenceService";
 import {
   renderAttachmentSvgRasterPreview,
   renderAttachmentThumbnail,
@@ -258,9 +278,70 @@ async function resolveRequestLegacyAttachmentFileSizeLimitBytes(req: Request): P
   return getLegacyAttachmentFileSizeLimitBytes(quota.plan);
 }
 
-function createAttachmentUpload(limitBytes: number): multer.Multer {
+/** Seconds a client is asked to wait when the upload spool is full. */
+const ATTACHMENT_UPLOAD_BUSY_RETRY_AFTER_SECONDS = 30;
+
+/**
+ * The upload spool has no room for this upload (attachmentUploadSpool's cap):
+ * it is refused before any of its body is read, and may go again shortly.
+ * Shaped like the other 503 of these routes (ATTACHMENT_UPLOAD_DISABLED), with
+ * Retry-After.
+ */
+function sendAttachmentUploadBusy(res: Response): void {
+  res.setHeader("Retry-After", String(ATTACHMENT_UPLOAD_BUSY_RETRY_AFTER_SECONDS));
+  res.status(503).json({
+    error: "The server is receiving too many uploads right now. Try again in a minute.",
+    errorCode: "ATTACHMENT_UPLOAD_BUSY",
+  });
+}
+
+/**
+ * The most a request can leave in the spool: each file stops at the multer
+ * limit, and the body cannot be longer than its Content-Length when it has one.
+ */
+function attachmentUploadSpoolReservationBytes(req: Request, limitBytes: number, maxFiles: number): number {
+  const filesBytes = maxFiles * (limitBytes + MULTER_ATTACHMENT_FILE_SIZE_SLACK_BYTES);
+  const declared = Number(req.headers["content-length"]);
+  return Number.isSafeInteger(declared) && declared >= 0 ? Math.min(declared, filesBytes) : filesBytes;
+}
+
+/**
+ * Multipart attachment parsing. Each file streams to a private temp file
+ * (attachmentUploadSpool: size and sha256 counted on the way, never whole in
+ * memory) and is removed once the response is done, whatever it was. The
+ * request first reserves its most in the spool; with no room it is answered
+ * 503 ATTACHMENT_UPLOAD_BUSY here and null is returned.
+ */
+function createAttachmentUpload(req: Request, res: Response, limitBytes: number, maxFiles: number): multer.Multer | null {
+  const reservationBytes = attachmentUploadSpoolReservationBytes(req, limitBytes, maxFiles);
+  const release = tryReserveAttachmentUploadSpool(reservationBytes);
+  if (!release) {
+    const capBytes = attachmentUploadSpoolMaxBytes();
+    attachmentUploadSpoolRefusedTotal.inc({ route: maxFiles === 1 ? "agent" : "web" });
+    if (reservationBytes > capBytes) {
+      // No wait can help: the cap is set below one request's worst case.
+      console.error("[attachments] upload spool cap is below one upload's reservation", { reservationBytes, capBytes });
+    } else {
+      console.warn("[attachments] upload refused: spool full (503 ATTACHMENT_UPLOAD_BUSY)", {
+        reservationBytes,
+        reservedBytes: attachmentUploadSpoolReservedBytes(),
+        capBytes,
+      });
+    }
+    sendAttachmentUploadBusy(res);
+    return null;
+  }
+  // The client may have gone while the limit was looked up: no close is coming.
+  if (res.destroyed) {
+    release();
+    return null;
+  }
+  // Released once the request's spool files are unlinked. A storage PUT
+  // still reading one through its open handle keeps those blocks a little
+  // longer: a brief overshoot, bounded by the uploads in flight.
+  res.once("close", () => { void removeSpooledUploads(req).finally(release); });
   return multer({
-    storage: multer.memoryStorage(),
+    storage: createAttachmentSpoolStorage(),
     limits: { fileSize: limitBytes + MULTER_ATTACHMENT_FILE_SIZE_SLACK_BYTES },
   });
 }
@@ -275,12 +356,19 @@ export function runSingleAttachmentUpload(req: Request, res: Response, next: Nex
   }
 
   void resolveRequestAttachmentFileSizeLimitBytes(req).then((limitBytes) => {
-    createAttachmentUpload(limitBytes).single("file")(req, res, (err: unknown) => {
+    const upload = createAttachmentUpload(req, res, limitBytes, 1);
+    if (!upload) return;
+    upload.single("file")(req, res, (err: unknown) => {
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
         void noteFreePlanPaywallHit(req, "upload_file_size");
         // Only the agent routes upload one file at a time: they answer the
         // same refusal as their own size check after multer.
         refuse(res, 413, attachmentTooLargeRefusal(limitBytes));
+        return;
+      }
+      if (isAttachmentUploadSpoolFailure(err)) {
+        console.error("Upload spool error:", err.cause);
+        res.status(500).json({ error: "Failed to upload file" });
         return;
       }
       if (err) {
@@ -302,11 +390,18 @@ function runAttachmentUpload(req: Request, res: Response, next: NextFunction): v
   }
 
   void resolveRequestLegacyAttachmentFileSizeLimitBytes(req).then((limitBytes) => {
-    createAttachmentUpload(limitBytes).array("files", MAX_ATTACHMENT_UPLOAD_FILES)(req, res, (err: unknown) => {
+    const upload = createAttachmentUpload(req, res, limitBytes, MAX_ATTACHMENT_UPLOAD_FILES);
+    if (!upload) return;
+    upload.array("files", MAX_ATTACHMENT_UPLOAD_FILES)(req, res, (err: unknown) => {
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
         void noteFreePlanPaywallHit(req, "upload_file_size");
         // refusal-ok: top-level maxBytes beside error and errorCode (buildAttachmentTooLargeResponse; attachments.api.test.ts pins the body); refuse() writes no top-level fields
         res.status(413).json(buildAttachmentTooLargeResponse(limitBytes));
+        return;
+      }
+      if (isAttachmentUploadSpoolFailure(err)) {
+        console.error("Upload spool error:", err.cause);
+        res.status(500).json({ error: "Failed to upload files" });
         return;
       }
       if (err) {
@@ -318,8 +413,8 @@ function runAttachmentUpload(req: Request, res: Response, next: NextFunction): v
   }, next);
 }
 
-export function isEmptyUploadedFile(file: Pick<Express.Multer.File, "size" | "buffer">): boolean {
-  return file.size <= 0 || file.buffer.length <= 0;
+export function isEmptyUploadedFile(file: Pick<Express.Multer.File, "size">): boolean {
+  return file.size <= 0;
 }
 
 export function isOversizedUploadedFile(file: Pick<Express.Multer.File, "size">, limitBytes = MAX_ATTACHMENT_FILE_SIZE_BYTES): boolean {
@@ -892,18 +987,16 @@ attachmentRouter.post(
         return;
       }
       const cdnStorage = getCdnStorage();
-      const inserted = await uploadAttachmentBuffers({
+      const inserted = await uploadAttachmentSources({
         serverId: req.serverId!,
         channelId,
         uploaderId: req.userId!,
         uploaderType: "user",
-        files: files.map((file) => {
+        files: files.map((uploaded) => {
+          const file = asSpooledUploadFile(uploaded);
           const filename = normalizeAttachmentFilename(file.originalname);
-          return {
-            buffer: file.buffer,
-            filename,
-            mimeType: normalizeUploadedMimeType(filename, file.mimetype, file.buffer),
-          };
+          // The type is sniffed from the file's first bytes (its head), not the whole file.
+          return spooledUploadSource(file, filename, normalizeUploadedMimeType(filename, file.mimetype, file.head));
         }),
         storage,
         cdnStorage,
@@ -966,6 +1059,92 @@ attachmentRouter.delete("/:id/draft", async (req, res) => {
   }
   await reconcileConversionUploadBlocker(reservation.channelId);
   res.sendStatus(204);
+});
+
+// --- Reuse an already-stored sticker (#proj-mobile:#667) ------------------
+// POST /api/attachments/:id/reuse { channelId, clientRequestId } → a new
+// pending attachment in channelId on the source's stored bytes, sent like any
+// upload's ID (with attachmentPresentations to show it as a sticker). Answers
+// in the shared upload contract (`attachmentUploadContract.reuse`).
+function answerReuse(res: Response, status: number, body: unknown): void {
+  const schema = getAttachmentUploadResponseSchema("reuse", status);
+  const parsed = schema?.safeParse(body);
+  if (!parsed?.success) {
+    console.error("[attachment-upload-contract-violation]", { operation: "reuse", status, issueCount: parsed?.error.issues.length ?? 1 });
+    res.status(500).json({ error: "Attachment upload contract violation", code: "attachment_upload_contract_violation" });
+    return;
+  }
+  res.status(status).json(parsed.data);
+}
+
+const REUSE_NOT_FOUND = { code: "ATTACHMENT_NOT_FOUND", message: "Attachment not found.", retryable: false } as const;
+const REUSE_FORBIDDEN = { code: "UPLOAD_FORBIDDEN", message: "The member cannot upload to this channel.", retryable: false } as const;
+
+/** The upload route's checks for the target (canCreateUploadSession, less the size and monthly quota: reuse charges nothing). */
+async function canPostFilesIn(channelId: string, userId: string, serverId: ServerId): Promise<boolean> {
+  if (!await channelService.canUserAccessChannel(channelId, userId, serverId)) return false;
+  if (!await channelService.canUserPostToChannel(channelId, userId)) return false;
+  if (await channelService.isChannelArchived(channelId)) return false;
+  if (await getChannelBillingReadOnly(channelId, serverId)) return false;
+  return !await isChannelReadOnlyByQuota(channelId, serverId);
+}
+
+attachmentRouter.post("/:id/reuse", async (req, res) => {
+  try {
+    const params = reuseAttachmentPathParamsSchema.safeParse({ attachmentId: req.params.id });
+    const body = reuseAttachmentRequestSchema.safeParse(req.body);
+    if (!params.success || !body.success || !UUID_RE.test(params.data.attachmentId)) {
+      answerReuse(res, 400, { code: "UPLOAD_INVALID_REQUEST", message: "The reuse request is invalid.", retryable: false });
+      return;
+    }
+    const sourceId = params.data.attachmentId.toLowerCase();
+    // The source: readable by the caller now, by the download route's check
+    // (GET /:id/url). Anything else (revoked, a channel they left or are not
+    // in, behind the history window) is the same 404, naming nothing.
+    const [projection] = await getDb().select().from(attachments).where(eq(attachments.id, sourceId)).limit(1);
+    const source = projection ? await resolveReadableAttachmentForRequest(projection, req) : null;
+    if (!source || !projection) {
+      answerReuse(res, 404, REUSE_NOT_FOUND);
+      return;
+    }
+    const { channelId, clientRequestId } = body.data;
+    if (!await canPostFilesIn(channelId, req.userId!, req.serverId!)) {
+      answerReuse(res, 403, REUSE_FORBIDDEN);
+      return;
+    }
+    const result = await reuseStickerAttachment({
+      serverId: req.serverId!,
+      userId: req.userId!,
+      // The projection's own id and object (the readable view may name the
+      // joint host's channel, but the stored object is the projection's).
+      source: { id: projection.id, objectId: projection.objectId, filename: source.filename },
+      channelId,
+      clientRequestId,
+    });
+    if (!result.ok) {
+      if (result.refusal === "not_found") answerReuse(res, 404, REUSE_NOT_FOUND);
+      else if (result.refusal === "idempotency_conflict") {
+        answerReuse(res, 409, { code: "UPLOAD_IDEMPOTENCY_CONFLICT", message: "This clientRequestId was already used for another attachment or channel.", retryable: false });
+      } else answerReuse(res, 422, { code: result.refusal, message: stickerRefusalMessage(result.refusal), retryable: false });
+      return;
+    }
+    const filename = normalizeAttachmentFilename(result.attachment.filename);
+    answerReuse(res, 201, {
+      attachment: {
+        id: result.attachment.id,
+        filename,
+        mimeType: resolveAttachmentMimeType(filename, result.attachment.mimeType),
+        sizeBytes: result.attachment.sizeBytes,
+        thumbnailUrl: resolveAttachmentThumbnailUrl(result.attachment.thumbnailKey),
+      },
+    });
+  } catch (err) {
+    if (err instanceof ChannelConversionInProgressError) {
+      answerReuse(res, 403, REUSE_FORBIDDEN);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to reuse attachment", logPrefix: "Attachment reuse error:", err });
+  }
 });
 
 // --- Attachment comments (attachment-comments MVP spec §4) ---------------

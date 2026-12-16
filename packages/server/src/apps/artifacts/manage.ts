@@ -332,7 +332,7 @@ export async function widenArtifactHome(viewer: ViewActor, itemId: string, to: A
 
       const [moved] = await tx.update(artifactItems).set({ homeKind: to, homeChannelId: null })
         .where(eq(artifactItems.id, locked.id)).returning();
-      // Out of its channel: no longer that channel's announcement (channel_announcement_v0).
+      // Out of its channel: no longer that channel's announcement.
       await clearChannelAnnouncementsOf(locked.id, locked.homeChannelId, tx);
       const by = { type: actor.type, id: actor.id };
       await tx.insert(artifactAudit).values({
@@ -481,7 +481,7 @@ export async function narrowArtifactHome(
 
       const [moved] = await tx.update(artifactItems).set({ homeKind: target.home.kind, homeChannelId: target.home.kind === "conversation" ? target.home.channelId : null })
         .where(eq(artifactItems.id, locked.id)).returning();
-      // Out of its channel: no longer that channel's announcement (channel_announcement_v0).
+      // Out of its channel: no longer that channel's announcement.
       if (moved!.homeChannelId !== locked.homeChannelId) await clearChannelAnnouncementsOf(locked.id, locked.homeChannelId, tx);
       const by = { type: actor.type, id: actor.id };
       // Told to the followers who still see it; the others hear nothing more of it.
@@ -593,7 +593,7 @@ export async function deleteArtifact(viewer: ViewActor, itemId: string): Promise
       }
       const [deleted] = await tx.update(artifactItems).set({ deletedAt: sql`now()` })
         .where(eq(artifactItems.id, locked.id)).returning();
-      // Nor is it its channel's announcement any more (channel_announcement_v0).
+      // Nor is it its channel's announcement any more.
       await clearChannelAnnouncementsOf(locked.id, locked.homeChannelId, tx);
       const by = { type: actor.type, id: actor.id };
       await tx.insert(artifactAudit).values({

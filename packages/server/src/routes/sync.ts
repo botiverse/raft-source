@@ -18,22 +18,23 @@
 // Not in the list for this viewer (deleted, archived, no longer visible):
 // the change goes out as a delete.
 //
-// `capabilities=inbox_row` (comma-separated list; unknown names ignored), with
-// the server's sync_inbox_rows_v0 flag on: also `inbox_row` changes, each the
-// GET /api/channels/inbox?ids= row (readInboxRowsForSync), a message position
+// `capabilities=inbox_row` (comma-separated list; unknown names ignored):
+// also `inbox_row` changes, each the GET /api/channels/inbox?ids= row (readInboxRowsForSync), a message position
 // in the cursor, and `inboxReset` (services/syncInboxRows.ts). Otherwise the
 // response is exactly as without the parameter.
 //
 // `capabilities=inbox_row.v2` (#raft-architecture:#67 §0, §3; implies v1):
 // every answer states what it served, `inboxRows: {version: 2, state}`:
-// `off` (the flag is off for this viewer's server, a guest, or no RisingWave:
-// otherwise the non-capable response), `held` (the rows could not be read:
-// `since` unchanged, no changes, retryAfterMs) or `ok`, which also carries
+// `off` (a guest, or no RisingWave: otherwise the non-capable response),
+// `held` (the rows could not be read: `since` unchanged, no changes, retryAfterMs) or `ok`, which also carries
 // `excludes` (SYNC_INBOX_ROWS_V2_EXCLUDES: no change names a joint or object
 // row) and the viewer's `historyCutoff` (the client drops the rows whose
 // latest activity time, `lastMessageAt` / `lastActivityAt`, is before it).
 // A v2 pull also gets `not_listed` deletes (services/syncInboxRows.ts); v1
 // never does.
+// Every v2 answer (off, held and ok) also states `inboxRows.streamOnly`: the
+// server's activity_stream_only_v0 for the viewer's server (#67 §6.0), the
+// switch clients follow the stream-only rule by. v1 answers never carry it.
 import { Router, type Router as RouterType } from "express";
 import { inArray } from "drizzle-orm";
 import {
@@ -66,7 +67,7 @@ import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib/actorPermissions";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { addTraceEvent, createTraceDbQueryTracer, withTraceChildSpan } from "../tracing/semanticTrace";
-import { evaluateFeatureFlag, SYNC_CHANGES_API_FEATURE_FLAG_KEY, SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY, evaluateFeatureFlag, SYNC_CHANGES_API_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { SYNC_INBOX_ROWS_V2_EXCLUDES, withSyncInboxRows, type SyncInboxRowsResult } from "../services/syncInboxRows";
 import { getHistoryCutoff, getServerPlan } from "../services/planService";
 import { cachedServerFlagAnswers } from "../services/featureFlagReadCache";
@@ -348,14 +349,14 @@ async function syncChangesServed(serverId: string): Promise<boolean> {
   }
 }
 
-/** SYNC_INBOX_ROWS_FEATURE_FLAG_KEY for this server: on only when the flag says so; a failed read is off. */
-async function syncInboxRowsServed(serverId: string): Promise<boolean> {
+/** ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY for this server (#67 §6.0, `inboxRows.streamOnly`): on only when the flag says so; a failed read is off. */
+async function activityStreamOnly(serverId: string): Promise<boolean> {
   try {
-    const [served] = await cachedServerFlagAnswers([serverId], SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, async () => {
-      const evaluation = await evaluateFeatureFlag({ key: SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, serverId });
+    const [on] = await cachedServerFlagAnswers([serverId], ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY, async () => {
+      const evaluation = await evaluateFeatureFlag({ key: ACTIVITY_STREAM_ONLY_FEATURE_FLAG_KEY, serverId });
       return [evaluation.enabled];
     });
-    return served === true;
+    return on === true;
   } catch {
     return false;
   }
@@ -397,9 +398,12 @@ function parseCapabilities(raw: unknown): Set<string> {
   return names;
 }
 
-/** inbox_row.v2's statement of what an answer served (`ok` also names the rows it says nothing about). */
-function inboxRowsServed(state: SyncInboxRowsServed["state"]): SyncInboxRowsServed {
-  return state === "ok" ? { version: 2, state, excludes: [...SYNC_INBOX_ROWS_V2_EXCLUDES] } : { version: 2, state };
+/**
+ * inbox_row.v2's statement of what an answer served (`ok` also names the rows it says nothing about), with the
+ * viewer's stream-only flag on every one, off and held included (#67 §6.0: the clients' kill switch).
+ */
+function inboxRowsServed(state: SyncInboxRowsServed["state"], streamOnly: boolean): SyncInboxRowsServed {
+  return state === "ok" ? { version: 2, state, excludes: [...SYNC_INBOX_ROWS_V2_EXCLUDES], streamOnly } : { version: 2, state, streamOnly };
 }
 
 // GET /api/sync/changes?since=<cursor>&limit=<n>[&capabilities=inbox_row[.v2]]
@@ -432,7 +436,8 @@ syncRouter.get("/changes", async (req, res) => {
     let servedVersion: 1 | 2 | null = null;
     const askedV2 = capabilities.has(SYNC_CAPABILITY_INBOX_ROW_V2);
     const askedInboxRows = askedV2 || capabilities.has(SYNC_CAPABILITY_INBOX_ROW);
-    const wantsInboxRows = askedInboxRows && await syncInboxRowsServed(req.serverId!);
+    // Read only for a v2 request: a v1 answer is exactly as before.
+    const streamOnly = askedV2 && await activityStreamOnly(req.serverId!);
 
     const body = await withTraceChildSpan(
       "server.sync.changes.read",
@@ -445,7 +450,7 @@ syncRouter.get("/changes", async (req, res) => {
         const traceQuery = createTraceDbQueryTracer("sync.changes.read");
         // A guest's Activity is read from Postgres, and without RisingWave there is no read model to wait for:
         // the capability is ignored there (the response is the non-capable one).
-        const inboxRows = wantsInboxRows && !viewer.isGuest && channelService.activityReadServedByRisingWave();
+        const inboxRows = askedInboxRows && !viewer.isGuest && channelService.activityReadServedByRisingWave();
         const v2 = inboxRows && askedV2;
         // Only a capable read reads the inbox_row log rows (otherwise they are left out in SQL).
         const read = await readSyncChanges({ viewer, since, limit, traceQuery, inboxRows, subConversations: v2 });
@@ -453,7 +458,7 @@ syncRouter.get("/changes", async (req, res) => {
         const reset = read.reset ? { reason: read.reset, snapshots: allowedSnapshots(SYNC_SNAPSHOT_NAMES, refusals) } : null;
         if (!inboxRows) {
           // v2 asked, not served here: say so on every answer (the flag can turn on later).
-          return { cursor: read.cursor, hasMore: read.hasMore, changes, reset, ...(askedV2 ? { inboxRows: inboxRowsServed("off") } : {}), stats: read.stats };
+          return { cursor: read.cursor, hasMore: read.hasMore, changes, reset, ...(askedV2 ? { inboxRows: inboxRowsServed("off", streamOnly) } : {}), stats: read.stats };
         }
         const reader = { userId: viewer.userId, serverId: viewer.serverId, sessionFamilyId: req.sessionFamilyId ?? null };
         const stagingHeld = await syncInboxStagingHeld(viewer.serverId);
@@ -470,7 +475,7 @@ syncRouter.get("/changes", async (req, res) => {
           hasMore: inbox.hasMore,
           changes: inbox.changes,
           reset,
-          ...(v2 ? { inboxRows: inboxRowsServed(held ? "held" : "ok") } : {}),
+          ...(v2 ? { inboxRows: inboxRowsServed(held ? "held" : "ok", streamOnly) } : {}),
           ...(v2 && !held ? { historyCutoff: historyCutoff ? historyCutoff.toISOString() : null } : {}),
           inboxReset: inbox.inboxReset,
           ...(inbox.retryAfterMs === null ? {} : { retryAfterMs: inbox.retryAfterMs }),
@@ -482,7 +487,7 @@ syncRouter.get("/changes", async (req, res) => {
           // #raft-architecture:#67: whether a pull carried Activity rows, and what it served for them.
           sync_inbox_rows: result.changes.filter((change) => change.entity === "inbox_row").length,
           ...(askedInboxRows ? { inbox_rows_state: !result.stats.inboxRows ? "off" : result.stats.inboxRows.failed ? "held" : "ok" } : {}),
-          ...(askedV2 ? { inbox_rows_version: 2 } : {}),
+          ...(askedV2 ? { inbox_rows_version: 2, inbox_rows_stream_only: streamOnly } : {}),
           rows_scanned: result.stats.rowsScanned,
           late_rows: result.stats.lateRows,
           skipped_rows: result.stats.skippedRows,

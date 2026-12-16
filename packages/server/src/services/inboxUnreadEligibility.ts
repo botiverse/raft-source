@@ -14,8 +14,12 @@ import { messageVisibleToPeopleSql } from "./systemMessageBornReadRegistry";
  *
  * and, on Postgres reads and live transports, `counts_unread` (false for a
  * `skip` notice and, where system_messages_history_only is on, a
- * `history-only` one; RisingWave does not read it yet). A personal mention
- * overrides the born-read, noise and counts_unread exclusions.
+ * `history-only` one). RisingWave's live generation (075/078) does not read
+ * it; the 081 generation does, with quiet_for_people and agent_only for a
+ * person (rw_inbox_normal_jcm_v1 and the other arms on rw_message_target_v5,
+ * rw_followed_threads_v6; infra/risingwave/sql/081-computed-joint-members,
+ * #raft-architecture:#76). A personal mention overrides the born-read, noise
+ * and counts_unread exclusions (in RisingWave: the mention arm).
  *
  * (the read cursor / join boundary half lives in the chain and read positions).
  *

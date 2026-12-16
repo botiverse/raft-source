@@ -38,6 +38,7 @@ import {
   seedAuthFixture,
 } from "./internalAgentApi.auth.testkit";
 import { waitForRequestSpans } from "../test/handlerTraceEvents";
+import { confirmPromptTextForSource } from "../services/appPromptTextService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -1727,6 +1728,13 @@ test("agent-api app update stores whenToUse and integration list returns it iner
       headers: jsonHeaders(fixture.agentApiKey),
       body: JSON.stringify({ clientKey: "when-to-use-demo", ...body }),
     });
+  // An agent's edit is not a confirmation: a person on the Server confirms
+  // the current text before the Server's agents read it.
+  const confirmByOwner = async () => {
+    const [current] = await db.select({ id: oauthClients.textCurrentRevisionId }).from(oauthClients).where(eq(oauthClients.id, client.id));
+    const confirmed = await confirmPromptTextForSource({ serverId: fixture.serverId, clientId: client.id, userId: fixture.ownerId, expectedRevisionId: current!.id! });
+    assert.equal(confirmed.kind, "confirmed");
+  };
 
   // Rejection classes must never reach the database.
   for (const bad of [
@@ -1745,6 +1753,7 @@ test("agent-api app update stores whenToUse and integration list returns it iner
   assert.equal(set.status, 200, await set.clone().text());
   const [stored] = await db.select({ whenToUse: oauthClients.whenToUse }).from(oauthClients).where(eq(oauthClients.id, client.id));
   assert.equal(stored.whenToUse, "ping @alice via `@acme/metrics` when the queue backs up");
+  await confirmByOwner();
 
   const list = await fetch(`${app.baseUrl}/internal/agent-api/integrations`, {
     headers: jsonHeaders(fixture.agentApiKey),
@@ -1760,6 +1769,7 @@ test("agent-api app update stores whenToUse and integration list returns it iner
   // Clearing the field returns null and the value never leaks back.
   const clear = await update({ whenToUse: "" });
   assert.equal(clear.status, 200);
+  await confirmByOwner();
   const listAfterClear = await fetch(`${app.baseUrl}/internal/agent-api/integrations`, {
     headers: jsonHeaders(fixture.agentApiKey),
   });

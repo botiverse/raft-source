@@ -47,7 +47,7 @@ import { draftFocusRestorations } from "./artifactRestoredFocus";
 import { isEscapeTakenElsewhere } from "./artifactInputMethodKey";
 import { artifactSource } from "./artifactSource";
 import { useArtifactReview } from "./ArtifactReviewContext";
-import { ArtifactPhoneTalkBar } from "./ArtifactPhoneTalkBar";
+import { ArtifactPhoneTalkBar, ArtifactPhoneTalkComposer } from "./ArtifactPhoneTalkBar";
 import { useArtifactPhoneTalk } from "./artifactPhoneTalkContext";
 import { DraftCard } from "./ArtifactReviewPanel";
 import { ON_SHEET_SURFACE_CLASS } from "./artifactSheetSurface";
@@ -136,6 +136,7 @@ export default function ArtifactCommentsPanel({ onClose = null }: {
   const headingId = useId();
   const draftsHeadingId = useId();
   const regionRef = useRef<HTMLElement | null>(null);
+  const getRegion = useCallback(() => regionRef.current, []);
   const activeThreadId = comments?.activeThreadId ?? null;
   const review = useArtifactReview();
   const phoneTalk = useArtifactPhoneTalk();
@@ -221,6 +222,7 @@ export default function ArtifactCommentsPanel({ onClose = null }: {
   // read from what is drawn, not from the state that asks for it, so a box a search, a fold or a collapse took away
   // never leaves the person with no box at all.
   const footAside = useListDrawsBox(listRef, comments !== null);
+  const sheetComposerOpen = phoneTalk?.composerPlacement === "sheet";
   const found = search.found;
   const searching = found !== null;
   const shownOpen = found ? list.open.filter((t) => found.threads.has(t.id)) : list.open;
@@ -642,7 +644,11 @@ export default function ArtifactCommentsPanel({ onClose = null }: {
       </ScrollArea>
       {phoneTalk?.enabled ? (
         !footAside && !reviewShown && comments.data.capabilities.comment ? (
-          <ArtifactPhoneTalkBar author={comments.data.card.author} variant="sheet" />
+          sheetComposerOpen ? (
+            <ArtifactPhoneTalkComposer author={comments.data.card.author} placement="sheet" viewer={getRegion} />
+          ) : (
+            <ArtifactPhoneTalkBar author={comments.data.card.author} variant="sheet" />
+          )
         ) : null
       ) : ((status === "browsing" && !reviewShown) || listCompose?.compose) && comments.data.capabilities.comment ? (
         <ListComposer aside={footAside} />

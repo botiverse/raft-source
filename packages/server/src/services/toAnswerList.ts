@@ -16,7 +16,6 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   isQuestionAskConfirm,
   parseActionCardSpec,
-  TO_ANSWER_LIST_FEATURE_FLAG_KEY,
   TO_ANSWER_LIST_LIMIT,
   TO_ANSWER_TEXT_MAX,
   type PreparedRequestAction,
@@ -28,12 +27,9 @@ import {
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { actionCards, agents, channels, jointChannels, jointChannelServers, messages, users } from "../db/schema";
-import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { withStoredActionCardSpec } from "./actionCardPresentation";
 import { filterActionCardsWritableByUser } from "./actionCardsService";
-import { cachedServerFlagAnswers } from "./featureFlagReadCache";
-import { evaluateFeatureFlag } from "./featureFlagService";
 import { getServerHistoryWindowForRead } from "./historyWindow";
 import { listActiveJointThreadProjectionsForThreads } from "./channelService";
 import { personLocalConversationIds } from "./messageResourceAccess";
@@ -47,19 +43,6 @@ const TO_ANSWER_CANDIDATE_PAGE = 200;
 
 /** Pages one read may take: past them (1000 candidates) the list and its count stop, and say so (`capped`). */
 const TO_ANSWER_MAX_PAGES = 5;
-
-/** Whether `to_answer_list` is on for the Server. Off on any evaluation failure. Outside any transaction. */
-export async function toAnswerListEnabled(serverId: string): Promise<boolean> {
-  try {
-    const [enabled] = await cachedServerFlagAnswers([serverId], TO_ANSWER_LIST_FEATURE_FLAG_KEY, async () => [
-      (await evaluateFeatureFlag({ key: TO_ANSWER_LIST_FEATURE_FLAG_KEY, serverId })).enabled === true,
-    ]);
-    return enabled === true;
-  } catch (err) {
-    console.error("[ToAnswer] flag evaluation failed; reading it as off", serializeErrorForLog(err));
-    return false;
-  }
-}
 
 export type Candidate = {
   messageId: string;

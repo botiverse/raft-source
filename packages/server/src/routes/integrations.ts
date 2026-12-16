@@ -30,7 +30,8 @@ import {
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
   PROFILE_AVATAR_TOO_LARGE_MESSAGE,
 } from "../services/avatarService";
-import { APP_LOGO_BAD_FORMAT_MESSAGE } from "../services/integrationIconImage";
+import { APP_LOGO_BAD_FORMAT_MESSAGE, renderIntegrationLogo, renderMonochromeIcon } from "../services/integrationIconImage";
+import { imageDecodeKey } from "../services/attachmentImageDecode/decodeScheduler";
 import { getCdnStorage, getStorage } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
 import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
@@ -79,6 +80,9 @@ import {
   listLinkPreviewChoices,
 } from "../services/appLinkPreviewConsentService";
 import { readInstalledAppDetail } from "../services/installedAppDetailService";
+import { computerGetsPrivateNetworkGrants, listPrivateNetworkGrantsInForce, readPrivateNetworkAccess, removePrivateNetworkAccess, setPrivateNetworkAccess } from "../services/appPrivateNetworkGrants";
+import { PRIVATE_NETWORK_GRANT_ALLOWED_BLOCKS, PRIVATE_NETWORK_GRANT_MAX_RANGES } from "@botiverse/raft-shared/src/privateNetworkGrant";
+import { ServerMembershipRevokedError } from "../lib/actorMembershipFence";
 import { sendJsonServerError } from "./errorResponse";
 import { refuseUnverifiedApprover, refuseWithoutRecentSecondFactor } from "./secondFactor";
 import { webSessionFamilyOf } from "../services/sessionService";
@@ -612,6 +616,200 @@ integrationRouter.put("/clients/:clientId/server-vouch", async (req, res) => {
     res.json(await oauthService.getOAuthClientWithInstallState(req.serverId!, req.params.clientId));
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to update the App's server vouch", logPrefix: "Server vouch error:", err });
+  }
+});
+
+/**
+ * Private-network access (#proj-apps:#169; services/appPrivateNetworkGrants.ts): a server owner
+ * or admin lets one of this Server's own Apps be reached at its exact HTTPS origin where the name
+ * resolves to private addresses inside the ranges they write, for agents on this Server's
+ * self-hosted Computers only. GET reads it for one App made here (any type, so the page can say
+ * why a shared or published one cannot have it); manageIntegrations, else 404 like an unknown App.
+ */
+function privateNetworkAccessView(state: NonNullable<Awaited<ReturnType<typeof readPrivateNetworkAccess>>>) {
+  return {
+    app: state.app,
+    ineligibleReason: state.ineligibleReason,
+    manifestUrl: state.manifestUrl,
+    manifestOrigin: state.manifestOrigin,
+    grant: state.grant && {
+      origin: state.grant.origin,
+      addressRanges: state.grant.addressRanges,
+      inForce: state.grant.inForce,
+      updatedAt: state.grant.updatedAt.toISOString(),
+      updatedBy: state.grant.updatedBy,
+    },
+  };
+}
+
+async function sendPrivateNetworkAccess(req: Request, res: Response, appId: string) {
+  const state = await readPrivateNetworkAccess(req.serverId!, appId);
+  if (!state) {
+    refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+    return;
+  }
+  res.json(privateNetworkAccessView(state));
+}
+
+integrationRouter.get("/clients/:clientId/private-network-access", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    await sendPrivateNetworkAccess(req, res, req.params.clientId);
+  } catch (error) {
+    sendJsonServerError(req, res, { error: "Failed to load the app's private network access", logPrefix: "Read private network access error:", err: error });
+  }
+});
+
+const PRIVATE_NETWORK_PERSON_ONLY = {
+  code: "PRIVATE_NETWORK_PERSON_ONLY",
+  error: "Only a server owner or admin, signed in themselves, can change an App's private network access.",
+};
+
+/**
+ * PUT `{ origin, addressRanges }`: set or replace the grant. `origin` is the App's manifest origin
+ * exactly as shown; each range a private-use CIDR (10/8, 172.16/12, 192.168/16, 100.64/10,
+ * fc00::/7, nothing overlapping loopback, link-local, multicast or unspecified space). A person's
+ * own session only, never an agent or a card dispatched for one; the same second step as letting
+ * every agent use an App. Nothing is written on any refusal.
+ */
+integrationRouter.put("/clients/:clientId/private-network-access", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!isPersonsOwnSession(req)) {
+      refuse(res, 403, PRIVATE_NETWORK_PERSON_ONLY);
+      return;
+    }
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (Object.keys(body).some((key) => key !== "origin" && key !== "addressRanges")) {
+      refuse(res, 400, { code: "PRIVATE_NETWORK_INVALID", error: "Send only origin and addressRanges." });
+      return;
+    }
+    if (await refuseUnverifiedApprover(res, req.userId!, webSessionFamilyOf(req), "Confirm it's you with your second step before letting agents reach a private address.")) return;
+    const result = await setPrivateNetworkAccess({
+      serverId: req.serverId!, appId: req.params.clientId, actorUserId: req.userId!, origin: body.origin, addressRanges: body.addressRanges,
+    });
+    switch (result.status) {
+      case "ok":
+        await sendPrivateNetworkAccess(req, res, req.params.clientId);
+        return;
+      case "not_found":
+        refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+        return;
+      case "ineligible":
+        refuse(res, 409, result.reason === "disabled"
+          ? { code: "PRIVATE_NETWORK_APP_DISABLED", error: "This App is turned off, so it cannot be given private network access." }
+          : { code: "PRIVATE_NETWORK_NOT_SERVER_PRIVATE", error: "Only an App built on this Server and used only here can be given private network access, not a shared or published one." });
+        return;
+      case "no_manifest":
+        refuse(res, 409, { code: "PRIVATE_NETWORK_NO_MANIFEST", error: "This App has no https agent manifest URL, so there is no origin to allow." });
+        return;
+      case "invalid_origin":
+        refuse(res, 400, { code: "PRIVATE_NETWORK_INVALID_ORIGIN", error: "Send origin as https://host or https://host:port, exactly as shown." });
+        return;
+      case "origin_mismatch":
+        refuse(res, 409, {
+          code: "PRIVATE_NETWORK_ORIGIN_CHANGED",
+          error: `The App's manifest is at ${oneLineValue(result.manifestOrigin)} now, not the origin you sent; check it before allowing it.`,
+        });
+        return;
+      case "invalid_ranges":
+        refuse(res, 400, {
+          code: "PRIVATE_NETWORK_INVALID_RANGES",
+          error: result.reason === "too_many"
+            ? `Send at most ${PRIVATE_NETWORK_GRANT_MAX_RANGES} address ranges.`
+            : "Send addressRanges as a list of at least one address range, such as 100.64.0.0/10.",
+        });
+        return;
+      case "invalid_range":
+        refuse(res, 400, {
+          code: "PRIVATE_NETWORK_INVALID_RANGE",
+          error: result.refusal === "host_bits_set"
+            ? `${oneLineValue(result.value)} has bits set after its prefix; write ${oneLineValue(result.network ?? "its network address")}.`
+            : result.refusal === "not_a_range"
+              ? `${oneLineValue(result.value)} is not an address range; write it as address/prefix, such as 100.64.0.0/10.`
+              : `${oneLineValue(result.value)} is not inside private-use space; a range must lie within ${PRIVATE_NETWORK_GRANT_ALLOWED_BLOCKS.join(", ")}.`,
+        });
+        return;
+    }
+  } catch (error) {
+    if (error instanceof ServerMembershipRevokedError) {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to set the app's private network access", logPrefix: "Set private network access error:", err: error });
+  }
+});
+
+/** DELETE: remove the grant (any App made here, so one left on a since-shared App can go). Same authority; audited. */
+integrationRouter.delete("/clients/:clientId/private-network-access", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!isPersonsOwnSession(req)) {
+      refuse(res, 403, PRIVATE_NETWORK_PERSON_ONLY);
+      return;
+    }
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    const result = await removePrivateNetworkAccess({ serverId: req.serverId!, appId: req.params.clientId, actorUserId: req.userId! });
+    if (result.status === "not_found") {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    await sendPrivateNetworkAccess(req, res, req.params.clientId);
+  } catch (error) {
+    if (error instanceof ServerMembershipRevokedError) {
+      refuse(res, 404, OWN_SERVER_APP_NOT_FOUND);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to remove the app's private network access", logPrefix: "Remove private network access error:", err: error });
+  }
+});
+
+/**
+ * Every private-network grant in force on this Server: which Apps agents may reach at a private
+ * address, where, and who allowed it. With `?machineId=`, also `appliesToComputer`: whether they
+ * reach that Computer's agents (its Owner is an owner or admin here now, #proj-apps:#173; false for
+ * a machine not on this Server). For anyone here who can see its Computers (viewMachines: members,
+ * admins, owners; not guests), so a Computer's owner sees what reaches into their network.
+ */
+integrationRouter.get("/private-network-grants", denyServerGuests, async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!await currentUserHasServerCapability(req, "viewMachines")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only people who can see this Server's Computers can read this." });
+      return;
+    }
+    const { machineId } = req.query;
+    if (machineId !== undefined && (typeof machineId !== "string" || !UUID_RE.test(machineId))) {
+      refuse(res, 400, { code: "invalid_input", error: "machineId must be a Computer ID" });
+      return;
+    }
+    const [grants, appliesToComputer] = await Promise.all([
+      listPrivateNetworkGrantsInForce(req.serverId!),
+      machineId === undefined ? undefined : computerGetsPrivateNetworkGrants(req.serverId!, machineId),
+    ]);
+    res.json({
+      ...(appliesToComputer === undefined ? {} : { appliesToComputer }),
+      grants: grants.map((grant) => ({
+        app: grant.app,
+        origin: grant.origin,
+        addressRanges: grant.addressRanges,
+        updatedAt: grant.updatedAt.toISOString(),
+        updatedBy: grant.updatedBy,
+      })),
+    });
+  } catch (error) {
+    sendJsonServerError(req, res, { error: "Failed to list private network grants", logPrefix: "List private network grants error:", err: error });
   }
 });
 
@@ -1884,13 +2082,16 @@ integrationRouter.post("/clients/:clientId/logo", async (req, res) => {
       refuse(res, 400, { code: "invalid_input", error: "No logo file provided" });
       return;
     }
+    // Rendered (and refused if bad or too slow) before the transaction, so no
+    // image is decoded while the App's row is locked (#proj-apps:#164).
+    const rendered = await renderIntegrationLogo(file.buffer, { decodeKey: imageDecodeKey({ uploaderType: "user", uploaderId: req.userId }) });
     // The logo IS every bound bot's avatar (all servers): one transaction, so
     // the logo and the bots never disagree; the bots re-read after commit.
     const written = await getDb().transaction(async (tx) => {
       const logo = await oauthService.updateOAuthClientLogo({
         serverId: req.serverId!,
         clientId: req.params.clientId,
-        fileBuffer: file.buffer,
+        logo: rendered,
         actorUserId: req.userId!,
       }, { executor: tx });
       if (!logo) return null;
@@ -1967,10 +2168,12 @@ integrationRouter.post("/clients/:clientId/monochrome-icon", async (req, res) =>
       refuse(res, 400, { code: "invalid_input", error: "No icon file provided" });
       return;
     }
+    // Rendered before the transaction, as the logo above.
+    const icon = await renderMonochromeIcon(file.buffer, { decodeKey: imageDecodeKey({ uploaderType: "user", uploaderId: req.userId }) });
     const written = await oauthService.updateOAuthClientMonochromeIcon({
       serverId: req.serverId!,
       clientId: req.params.clientId,
-      fileBuffer: file.buffer,
+      icon,
       actorUserId: req.userId!,
     });
     if (!written) {

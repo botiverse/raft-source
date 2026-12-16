@@ -20,5 +20,6 @@ export const RUNTIME_INSTALL_COMMANDS: Readonly<Record<string, string>> = {
   bottega: "npm install -g @botiverse/bottega",
   muse: "curl -fsSL https://dev.meta.ai/install.sh | bash",
   devin: "curl -fsSL https://cli.devin.ai/install.sh | bash",
+  "minimax-code": "npm install -g @minimax-ai/code",
   cursor: "curl https://cursor.com/install -fsS | bash",
 };

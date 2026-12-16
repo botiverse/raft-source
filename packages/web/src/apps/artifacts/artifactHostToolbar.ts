@@ -3,12 +3,16 @@ import type { CSSProperties } from "react";
 /**
  * The App's toolbar row (the host shell): room above and below its bar buttons for their focus ring
  * (raft-ui `--focus-ring`, 4px outside the button) with 2px clear of the row's edges and its 1px
- * seam (Kirby, on Back's ring, #14027). A head is `--header-height-short`, 48px, on a viewport under
- * 600px tall (index.css), which left a 44px touch button 2px: its ring ran into the row's top and
- * the seam. Raft-ui's bar buttons draw their ring outside, so the row makes the room.
+ * seam (Kirby, on Back's ring, #14027). A short head is `--header-height-short`, 48px, which leaves a
+ * 44px touch button 2px: its ring runs into the row's top and the seam. Raft-ui's bar buttons draw
+ * their ring outside, so the row makes the room.
  */
 // 13px: 2 x (4px ring + 2px clear) + the 1px seam.
-export const HOST_TOOLBAR_ROOM = "min-h-[calc(var(--bar-button-size)+13px)]";
+// A short head (raft-ui `short-head:`: a window under 600px tall, or a phone's screen under 700px, such as an
+// iPhone SE or a foldable's outer screen) is 48px like every other head (Kirby, 2026-12-08, #proj-mobile:e87c283e):
+// there the row gives up the ring's room, as every other short head does, and a keyboard's ring on a 44px button
+// touches the row's edge.
+export const HOST_TOOLBAR_ROOM = "min-h-[calc(var(--bar-button-size)+13px)] short-head:min-h-0";
 
 /** Desktop pointer-fine header threshold (44px compact bar vs 56px touch bar). */
 export const HOST_HEAD_COMPACT_MAX_PX = 48;

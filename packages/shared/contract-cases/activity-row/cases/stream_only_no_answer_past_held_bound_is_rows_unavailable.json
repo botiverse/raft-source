@@ -1,0 +1,155 @@
+{
+  "formatVersion": 1,
+  "id": "stream_only_no_answer_past_held_bound_is_rows_unavailable",
+  "rule": "sync_inbox_stream_only",
+  "title": "Stream-only: with no pull answer at all for longer than 30 s, the client keeps showing the rows and bootstraps as for rows_unavailable, with the backoff",
+  "why": "Contract §6.0 (Tenny 305d82f7): an unreachable server must never leave a stream-only client silently frozen. A failed pull within the 30 s held bound is retried as a pull (the delay is the client's, not asserted). Past it (35 s here) it is treated as inboxReset rows_unavailable (§2): keep the rows on screen, bootstrap at once with since= the cursor held, then 5 s, 15 s, 60 s while the bootstrap fails; a successful one resets the backoff and pulls from its cursor.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull, stream-only)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.streamOnly from activity_stream_only_v0 on every v2 answer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it implements contract §6 in its own store in its v2 consumer PR and turns this case on there (shared reduceInboxRowsPull is the reference). No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not follow the stream-only rule yet (no client reads inboxRows.streamOnly): it ports this case with its v2 consumer. No client may request inbox_row.v2 before the #raft-architecture:#70 heartbeat gate is live on both clusters and its cost is accepted (contract, \"Before any client requests v2\"), and stream-only needs v2.",
+      "followUp": "#raft-architecture:#67 stage 3 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ],
+      "streamOnly": true
+    }
+  },
+  "steps": [
+    {
+      "act": "pullFailed"
+    },
+    {
+      "act": "wait",
+      "ms": 20000
+    },
+    {
+      "act": "pullFailed"
+    },
+    {
+      "act": "wait",
+      "ms": 15000
+    },
+    {
+      "act": "pullFailed"
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c1",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "pull"
+        }
+      }
+    },
+    {
+      "afterStep": 3,
+      "session": {
+        "next": {
+          "request": "pull"
+        }
+      }
+    },
+    {
+      "afterStep": 5,
+      "session": {
+        "cursor": "c1",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 6,
+      "session": {
+        "next": {
+          "request": "snapshot",
+          "afterMs": 5000,
+          "since": "c1"
+        }
+      }
+    },
+    {
+      "afterStep": 7,
+      "session": {
+        "next": {
+          "request": "snapshot",
+          "afterMs": 15000,
+          "since": "c1"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c1",
+      "caughtUp": true,
+      "rows": [
+        {
+          "id": "a",
+          "position": "101"
+        }
+      ],
+      "next": {
+        "request": "pull",
+        "afterMs": 0
+      }
+    }
+  }
+}

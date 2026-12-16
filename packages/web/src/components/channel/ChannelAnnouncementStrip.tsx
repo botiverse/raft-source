@@ -30,7 +30,7 @@ import { trackConversationHeaderAction } from "../../analytics/entries";
 const STRIP_ROW_CLASS = "flex h-full items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3";
 
 /**
- * A channel's announcement (#proj-chat:#29, flag channel_announcement_v0;
+ * A channel's announcement (#proj-chat:#29;
  * raft-design products/raft-chat/channel.md "The announcement"): a strip
  * under the channel header, right above the timeline, on paper with one seam
  * under it, never a notice's tone. One line at every width, a phone's

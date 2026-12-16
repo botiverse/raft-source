@@ -299,7 +299,8 @@ export const RAFT_HINTS = {
   /** Continue a recent text search below what the previous page covered. */
   messageSearch: ({ query, target, sender, after, before, limit, cursor }: MessageSearchContinueHint): RaftHint => hint(
     [
-      "message", "search", "--query", shellWord(query),
+      // A text-free search in a channel continues without --query (#proj-o11y:#72).
+      "message", "search", ...(query ? ["--query", shellWord(query)] : []),
       ...(target === undefined ? [] : ["--target", shellWord(target)]),
       ...(sender === undefined ? [] : ["--sender", shellWord(sender)]),
       ...(after === undefined ? [] : ["--after", shellWord(after)]),
@@ -307,7 +308,7 @@ export const RAFT_HINTS = {
       ...(limit === undefined ? [] : ["--limit", String(limit)]),
       "--sort", "recent", "--cursor", shellWord(cursor),
     ],
-    { name: "messages.search", args: { query, target, sender, after, before, limit, sort: "recent", cursor } },
+    { name: "messages.search", args: { ...(query ? { query } : {}), target, sender, after, before, limit, sort: "recent", cursor } },
   ),
   /** A new text search of messages (first page, relevance), e.g. from an Artifact search that found nothing. */
   messageSearchQuery: ({ query, target }: { query: string; target?: string }): RaftHint => hint(
